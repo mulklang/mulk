@@ -135,6 +135,9 @@ impl Formatter {
             for imp in &module.imports {
                 self.flush_comments_before(imp.span.offset, 0);
                 if let Some(c_header) = &imp.c_header {
+                    if let Some(ns) = imp.wcet_ns {
+                        self.out.push_str(&format!("@wcet(ns: {}) ", ns));
+                    }
                     self.out.push_str(&format!("import c \"{}\"\n", c_header));
                 } else if imp.symbols.is_empty() {
                     self.out.push_str(&format!("import {}\n", imp.path.join(".")));
@@ -437,6 +440,10 @@ impl Formatter {
             self.push_indent(base_level);
             self.out.push_str("@systemAdmin\n");
         }
+        if f.declassifies {
+            self.push_indent(base_level);
+            self.out.push_str("@declassifies\n");
+        }
         self.push_indent(base_level);
         self.out.push_str(&format!("func {}", f.name));
         if !f.type_params.is_empty() {
@@ -502,6 +509,21 @@ impl Formatter {
                 }
             }
             self.out.push_str(" }");
+            if ty.optional {
+                self.out.push('?');
+            }
+            return;
+        }
+        if ty.name == "Array" && ty.generics.len() == 2 {
+            self.out.push('[');
+            if let TypeArg::Type(elem) = &ty.generics[0] {
+                self.format_type_expr(elem);
+            }
+            self.out.push_str("; ");
+            if let TypeArg::Dim(dim) = &ty.generics[1] {
+                self.format_dim_arg(dim);
+            }
+            self.out.push(']');
             if ty.optional {
                 self.out.push('?');
             }
@@ -831,10 +853,17 @@ impl Formatter {
                 self.format_expr(subject);
                 self.out.push_str(" { ");
                 for (i, arm) in arms.iter().enumerate() {
-                    if i > 0 {
+                    if i > 0 && !matches!(arms[i - 1].body.kind, ExprKind::Block(_)) {
                         self.out.push_str(", ");
+                    } else if i > 0 {
+                        self.out.push(' ');
                     }
-                    self.out.push_str(&format!("{} => ", arm.pattern));
+                    if arm.bindings.is_empty() {
+                        self.out.push_str(&format!("{} => ", arm.pattern));
+                    } else {
+                        self.out
+                            .push_str(&format!("{}({}) => ", arm.pattern, arm.bindings.join(", ")));
+                    }
                     self.format_expr(&arm.body);
                 }
                 self.out.push_str(" }");
@@ -859,6 +888,13 @@ impl Formatter {
                     }
                 }
                 self.out.push('\n');
+                for stmt in &body.stmts {
+                    self.format_stmt(stmt, 2);
+                }
+                self.out.push_str("    }");
+            }
+            ExprKind::Block(body) => {
+                self.out.push_str("{\n");
                 for stmt in &body.stmts {
                     self.format_stmt(stmt, 2);
                 }

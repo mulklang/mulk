@@ -1,4 +1,5 @@
 // std/robot/canfd_ecat_rt.h
+// @mulk-wcet-ns: 1200
 // Zero-heap Linux SocketCAN-FD (64-byte BRS frames) + EtherCAT PDO cyclic exchange
 // with deterministic loopback simulation on macOS and non-Linux hosts.
 #ifndef MULK_CANFD_ECAT_RT_H
@@ -6,6 +7,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -46,6 +48,7 @@ static inline int mulk_canfd_open(const char* ifname) {
     int enable_fd = 1;
     (void)setsockopt(s, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable_fd, sizeof(enable_fd));
     struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
     if (ioctl(s, SIOCGIFINDEX, &ifr) < 0) {
         close(s);
@@ -53,7 +56,7 @@ static inline int mulk_canfd_open(const char* ifname) {
     }
     struct sockaddr_can addr = {0};
     addr.can_family = AF_CAN;
-    addr.can_ifindex = ifr.can_ifindex;
+    addr.can_ifindex = ifr.ifr_ifindex;
     if (bind(s, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         close(s);
         return -1;

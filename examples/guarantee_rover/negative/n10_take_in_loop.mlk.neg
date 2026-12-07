@@ -1,0 +1,19 @@
+// expect-reject: E0301
+module neg.n10
+import hal.{console}
+record Buf {
+    n: i64
+}
+func eat(take b: Buf) -> i64
+    allow: []
+{
+    return b.n
+}
+task main
+    allow: [console]
+{
+    let b = Buf { n: 3 }
+    for i in 0..<2 {
+        send eat(take b) to console
+    }
+}

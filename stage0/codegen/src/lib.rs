@@ -18,8 +18,15 @@ pub use wasm::{emit_wasm_wasip3, emit_wat_wasip3};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CType {
+    I8,
+    I16,
+    I32,
     I64,
+    F32,
     F64,
+    U8,
+    U16,
+    U32,
     U64,
     Bool,
     Str,
@@ -30,16 +37,25 @@ enum CType {
     StaticArena,
     Channel,
     Array(Box<CType>),
+    FixedArray(Box<CType>, usize),
     Tensor(usize, usize),
     Named(String),
     Result(String, String),
+    Sealed(Box<CType>),
 }
 
 impl CType {
     fn as_c(&self) -> String {
         match self {
+            CType::I8 => "int8_t".to_string(),
+            CType::I16 => "int16_t".to_string(),
+            CType::I32 => "int32_t".to_string(),
             CType::I64 => "int64_t".to_string(),
+            CType::F32 => "float".to_string(),
             CType::F64 => "double".to_string(),
+            CType::U8 => "uint8_t".to_string(),
+            CType::U16 => "uint16_t".to_string(),
+            CType::U32 => "uint32_t".to_string(),
             CType::U64 => "uint64_t".to_string(),
             CType::Bool => "bool".to_string(),
             CType::Str => "const char*".to_string(),
@@ -50,16 +66,25 @@ impl CType {
             CType::StaticArena => "MulkStaticArena".to_string(),
             CType::Channel => "MulkChannel".to_string(),
             CType::Array(inner) => inner.as_c(),
+            CType::FixedArray(inner, _) => format!("{}*", inner.as_c()),
             CType::Tensor(r, c) => format!("MulkTensor_{}x{}", r, c),
             CType::Named(n) => n.clone(),
             CType::Result(struct_name, _) => struct_name.clone(),
+            CType::Sealed(_) => "MulkSealed".to_string(),
         }
     }
 
     fn mangle_suffix(&self) -> String {
         match self {
+            CType::I8 => "i8".to_string(),
+            CType::I16 => "i16".to_string(),
+            CType::I32 => "i32".to_string(),
             CType::I64 => "i64".to_string(),
+            CType::F32 => "f32".to_string(),
             CType::F64 => "f64".to_string(),
+            CType::U8 => "u8".to_string(),
+            CType::U16 => "u16".to_string(),
+            CType::U32 => "u32".to_string(),
             CType::U64 => "u64".to_string(),
             CType::Bool => "bool".to_string(),
             CType::Str => "str".to_string(),
@@ -70,9 +95,11 @@ impl CType {
             CType::StaticArena => "arena".to_string(),
             CType::Channel => "chan".to_string(),
             CType::Array(inner) => format!("arr_{}", inner.mangle_suffix()),
+            CType::FixedArray(inner, n) => format!("farr{}_{}", n, inner.mangle_suffix()),
             CType::Tensor(r, c) => format!("t_{}x{}", r, c),
             CType::Named(n) => format!("rec_{}", n),
             CType::Result(s, _) => format!("res_{}", s),
+            CType::Sealed(inner) => format!("sealed_{}", inner.mangle_suffix()),
         }
     }
 }
@@ -92,6 +119,7 @@ pub fn emit_c23_program(main_module: &Module, imported_modules: &[Module]) -> St
         func_throws: HashMap::new(),
         impl_methods: HashMap::new(),
         cur_throws_struct: None,
+        cur_return_ctype: None,
         enums: HashMap::new(),
         records: HashMap::new(),
         tensor_typedefs: HashSet::new(),
@@ -101,6 +129,11 @@ pub fn emit_c23_program(main_module: &Module, imported_modules: &[Module]) -> St
         generic_funcs: HashMap::new(),
         mono_calls: HashMap::new(),
         thread_thunks: String::new(),
+        func_param_edit: HashMap::new(),
+        active_edit_vars: HashSet::new(),
+        payload_enums: HashMap::new(),
+        sealed_vars: HashSet::new(),
+        declassified_vars: HashMap::new(),
     };
     g.emit_program(main_module, imported_modules);
     g.out
@@ -418,6 +451,7 @@ struct CGen {
     func_throws: HashMap<String, (String, CType, CType)>,
     impl_methods: HashMap<(String, String), FuncDecl>,
     cur_throws_struct: Option<(String, CType)>,
+    cur_return_ctype: Option<CType>,
     enums: HashMap<String, Vec<String>>,
     records: HashMap<String, RecordDecl>,
     tensor_typedefs: HashSet<(usize, usize)>,
@@ -427,6 +461,11 @@ struct CGen {
     generic_funcs: HashMap<String, FuncDecl>,
     mono_calls: HashMap<(String, Vec<CType>), (String, CType)>,
     thread_thunks: String,
+    func_param_edit: HashMap<String, Vec<bool>>,
+    active_edit_vars: HashSet<String>,
+    payload_enums: HashMap<String, EnumDecl>,
+    sealed_vars: HashSet<String>,
+    declassified_vars: HashMap<String, String>,
 }
 
 impl CGen {
@@ -643,7 +682,7 @@ impl CGen {
                     self.collect_mono_in_expr(&arm.body, queue);
                 }
             }
-            ExprKind::Closure { body, .. } => {
+            ExprKind::Closure { body, .. } | ExprKind::Block(body) => {
                 self.collect_mono_in_block(body, queue);
             }
             _ => {}
@@ -657,8 +696,16 @@ impl CGen {
 
     fn emit_program(&mut self, main_module: &Module, imported_modules: &[Module]) {
         self.out.push_str("// Generated by mulkc stage0 (zero-GC C23 backend)\n");
-        self.out.push_str("#if defined(__linux__) && !defined(_POSIX_C_SOURCE)\n");
+        self.out.push_str("#if defined(__linux__)\n");
+        self.out.push_str("#ifndef _DEFAULT_SOURCE\n");
+        self.out.push_str("#define _DEFAULT_SOURCE 1\n");
+        self.out.push_str("#endif\n");
+        self.out.push_str("#ifndef _GNU_SOURCE\n");
+        self.out.push_str("#define _GNU_SOURCE 1\n");
+        self.out.push_str("#endif\n");
+        self.out.push_str("#ifndef _POSIX_C_SOURCE\n");
         self.out.push_str("#define _POSIX_C_SOURCE 200809L\n");
+        self.out.push_str("#endif\n");
         self.out.push_str("#endif\n");
         self.out.push_str("#include <stdint.h>\n");
         self.out.push_str("#include <stdbool.h>\n");
@@ -666,6 +713,7 @@ impl CGen {
         self.out.push_str("#include <stdlib.h>\n");
         self.out.push_str("#include <string.h>\n");
         self.out.push_str("#include <pthread.h>\n");
+        self.out.push_str("#include <stdatomic.h>\n");
         self.out.push_str("#include <time.h>\n\n");
 
         let mut included_hdrs = HashSet::new();
@@ -695,6 +743,20 @@ impl CGen {
             .any(module_uses_muid);
         if has_muid && included_hdrs.insert("std/id/muid_rt.h".to_string()) {
             self.out.push_str("#include \"std/id/muid_rt.h\"\n");
+        }
+        let has_aead = imported_modules
+            .iter()
+            .chain(std::iter::once(main_module))
+            .any(module_uses_aead);
+        if has_aead && included_hdrs.insert("std/crypto/pq_aead_rt.h".to_string()) {
+            self.out.push_str("#include \"std/crypto/pq_aead_rt.h\"\n");
+        }
+        let has_routes = main_module
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Route(_)));
+        if has_routes && included_hdrs.insert("std/web/web_rt.h".to_string()) {
+            self.out.push_str("#include \"std/web/web_rt.h\"\n");
         }
 
         self.emit_runtime_shims();
@@ -735,6 +797,9 @@ impl CGen {
                         e.name.clone(),
                         e.variants.iter().map(|v| v.name.clone()).collect(),
                     );
+                    if e.variants.iter().any(|v| !v.fields.is_empty()) {
+                        self.payload_enums.insert(e.name.clone(), e.clone());
+                    }
                     if emitted_types.insert(e.name.clone()) {
                         self.emit_enum(e);
                     }
@@ -763,6 +828,13 @@ impl CGen {
                             f.name.clone()
                         };
                         self.c_fn_names.insert(f.name.clone(), cname);
+                        self.func_param_edit.insert(
+                            f.name.clone(),
+                            f.params
+                                .iter()
+                                .map(|p| p.mode == Some(OwnershipMode::Edit) && p.ty.name != "Array")
+                                .collect(),
+                        );
                         let tps: HashSet<String> = f.type_params.iter().cloned().collect();
                         let val_ty = f
                             .return_type
@@ -875,9 +947,10 @@ impl CGen {
             }
         }
 
-        // Emit tasks and test blocks from main module
+        // Emit tasks, test blocks, and routes from main module
         let mut tasks: Vec<(String, Option<u64>, bool)> = Vec::new();
         let mut tests: Vec<(usize, String)> = Vec::new();
+        let mut routes: Vec<&RouteDecl> = Vec::new();
         for item in &main_module.items {
             match item {
                 Item::Task(t) => {
@@ -891,14 +964,37 @@ impl CGen {
                     self.emit_test(t, idx);
                 }
                 Item::Route(rt) => {
+                    routes.push(rt);
                     self.emit_route(rt);
                 }
                 _ => {}
             }
         }
 
-        // Emit C main entrypoint with optional test suite / MULK_TICKS periodic loop
+        // Emit C main entrypoint with optional test suite / live `mulk serve` / MULK_TICKS loop
         self.out.push_str("int main(void) {\n");
+        if !routes.is_empty() {
+            for rt in &routes {
+                let fn_name = route_fn_name(rt);
+                let is_ws = i32::from(rt.method.eq_ignore_ascii_case("WS"));
+                let is_sse = i32::from(rt.method.eq_ignore_ascii_case("SSE"));
+                let is_dur = i32::from(rt.durable);
+                let is_idem = i32::from(rt.idempotent);
+                let has_rcpt = i32::from(rt.receipt.is_some());
+                let def_body = format!("{{\"route\":\"{} {}\",\"ok\":true}}", rt.method, rt.path);
+                self.out.push_str(&format!(
+                    "    mulk_web_register_native_route({:?}, {:?}, 200, {:?}, {}, {}, {}, {}, {}, {});\n",
+                    rt.method, rt.path, def_body, is_ws, is_sse, is_dur, is_idem, has_rcpt, fn_name
+                ));
+            }
+            self.out.push_str("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n");
+            self.out.push_str("    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n");
+            self.out.push_str("    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {\n");
+            self.out.push_str("        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n");
+            self.out.push_str("        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n");
+            self.out.push_str("        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n");
+            self.out.push_str("    }\n");
+        }
         if !tests.is_empty() {
             if tasks.is_empty() {
                 for (idx, tname) in &tests {
@@ -925,11 +1021,10 @@ impl CGen {
                 self.out.push_str("    }\n");
             }
         }
-        if let Some((name, period_ns, _)) = tasks
-            .iter()
-            .find(|(n, _, zero_arg)| n == "main" && *zero_arg)
-            .or_else(|| tasks.iter().find(|(_, _, zero_arg)| *zero_arg))
-        {
+        let zero_tasks: Vec<&(String, Option<u64>, bool)> =
+            tasks.iter().filter(|(_, _, zero_arg)| *zero_arg).collect();
+        if zero_tasks.len() == 1 {
+            let (name, period_ns, _) = zero_tasks[0];
             if let Some(ns) = period_ns {
                 self.out.push_str("    const char* ticks_env = getenv(\"MULK_TICKS\");\n");
                 self.out.push_str("    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n");
@@ -944,6 +1039,27 @@ impl CGen {
             } else {
                 self.out.push_str(&format!("    mulk_task_{}();\n", name));
             }
+        } else if zero_tasks.len() > 1 {
+            let one_shot: Vec<_> = zero_tasks.iter().filter(|(_, p, _)| p.is_none()).collect();
+            let periodic: Vec<_> = zero_tasks.iter().filter(|(_, p, _)| p.is_some()).collect();
+            for (name, _, _) in one_shot {
+                self.out.push_str(&format!("    mulk_task_{}();\n", name));
+            }
+            if !periodic.is_empty() {
+                let min_ns = periodic.iter().filter_map(|(_, p, _)| *p).min().unwrap_or(1_000_000);
+                self.out.push_str("    const char* ticks_env = getenv(\"MULK_TICKS\");\n");
+                self.out.push_str("    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n");
+                self.out.push_str("    if (ticks < 1) ticks = 1;\n");
+                self.out.push_str("    for (int64_t __tick = 0; __tick < ticks; ++__tick) {\n");
+                for (name, _, _) in periodic {
+                    self.out.push_str(&format!("        mulk_task_{}();\n", name));
+                }
+                self.out.push_str(&format!(
+                    "        if (__tick + 1 < ticks) mulk_sleep_ns({}ULL);\n",
+                    min_ns
+                ));
+                self.out.push_str("    }\n");
+            }
         }
         self.out.push_str("    return 0;\n");
         self.out.push_str("}\n");
@@ -951,12 +1067,7 @@ impl CGen {
     }
 
     fn emit_route(&mut self, rt: &RouteDecl) {
-        let slug: String = rt
-            .path
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let fn_name = format!("mulk_route_{}_{}", rt.method.to_lowercase(), slug.trim_matches('_'));
+        let fn_name = route_fn_name(rt);
         self.out.push_str(&format!(
             "/* Route: {} {} (durable={}, idempotent={}) */\nMULK_UNUSED static void {}(void) {{\n",
             rt.method, rt.path, rt.durable, rt.idempotent, fn_name
@@ -1157,10 +1268,13 @@ typedef struct MulkOptF64 { bool has_value; double value; } MulkOptF64;
 typedef struct MulkOptStr { bool has_value; const char* value; } MulkOptStr;
 MULK_UNUSED static inline MulkOptI64 mulk_some_i64(int64_t v) { MulkOptI64 o = {true, v}; return o; }
 MULK_UNUSED static inline MulkOptI64 mulk_none_i64(void) { MulkOptI64 o = {false, 0}; return o; }
+MULK_UNUSED static inline int64_t mulk_unwrap_or_i64(MulkOptI64 o, int64_t fb) { return o.has_value ? o.value : fb; }
 MULK_UNUSED static inline MulkOptF64 mulk_some_f64(double v) { MulkOptF64 o = {true, v}; return o; }
 MULK_UNUSED static inline MulkOptF64 mulk_none_f64(void) { MulkOptF64 o = {false, 0.0}; return o; }
+MULK_UNUSED static inline double mulk_unwrap_or_f64(MulkOptF64 o, double fb) { return o.has_value ? o.value : fb; }
 MULK_UNUSED static inline MulkOptStr mulk_some_str(const char* v) { MulkOptStr o = {true, v}; return o; }
 MULK_UNUSED static inline MulkOptStr mulk_none_str(void) { MulkOptStr o = {false, ""}; return o; }
+MULK_UNUSED static inline const char* mulk_unwrap_or_str(MulkOptStr o, const char* fb) { return o.has_value ? o.value : fb; }
 
 MULK_UNUSED static inline uint64_t mulk_now_ns(void) {
     struct timespec ts;
@@ -1170,44 +1284,70 @@ MULK_UNUSED static inline uint64_t mulk_now_ns(void) {
 MULK_UNUSED static bool mulk_last_within_ok = true;
 MULK_UNUSED static inline bool mulk_within_ok(void) { return mulk_last_within_ok; }
 
-typedef struct MulkChannel {
+/* Wait-free C11 _Atomic SPSC channel ring buffer (`Channel<T, limit: N>`, non-blocking) */
+typedef struct MulkChannelSlot {
     int64_t buf[256];
-    size_t head;
-    size_t tail;
-    size_t count;
+    _Atomic size_t head;
+    _Atomic size_t tail;
     size_t cap;
-    pthread_mutex_t mu;
+    _Atomic bool in_use;
+} MulkChannelSlot;
+MULK_UNUSED static MulkChannelSlot mulk_channel_slots[64] = {{0}};
+typedef struct MulkChannel {
+    int32_t id;
 } MulkChannel;
 MULK_UNUSED static inline MulkChannel mulk_channel_init(size_t cap) {
-    MulkChannel ch = {0};
-    ch.cap = (cap == 0 || cap > 256) ? 256 : cap;
-    pthread_mutex_init(&ch.mu, NULL);
+    MulkChannel ch = { -1 };
+    for (int32_t i = 0; i < 64; ++i) {
+        bool expected = false;
+        if (atomic_compare_exchange_strong_explicit(
+                &mulk_channel_slots[i].in_use, &expected, true,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            mulk_channel_slots[i].cap = (cap == 0 || cap > 256) ? 256 : cap;
+            atomic_store_explicit(&mulk_channel_slots[i].head, 0u, memory_order_relaxed);
+            atomic_store_explicit(&mulk_channel_slots[i].tail, 0u, memory_order_release);
+            ch.id = i;
+            break;
+        }
+    }
+    if (ch.id < 0) {
+        fprintf(stderr, "panic: MulkChannel pool exhausted (max 64 concurrent open channels)\n");
+        abort();
+    }
     return ch;
 }
+MULK_UNUSED static inline void mulk_channel_close(MulkChannel* ch) {
+    if (!ch || ch->id < 0 || ch->id >= 64) return;
+    atomic_store_explicit(&mulk_channel_slots[ch->id].in_use, false, memory_order_release);
+    ch->id = -1;
+}
+MULK_UNUSED static inline void mulk_channel_cleanup(MulkChannel* ch) {
+    mulk_channel_close(ch);
+}
 MULK_UNUSED static inline bool mulk_channel_send(MulkChannel* ch, int64_t val) {
-    if (!ch) return false;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->count >= ch->cap) {
-        pthread_mutex_unlock(&ch->mu);
+    if (!ch || ch->id < 0 || ch->id >= 64
+        || !atomic_load_explicit(&mulk_channel_slots[ch->id].in_use, memory_order_acquire)) {
         return false;
     }
-    ch->buf[ch->tail] = val;
-    ch->tail = (ch->tail + 1) % ch->cap;
-    ch->count += 1;
-    pthread_mutex_unlock(&ch->mu);
+    MulkChannelSlot* s = &mulk_channel_slots[ch->id];
+    size_t t = atomic_load_explicit(&s->tail, memory_order_relaxed);
+    size_t h = atomic_load_explicit(&s->head, memory_order_acquire);
+    if ((t - h) >= s->cap) return false;
+    s->buf[t % s->cap] = val;
+    atomic_store_explicit(&s->tail, t + 1u, memory_order_release);
     return true;
 }
 MULK_UNUSED static inline MulkOptI64 mulk_channel_recv(MulkChannel* ch) {
-    if (!ch) return mulk_none_i64();
-    pthread_mutex_lock(&ch->mu);
-    if (ch->count == 0) {
-        pthread_mutex_unlock(&ch->mu);
+    if (!ch || ch->id < 0 || ch->id >= 64
+        || !atomic_load_explicit(&mulk_channel_slots[ch->id].in_use, memory_order_acquire)) {
         return mulk_none_i64();
     }
-    int64_t val = ch->buf[ch->head];
-    ch->head = (ch->head + 1) % ch->cap;
-    ch->count -= 1;
-    pthread_mutex_unlock(&ch->mu);
+    MulkChannelSlot* s = &mulk_channel_slots[ch->id];
+    size_t h = atomic_load_explicit(&s->head, memory_order_relaxed);
+    size_t t = atomic_load_explicit(&s->tail, memory_order_acquire);
+    if (h == t) return mulk_none_i64();
+    int64_t val = s->buf[h % s->cap];
+    atomic_store_explicit(&s->head, h + 1u, memory_order_release);
     return mulk_some_i64(val);
 }
 
@@ -1226,11 +1366,21 @@ MULK_UNUSED static inline void mulk_arena_reset(MulkStaticArena* a) {
 }
 
 MULK_UNUSED static inline double mulk_canbus_joint_angles(void) {
-    return 0.15; /* rad */
+    const char* env_v = getenv("MULK_CANBUS_ANGLES");
+    if (env_v && env_v[0]) return strtod(env_v, NULL);
+    static _Atomic bool warned = false;
+    if (!atomic_exchange_explicit(&warned, true, memory_order_relaxed)) {
+        fprintf(stderr, "[canBus] simulated jointAngles=0.15 rad (set MULK_CANBUS_ANGLES or bind HAL)\n");
+    }
+    return 0.15; /* simulated default rad */
 }
 
 MULK_UNUSED static inline double mulk_aipolicy_predict(int64_t npu_id, double fallback) {
-    /* Zero-copy 4-lane fused inference kernel (ANE/Jetson NPU host SIMD fallback) */
+    /* Simulated fixed-weight 4-lane host kernel when no NPU delegate model is bound */
+    static _Atomic bool warned = false;
+    if (!atomic_exchange_explicit(&warned, true, memory_order_relaxed)) {
+        fprintf(stderr, "[npu0] simulated aiPolicy.predict=0.250 (no NPU model bound)\n");
+    }
     static const double weights[4] = { 0.40, 0.30, 0.20, 0.10 };
     static const double inputs[4]  = { 0.50, 0.50, 0.50, 0.50 };
     double acc = 0.0;
@@ -1289,33 +1439,171 @@ MULK_UNUSED static inline void mulk_assert_eq_bool(bool a, bool b, int line) {
     }
 }
 
-MULK_UNUSED static inline uint64_t mulk_encrypt_f64(double val, const char* key) {
-    uint64_t bits = 0;
-    memcpy(&bits, &val, sizeof(bits));
-    uint64_t h = 0xcbf29ce484222325ULL;
-    for (const char* p = key; p && *p; ++p) {
-        h ^= (uint8_t)(*p);
-        h *= 0x100000001b3ULL;
+MULK_UNUSED static inline int64_t mulk_add_i64(int64_t a, int64_t b, int line) {
+    int64_t res = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_add_overflow(a, b, &res)) { fprintf(stderr, "panic: signed integer overflow in `+` at line %d\n", line); exit(1); }
+#else
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) { fprintf(stderr, "panic: signed integer overflow in `+` at line %d\n", line); exit(1); }
+    res = a + b;
+#endif
+    return res;
+}
+MULK_UNUSED static inline int64_t mulk_sub_i64(int64_t a, int64_t b, int line) {
+    int64_t res = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_sub_overflow(a, b, &res)) { fprintf(stderr, "panic: signed integer overflow in `-` at line %d\n", line); exit(1); }
+#else
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) { fprintf(stderr, "panic: signed integer overflow in `-` at line %d\n", line); exit(1); }
+    res = a - b;
+#endif
+    return res;
+}
+MULK_UNUSED static inline int64_t mulk_mul_i64(int64_t a, int64_t b, int line) {
+    int64_t res = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_mul_overflow(a, b, &res)) { fprintf(stderr, "panic: signed integer overflow in `*` at line %d\n", line); exit(1); }
+#else
+    if (a != 0 && b != 0 && ((a > 0 && b > 0 && a > INT64_MAX / b) || (a < 0 && b < 0 && a < INT64_MAX / b) || (a > 0 && b < 0 && b < INT64_MIN / a) || (a < 0 && b > 0 && a < INT64_MIN / b))) {
+        fprintf(stderr, "panic: signed integer overflow in `*` at line %d\n", line); exit(1);
     }
-    return bits ^ h;
+    res = a * b;
+#endif
+    return res;
+}
+MULK_UNUSED static inline int64_t mulk_neg_i64(int64_t a, int line) {
+    if (a == INT64_MIN) { fprintf(stderr, "panic: signed integer overflow in unary `-` at line %d\n", line); exit(1); }
+    return -a;
+}
+MULK_UNUSED static inline uint64_t mulk_add_u64(uint64_t a, uint64_t b, int line) {
+    if (a > UINT64_MAX - b) { fprintf(stderr, "panic: unsigned integer overflow in `+` at line %d\n", line); exit(1); }
+    return a + b;
+}
+MULK_UNUSED static inline uint64_t mulk_sub_u64(uint64_t a, uint64_t b, int line) {
+    if (a < b) { fprintf(stderr, "panic: unsigned integer underflow in `-` at line %d\n", line); exit(1); }
+    return a - b;
+}
+MULK_UNUSED static inline uint64_t mulk_mul_u64(uint64_t a, uint64_t b, int line) {
+    if (a != 0 && b > UINT64_MAX / a) { fprintf(stderr, "panic: unsigned integer overflow in `*` at line %d\n", line); exit(1); }
+    return a * b;
+}
+MULK_UNUSED static inline int8_t mulk_narrow_i8(int64_t v, int line) {
+    if (v < INT8_MIN || v > INT8_MAX) { fprintf(stderr, "panic: integer overflow narrowing to i8 at line %d\n", line); exit(1); }
+    return (int8_t)v;
+}
+MULK_UNUSED static inline int16_t mulk_narrow_i16(int64_t v, int line) {
+    if (v < INT16_MIN || v > INT16_MAX) { fprintf(stderr, "panic: integer overflow narrowing to i16 at line %d\n", line); exit(1); }
+    return (int16_t)v;
+}
+MULK_UNUSED static inline int32_t mulk_narrow_i32(int64_t v, int line) {
+    if (v < INT32_MIN || v > INT32_MAX) { fprintf(stderr, "panic: integer overflow narrowing to i32 at line %d\n", line); exit(1); }
+    return (int32_t)v;
+}
+MULK_UNUSED static inline uint8_t mulk_narrow_u8(int64_t v, int line) {
+    if (v < 0 || v > UINT8_MAX) { fprintf(stderr, "panic: integer overflow narrowing to u8 at line %d\n", line); exit(1); }
+    return (uint8_t)v;
+}
+MULK_UNUSED static inline uint16_t mulk_narrow_u16(int64_t v, int line) {
+    if (v < 0 || v > UINT16_MAX) { fprintf(stderr, "panic: integer overflow narrowing to u16 at line %d\n", line); exit(1); }
+    return (uint16_t)v;
+}
+MULK_UNUSED static inline uint32_t mulk_narrow_u32(int64_t v, int line) {
+    if (v < 0 || v > UINT32_MAX) { fprintf(stderr, "panic: integer overflow narrowing to u32 at line %d\n", line); exit(1); }
+    return (uint32_t)v;
+}
+MULK_UNUSED static inline int64_t mulk_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+MULK_UNUSED static inline int64_t mulk_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+MULK_UNUSED static inline int64_t mulk_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+MULK_UNUSED static inline int64_t mulk_saturating_add(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+MULK_UNUSED static inline int64_t mulk_saturating_sub(int64_t a, int64_t b) {
+    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
+    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
+    return a - b;
+}
+MULK_UNUSED static inline int64_t mulk_saturating_mul(int64_t a, int64_t b) {
+    int64_t r = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_mul_overflow(a, b, &r)) return ((a ^ b) < 0) ? INT64_MIN : INT64_MAX;
+    return r;
+#else
+    if (a > 0 && b > 0 && a > INT64_MAX / b) return INT64_MAX;
+    if (a < 0 && b < 0 && a < INT64_MAX / b) return INT64_MAX;
+    if (a > 0 && b < 0 && b < INT64_MIN / a) return INT64_MIN;
+    if (a < 0 && b > 0 && a < INT64_MIN / b) return INT64_MIN;
+    return a * b;
+#endif
+}
+MULK_UNUSED static inline MulkOptI64 mulk_checked_add(int64_t a, int64_t b) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return mulk_none_i64();
+    return mulk_some_i64(a + b);
+}
+MULK_UNUSED static inline MulkOptI64 mulk_checked_sub(int64_t a, int64_t b) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return mulk_none_i64();
+    return mulk_some_i64(a - b);
+}
+MULK_UNUSED static inline MulkOptI64 mulk_checked_mul(int64_t a, int64_t b) {
+    int64_t r = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_mul_overflow(a, b, &r)) return mulk_none_i64();
+    return mulk_some_i64(r);
+#else
+    if (a != 0 && b != 0 && ((a > 0 && b > 0 && a > INT64_MAX / b) || (a < 0 && b < 0 && a < INT64_MAX / b) || (a > 0 && b < 0 && b < INT64_MIN / a) || (a < 0 && b > 0 && a < INT64_MIN / b))) return mulk_none_i64();
+    return mulk_some_i64(a * b);
+#endif
+}
+MULK_UNUSED static inline int64_t mulk_div_i64(int64_t a, int64_t b, int line) {
+    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    if (a == INT64_MIN && b == -1) { fprintf(stderr, "panic: signed integer overflow in `/` at line %d\n", line); exit(1); }
+    return a / b;
+}
+MULK_UNUSED static inline int64_t mulk_mod_i64(int64_t a, int64_t b, int line) {
+    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    if (a == INT64_MIN && b == -1) return 0;
+    return a % b;
+}
+MULK_UNUSED static inline uint64_t mulk_div_u64(uint64_t a, uint64_t b, int line) {
+    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    return a / b;
+}
+MULK_UNUSED static inline uint64_t mulk_mod_u64(uint64_t a, uint64_t b, int line) {
+    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    return a % b;
+}
+MULK_UNUSED static inline double mulk_div_f64(double a, double b, int line) {
+    if (b == 0.0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    return a / b;
 }
 
-MULK_UNUSED static inline uint64_t mulk_encrypt_u64(double val, uint64_t key) {
-    uint64_t bits = 0;
-    memcpy(&bits, &val, sizeof(bits));
-    return (bits ^ key) * 0x100000001b3ULL;
-}
+#ifndef MULK_ROUTE_CAPTURE_DEFINED
+#define MULK_ROUTE_CAPTURE_DEFINED 1
+static int mulk_route_capture_on = 0;
+static char mulk_route_capture_buf[8192] = {0};
+#endif
 
 MULK_UNUSED static inline void mulk_send_console_str(const char* s) {
-    printf("%s\n", s);
+    if (mulk_route_capture_on && s) {
+        size_t cur = strlen(mulk_route_capture_buf);
+        if (cur > 0 && cur + 2u < sizeof(mulk_route_capture_buf)) {
+            mulk_route_capture_buf[cur++] = '\n';
+            mulk_route_capture_buf[cur] = '\0';
+        }
+        snprintf(
+            mulk_route_capture_buf + cur,
+            sizeof(mulk_route_capture_buf) - cur,
+            "%s",
+            s
+        );
+        return;
+    }
+    printf("%s\n", s ? s : "");
 }
 
 MULK_UNUSED static inline void mulk_send_canbus_f64(double v) {
     printf("[canBus] tx torque=%.3f Nm\n", v);
-}
-
-MULK_UNUSED static inline void mulk_send_radio_u64(uint64_t v) {
-    printf("[radio] tx sealed=0x%016llx\n", (unsigned long long)v);
 }
 
 MULK_UNUSED static const int64_t npu0 = 0;
@@ -1327,8 +1615,6 @@ MULK_UNUSED static const int64_t net = 0;
 MULK_UNUSED static const int64_t fs = 0;
 MULK_UNUSED static const int64_t files = 0;
 MULK_UNUSED static const int64_t env = 0;
-MULK_UNUSED static const double defaultPose = 0.0;
-MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
 
 "#,
         );
@@ -1355,8 +1641,8 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             ));
         }
         self.out.push_str(&format!(
-            "typedef struct MulkOpt_{} {{ bool has_value; {} value; }} MulkOpt_{};\n\n",
-            r.name, r.name, r.name
+            "typedef struct MulkOpt_{} {{ bool has_value; {} value; }} MulkOpt_{};\nMULK_UNUSED static inline {} mulk_unwrap_or_{}(MulkOpt_{} o, {} fb) {{ return o.has_value ? o.value : fb; }}\n\n",
+            r.name, r.name, r.name, r.name, r.name, r.name, r.name
         ));
         self.emit_record_schema_funcs(r);
         if r.is_table {
@@ -1408,8 +1694,8 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             col_names.push(col.clone());
             let cty = map_record_field_type(&f.ty);
             let sql_ty = match cty {
-                CType::I64 | CType::U64 | CType::Bool => "INTEGER",
-                CType::F64 => "REAL",
+                CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 | CType::Bool => "INTEGER",
+                CType::F32 | CType::F64 => "REAL",
                 _ => "TEXT",
             };
             let is_pk = f.annotations.iter().any(|a| a == "@key");
@@ -1435,7 +1721,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             }
             if let Some((lo, hi)) = &f.limit {
                 if let (Some(a), Some(b)) = (eval_limit_f64(lo), eval_limit_f64(hi)) {
-                    if matches!(cty, CType::I64 | CType::U64 | CType::F64) {
+                    if matches!(cty, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 | CType::F32 | CType::F64) {
                         def.push_str(&format!(" CHECK ({} >= {} AND {} <= {})", col, a, col, b));
                     } else {
                         def.push_str(&format!(
@@ -1510,7 +1796,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
         for (i, f) in r.fields.iter().enumerate() {
             let pos1 = i + 1;
             match map_record_field_type(&f.ty) {
-                CType::I64 | CType::U64 | CType::Bool => self.out.push_str(&format!(
+                CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 | CType::Bool => self.out.push_str(&format!(
                     "    mulk_db_bind_i64(st, {}, (int64_t)row->{});\n",
                     pos1, f.name
                 )),
@@ -1522,7 +1808,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     "    (void)row->{};\n    mulk_db_bind_str(st, {}, \"\");\n",
                     f.name, pos1
                 )),
-                CType::F64 => self.out.push_str(&format!(
+                CType::F32 | CType::F64 => self.out.push_str(&format!(
                     "    mulk_db_bind_f64(st, {}, (double)row->{});\n",
                     pos1, f.name
                 )),
@@ -1542,7 +1828,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
         ));
         for (i, f) in r.fields.iter().enumerate() {
             match map_record_field_type(&f.ty) {
-                CType::I64 | CType::U64 => self.out.push_str(&format!(
+                CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 => self.out.push_str(&format!(
                     "        out.value.{} = mulk_db_col_i64(st, {});\n",
                     f.name, i
                 )),
@@ -1555,7 +1841,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     "        out.value.{} = (mulk_db_col_i64(st, {}) != 0);\n",
                     f.name, i
                 )),
-                CType::F64 => self.out.push_str(&format!(
+                CType::F32 | CType::F64 => self.out.push_str(&format!(
                     "        out.value.{} = mulk_db_col_f64(st, {});\n",
                     f.name, i
                 )),
@@ -1682,7 +1968,8 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         f.name
                     ));
                 }
-                CType::I64 => {
+                CType::I8 | CType::I16 | CType::I32 | CType::I64 => {
+                    let cname = map_record_field_type(&f.ty).as_c();
                     self.out.push_str(&format!(
                         "        if (mode == 0 && is_str) {{ mulk_schema_set_err({:?}, \"expected integer value\"); return false; }}\n",
                         f.name
@@ -1707,11 +1994,12 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         ));
                     }
                     self.out.push_str(&format!(
-                        "        if (out_rec) out_rec->{} = (int64_t)iv;\n",
-                        f.name
+                        "        if (out_rec) out_rec->{} = ({})iv;\n",
+                        f.name, cname
                     ));
                 }
-                CType::F64 => {
+                CType::F32 | CType::F64 => {
+                    let cname = map_record_field_type(&f.ty).as_c();
                     self.out.push_str(&format!(
                         "        if (mode == 0 && is_str) {{ mulk_schema_set_err({:?}, \"expected number value\"); return false; }}\n",
                         f.name
@@ -1736,11 +2024,12 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         ));
                     }
                     self.out.push_str(&format!(
-                        "        if (out_rec) out_rec->{} = fv;\n",
-                        f.name
+                        "        if (out_rec) out_rec->{} = ({})fv;\n",
+                        f.name, cname
                     ));
                 }
-                CType::U64 => {
+                CType::U8 | CType::U16 | CType::U32 | CType::U64 => {
+                    let cname = map_record_field_type(&f.ty).as_c();
                     self.out.push_str(&format!(
                         "        if (is_str) {{ mulk_schema_set_err({:?}, \"expected unsigned integer\"); return false; }}\n",
                         f.name
@@ -1751,8 +2040,8 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         f.name
                     ));
                     self.out.push_str(&format!(
-                        "        if (out_rec) out_rec->{} = (uint64_t)uv;\n",
-                        f.name
+                        "        if (out_rec) out_rec->{} = ({})uv;\n",
+                        f.name, cname
                     ));
                 }
                 _ => {}
@@ -1798,7 +2087,11 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             r.name, r.name, r.name
         ));
         self.out.push_str(&format!(
-            "MULK_UNUSED static inline {} mulk_schema_parse_{}(const char* json, size_t max_bytes, size_t max_depth) {{\n    {} res = {{0}};\n    mulk_schema_validate_src_{}(0, json, &res, max_bytes, max_depth);\n    return res;\n}}\n\n",
+            "MULK_UNUSED static inline {} mulk_schema_parse_{}(const char* json, size_t max_bytes, size_t max_depth) {{\n    {} res = {{0}};\n    if (!mulk_schema_validate_src_{}(0, json, &res, max_bytes, max_depth)) {{ fprintf(stderr, \"panic: schema parse({}) failed: %s\\n\", mulk_schema_last_error()); abort(); }}\n    return res;\n}}\n\n",
+            r.name, r.name, r.name, r.name, r.name
+        ));
+        self.out.push_str(&format!(
+            "MULK_UNUSED static inline MulkOpt_{} mulk_schema_try_parse_{}(const char* json, size_t max_bytes, size_t max_depth) {{\n    MulkOpt_{} res = {{0}};\n    if (mulk_schema_validate_src_{}(0, json, &res.value, max_bytes, max_depth)) res.has_value = true;\n    return res;\n}}\n\n",
             r.name, r.name, r.name, r.name
         ));
         self.out.push_str(&format!(
@@ -1806,7 +2099,11 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             r.name, r.name, r.name
         ));
         self.out.push_str(&format!(
-            "MULK_UNUSED static inline {} mulk_schema_parse_form_{}(const char* form) {{\n    {} res = {{0}};\n    mulk_schema_validate_src_{}(1, form, &res, 65536, 16);\n    return res;\n}}\n\n",
+            "MULK_UNUSED static inline {} mulk_schema_parse_form_{}(const char* form) {{\n    {} res = {{0}};\n    if (!mulk_schema_validate_src_{}(1, form, &res, 65536, 16)) {{ fprintf(stderr, \"panic: schema parseForm({}) failed: %s\\n\", mulk_schema_last_error()); abort(); }}\n    return res;\n}}\n\n",
+            r.name, r.name, r.name, r.name, r.name
+        ));
+        self.out.push_str(&format!(
+            "MULK_UNUSED static inline MulkOpt_{} mulk_schema_try_parse_form_{}(const char* form) {{\n    MulkOpt_{} res = {{0}};\n    if (mulk_schema_validate_src_{}(1, form, &res.value, 65536, 16)) res.has_value = true;\n    return res;\n}}\n\n",
             r.name, r.name, r.name, r.name
         ));
         self.out.push_str(&format!(
@@ -1814,7 +2111,11 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             r.name, r.name, r.name
         ));
         self.out.push_str(&format!(
-            "MULK_UNUSED static inline {} mulk_schema_parse_env_{}(const char* prefix) {{\n    {} res = {{0}};\n    mulk_schema_validate_src_{}(2, prefix, &res, 65536, 16);\n    return res;\n}}\n\n",
+            "MULK_UNUSED static inline {} mulk_schema_parse_env_{}(const char* prefix) {{\n    {} res = {{0}};\n    if (!mulk_schema_validate_src_{}(2, prefix, &res, 65536, 16)) {{ fprintf(stderr, \"panic: schema parseEnv({}) failed: %s\\n\", mulk_schema_last_error()); abort(); }}\n    return res;\n}}\n\n",
+            r.name, r.name, r.name, r.name, r.name
+        ));
+        self.out.push_str(&format!(
+            "MULK_UNUSED static inline MulkOpt_{} mulk_schema_try_parse_env_{}(const char* prefix) {{\n    MulkOpt_{} res = {{0}};\n    if (mulk_schema_validate_src_{}(2, prefix, &res.value, 65536, 16)) res.has_value = true;\n    return res;\n}}\n\n",
             r.name, r.name, r.name, r.name
         ));
         self.out.push_str(&format!(
@@ -1871,10 +2172,60 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
     }
 
     fn emit_enum(&mut self, e: &EnumDecl) {
-        // Simple enums without payloads emit standard C enum
+        // Simple enums without payloads emit standard C enum; payload enums emit tagged unions + constructors.
         let has_payload = e.variants.iter().any(|v| !v.fields.is_empty());
         if has_payload {
-            self.out.push_str(&format!("typedef struct {} {{\n    int32_t tag;\n    int64_t payload;\n}} {};\n\n", e.name, e.name));
+            self.out.push_str("typedef enum {\n");
+            for (i, v) in e.variants.iter().enumerate() {
+                let comma = if i + 1 < e.variants.len() { "," } else { "" };
+                self.out.push_str(&format!("    {}_Tag_{}{}\n", e.name, v.name, comma));
+            }
+            self.out.push_str(&format!("}} {}_Tag;\n", e.name));
+            self.out.push_str(&format!(
+                "typedef struct {} {{\n    {}_Tag tag;\n    union {{\n",
+                e.name, e.name
+            ));
+            for v in &e.variants {
+                if !v.fields.is_empty() {
+                    self.out.push_str("        struct {\n");
+                    for (fi, ft) in v.fields.iter().enumerate() {
+                        let cty = map_record_field_type(ft).as_c();
+                        self.out.push_str(&format!("            {} f{};\n", cty, fi));
+                    }
+                    self.out.push_str(&format!("        }} {};\n", v.name));
+                }
+            }
+            self.out.push_str(&format!("    }} data;\n}} {};\n\n", e.name));
+            for v in &e.variants {
+                if v.fields.is_empty() {
+                    self.out.push_str(&format!(
+                        "MULK_UNUSED static inline {} {}_{}(void) {{ {} out = {{0}}; out.tag = {}_Tag_{}; return out; }}\n",
+                        e.name, e.name, v.name, e.name, e.name, v.name
+                    ));
+                } else {
+                    let ps: Vec<String> = v
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(fi, ft)| format!("{} f{}", map_record_field_type(ft).as_c(), fi))
+                        .collect();
+                    self.out.push_str(&format!(
+                        "MULK_UNUSED static inline {} {}_{}({}) {{ {} out = {{0}}; out.tag = {}_Tag_{}; ",
+                        e.name,
+                        e.name,
+                        v.name,
+                        ps.join(", "),
+                        e.name,
+                        e.name,
+                        v.name
+                    ));
+                    for fi in 0..v.fields.len() {
+                        self.out.push_str(&format!("out.data.{}.f{} = f{}; ", v.name, fi, fi));
+                    }
+                    self.out.push_str("return out; }\n");
+                }
+            }
+            self.out.push('\n');
         } else {
             self.out.push_str(&format!("typedef enum {} {{\n", e.name));
             for (i, v) in e.variants.iter().enumerate() {
@@ -1887,7 +2238,17 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
 
     fn emit_func(&mut self, f: &FuncDecl, c_name: &str, type_params: &[String]) {
         self.var_types.clear();
+        self.active_edit_vars.clear();
+        self.sealed_vars.clear();
+        self.declassified_vars.clear();
         self.active_tparams = type_params.iter().cloned().collect();
+        self.cur_return_ctype = f.return_type.as_ref().map(|t| {
+            if let Some(sub) = self.active_tparam_subst.get(&t.name) {
+                sub.clone()
+            } else {
+                map_type_expr_with_tparams(t, &self.active_tparams, &self.records)
+            }
+        });
         let ret = if let Some((st_name, val_c, _)) = self.func_throws.get(&f.name).cloned() {
             self.cur_throws_struct = Some((st_name.clone(), val_c));
             st_name
@@ -1913,9 +2274,13 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                 } else {
                     map_type_expr_with_tparams(&p.ty, &self.active_tparams, &self.records)
                 };
-                let s = format!("{} {}", cty.as_c(), p.name);
-                self.var_types.insert(p.name.clone(), cty);
-                s
+                self.var_types.insert(p.name.clone(), cty.clone());
+                if p.mode == Some(OwnershipMode::Edit) && !matches!(cty, CType::FixedArray(_, _)) {
+                    self.active_edit_vars.insert(p.name.clone());
+                    format!("{}* {}", cty.as_c(), p.name)
+                } else {
+                    format!("{} {}", cty.as_c(), p.name)
+                }
             })
             .collect();
         let param_str = if params.is_empty() {
@@ -1940,11 +2305,16 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
         self.out.push_str(&thunks);
         self.out.push_str(&fn_body_str);
         self.cur_throws_struct = None;
+        self.cur_return_ctype = None;
         self.active_tparams.clear();
+        self.active_edit_vars.clear();
     }
 
     fn emit_task(&mut self, t: &TaskDecl) {
         self.var_types.clear();
+        self.active_edit_vars.clear();
+        self.sealed_vars.clear();
+        self.declassified_vars.clear();
         let ret = t
             .return_type
             .as_ref()
@@ -1980,6 +2350,8 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
 
     fn emit_test(&mut self, t: &TestDecl, idx: usize) {
         self.var_types.clear();
+        self.sealed_vars.clear();
+        self.declassified_vars.clear();
         let saved_out = std::mem::take(&mut self.out);
         self.out
             .push_str(&format!("MULK_UNUSED static void mulk_test_{}(void) {{\n", idx));
@@ -2000,6 +2372,66 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
     fn indent(&mut self, level: usize) {
         for _ in 0..level {
             self.out.push_str("    ");
+        }
+    }
+
+    fn record_var_provenance(&mut self, name: &str, value: &Expr, cty: &CType) {
+        self.sealed_vars.remove(name);
+        self.declassified_vars.remove(name);
+        if matches!(cty, CType::Sealed(_)) {
+            self.sealed_vars.insert(name.to_string());
+            return;
+        }
+        let prov = self.expr_provenance(value);
+        if let Some(reason) = prov
+            .strip_prefix("declassified(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            self.declassified_vars
+                .insert(name.to_string(), reason.to_string());
+        } else if prov == "sealed" {
+            self.sealed_vars.insert(name.to_string());
+        }
+    }
+
+    fn expr_provenance(&self, expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                let fn_name = match &callee.kind {
+                    ExprKind::Ident(s) => s.as_str(),
+                    ExprKind::Member { member, .. } => member.as_str(),
+                    _ => "",
+                };
+                if fn_name == "declassify" {
+                    let reason = args
+                        .get(1)
+                        .and_then(|a| match &a.value.kind {
+                            ExprKind::String(r) => Some(r.replace(['\r', '\n'], " ")),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "audited".to_string());
+                    return format!("declassified({})", reason);
+                }
+                if matches!(
+                    fn_name,
+                    "encrypt" | "aeadSeal" | "sealTelemetry" | "chachaSealStr"
+                ) {
+                    return "sealed".to_string();
+                }
+                "public".to_string()
+            }
+            ExprKind::Ident(name) => {
+                if let Some(reason) = self.declassified_vars.get(name) {
+                    format!("declassified({})", reason)
+                } else if self.sealed_vars.contains(name)
+                    || matches!(self.var_types.get(name), Some(CType::Sealed(_)))
+                {
+                    "sealed".to_string()
+                } else {
+                    "public".to_string()
+                }
+            }
+            _ => "public".to_string(),
         }
     }
 
@@ -2030,7 +2462,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     self.var_types.insert(name.clone(), CType::Channel);
                     self.indent(level);
                     self.out.push_str(&format!(
-                        "MulkChannel {} = mulk_channel_init({});\n",
+                        "MULK_UNUSED __attribute__((cleanup(mulk_channel_cleanup))) MulkChannel {} = mulk_channel_init({});\n",
                         name, cap
                     ));
                     return;
@@ -2040,6 +2472,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     .map(|t| map_type_expr_with_tparams(t, &self.active_tparams, &self.records))
                     .unwrap_or_else(|| self.infer_expr_type(value));
                 self.var_types.insert(name.clone(), cty.clone());
+                self.record_var_provenance(name, value, &cty);
                 let rhs = if cty == CType::OptF64 && is_none_call(value) {
                     "mulk_none_f64()".to_string()
                 } else if cty == CType::OptF64 && is_some_call(value) {
@@ -2075,60 +2508,202 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                 } else {
                     self.emit_expr_stmt_prep(value, level)
                 };
+                let rhs = wrap_narrow_cast(&cty, rhs, value.span.line);
                 self.indent(level);
                 if name == "_" {
                     self.out.push_str(&format!("(void)({});\n", rhs));
+                } else if cty == CType::Channel {
+                    self.out.push_str(&format!(
+                        "MULK_UNUSED __attribute__((cleanup(mulk_channel_cleanup))) {} {} = {};\n",
+                        cty.as_c(),
+                        name,
+                        rhs
+                    ));
+                } else if let CType::FixedArray(inner, len) = &cty {
+                    self.out.push_str(&format!(
+                        "MULK_UNUSED {} {}[{}] = {};\n",
+                        inner.as_c(),
+                        name,
+                        len,
+                        rhs
+                    ));
                 } else if let CType::Array(inner) = cty {
                     self.out
-                        .push_str(&format!("{} {}[] = {};\n", inner.as_c(), name, rhs));
+                        .push_str(&format!("MULK_UNUSED {} {}[] = {};\n", inner.as_c(), name, rhs));
                 } else {
                     self.out
-                        .push_str(&format!("{} {} = {};\n", cty.as_c(), name, rhs));
+                        .push_str(&format!("MULK_UNUSED {} {} = {};\n", cty.as_c(), name, rhs));
                 }
             }
             Stmt::Assign { target, value, .. } => {
+                let lhs_ctype = match &target.kind {
+                    ExprKind::Ident(lhs_name) => {
+                        let cty = self.var_types.get(lhs_name).cloned().unwrap_or_else(|| self.infer_expr_type(value));
+                        self.record_var_provenance(lhs_name, value, &cty);
+                        Some(cty)
+                    }
+                    ExprKind::Member { target: rec_target, member } => {
+                        if let CType::Named(rec_name) = self.infer_expr_type(rec_target) {
+                            self.records
+                                .get(&rec_name)
+                                .and_then(|r| r.fields.iter().find(|f| &f.name == member))
+                                .map(|rf| map_record_field_type(&rf.ty))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
                 let lhs = self.emit_expr(target);
                 let rhs = self.emit_expr_stmt_prep(value, level);
+                let rhs = if let Some(ref cty) = lhs_ctype {
+                    wrap_narrow_cast(cty, rhs, value.span.line)
+                } else {
+                    rhs
+                };
                 self.indent(level);
                 self.out.push_str(&format!("{} = {};\n", lhs, rhs));
             }
             Stmt::Send { value, target, .. } => {
                 let val_ty = self.infer_expr_type(value);
+                let prov = self.expr_provenance(value);
                 let val_s = self.emit_expr_stmt_prep(value, level);
                 let target_s = match &target.kind {
                     ExprKind::Ident(s) => s.as_str(),
                     _ => "console",
                 };
                 self.indent(level);
+                if self.infer_expr_type(target) == CType::Channel {
+                    let ch_s = self.emit_expr(target);
+                    self.out.push_str(&format!(
+                        "if (!mulk_channel_send(&{}, (int64_t)({}))) {{ fprintf(stderr, \"panic: channel full or closed at line {}\\n\"); abort(); }}\n",
+                        ch_s, val_s, value.span.line
+                    ));
+                    return;
+                }
                 match (target_s, val_ty) {
+                    (_, CType::Named(ref rec_name)) if self.records.contains_key(rec_name) => {
+                        let rec = self.records.get(rec_name).unwrap().clone();
+                        let tmp = self.next_tmp("rec_tx");
+                        if target_s == "console" {
+                            self.out.push_str(&format!(
+                                "do {{ {} {} = ({}); printf(\"[console] {}{{\");",
+                                rec_name, tmp, val_s, rec_name
+                            ));
+                        } else {
+                            self.out.push_str(&format!(
+                                "do {{ {} {} = ({}); printf(\"[{}] tx %s={}{{\", {:?});",
+                                rec_name, tmp, val_s, target_s, rec_name, prov
+                            ));
+                        }
+                        for (fi, rf) in rec.fields.iter().enumerate() {
+                            if fi > 0 {
+                                self.out.push_str(" printf(\",\");");
+                            }
+                            let fty = map_record_field_type(&rf.ty);
+                            let acc = format!("{}.{}", tmp, rf.name);
+                            match fty {
+                                CType::Str => self.out.push_str(&format!(
+                                    " printf(\"\\\"{}\\\":\\\"%s\\\"\", {} ? {} : \"\");",
+                                    rf.name, acc, acc
+                                )),
+                                CType::Bool => self.out.push_str(&format!(
+                                    " printf(\"\\\"{}\\\":%s\", {} ? \"true\" : \"false\");",
+                                    rf.name, acc
+                                )),
+                                CType::F32 | CType::F64 => self.out.push_str(&format!(
+                                    " printf(\"\\\"{}\\\":%.3f\", (double)({}));",
+                                    rf.name, acc
+                                )),
+                                CType::U8 | CType::U16 | CType::U32 | CType::U64 => self.out.push_str(&format!(
+                                    " printf(\"\\\"{}\\\":%llu\", (unsigned long long)({}));",
+                                    rf.name, acc
+                                )),
+                                CType::Sealed(_) => self.out.push_str(&format!(
+                                    " printf(\"\\\"{}\\\":\\\"sealed:%s\\\"\", {}.hex);",
+                                    rf.name, acc
+                                )),
+                                CType::Named(_) => self.out.push_str(&format!(
+                                    " printf(\"\\\"{}\\\":{{...}}\");",
+                                    rf.name
+                                )),
+                                _ => self.out.push_str(&format!(
+                                    " printf(\"\\\"{}\\\":%lld\", (long long)({}));",
+                                    rf.name, acc
+                                )),
+                            }
+                        }
+                        self.out.push_str(" printf(\"}\\n\"); } while (0);\n");
+                    }
+                    (_, CType::Named(ref en)) if self.payload_enums.contains_key(en) => {
+                        if target_s == "console" {
+                            self.out.push_str(&format!(
+                                "printf(\"[console] {}#tag=%d\\n\", (int)(({}).tag));\n",
+                                en, val_s
+                            ));
+                        } else {
+                            self.out.push_str(&format!(
+                                "printf(\"[{}] tx %s={}#tag=%d\\n\", {:?}, (int)(({}).tag));\n",
+                                target_s, en, prov, val_s
+                            ));
+                        }
+                    }
                     ("canBus", _) => self
                         .out
                         .push_str(&format!("mulk_send_canbus_f64((double)({}));\n", val_s)),
-                    ("radio", CType::U64) => {
-                        self.out.push_str(&format!("mulk_send_radio_u64({});\n", val_s))
-                    }
-                    ("radio", _) => self.out.push_str(&format!(
-                        "mulk_send_radio_u64((uint64_t)({}));\n",
-                        val_s
-                    )),
-                    (_, CType::Str) => self
+                    ("console", CType::Str) => self
                         .out
                         .push_str(&format!("mulk_send_console_str({});\n", val_s)),
-                    (_, CType::F64) => self.out.push_str(&format!(
-                        "printf(\"[{}] %.3f\\n\", (double)({}));\n",
-                        target_s, val_s
-                    )),
-                    ("console", CType::U64) => self.out.push_str(&format!(
-                        "printf(\"[console] %llu\\n\", (unsigned long long)({}));\n",
+                    ("console", CType::Bool) => self.out.push_str(&format!(
+                        "printf(\"[console] %s\\n\", ({}) ? \"true\" : \"false\");\n",
                         val_s
                     )),
-                    (_, CType::U64) => self.out.push_str(&format!(
-                        "printf(\"[{}] 0x%016llx\\n\", (unsigned long long)({}));\n",
-                        target_s, val_s
+                    ("console", CType::Sealed(_)) => {
+                        let tmp = self.next_tmp("sealed");
+                        self.out.push_str(&format!(
+                            "do {{ MulkSealed {} = ({}); printf(\"[console] sealed=%s\\n\", {}.hex); }} while (0);\n",
+                            tmp, val_s, tmp
+                        ));
+                    }
+                    ("console", CType::F32 | CType::F64) => self
+                        .out
+                        .push_str(&format!("printf(\"[console] %.3f\\n\", (double)({}));\n", val_s)),
+                    ("console", CType::U8 | CType::U16 | CType::U32 | CType::U64) => self
+                        .out
+                        .push_str(&format!("printf(\"[console] %llu\\n\", (unsigned long long)({}));\n", val_s)),
+                    ("console", _) => self
+                        .out
+                        .push_str(&format!("printf(\"[console] %lld\\n\", (long long)({}));\n", val_s)),
+                    (_, CType::Sealed(_)) => {
+                        let tmp = self.next_tmp("sealed");
+                        let label = if prov == "public" { "sealed" } else { prov.as_str() };
+                        self.out.push_str(&format!(
+                            "do {{ MulkSealed {} = ({}); printf(\"[{}] tx %s=%s\\n\", {:?}, {}.hex); }} while (0);\n",
+                            tmp, val_s, target_s, label, tmp
+                        ));
+                    }
+                    (_, CType::Str) => {
+                        let tmp = self.next_tmp("tx_str");
+                        self.out.push_str(&format!(
+                            "do {{ const char* {} = ({}); size_t {}_len = {} ? strlen({}) : 0u; printf(\"[{}] tx %s=%.*s (len=%zu)\\n\", {:?}, (int){}_len, {} ? {} : \"\", {}_len); }} while (0);\n",
+                            tmp, val_s, tmp, tmp, tmp, target_s, prov, tmp, tmp, tmp, tmp
+                        ));
+                    }
+                    (_, CType::Bool) => self.out.push_str(&format!(
+                        "printf(\"[{}] tx %s=%s\\n\", {:?}, ({}) ? \"true\" : \"false\");\n",
+                        target_s, prov, val_s
+                    )),
+                    (_, CType::F32 | CType::F64) => self.out.push_str(&format!(
+                        "printf(\"[{}] tx %s=%.3f\\n\", {:?}, (double)({}));\n",
+                        target_s, prov, val_s
+                    )),
+                    (_, CType::U8 | CType::U16 | CType::U32 | CType::U64) => self.out.push_str(&format!(
+                        "printf(\"[{}] tx %s=0x%016llx\\n\", {:?}, (unsigned long long)({}));\n",
+                        target_s, prov, val_s
                     )),
                     _ => self.out.push_str(&format!(
-                        "printf(\"[{}] %lld\\n\", (long long)({}));\n",
-                        target_s, val_s
+                        "printf(\"[{}] tx %s=%lld\\n\", {:?}, (long long)({}));\n",
+                        target_s, prov, val_s
                     )),
                 }
             }
@@ -2151,6 +2726,11 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     }
                 } else if let Some(v) = value {
                     let s = self.emit_expr_stmt_prep(v, level);
+                    let s = if let Some(ref rcty) = self.cur_return_ctype {
+                        wrap_narrow_cast(rcty, s, v.span.line)
+                    } else {
+                        s
+                    };
                     self.indent(level);
                     self.out.push_str(&format!("return {};\n", s));
                 } else {
@@ -2304,7 +2884,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         let mut caps: Vec<(String, CType)> = self
                             .var_types
                             .iter()
-                            .filter(|(_, ty)| !matches!(ty, CType::Array(_)))
+                            .filter(|(_, ty)| !matches!(ty, CType::Array(_) | CType::FixedArray(_, _)))
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();
                         caps.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2397,11 +2977,138 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                 self.out.push_str("}\n");
             }
             Stmt::Expr { expr, .. } => {
+                if let ExprKind::Match { subject, arms } = &expr.kind {
+                    if arms.iter().any(|a| matches!(a.body.kind, ExprKind::Block(_))) {
+                        self.emit_match_stmt(subject, arms, level);
+                        return;
+                    }
+                }
                 let s = self.emit_expr_stmt_prep(expr, level);
                 self.indent(level);
                 self.out.push_str(&format!("{};\n", s));
             }
         }
+    }
+
+    fn emit_match_stmt(&mut self, subject: &Expr, arms: &[MatchArm], level: usize) {
+        if arms.is_empty() {
+            return;
+        }
+        let subj_s = self.emit_expr_stmt_prep(subject, level);
+        let mut enum_prefix = match self.infer_expr_type(subject) {
+            CType::Named(en) if self.enums.contains_key(&en) => Some(en),
+            _ => None,
+        };
+        if enum_prefix.is_none() {
+            for (en, vars) in &self.enums {
+                if arms.iter().filter(|a| a.pattern != "_").any(|a| {
+                    a.pattern.starts_with(&format!("{}.", en))
+                        || vars.iter().any(|v| v == &a.pattern)
+                }) {
+                    enum_prefix = Some(en.clone());
+                    break;
+                }
+            }
+        }
+
+        let emit_arm_body = |gen: &mut Self, body: &Expr, indent_lvl: usize| match &body.kind {
+            ExprKind::Block(blk) => gen.emit_block(blk, indent_lvl),
+            _ => {
+                let bs = gen.emit_expr_stmt_prep(body, indent_lvl);
+                gen.indent(indent_lvl);
+                gen.out.push_str(&format!("(void)({});\n", bs));
+            }
+        };
+
+        if let Some(ref en) = enum_prefix {
+            if let Some(ed) = self.payload_enums.get(en).cloned() {
+                let subj_tmp = self.next_tmp("match");
+                self.indent(level);
+                self.out.push_str(&format!("{} {} = ({});\n", en, subj_tmp, subj_s));
+                let non_wild: Vec<&MatchArm> = arms.iter().filter(|a| a.pattern != "_").collect();
+                let wild = arms.iter().find(|a| a.pattern == "_");
+                for (i, arm) in non_wild.iter().enumerate() {
+                    let vp = arm
+                        .pattern
+                        .split_once('.')
+                        .map(|(_, v)| v)
+                        .unwrap_or(arm.pattern.as_str());
+                    self.indent(level);
+                    let kw = if i == 0 { "if" } else { "} else if" };
+                    self.out
+                        .push_str(&format!("{} ({}.tag == {}_Tag_{}) {{\n", kw, subj_tmp, en, vp));
+                    let saved_var_types = self.var_types.clone();
+                    if let Some(ev) = ed.variants.iter().find(|v| v.name == vp) {
+                        for (fi, bname) in arm.bindings.iter().enumerate() {
+                            if bname == "_" {
+                                continue;
+                            }
+                            let cty = ev
+                                .fields
+                                .get(fi)
+                                .map(map_record_field_type)
+                                .unwrap_or(CType::I64);
+                            self.indent(level + 1);
+                            self.out.push_str(&format!(
+                                "MULK_UNUSED {} {} = {}.data.{}.f{};\n",
+                                cty.as_c(),
+                                bname,
+                                subj_tmp,
+                                vp,
+                                fi
+                            ));
+                            self.var_types.insert(bname.clone(), cty);
+                        }
+                    }
+                    emit_arm_body(self, &arm.body, level + 1);
+                    self.var_types = saved_var_types;
+                }
+                if let Some(w) = wild {
+                    self.indent(level);
+                    if non_wild.is_empty() {
+                        self.out.push_str("{\n");
+                    } else {
+                        self.out.push_str("} else {\n");
+                    }
+                    emit_arm_body(self, &w.body, level + 1);
+                }
+                self.indent(level);
+                self.out.push_str("}\n");
+                return;
+            }
+        }
+
+        let subj_tmp = self.next_tmp("match");
+        let subj_ty = self.infer_expr_type(subject);
+        self.indent(level);
+        self.out
+            .push_str(&format!("{} {} = ({});\n", subj_ty.as_c(), subj_tmp, subj_s));
+        let non_wild: Vec<&MatchArm> = arms.iter().filter(|a| a.pattern != "_").collect();
+        let wild = arms.iter().find(|a| a.pattern == "_");
+        for (i, arm) in non_wild.iter().enumerate() {
+            let pat_c = if let Some((ep, vp)) = arm.pattern.split_once('.') {
+                format!("{}_{}", ep, vp)
+            } else if let Some(en) = &enum_prefix {
+                format!("{}_{}", en, arm.pattern)
+            } else {
+                arm.pattern.clone()
+            };
+            self.indent(level);
+            let kw = if i == 0 { "if" } else { "} else if" };
+            self.out.push_str(&format!("{} ({} == {}) {{\n", kw, subj_tmp, pat_c));
+            emit_arm_body(self, &arm.body, level + 1);
+        }
+        if let Some(w) = wild {
+            self.indent(level);
+            if non_wild.is_empty() {
+                self.out.push_str("{\n");
+            } else {
+                self.out.push_str("} else {\n");
+            }
+            emit_arm_body(self, &w.body, level + 1);
+        }
+        self.indent(level);
+        self.out.push_str("}\n");
     }
 
     /// Emits any temporary Tensor loop computations (matmul / elementwise add) before returning the C expression.
@@ -2467,7 +3174,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         }
                         if fn_name == "assertEq" && prepped_args.len() == 2 {
                             return match prepped_args[0].1 {
-                                CType::F64 => format!(
+                                CType::F32 | CType::F64 => format!(
                                     "mulk_assert_eq_f64((double)({}), (double)({}), {})",
                                     prepped_args[0].0, prepped_args[1].0, expr.span.line
                                 ),
@@ -2629,12 +3336,37 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     }
                     if l == CType::F64 || r == CType::F64 {
                         CType::F64
+                    } else if l == CType::F32 || r == CType::F32 {
+                        CType::F32
                     } else {
                         l
                     }
                 }
             },
-            ExprKind::Latest { .. } => CType::F64,
+            ExprKind::Latest {
+                expr: primary,
+                fallback,
+            } => {
+                if let ExprKind::Call { callee, .. } = &primary.kind {
+                    if let ExprKind::Member { member, .. } = &callee.kind {
+                        if member == "predict" {
+                            return CType::F64;
+                        }
+                    }
+                }
+                match self.infer_expr_type(primary) {
+                    CType::OptI64 | CType::Channel => CType::I64,
+                    CType::OptF64 => CType::F64,
+                    CType::OptStr => CType::Str,
+                    CType::OptNamed(r) => CType::Named(r),
+                    CType::Result(_, fn_name) => self
+                        .func_throws
+                        .get(&fn_name)
+                        .map(|(_, v, _)| v.clone())
+                        .unwrap_or_else(|| self.infer_expr_type(fallback)),
+                    _ => self.infer_expr_type(fallback),
+                }
+            }
             ExprKind::Coalesce { fallback, .. } => self.infer_expr_type(fallback),
             ExprKind::OrFail { expr: inner, .. } => match self.infer_expr_type(inner) {
                 CType::Result(_, fn_name) => self
@@ -2665,10 +3397,39 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                 }
                 CType::OptI64
             }
-            ExprKind::Match { arms, .. } => arms
-                .first()
-                .map(|a| self.infer_expr_type(&a.body))
-                .unwrap_or(CType::I64),
+            ExprKind::Match { subject, arms } => {
+                let enum_prefix = match self.infer_expr_type(subject) {
+                    CType::Named(en) if self.enums.contains_key(&en) => Some(en),
+                    _ => None,
+                };
+                if let Some(first_arm) = arms.first() {
+                    let mut extra = HashMap::new();
+                    let vp = first_arm
+                        .pattern
+                        .split_once('.')
+                        .map(|(_, v)| v)
+                        .unwrap_or(first_arm.pattern.as_str());
+                    if let Some(ed) = enum_prefix.as_deref().and_then(|en| self.payload_enums.get(en)) {
+                        if let Some(ev) = ed.variants.iter().find(|v| v.name == vp) {
+                            for (fi, b) in first_arm.bindings.iter().enumerate() {
+                                if let Some(ft) = ev.fields.get(fi) {
+                                    extra.insert(b.clone(), map_record_field_type(ft));
+                                }
+                            }
+                        }
+                    } else {
+                        for b in &first_arm.bindings {
+                            extra.insert(b.clone(), CType::I64);
+                        }
+                    }
+                    if !extra.is_empty() {
+                        return self.infer_expr_type_with_extra(&first_arm.body, &extra);
+                    }
+                    self.infer_expr_type(&first_arm.body)
+                } else {
+                    CType::I64
+                }
+            }
             ExprKind::Member { target, member } => {
                 if let ExprKind::Ident(e) = &target.kind {
                     if self.enums.contains_key(e) {
@@ -2693,13 +3454,46 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             }
             ExprKind::RecordLit { name, .. } => CType::Named(name.clone()),
             ExprKind::Call { callee, args } => {
+                if let ExprKind::Member { target, .. } = &callee.kind {
+                    if let ExprKind::Ident(en) = &target.kind {
+                        if self.payload_enums.contains_key(en) {
+                            return CType::Named(en.clone());
+                        }
+                    }
+                }
                 let name = match &callee.kind {
                     ExprKind::Ident(s) => s.as_str(),
                     ExprKind::Member { member, .. } => member.as_str(),
                     _ => "",
                 };
                 match name {
-                    "encrypt" | "seal" | "aeadSeal" | "hash" => CType::U64,
+                    "encrypt" | "aeadSeal" => {
+                        let inner = args
+                            .first()
+                            .map(|a| self.infer_expr_type(&a.value))
+                            .unwrap_or(CType::F64);
+                        CType::Sealed(Box::new(inner))
+                    }
+                    "sealTelemetry" => CType::Sealed(Box::new(CType::F64)),
+                    "decrypt" | "aeadOpen" => {
+                        if let Some(arg0) = args.first() {
+                            if let CType::Sealed(inner) = self.infer_expr_type(&arg0.value) {
+                                return *inner;
+                            }
+                        }
+                        CType::F64
+                    }
+                    "declassify" => {
+                        if let Some(arg0) = args.first() {
+                            return self.infer_expr_type(&arg0.value);
+                        }
+                        CType::I64
+                    }
+                    "sealedTagU64" => CType::U64,
+                    "wrappingAdd" | "wrappingSub" | "wrappingMul"
+                    | "saturatingAdd" | "saturatingSub" | "saturatingMul" => CType::I64,
+                    "checkedAdd" | "checkedSub" | "checkedMul" => CType::OptI64,
+                    "seal" | "hash" => CType::U64,
                     "some" => {
                         if let Some(arg0) = args.first() {
                             match self.infer_expr_type(&arg0.value) {
@@ -2722,7 +3516,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     "ctSelect" => CType::I64,
                     "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint"
                     | "muidNew" | "muidNewTyped" | "muidNewFor" | "muidNewUuidV7"
-                    | "muidFrom" | "muidMask" | "muidUnmask" => CType::Str,
+                    | "muidFrom" | "muidMask" | "muidUnmask" | "sealedHex" | "hmacSha256Hex" => CType::Str,
                     "check" | "checkForm" | "checkEnv" | "checkWire" | "muidIsValid" => CType::Bool,
                     "muidTimestampMs" | "muidSeedDeterministic" => CType::I64,
                     "parse" | "parseForm" | "parseEnv" => {
@@ -2732,6 +3526,14 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                             }
                         }
                         CType::I64
+                    }
+                    "tryParse" => {
+                        if let Some(arg0) = args.first() {
+                            if let ExprKind::Ident(rec_name) = &arg0.value.kind {
+                                return CType::OptNamed(rec_name.clone());
+                            }
+                        }
+                        CType::OptI64
                     }
                     "tensorZeros" | "tensorOnes" => {
                         if let Some(arg0) = args.first() {
@@ -2803,7 +3605,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             }
             ExprKind::Index { target, .. } => match self.infer_expr_type(target) {
                 CType::Tensor(_, _) => CType::F64,
-                CType::Array(inner) => *inner,
+                CType::Array(inner) | CType::FixedArray(inner, _) => *inner,
                 _ => CType::I64,
             },
             ExprKind::LeadingDot(name) => {
@@ -2815,30 +3617,104 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                 CType::Str
             }
             ExprKind::Closure { .. } => CType::I64,
+            ExprKind::Block(body) => match body.stmts.last() {
+                Some(Stmt::Expr { expr, .. }) => self.infer_expr_type(expr),
+                Some(Stmt::Return { value: Some(v), .. }) => self.infer_expr_type(v),
+                _ => CType::I64,
+            },
+        }
+    }
+
+    fn infer_expr_type_with_extra(&self, expr: &Expr, extra: &HashMap<String, CType>) -> CType {
+        match &expr.kind {
+            ExprKind::Ident(s) => extra.get(s).cloned().unwrap_or_else(|| self.infer_expr_type(expr)),
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Ownership { expr: inner, .. }
+            | ExprKind::Secret(inner)
+            | ExprKind::Paren(inner) => self.infer_expr_type_with_extra(inner, extra),
+            ExprKind::Binary { op, left, right } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => CType::Bool,
+                _ => {
+                    let l = self.infer_expr_type_with_extra(left, extra);
+                    let r = self.infer_expr_type_with_extra(right, extra);
+                    if l == CType::F64 || r == CType::F64 {
+                        CType::F64
+                    } else if l == CType::F32 || r == CType::F32 {
+                        CType::F32
+                    } else {
+                        l
+                    }
+                }
+            },
+            ExprKind::Block(body) => match body.stmts.last() {
+                Some(Stmt::Expr { expr, .. }) => self.infer_expr_type_with_extra(expr, extra),
+                Some(Stmt::Return { value: Some(v), .. }) => {
+                    self.infer_expr_type_with_extra(v, extra)
+                }
+                _ => CType::I64,
+            },
+            _ => self.infer_expr_type(expr),
         }
     }
 
     fn emit_expr(&self, expr: &Expr) -> String {
         match &expr.kind {
-            ExprKind::Ident(s) => s.clone(),
+            ExprKind::Ident(s) => {
+                if self.active_edit_vars.contains(s) {
+                    format!("(*{})", s)
+                } else {
+                    s.clone()
+                }
+            }
             ExprKind::Int { raw, unit } => {
                 let clean = raw.replace('_', "");
-                if unit.is_some() {
+                if let Some(u) = unit {
+                    if let Some((scale, offset)) = mulk_ast::si_unit_scale_offset(u) {
+                        if let Ok(v) = clean.parse::<f64>() {
+                            return format!("{:?}", v * scale + offset);
+                        }
+                    }
                     format!("{}.0", clean)
                 } else {
                     clean
                 }
             }
-            ExprKind::Float { raw, .. } => raw.replace('_', ""),
+            ExprKind::Float { raw, unit } => {
+                let clean = raw.replace('_', "");
+                if let Some(u) = unit {
+                    if let Some((scale, offset)) = mulk_ast::si_unit_scale_offset(u) {
+                        if let Ok(v) = clean.parse::<f64>() {
+                            return format!("{:?}", v * scale + offset);
+                        }
+                    }
+                }
+                clean
+            }
             ExprKind::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             ExprKind::String(s) => format!("{:?}", s),
-            ExprKind::Unary { op, expr: inner } => {
-                let op_s = match op {
-                    UnaryOp::Neg => "-",
-                    UnaryOp::Not => "!",
-                };
-                format!("({}{})", op_s, self.emit_expr(inner))
-            }
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Neg => {
+                    if let ExprKind::Int { raw, unit: None } = &inner.kind {
+                        if raw.replace('_', "") == "9223372036854775808" {
+                            return "(-(9223372036854775807LL) - 1LL)".to_string();
+                        }
+                    }
+                    let it = self.infer_expr_type(inner);
+                    if matches!(it, CType::I8 | CType::I16 | CType::I32 | CType::I64) {
+                        format!("mulk_neg_i64((int64_t)({}), {})", self.emit_expr(inner), expr.span.line)
+                    } else {
+                        format!("(-{})", self.emit_expr(inner))
+                    }
+                }
+                UnaryOp::Not => format!("(!{})", self.emit_expr(inner)),
+            },
             ExprKind::Binary { op, left, right } => {
                 if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                     && self.infer_expr_type(left) == CType::Str
@@ -2852,6 +3728,97 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         ls, ls, rs, rs, cmp_op
                     );
                 }
+                if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                    let lt = self.infer_expr_type(left);
+                    let rt = self.infer_expr_type(right);
+                    let ls = self.emit_expr(left);
+                    let rs = self.emit_expr(right);
+                    let is_float =
+                        matches!(lt, CType::F32 | CType::F64) || matches!(rt, CType::F32 | CType::F64);
+                    let is_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
+                        && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
+                    if *op == BinaryOp::Div {
+                        if is_float {
+                            return format!(
+                                "mulk_div_f64((double)({}), (double)({}), {})",
+                                ls, rs, expr.span.line
+                            );
+                        } else if is_unsigned {
+                            return format!(
+                                "mulk_div_u64((uint64_t)({}), (uint64_t)({}), {})",
+                                ls, rs, expr.span.line
+                            );
+                        } else {
+                            return format!(
+                                "mulk_div_i64((int64_t)({}), (int64_t)({}), {})",
+                                ls, rs, expr.span.line
+                            );
+                        }
+                    } else if is_unsigned {
+                        return format!(
+                            "mulk_mod_u64((uint64_t)({}), (uint64_t)({}), {})",
+                            ls, rs, expr.span.line
+                        );
+                    } else {
+                        return format!(
+                            "mulk_mod_i64((int64_t)({}), (int64_t)({}), {})",
+                            ls, rs, expr.span.line
+                        );
+                    }
+                }
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+                    let lt = self.infer_expr_type(left);
+                    let rt = self.infer_expr_type(right);
+                    let ls = self.emit_expr(left);
+                    let rs = self.emit_expr(right);
+                    let is_int_l = matches!(lt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
+                    let is_int_r = matches!(rt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
+                    if is_int_l && is_int_r {
+                        let both_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
+                            && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
+                        if both_unsigned {
+                            let fn_u = match op {
+                                BinaryOp::Add => "mulk_add_u64",
+                                BinaryOp::Sub => "mulk_sub_u64",
+                                BinaryOp::Mul => "mulk_mul_u64",
+                                _ => unreachable!(),
+                            };
+                            let expr_s = format!(
+                                "{fn_u}((uint64_t)({ls}), (uint64_t)({rs}), {})",
+                                expr.span.line
+                            );
+                            if lt == rt {
+                                match lt {
+                                    CType::U8 => return format!("mulk_narrow_u8((int64_t)({}), {})", expr_s, expr.span.line),
+                                    CType::U16 => return format!("mulk_narrow_u16((int64_t)({}), {})", expr_s, expr.span.line),
+                                    CType::U32 => return format!("mulk_narrow_u32((int64_t)({}), {})", expr_s, expr.span.line),
+                                    _ => {}
+                                }
+                            }
+                            return expr_s;
+                        }
+                        let fn_i = match op {
+                            BinaryOp::Add => "mulk_add_i64",
+                            BinaryOp::Sub => "mulk_sub_i64",
+                            BinaryOp::Mul => "mulk_mul_i64",
+                            _ => unreachable!(),
+                        };
+                        let expr_s = format!(
+                            "{fn_i}((int64_t)({ls}), (int64_t)({rs}), {})",
+                            expr.span.line
+                        );
+                        if lt == rt {
+                            match lt {
+                                CType::I8 => return format!("mulk_narrow_i8({}, {})", expr_s, expr.span.line),
+                                CType::I16 => return format!("mulk_narrow_i16({}, {})", expr_s, expr.span.line),
+                                CType::I32 => return format!("mulk_narrow_i32({}, {})", expr_s, expr.span.line),
+                                _ => {}
+                            }
+                        }
+                        return expr_s;
+                    }
+                    return format!("({} {} {})", ls, op, rs);
+                }
                 format!("({} {} {})", self.emit_expr(left), op, self.emit_expr(right))
             }
             ExprKind::Paren(inner) => format!("({})", self.emit_expr(inner)),
@@ -2859,11 +3826,31 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                 let mut found_enum = None;
                 for (en, vars) in &self.enums {
                     if vars.iter().any(|v| v == name) {
+                        if let Some(ed) = self.payload_enums.get(en) {
+                            if ed.variants.iter().any(|v| &v.name == name && v.fields.is_empty()) {
+                                found_enum = Some(format!("{}_{}()", en, name));
+                                break;
+                            }
+                        }
                         found_enum = Some(format!("{}_{}", en, name));
                         break;
                     }
                 }
                 found_enum.unwrap_or_else(|| format!("{:?}", name))
+            }
+            ExprKind::Block(body) => {
+                if body.stmts.len() == 1 {
+                    if let Stmt::Expr { expr, .. } = &body.stmts[0] {
+                        return self.emit_expr(expr);
+                    }
+                }
+                if let Some(Stmt::Expr { expr, .. }) = body.stmts.last() {
+                    self.emit_expr(expr)
+                } else if let Some(Stmt::Return { value: Some(v), .. }) = body.stmts.last() {
+                    self.emit_expr(v)
+                } else {
+                    "0".to_string()
+                }
             }
             ExprKind::Closure { body, .. } => {
                 if let Some(Stmt::Expr { expr, .. }) = body.stmts.last() {
@@ -2893,7 +3880,21 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         }
                     }
                 }
-                self.emit_expr(primary)
+                let fb_s = self.emit_expr(fallback);
+                let p_s = self.emit_expr(primary);
+                match self.infer_expr_type(primary) {
+                    CType::OptI64 => format!("mulk_unwrap_or_i64({}, (int64_t)({}))", p_s, fb_s),
+                    CType::OptF64 => format!("mulk_unwrap_or_f64({}, (double)({}))", p_s, fb_s),
+                    CType::OptStr => format!("mulk_unwrap_or_str({}, {})", p_s, fb_s),
+                    CType::OptNamed(rec) => format!("mulk_unwrap_or_{}({}, {})", rec, p_s, fb_s),
+                    CType::Channel => {
+                        format!("mulk_unwrap_or_i64(mulk_channel_recv(&{}), (int64_t)({}))", p_s, fb_s)
+                    }
+                    CType::Result(_, _) => {
+                        format!("(({}).ok ? ({}).value : ({}))", p_s, p_s, fb_s)
+                    }
+                    _ => p_s,
+                }
             }
             ExprKind::Coalesce { opt, fallback } => {
                 let opt_s = self.emit_expr(opt);
@@ -2927,6 +3928,14 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
             }
             ExprKind::Member { target, member } => {
                 if let ExprKind::Ident(e) = &target.kind {
+                    if self.payload_enums.contains_key(e) {
+                        if let Some(ed) = self.payload_enums.get(e) {
+                            if ed.variants.iter().any(|v| &v.name == member && v.fields.is_empty()) {
+                                return format!("{}_{}()", e, member);
+                            }
+                        }
+                        return format!("{}_{}", e, member);
+                    }
                     if self.enums.contains_key(e) {
                         return format!("{}_{}", e, member);
                     }
@@ -2965,10 +3974,18 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                             "recv" | "tryRecv" if args.is_empty() => {
                                 return format!("mulk_channel_recv(&{})", self.emit_expr(target));
                             }
+                            "close" if args.is_empty() => {
+                                return format!("mulk_channel_close(&{})", self.emit_expr(target));
+                            }
                             _ => {}
                         }
                     }
                     if let ExprKind::Ident(type_name) = &target.kind {
+                        if self.payload_enums.contains_key(type_name) {
+                            let arg_list: Vec<String> =
+                                args.iter().map(|a| self.emit_expr(&a.value)).collect();
+                            return format!("{}_{}({})", type_name, member, arg_list.join(", "));
+                        }
                         if let Some(m) = self.impl_methods.get(&(type_name.clone(), member.clone())) {
                             let arg_list: Vec<String> =
                                 args.iter().map(|a| self.emit_expr(&a.value)).collect();
@@ -3083,20 +4100,89 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                         return "mulk_none_i64()".to_string();
                     }
                     if matches!(fn_name.as_str(), "encrypt" | "aeadSeal") && args.len() == 2 {
+                        let val_ty = self.infer_expr_type(&args[0].value);
+                        let key_ty = self.infer_expr_type(&args[1].value);
+                        let (val_kind, val_arg) = match val_ty {
+                            CType::Str => ("str", self.emit_expr(&args[0].value)),
+                            CType::Bool => ("bool", format!("(bool)({})", self.emit_expr(&args[0].value))),
+                            CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 => {
+                                ("i64", format!("(int64_t)({})", self.emit_expr(&args[0].value)))
+                            }
+                            _ => ("f64", format!("(double)({})", self.emit_expr(&args[0].value))),
+                        };
+                        if key_ty == CType::Str {
+                            return format!(
+                                "mulk_encrypt_{}_str({}, {})",
+                                val_kind,
+                                val_arg,
+                                self.emit_expr(&args[1].value)
+                            );
+                        } else {
+                            return format!(
+                                "mulk_encrypt_{}_u64({}, (uint64_t)({}))",
+                                val_kind,
+                                val_arg,
+                                self.emit_expr(&args[1].value)
+                            );
+                        }
+                    }
+                    if matches!(fn_name.as_str(), "decrypt" | "aeadOpen") && args.len() == 2 {
+                        let s_ty = self.infer_expr_type(&args[0].value);
+                        let inner = match s_ty {
+                            CType::Sealed(it) => *it,
+                            other => other,
+                        };
+                        let val_kind = match inner {
+                            CType::Str => "str",
+                            CType::Bool => "bool",
+                            CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 => "i64",
+                            _ => "f64",
+                        };
                         let key_ty = self.infer_expr_type(&args[1].value);
                         if key_ty == CType::Str {
                             return format!(
-                                "mulk_encrypt_f64((double)({}), {})",
+                                "mulk_decrypt_{}_str( ({}), {} )",
+                                val_kind,
                                 self.emit_expr(&args[0].value),
                                 self.emit_expr(&args[1].value)
                             );
                         } else {
                             return format!(
-                                "mulk_encrypt_u64((double)({}), (uint64_t)({}))",
+                                "mulk_decrypt_{}_u64( ({}), (uint64_t)({}) )",
+                                val_kind,
                                 self.emit_expr(&args[0].value),
                                 self.emit_expr(&args[1].value)
                             );
                         }
+                    }
+                    if fn_name == "declassify" && !args.is_empty() {
+                        return self.emit_expr(&args[0].value);
+                    }
+                    if matches!(
+                        fn_name.as_str(),
+                        "wrappingAdd" | "wrappingSub" | "wrappingMul"
+                            | "saturatingAdd" | "saturatingSub" | "saturatingMul"
+                            | "checkedAdd" | "checkedSub" | "checkedMul"
+                    ) && args.len() == 2
+                    {
+                        let cfn = match fn_name.as_str() {
+                            "wrappingAdd" => "mulk_wrapping_add",
+                            "wrappingSub" => "mulk_wrapping_sub",
+                            "wrappingMul" => "mulk_wrapping_mul",
+                            "saturatingAdd" => "mulk_saturating_add",
+                            "saturatingSub" => "mulk_saturating_sub",
+                            "saturatingMul" => "mulk_saturating_mul",
+                            "checkedAdd" => "mulk_checked_add",
+                            "checkedSub" => "mulk_checked_sub",
+                            "checkedMul" => "mulk_checked_mul",
+                            _ => unreachable!(),
+                        };
+                        return format!(
+                            "{}((int64_t)({}), (int64_t)({}))",
+                            cfn,
+                            self.emit_expr(&args[0].value),
+                            self.emit_expr(&args[1].value)
+                        );
                     }
                     if fn_name == "ctSelect" && args.len() == 3 {
                         return format!(
@@ -3165,16 +4251,17 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                             }
                         }
                     }
-                    if matches!(fn_name.as_str(), "check" | "parse") && args.len() >= 2 {
+                    if matches!(fn_name.as_str(), "check" | "parse" | "tryParse") && args.len() >= 2 {
+                        let c_kind = if fn_name == "tryParse" { "try_parse" } else { fn_name.as_str() };
                         if let ExprKind::Ident(rec_name) = &args[0].value.kind {
                             if self.records.contains_key(rec_name) {
                                 let src_arg = self.emit_expr(&args[1].value);
                                 match args[1].label.as_deref() {
                                     Some("form") => {
-                                        return format!("mulk_schema_{}_form_{}({})", fn_name, rec_name, src_arg);
+                                        return format!("mulk_schema_{}_form_{}({})", c_kind, rec_name, src_arg);
                                     }
                                     Some("env") => {
-                                        return format!("mulk_schema_{}_env_{}({})", fn_name, rec_name, src_arg);
+                                        return format!("mulk_schema_{}_env_{}({})", c_kind, rec_name, src_arg);
                                     }
                                     Some("wire") if fn_name == "check" => {
                                         return format!("mulk_schema_check_wire_{}({})", rec_name, src_arg);
@@ -3192,7 +4279,7 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                                 }
                                 return format!(
                                     "mulk_schema_{}_{}({}, (size_t)({}), (size_t)({}))",
-                                    fn_name, rec_name, src_arg, max_bytes, max_depth
+                                    c_kind, rec_name, src_arg, max_bytes, max_depth
                                 );
                             }
                         }
@@ -3243,9 +4330,46 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                             self.c_fn_names.get(s).cloned().unwrap_or_else(|| s.clone())
                         }
                     }
+                    ExprKind::Member { target, member }
+                        if matches!(&target.kind, ExprKind::Ident(e) if self.enums.contains_key(e)) =>
+                    {
+                        if let ExprKind::Ident(e) = &target.kind {
+                            format!("{}_{}", e, member)
+                        } else {
+                            unreachable!()
+                        }
+                    }
                     _ => self.emit_expr(callee),
                 };
-                let arg_list: Vec<String> = args.iter().map(|a| self.emit_expr(&a.value)).collect();
+                let edit_flags: Vec<bool> = match &callee.kind {
+                    ExprKind::Ident(s) => self.func_param_edit.get(s).cloned().unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let arg_list: Vec<String> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        if edit_flags.get(idx).copied().unwrap_or(false) {
+                            let mut inner = &a.value;
+                            loop {
+                                match &inner.kind {
+                                    ExprKind::Ownership { expr: next, .. } | ExprKind::Paren(next) => {
+                                        inner = next.as_ref();
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if let ExprKind::Ident(id) = &inner.kind {
+                                if self.active_edit_vars.contains(id) {
+                                    return id.clone();
+                                }
+                            }
+                            format!("&({})", self.emit_expr(inner))
+                        } else {
+                            self.emit_expr(&a.value)
+                        }
+                    })
+                    .collect();
                 format!("{}({})", callee_s, arg_list.join(", "))
             }
             ExprKind::Index { target, index } => {
@@ -3261,6 +4385,10 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                     CType::Array(_) => format!(
                         "{}[mulk_bounds_check((int64_t)({}), (size_t)(sizeof({}) / sizeof(({})[0])))]",
                         t_s, idx_s, t_s, t_s
+                    ),
+                    CType::FixedArray(_, n) => format!(
+                        "{}[mulk_bounds_check((int64_t)({}), (size_t)({}))]",
+                        t_s, idx_s, n
                     ),
                     _ => format!("{}[{}]", t_s, idx_s),
                 }
@@ -3294,6 +4422,72 @@ MULK_UNUSED static const char* deviceKey = "mulk-edge-root-key";
                             enum_prefix = Some(en.clone());
                             break;
                         }
+                    }
+                }
+
+                if let Some(ref en) = enum_prefix {
+                    if let Some(ed) = self.payload_enums.get(en).cloned() {
+                        let subj_tmp = format!("__match_{}", subj_s.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect::<String>());
+                        let wrap_arm = |arm: &MatchArm, body_s: String| -> String {
+                            let vp = arm
+                                .pattern
+                                .split_once('.')
+                                .map(|(_, v)| v)
+                                .unwrap_or(arm.pattern.as_str());
+                            if arm.bindings.is_empty() {
+                                return format!("({})", body_s);
+                            }
+                            let mut stmts = Vec::new();
+                            if let Some(ev) = ed.variants.iter().find(|v| v.name == vp) {
+                                for (fi, bname) in arm.bindings.iter().enumerate() {
+                                    if bname == "_" {
+                                        continue;
+                                    }
+                                    let cty = ev
+                                        .fields
+                                        .get(fi)
+                                        .map(map_record_field_type)
+                                        .unwrap_or(CType::I64)
+                                        .as_c();
+                                    stmts.push(format!(
+                                        "MULK_UNUSED {} {} = {}.data.{}.f{};",
+                                        cty, bname, subj_tmp, vp, fi
+                                    ));
+                                }
+                            }
+                            format!("({{ {} ({}); }})", stmts.join(" "), body_s)
+                        };
+
+                        let non_wild: Vec<&MatchArm> =
+                            arms.iter().filter(|a| a.pattern != "_").collect();
+                        let wild = arms.iter().find(|a| a.pattern == "_");
+                        let mut out = if let Some(w) = wild {
+                            format!("({})", self.emit_expr(&w.body))
+                        } else if let Some(last) = non_wild.last() {
+                            wrap_arm(last, self.emit_expr(&last.body))
+                        } else {
+                            "0".to_string()
+                        };
+                        let check_arms = if wild.is_some() {
+                            &non_wild[..]
+                        } else if non_wild.len() > 1 {
+                            &non_wild[..non_wild.len() - 1]
+                        } else {
+                            &[]
+                        };
+                        for arm in check_arms.iter().rev() {
+                            let vp = arm
+                                .pattern
+                                .split_once('.')
+                                .map(|(_, v)| v)
+                                .unwrap_or(arm.pattern.as_str());
+                            let arm_body = wrap_arm(arm, self.emit_expr(&arm.body));
+                            out = format!(
+                                "(({}.tag == {}_Tag_{}) ? {} : {})",
+                                subj_tmp, en, vp, arm_body, out
+                            );
+                        }
+                        return format!("({{ {} {} = ({}); {}; }})", en, subj_tmp, subj_s, out);
                     }
                 }
 
@@ -3362,6 +4556,18 @@ fn extract_arena_cap(ty: &TypeExpr) -> Option<usize> {
     None
 }
 
+fn wrap_narrow_cast(cty: &CType, rhs: String, line: usize) -> String {
+    match cty {
+        CType::I8 => format!("mulk_narrow_i8((int64_t)({}), {})", rhs, line),
+        CType::I16 => format!("mulk_narrow_i16((int64_t)({}), {})", rhs, line),
+        CType::I32 => format!("mulk_narrow_i32((int64_t)({}), {})", rhs, line),
+        CType::U8 => format!("mulk_narrow_u8((int64_t)({}), {})", rhs, line),
+        CType::U16 => format!("mulk_narrow_u16((int64_t)({}), {})", rhs, line),
+        CType::U32 => format!("mulk_narrow_u32((int64_t)({}), {})", rhs, line),
+        _ => rhs,
+    }
+}
+
 fn is_none_call(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Call { callee, args } if args.is_empty() && matches!(&callee.kind, ExprKind::Ident(n) if n == "none"))
 }
@@ -3385,10 +4591,38 @@ fn map_type_expr_with_tparams(
     if ty.name == "StaticArena" {
         return CType::StaticArena;
     }
+    if ty.name == "Array" && ty.generics.len() == 2 {
+        let elem = match &ty.generics[0] {
+            TypeArg::Type(t) => map_type_expr_with_tparams(t, tparams, records),
+            _ => CType::I64,
+        };
+        let cap = match &ty.generics[1] {
+            TypeArg::Dim(DimArg::Const(n)) => *n,
+            _ => 0,
+        };
+        if cap > 0 {
+            return CType::FixedArray(Box::new(elem), cap);
+        }
+        return CType::Array(Box::new(elem));
+    }
     if ty.name == "Channel" {
         return CType::Channel;
     }
+    if ty.name == "Sealed" {
+        let inner = ty
+            .generics
+            .first()
+            .and_then(|g| match g {
+                TypeArg::Type(t) => Some(map_type_expr_with_tparams(t, tparams, records)),
+                _ => None,
+            })
+            .unwrap_or(CType::F64);
+        return CType::Sealed(Box::new(inner));
+    }
     if ty.optional {
+        if mulk_ast::si_unit_scale_offset(&ty.name).is_some() {
+            return CType::OptF64;
+        }
         return match ty.name.as_str() {
             "f16" | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => {
                 CType::OptF64
@@ -3410,10 +4644,20 @@ fn map_type_expr_with_tparams(
             }
         }
     }
+    if mulk_ast::si_unit_scale_offset(&ty.name).is_some() {
+        return CType::F64;
+    }
     match ty.name.as_str() {
-        "i8" | "i16" | "i32" | "i64" | "Int" | "Port" => CType::I64,
-        "u8" | "u16" | "u32" | "u64" => CType::U64,
-        "f16" | "f32" | "f64" | "Vector" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters"
+        "i8" => CType::I8,
+        "i16" => CType::I16,
+        "i32" => CType::I32,
+        "i64" | "Int" | "Port" => CType::I64,
+        "u8" => CType::U8,
+        "u16" => CType::U16,
+        "u32" => CType::U32,
+        "u64" => CType::U64,
+        "f32" => CType::F32,
+        "f16" | "f64" | "Vector" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters"
         | "BodyFrame" | "LidarFrame" | "WorldFrame" | "JointSpace" => CType::F64,
         "bool" => CType::Bool,
         "str" | "Text" | "Email" | "Uuid" | "Muid" | "Url" | "Hostname" | "Slug" | "Ipv4"
@@ -3431,13 +4675,23 @@ fn map_record_field_type_with_tparams(ty: &TypeExpr, tparams: &HashSet<String>) 
 }
 
 fn map_record_field_type(ty: &TypeExpr) -> CType {
+    if mulk_ast::si_unit_scale_offset(&ty.name).is_some() {
+        return CType::F64;
+    }
     match ty.name.as_str() {
         "str" | "Text" | "Email" | "Uuid" | "Muid" | "Url" | "Hostname" | "Slug" | "Ipv4"
         | "MacAddress" | "IsoDate" | "SemVer" | "Decimal" | "Timestamp" | "Bytes"
         | "StructRecord" => CType::Str,
-        "i8" | "i16" | "i32" | "i64" | "Int" | "Port" => CType::I64,
-        "u8" | "u16" | "u32" | "u64" => CType::U64,
-        "f16" | "f32" | "f64" | "Vector" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => CType::F64,
+        "i8" => CType::I8,
+        "i16" => CType::I16,
+        "i32" => CType::I32,
+        "i64" | "Int" | "Port" => CType::I64,
+        "u8" => CType::U8,
+        "u16" => CType::U16,
+        "u32" => CType::U32,
+        "u64" => CType::U64,
+        "f32" => CType::F32,
+        "f16" | "f64" | "Vector" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => CType::F64,
         "bool" => CType::Bool,
         _ => map_type_expr(ty),
     }
@@ -3697,11 +4951,11 @@ impl CGen {
                             let bind_ty = self.var_types.get(p).cloned().unwrap_or(CType::Str);
                             self.indent(level + 1);
                             match bind_ty {
-                                CType::I64 | CType::U64 | CType::Bool => self.out.push_str(&format!(
+                                CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 | CType::Bool => self.out.push_str(&format!(
                                     "mulk_db_bind_i64({}, {}, (int64_t)({}));\n",
                                     st_v, pos1, p
                                 )),
-                                CType::F64 => self.out.push_str(&format!(
+                                CType::F32 | CType::F64 => self.out.push_str(&format!(
                                     "mulk_db_bind_f64({}, {}, (double)({}));\n",
                                     st_v, pos1, p
                                 )),
@@ -3980,11 +5234,11 @@ impl CGen {
                 out.push_str("    ");
             }
             match ty {
-                CType::I64 | CType::U64 | CType::Bool => out.push_str(&format!(
+                CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 | CType::Bool => out.push_str(&format!(
                     "mulk_db_bind_i64({}, {}++, (int64_t)({}));\n",
                     st_v, bi, val_s
                 )),
-                CType::F64 => out.push_str(&format!(
+                CType::F32 | CType::F64 => out.push_str(&format!(
                     "mulk_db_bind_f64({}, {}++, (double)({}));\n",
                     st_v, bi, val_s
                 )),
@@ -4032,7 +5286,7 @@ impl CGen {
                 for (i, f) in target_rec.fields.iter().enumerate() {
                     self.indent(level + 2);
                     match map_record_field_type(&f.ty) {
-                        CType::I64 | CType::U64 => self.out.push_str(&format!(
+                        CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 => self.out.push_str(&format!(
                             "{}.value.{} = mulk_db_col_i64({}, {});\n",
                             res_v, f.name, st_v, i
                         )),
@@ -4045,7 +5299,7 @@ impl CGen {
                             "{}.value.{} = (mulk_db_col_i64({}, {}) != 0);\n",
                             res_v, f.name, st_v, i
                         )),
-                        CType::F64 => self.out.push_str(&format!(
+                        CType::F32 | CType::F64 => self.out.push_str(&format!(
                             "{}.value.{} = mulk_db_col_f64({}, {});\n",
                             res_v, f.name, st_v, i
                         )),
@@ -4120,6 +5374,25 @@ fn module_uses_muid(m: &Module) -> bool {
     raw.contains("\"Muid\"") || raw.contains("muidNew") || raw.contains("muidFrom") || raw.contains("muidMask") || raw.contains("muidIsValid") || raw.contains("muidTimestampMs") || raw.contains("muidSeedDeterministic")
 }
 
+fn module_uses_aead(m: &Module) -> bool {
+    let raw = format!("{:?}", m);
+    raw.contains("\"encrypt\"")
+        || raw.contains("\"aeadSeal\"")
+        || raw.contains("\"decrypt\"")
+        || raw.contains("\"aeadOpen\"")
+        || raw.contains("\"sealTelemetry\"")
+        || raw.contains("\"Sealed\"")
+}
+
+fn route_fn_name(rt: &RouteDecl) -> String {
+    let slug: String = rt
+        .path
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("mulk_route_{}_{}", rt.method.to_lowercase(), slug.trim_matches('_'))
+}
+
 fn eval_limit_f64(expr: &Expr) -> Option<f64> {
     match &expr.kind {
         ExprKind::Int { raw, .. } => raw.replace('_', "").parse::<f64>().ok(),
@@ -4138,8 +5411,8 @@ fn build_json_schema(r: &RecordDecl) -> String {
     let mut required = Vec::new();
     for f in &r.fields {
         let jty = match map_record_field_type(&f.ty) {
-            CType::I64 | CType::U64 => "integer",
-            CType::F64 => "number",
+            CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 => "integer",
+            CType::F32 | CType::F64 => "number",
             CType::Bool => "boolean",
             _ => "string",
         };
@@ -4219,7 +5492,8 @@ mod tests {
         let c_code = emit_c23(&parsed.module);
         assert!(c_code.contains("mulk_task_balanceRobot"));
         assert!(c_code.contains("mulk_limit("));
-        assert!(c_code.contains("mulk_encrypt_f64("));
+        assert!(c_code.contains("mulk_encrypt_f64_str("));
+        assert!(!c_code.contains("bits ^ h"));
         assert!(c_code.contains("mulk_sleep_ns(500000ULL)"));
         assert!(!c_code.contains("malloc"));
     }

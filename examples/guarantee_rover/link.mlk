@@ -1,0 +1,25 @@
+// examples/guarantee_rover/link.mlk
+// Radio uplink: capability-scoped module + real ChaCha20-Poly1305 sealing + explicit audited declassification.
+module examples.guarantee_rover.link
+
+import std.crypto.{chachaSealStr, chachaOpenVerifyStr, sha256Hex}
+import hal.{radio}
+
+// Needs `radio`; any caller must also declare `radio` (transitive E0501, PR-07).
+func uplinkSealed(secret key: str, nonce: str, payload: str) -> bool
+    memory: noHeap
+    allow: [radio]
+{
+    let sealed = chachaSealStr(key, nonce, payload)
+    send sealed to radio
+    return chachaOpenVerifyStr(key, nonce, sealed, payload)
+}
+
+// Explicit, greppable declassification with a reason string (P0-3).
+func publishBatteryLevel(secret level: i64)
+    memory: noHeap
+    allow: [radio]
+{
+    let coarse = declassify(level / 10, "battery decile is public telemetry")
+    send coarse to radio
+}

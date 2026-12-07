@@ -1,0 +1,52 @@
+// examples/02_intermediate/03_si_units_and_frames.mlk
+// Lesson 2.3: Compile-time 6D SI dimensional physics (`[E0310]`) & Spatial Coordinate Frames (`[E0313]`)
+// Run:  mulk run examples/02_intermediate/03_si_units_and_frames.mlk
+// Test: mulk test examples/02_intermediate/03_si_units_and_frames.mlk
+module examples.intermediate.si_units_and_frames
+
+import std.units.{Meters, Radians, NewtonMeters, NmPerRad}
+import hal.{console}
+
+// Mulk rejects adding `Meters + Radians` at compile time (`[E0310]`),
+// while allowing dimensionally valid algebra such as `Radians * NmPerRad -> NewtonMeters`.
+func springRestoreTorque(target: Radians, measured: Radians) -> NewtonMeters
+    memory: noHeap
+    allow: []
+{
+    let stiffness = 25.0.NmPerRad
+    let rawTorque = (target - measured) * stiffness
+    return rawTorque.limit(between: -30.0.Nm, and: 30.0.Nm)
+}
+
+// Explicit frame transformation converts sensor readings from `LidarFrame` to `BodyFrame` (`[E0313]`).
+func alignSensorOffset(read lidarReading: LidarFrame, read mountOffset: BodyFrame) -> BodyFrame
+    memory: noHeap
+    allow: []
+{
+    let inBody = transform(lidarReading, from: LidarFrame, to: BodyFrame)
+    return inBody + mountOffset
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let stepDist: Meters = 1.5.m
+    let dt = 0.5.s
+    let torque = springRestoreTorque(0.6.rad, 0.2.rad)
+    let clearance = alignSensorOffset(4.2, 0.35)
+    send stepDist to console
+    send dt to console
+    send torque to console
+    send clearance to console
+}
+
+test "SI dimensional algebra and spatial frame transform"
+    allow: []
+{
+    let t = springRestoreTorque(0.5.rad, 0.1.rad)
+    assert(t > 9.9.Nm)
+    assert(t < 10.1.Nm)
+    let bodyDist = alignSensorOffset(3.0, 0.5)
+    assert(bodyDist > 3.4)
+}

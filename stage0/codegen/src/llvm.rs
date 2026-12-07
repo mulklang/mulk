@@ -91,7 +91,7 @@ impl LlvmGen {
         self.out.push_str("declare i32 @puts(ptr)\n");
         self.out.push_str("declare double @mulk_canbus_joint_angles()\n");
         self.out.push_str("declare double @mulk_aipolicy_predict(i64, double)\n");
-        self.out.push_str("declare i64 @mulk_encrypt_f64(double, ptr)\n\n");
+        self.out.push_str("declare void @mulk_aead_chacha_seal()\n\n");
 
         for m in imported_modules.iter().chain(std::iter::once(main_module)) {
             for item in &m.items {
@@ -593,6 +593,9 @@ impl LlvmGen {
 }
 
 fn map_ll_type(name: &str) -> LlType {
+    if mulk_ast::si_unit_scale_offset(name).is_some() {
+        return LlType::F64;
+    }
     match name {
         "f16" | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => LlType::F64,
         "bool" => LlType::I1,

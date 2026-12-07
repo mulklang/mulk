@@ -21,18 +21,23 @@ pub struct Manifest {
     pub dependencies: Vec<DependencySpec>,
 }
 
-pub const SUPPORTED_EDITIONS: &[&str] = &["2026", "2027"];
+pub const SUPPORTED_EDITIONS: &[&str] = &["2027", "2028"];
 
 pub fn is_supported_edition(edition: &str) -> bool {
-    SUPPORTED_EDITIONS.contains(&edition)
+    if SUPPORTED_EDITIONS.contains(&edition) {
+        return true;
+    }
+    edition.len() == 4
+        && edition.chars().all(|c| c.is_ascii_digit())
+        && edition >= "2027"
 }
 
 pub fn parse_manifest(src: &str) -> Result<Manifest, String> {
     let mut section = String::new();
     let mut package_name = String::new();
-    let mut edition = "2026".to_string();
-    let mut allow_build_scripts = true;
-    let mut require_signed_packages = false;
+    let mut edition = "2027".to_string();
+    let mut allow_build_scripts = false;
+    let mut require_signed_packages = true;
     let mut strict_wcet = false;
     let mut forbid_heap_alloc = false;
     let mut dependencies = Vec::new();
@@ -59,7 +64,7 @@ pub fn parse_manifest(src: &str) -> Result<Manifest, String> {
                     let ed = strip_quotes(val);
                     if !is_supported_edition(&ed) {
                         return Err(format!(
-                            "Mulk.toml:{}: unsupported edition `{}` (supported LTS editions: {})",
+                            "Mulk.toml:{}: unsupported edition `{}` (supported LTS editions: 2027 onward, e.g. {})",
                             line_idx + 1,
                             ed,
                             SUPPORTED_EDITIONS.join(", ")

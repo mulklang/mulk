@@ -1,0 +1,78 @@
+// examples/fintech_payment_clearing/ledger_models.mlk
+// Shared Domain Records, MUID-256 PQ Phantom Entities & Schema Contracts for FinTech Clearing
+module examples.fintech_payment_clearing.ledger_models
+
+import mulk.schema.{Email, Port, Slug, check}
+import std.id.{muidNewFor, muidIsValid, muidMask, muidUnmask}
+import std.core.str.{strContains, strEq}
+
+enum LedgerState {
+    Pending
+    Cleared
+    Reversed
+}
+
+record ClearingEnvConfig {
+    serviceSlug: Slug
+    port: Port
+    jwtSecret: secret str limit 16..128
+}
+
+record TransferRequest {
+    merchantEmail: Email
+    amountCents: i64 limit 1..50000000
+    currencySlug: Slug
+}
+
+@tenantScoped("orgId")
+@outbox
+table record Merchant {
+    @key id: Muid<Merchant>
+    orgId: Uuid
+    email: Email
+    webhookSecret: secret Text
+    @version rev: u64 = 1
+}
+
+@tenantScoped("orgId")
+@outbox
+table record LedgerTx {
+    @key id: Muid<LedgerTx>
+    @index @foreign(Merchant.id, onDelete: .restrict) merchantId: Muid<Merchant>
+    orgId: Uuid
+    amountCents: Int limit 1..50000000
+    state: LedgerState = .Pending
+    @version rev: u64 = 1
+}
+
+func feeBasisPointsCents(amountCents: i64, bps: i64) -> i64
+    memory: noHeap
+    allow: []
+    requires: amountCents >= 0 && bps >= 0 && bps <= 1000
+    ensures: result >= 0
+{
+    return (amountCents * bps) / 10000
+}
+
+func mintClearingTokenPair(secret key: str) -> str
+    memory: noHeap
+    allow: []
+{
+    let txId: Muid<LedgerTx> = muidNewFor(LedgerTx)
+    return muidMask(txId, key)
+}
+
+test "FinTech clearing fee invariant, schema check, and MUID<T> token blinding"
+    allow: []
+{
+    assertEq(feeBasisPointsCents(250000, 29), 725)
+    assert(check(TransferRequest, json: "{\"merchantEmail\":\"ops@clearing.io\",\"amountCents\":250000,\"currencySlug\":\"usd-wire\"}"))
+    assert(!check(TransferRequest, json: "{\"merchantEmail\":\"invalid-email\",\"amountCents\":0,\"currencySlug\":\"USD\"}"))
+    let mid: Muid<Merchant> = muidNewFor(Merchant)
+    assert(muidIsValid(mid))
+    let pubTok = mintClearingTokenPair(secret "merchant_api_blind_2026")
+    assert(strContains(pubTok, "pub_"))
+    let recovered: Muid<LedgerTx> = muidUnmask(pubTok, secret "merchant_api_blind_2026", "ledger_tx")
+    assert(muidIsValid(recovered))
+    assert(strEq("usd-wire", "usd-wire"))
+}

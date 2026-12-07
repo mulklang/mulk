@@ -1,0 +1,28 @@
+// expect-build-ok
+// GAP (Round 4a, P0-18): every `channel(n)` takes one of 64 global runtime slots and never frees it.
+// After 64 creations `channel()` silently returns a dead channel and every send fails, so a
+// real-time task that builds a channel per tick stops delivering data after 64 ticks.
+module neg.n44
+import hal.{console}
+func roundTrip(v: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    let ch = channel(1)
+    if !ch.send(v) {
+        return -1
+    }
+    return latest ch.tryRecv() or -1
+}
+task main
+    allow: [console]
+{
+    var failures: i64 = 0
+    for i in 0..<80 {
+        if roundTrip(i) != i {
+            failures = failures + 1
+        }
+    }
+    send failures to console
+    assertEq(failures, 0)
+}

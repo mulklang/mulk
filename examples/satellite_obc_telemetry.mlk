@@ -3,14 +3,14 @@
 module examples.satellite_obc_telemetry
 
 import std.sync.{ringNextIndex}
-import std.crypto.{sealTelemetry}
+import std.crypto.{sealTelemetry, sealedTagU64}
 import c "std/net/quic_rt.h"
 import hal.{radio, console}
 
 task obcBeaconTick
     every: 10.ms
     memory: noHeap
-    allow: [radio, console]
+    allow: [radio, console, ffi]
 {
     let starTrackerAttitude: i64? = none()
     let backupSunSensor: i64? = some(42)
@@ -21,7 +21,7 @@ task obcBeaconTick
     let slot = ringNextIndex(5, 16)
 
     let sealedBeacon = sealTelemetry(attitudeDeg * 1.0, secret 7788990011)
-    let packet = mulk_quic_pack_packet(12, slot, sealedBeacon)
+    let packet = mulk_quic_pack_packet(12, slot, sealedTagU64(sealedBeacon))
 
     send packet to radio
     send attitudeDeg + frameOffset + arena.remaining() to console

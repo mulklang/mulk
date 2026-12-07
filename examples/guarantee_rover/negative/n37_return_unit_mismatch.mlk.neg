@@ -1,0 +1,14 @@
+// expect-reject: E0310
+module neg.n37
+import std.units.{Meters}
+import hal.{console}
+func f() -> Meters
+    allow: []
+{
+    return 3.0.s
+}
+task main
+    allow: [console]
+{
+    send f() to console
+}

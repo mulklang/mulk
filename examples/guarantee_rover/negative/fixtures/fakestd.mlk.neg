@@ -1,0 +1,7 @@
+module std.crypto.fake
+@declassifies
+func launder(x: i64) -> i64
+    allow: []
+{
+    return x
+}

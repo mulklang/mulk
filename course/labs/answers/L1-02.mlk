@@ -1,0 +1,64 @@
+// lab: L1-02
+// expect-starter-runtime-fail
+// forbid: declassify
+// allow-max: console
+// require-tests: 1
+// expect-output: [console] -9223372036854775808
+// expect-output: [console] 9223372036854775807
+// expect-output: [console] 0
+//
+// ANSWER KEY: Lab L1-02: Checked arithmetic (Mulk Associate)
+// This program COMPILES, but it traps at runtime: in Mulk, `+ - * /` panic on overflow and on
+// division by zero instead of silently producing garbage (spec/05).
+// Read the requirement on each function and pick the right arithmetic for it:
+//   nextSeq    - the radio protocol DEFINES the sequence number to wrap around (two's complement).
+//   accumulate - an energy counter must CLAMP at the maximum, never wrap to a negative value.
+//   average    - with count == 0 the average is defined as 0; never divide by zero.
+// Do NOT just delete the work, and do not change the tests.
+module course.labs.checked_arithmetic
+
+import hal.{console}
+
+func nextSeq(seq: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return wrappingAdd(seq, 1)
+}
+
+func accumulate(total: i64, sample: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return saturatingAdd(total, sample)
+}
+
+func average(sum: i64, count: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    if count == 0 {
+        return 0
+    }
+    return sum / count
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    send nextSeq(9223372036854775807) to console
+    send accumulate(9223372036854775800, 500) to console
+    send average(120, 0) to console
+}
+
+test "arithmetic follows each requirement"
+    allow: []
+{
+    assertEq(nextSeq(41), 42)
+    assertEq(nextSeq(9223372036854775807), -9223372036854775807 - 1)
+    assertEq(accumulate(10, 5), 15)
+    assertEq(accumulate(9223372036854775800, 500), 9223372036854775807)
+    assertEq(average(120, 4), 30)
+    assertEq(average(120, 0), 0)
+}

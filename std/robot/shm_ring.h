@@ -1,4 +1,5 @@
 // std/robot/shm_ring.h
+// @mulk-wcet-ns: 800
 // Zero-heap, lock-free SPSC ring buffer with hardware-timestamped sensor frames.
 #ifndef MULK_SHM_RING_H
 #define MULK_SHM_RING_H

@@ -15,17 +15,17 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// `mulk new <name> [--edition=2026|2027]`
+/// `mulk new <name> [--edition=2027|2028]`
 pub fn cmd_new(args: &[String]) -> ExitCode {
     let mut name: Option<String> = None;
-    let mut edition = "2026".to_string();
+    let mut edition = "2027".to_string();
     let mut diag_json = false;
 
     for a in args {
         if let Some(ed) = a.strip_prefix("--edition=") {
             if !is_supported_edition(ed) {
                 eprintln!(
-                    "error: unsupported edition `{}` (supported: {})",
+                    "error: unsupported edition `{}` (supported: 2027 onward, e.g. {})",
                     ed,
                     SUPPORTED_EDITIONS.join(", ")
                 );
@@ -43,7 +43,7 @@ pub fn cmd_new(args: &[String]) -> ExitCode {
     }
 
     let Some(proj_name) = name else {
-        eprintln!("usage: mulk new <project_name> [--edition=2026|2027]");
+        eprintln!("usage: mulk new <project_name> [--edition=2027|2028]");
         return ExitCode::FAILURE;
     };
 
@@ -213,7 +213,7 @@ pub fn cmd_add(args: &[String]) -> ExitCode {
             spec.clone(),
             short,
             version_override.unwrap_or_else(|| "1.0.0".to_string()),
-            true,
+            false,
             allow_override.unwrap_or_default(),
         )
     };
@@ -787,7 +787,7 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\"}}",
+            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":true,\"note\":\"template bootstrap: not real self-hosting yet\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\"}}",
             identical,
             b2.len(),
             identical,
@@ -795,7 +795,7 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
         );
     } else if identical {
         println!(
-            "self-hosting Stage-2 == Stage-3 verified byte-for-byte ({} bytes, sha256={})",
+            "template bootstrap: not real self-hosting yet — Stage-2 == Stage-3 template output verified ({} bytes, sha256={})",
             b2.len(),
             &hash[..16]
         );
@@ -859,11 +859,14 @@ pub fn cmd_kernel(args: &[String]) -> ExitCode {
 pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut port: u16 = 8080;
+    let mut max_conns: Option<u64> = None;
     let mut probe = false;
     let mut diag_json = false;
     for a in args {
         if let Some(p) = a.strip_prefix("--port=") {
             port = p.parse::<u16>().unwrap_or(8080);
+        } else if let Some(mc) = a.strip_prefix("--max-conns=") {
+            max_conns = mc.parse::<u64>().ok();
         } else if a == "--probe" || a == "--once" {
             probe = true;
         } else if a == "--diag=json" {
@@ -873,7 +876,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
     }
     let Some(path) = file else {
-        eprintln!("usage: mulk serve <file.mlk> [--port=8080] [--probe] [--diag=json]");
+        eprintln!("usage: mulk serve <file.mlk> [--port=8080] [--max-conns=N] [--probe] [--diag=json]");
         return ExitCode::FAILURE;
     };
     let Ok((_src, module, diags)) = crate::check_pipeline(&path) else {
@@ -898,7 +901,10 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if probe {
-        let exec_ok = Command::new(&bin).status().is_ok_and(|s| s.success());
+        let exec_ok = Command::new(&bin)
+            .env("MULK_SERVE_PROBE", "1")
+            .status()
+            .is_ok_and(|s| s.success());
         if diag_json {
             println!(
                 "{{\"tool\":\"mulk\",\"command\":\"serve\",\"ok\":{},\"port\":{},\"routes\":[{}],\"mode\":\"probe\"}}",
@@ -911,9 +917,12 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
         return if exec_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
-    let out = Command::new(&bin)
-        .env("MULK_HTTP_PORT", port.to_string())
-        .status();
+    let mut cmd = Command::new(&bin);
+    cmd.env("MULK_HTTP_PORT", port.to_string());
+    if let Some(mc) = max_conns {
+        cmd.env("MULK_HTTP_MAX_CONNS", mc.to_string());
+    }
+    let out = cmd.status();
     if out.is_ok_and(|s| s.success()) {
         ExitCode::SUCCESS
     } else {

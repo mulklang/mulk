@@ -1,0 +1,7 @@
+// lab: L4-02
+// lab-type: project
+// expect-starter-errors: E0502
+// require-toml: allowBuildScripts = false, requireSignedPackages = true, allow = []
+// forbid-toml: allowBuildScripts = true, requireSignedPackages = false, "net", "fs", "radio"
+// require-files: Mulk.lock
+// expect-output: [console] 3

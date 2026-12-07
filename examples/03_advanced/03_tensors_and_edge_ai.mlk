@@ -1,0 +1,47 @@
+// examples/03_advanced/03_tensors_and_edge_ai.mlk
+// Lesson 3.3: Compile-time `Tensor<[R, C], T>` shapes (`[E0312]`), `StaticArena`, and `on: npu0` fallback
+// Run:  mulk run examples/03_advanced/03_tensors_and_edge_ai.mlk
+// Test: mulk test examples/03_advanced/03_tensors_and_edge_ai.mlk
+module examples.advanced.tensors_and_edge_ai
+
+import std.units.{Radians}
+import hal.{npu0, console}
+
+// Matrix inner dimensions are checked statically (`[2, 4] x [4, 1] -> [2, 1]`).
+// Mismatched dimensions fail compilation with `[E0312]`.
+func policyForward(read weights: Tensor<[2, 4], f16>, read obs: Tensor<[4, 1], f16>, read bias: Tensor<[2, 1], f16>) -> Tensor<[2, 1], f16>
+    memory: noHeap
+    allow: []
+{
+    let hidden = matmul(weights, obs)
+    return hidden + bias
+}
+
+task main
+    every: 1.ms
+    memory: noHeap
+    allow: [npu0, console]
+{
+    let w = tensorOnes([2, 4])
+    let x = tensorOnes([4, 1])
+    let b = tensorZeros([2, 1])
+    let out = policyForward(w, x, b)
+    let arena: StaticArena<512> = staticArena(512)
+    let buf = arena.alloc(128)
+    // Safe NPU fallback ensures control continuity even if hardware inference misses deadline.
+    let targetAngle = latest aiPolicy.predict(on: npu0) or 0.0.rad
+    send out[0] to console
+    send targetAngle to console
+    send buf + arena.remaining() to console
+}
+
+test "Static tensor matmul produces deterministic output shape and values"
+    allow: []
+{
+    let w = tensorOnes([2, 4])
+    let x = tensorOnes([4, 1])
+    let b = tensorZeros([2, 1])
+    let out = policyForward(w, x, b)
+    assert(out[0] > 3.9)
+    assert(out[0] < 4.1)
+}

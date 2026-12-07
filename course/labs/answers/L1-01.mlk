@@ -1,0 +1,94 @@
+// lab: L1-01
+// expect-starter-errors: E0304 E0305 E0308 E0314 E0501
+// forbid: declassify, _ =>
+// allow-max: console
+// require-tests: 2
+// expect-output: [console] 65
+//
+// ANSWER KEY: Lab L1-01: Battery state machine (Mulk Associate)
+// This program has 5 seeded compile errors. Fix all of them WITHOUT:
+//   - adding capabilities other than `console`,
+//   - adding a wildcard `_ =>` match arm (handle every state explicitly).
+// Then make both tests pass.
+module course.labs.battery
+
+import hal.{console}
+
+enum BatteryState {
+    Empty
+    Charging(i64)
+    Full
+}
+
+func classify(pct: i64) -> BatteryState
+    memory: noHeap
+    allow: []
+{
+    if pct <= 0 {
+        return BatteryState.Empty
+    }
+    if pct >= 100 {
+        return BatteryState.Full
+    }
+    return BatteryState.Charging(pct)
+}
+
+func percentOf(state: BatteryState) -> i64
+    memory: noHeap
+    allow: []
+{
+    return match state { Empty => 0, Charging(p) => p, Full => 100 }
+}
+
+func chargeStep(pct: i64, step: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    var next = pct + step
+    if next > 100 {
+        next = 100
+    }
+    return next
+}
+
+func report(pct: i64)
+    memory: noHeap
+    allow: [console]
+{
+    send percentOf(classify(pct)) to console
+}
+
+func isLow(pct: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    if pct >= 0 {
+        return pct < 20
+    }
+    return true
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let level = chargeStep(40, 25)
+    report(level)
+    send isLow(level) to console
+}
+
+test "classification covers every state"
+    allow: []
+{
+    assertEq(percentOf(classify(-3)), 0)
+    assertEq(percentOf(classify(55)), 55)
+    assertEq(percentOf(classify(120)), 100)
+}
+
+test "charging never exceeds 100 percent"
+    allow: []
+{
+    assertEq(chargeStep(90, 25), 100)
+    assertEq(chargeStep(10, 5), 15)
+    assert(isLow(5))
+}

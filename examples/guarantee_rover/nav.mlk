@@ -1,0 +1,56 @@
+// examples/guarantee_rover/nav.mlk
+// Navigation math: SI unit scaling, payload enums, exhaustive match, `edit` parameters.
+module examples.guarantee_rover.nav
+
+record Odometer {
+    trips: i64
+    meters: f64
+}
+
+enum Command {
+    drive(distanceMm: i64),
+    turn(milliDeg: i64),
+    stop
+}
+
+// Unit scale: kilometres + millimetres must normalise to metres (PR-01).
+func legLengthMeters() -> f64
+    memory: noHeap
+    allow: []
+{
+    let leg = 1.0.km + 250.0.mm
+    return leg
+}
+
+// `edit` must write through to the caller (PR-02, P0-5).
+func recordTrip(edit odo: Odometer, meters: f64)
+    memory: noHeap
+    allow: []
+{
+    odo.trips = odo.trips + 1
+    odo.meters = odo.meters + meters
+}
+
+// Payload enum + exhaustive match with bindings (PR-09, P1-2).
+func commandCost(cmd: Command) -> i64
+    memory: noHeap
+    allow: []
+{
+    let cost = match cmd {
+        .drive(mm) => mm / 10,
+        .turn(md) => md / 100,
+        .stop => 0
+    }
+    return cost
+}
+
+// Defined arithmetic: a guarded division that never reaches the runtime trap (P0-7).
+func safeRatio(num: i64, den: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    if den == 0 {
+        return 0
+    }
+    return num / den
+}

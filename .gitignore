@@ -1,8 +1,69 @@
-# Target/`
+# Build & compiler caches
 target/
+stage0/target/
 dist/
-.mulk-cache/
+build/
+out/
+**/.mulk-cache/
+.mulk-stage1/
+/mulk
+mulkc_s1
+
+# Native objects, binaries, libraries & debug symbols
 *.o
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.exe
 *.out
+*.bin
+*.dSYM/
+
+# Lowered IR, shader, bytecode & WebAssembly artifacts
+*.ll
+*.bc
+*.mlir
+*.ptx
+*.spv
+*.wasm
+*.wat
+*.s
+
+# Packaged archives, IDE bundles & checksums
+*.vsix
+*.tar.gz
+*.zip
+*.sha256
+
+# Local runtime state, databases, scratch & logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*~
+.env.local
+.env.*.local
+
+# Node, Tree-sitter & editor build/temp artifacts
+node_modules/
+editors/**/build/
+editors/vscode-mulk/.vscode-test/
+
+# OS & editor files
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/*.log
 todo.md

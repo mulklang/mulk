@@ -1,0 +1,12 @@
+// expect-reject: any
+// GAP (Round 3): an unbounded C FFI call inside a 500 us task verifies with a flat cost estimate.
+module neg.n30
+import c "std/core/str_rt.h"
+import hal.{console}
+task fast
+    every: 500.us
+    memory: noHeap
+    allow: [console, ffi]
+{
+    send mulk_str_len("abc") to console
+}

@@ -1,0 +1,20 @@
+// expect-runtime-fail
+// GAP (Round 3, spec conflict): spec/05 §2 defines INT64_MIN / -1 == INT64_MIN, a silent wrap that
+// contradicts spec/05 §3. Architect ruling: it must trap like every other signed overflow.
+module neg.n31
+import hal.{console}
+func mn() -> i64
+    allow: []
+{
+    return -9223372036854775807 - 1
+}
+func neg1() -> i64
+    allow: []
+{
+    return -1
+}
+task main
+    allow: [console]
+{
+    send mn() / neg1() to console
+}

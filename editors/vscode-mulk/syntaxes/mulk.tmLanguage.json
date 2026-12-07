@@ -78,7 +78,7 @@
     "routeDecl": {
       "patterns": [
         {
-          "match": "\\b(?:(durable)\\s+)?(route|endpoint)\\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|WS)\\b",
+          "match": "\\b(?:(durable)\\s+)?(route|endpoint)\\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|WS|SSE)\\b",
           "captures": {
             "1": { "name": "keyword.declaration.mulk" },
             "2": { "name": "keyword.declaration.mulk" },
@@ -110,7 +110,7 @@
         },
         {
           "name": "keyword.other.contract.mulk",
-          "match": "\\b(every|memory|allow|secret|requires|ensures|throws|read|edit|take|limit|ensure|expose|crypto|auth|body|within|on|hal)\\b"
+          "match": "\\b(every|memory|allow|secret|requires|ensures|throws|read|edit|take|limit|ensure|expose|crypto|auth|body|within|on|using|hal)\\b"
         },
         {
           "name": "constant.language.boolean.mulk",
@@ -122,7 +122,7 @@
       "patterns": [
         {
           "name": "entity.name.function.orm.mulk",
-          "match": "(?<=\\.)(only|readOnly|scoped|from|join|include|select|where|whereEq|whereIf|orderBy|limit|first|all|count|delete|transaction|savepoint|updateVersioned|alloc|remaining|reset|send|recv)\\b"
+          "match": "(?<=\\.)(only|readOnly|scoped|from|join|include|select|where|whereEq|whereIf|orderBy|limit|first|all|count|delete|transaction|savepoint|updateVersioned|alloc|remaining|reset|send|recv|tryRecv)\\b"
         }
       ]
     },
@@ -130,7 +130,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.mulk",
-          "match": "\\b(muidNew|muidNewFor|muidNewTyped|muidNewUuidV7|muidFrom|muidMask|muidUnmask|muidIsValid|muidTimestampMs|muidSeedDeterministic|dbAutoMigrate|dbInsertRecord|dbTransaction|dbOpenSqlite|dbOpenPostgres|dbClose|dbSql|dbInsertRow|dbUpdateVersioned|dbFindValue|dbCountRows|dbBeginTx|dbCommitTx|dbRollbackTx|dbSealEncryptedCol|dbVerifyEncryptedCol|dbSavepoint|dbRollbackTo|dbReleaseSavepoint|dbOutboxPush|dbPgWireCheck|dbArrowSumI64|dbArrowDotF64|dbVectorCosineDist|dbPoolRegister|dbPoolAcquire|dbPoolRelease|sql|webArenaReset|webArenaAlloc|webArenaRemaining|webRegisterRoute|webValidateHttp1|webCheckHttp2Headers|webCorsCheckOrigin|webCorsAllowOrigin|webTestRequest|webDurableStep|webActorSend|webScittReceipt|webVerifyAgentRfc9421|webMoqPublish|webWsAcceptKey|webWsHandshake|webWsVerifyHandshake|webWsEncodeFrameHex|webWsBuildCloseHex|webWsDecodeFrameHex|webWsChannelOpen|webWsSendText|webWsRecvText|webWsPing|webWsPongCount|webWsClose|webWsListenLocal|webWsBoundPort|webWsAcceptClient|webWsConnectLocal|webWsCloseListener|webSseHeaders|webSseFormatEvent|webSseStreamOpen|webSsePublish|webSseStreamCount|webSsePollSince|webSseServeOnce|webSseFetchLocal|webSseStreamClose|check|parse|checkForm|parseForm|checkEnv|parseEnv|checkWire|toJsonSchema|toOpenApiSchema|schemaLastError|schemaAgentHint|ctSelect|aeadSeal|matmul|tensorZeros|tensorOnes|reactorOpen|reactorPollTimerMs|reactorBackendName|reactorClose|superviseIsolatedWorker|assert|assertEq)\\b"
+          "match": "\\b(muidNew|muidNewFor|muidNewTyped|muidNewUuidV7|muidFrom|muidMask|muidUnmask|muidIsValid|muidTimestampMs|muidSeedDeterministic|dbAutoMigrate|dbInsertRecord|dbTransaction|dbOpenSqlite|dbOpenPostgres|dbClose|dbSql|dbInsertRow|dbUpdateVersioned|dbFindValue|dbCountRows|dbBeginTx|dbCommitTx|dbRollbackTx|dbSealEncryptedCol|dbVerifyEncryptedCol|dbSavepoint|dbRollbackTo|dbReleaseSavepoint|dbOutboxPush|dbPgWireCheck|dbArrowSumI64|dbArrowDotF64|dbVectorCosineDist|dbPoolRegister|dbPoolAcquire|dbPoolRelease|sql|mongoConnect|mongoInsertOne|mongoFindOne|mongoUpdateOne|mongoDeleteOne|mongoCount|mongoCreateIndex|mongoEncodeOpMsgHex|mongoVerifyOpMsgHex|mongoClose|dynamoOpen|dynamoPutItem|dynamoPutIfAbsent|dynamoUpdateConditional|dynamoGetItem|dynamoQueryPkPrefix|dynamoDeleteItem|dynamoStreamPoll|dynamoSignSigV4|dynamoClose|vecOpen|vecUpsert|vecUpsert4|vecSearch|vecBestId|vecBestScore|vecDelete|vecCount|vecGetMeta|vecQuantizeI8|vecSaveSnapshot|vecLoadSnapshot|vecHttpSearchJson|vecClose|webArenaReset|webArenaAlloc|webArenaRemaining|webRegisterRoute|webValidateHttp1|webCheckHttp2Headers|webCorsCheckOrigin|webCorsAllowOrigin|webTestRequest|webDurableStep|webActorSend|webScittReceipt|webVerifyAgentRfc9421|webMoqPublish|webWsAcceptKey|webWsHandshake|webWsVerifyHandshake|webWsEncodeFrameHex|webWsBuildCloseHex|webWsDecodeFrameHex|webWsChannelOpen|webWsSendText|webWsRecvText|webWsPing|webWsPongCount|webWsClose|webWsListenLocal|webWsBoundPort|webWsAcceptClient|webWsConnectLocal|webWsCloseListener|webSseHeaders|webSseFormatEvent|webSseStreamOpen|webSsePublish|webSseStreamCount|webSsePollSince|webSseServeOnce|webSseFetchLocal|webSseStreamClose|webAlpnSelect|webTlsHandshake|webReactorOpen|webReactorPoll|webReactorBackend|webReactorClose|webServeLive|webProtoRegister|webProtoNegotiate|webHttpDetectVersion|webH2EncodeFrameHex|webH2DecodeFrameHex|webH3EncodeHeadersHex|webH3DecodeFrameHex|webDispatchVersioned|webReqPath|webReqQueryParam|webReqBody|webFetch|webFetchWithProto|webFetchGatewayJson|webFetchStatus|webServeHtmlOnce|webBuildLocalUrl|webUrlEncode|webExtractTitle|webHtmlToText|webExtractLinks|webRobotsAllowed|webResolveUrl|webSearchSnippet|webOriginReset|webOriginRoute|webOriginServeN|searchIndexOpen|searchIndexAdd|searchQueryBM25|searchQueryJson|searchBestUrl|searchBestTitle|searchIndexCount|searchIndexClose|jsonValidate|jsonStripComments|jsonGetStr|jsonGetI64|jsonGetF64|jsonGetBool|jsonMinify|ndjsonCount|ndjsonAt|tomlGetStr|tomlGetI64|tomlGetBool|tomlToJson|yamlGetStr|yamlGetI64|yamlGetBool|yamlToJson|csvRowCount|csvColCount|csvCell|csvCellByCol|csvSumColF64|xmlGetText|xmlGetAttr|iniGetStr|iniGetI64|mpackEncodeMap2Hex|mpackGetStrHex|mpackGetI64Hex|cborEncodeMap2Hex|cborGetStrHex|cborGetI64Hex|pbEncodeMsg3Hex|pbReadStrHex|pbReadI64Hex|zcPackHex|zcReadI64Hex|zcReadF64Hex|zcReadStrHex|stPackF32Weights4Hex|stReadHeaderJsonHex|stReadF32AtHex|stDotF32Hex|colOpen|colAppendCsv|colRowCount|colSumF64|colDotF64|colExportArrowIpcHex|colVerifyArrowIpcHex|colClose|check|parse|checkForm|parseForm|checkEnv|parseEnv|checkWire|toJsonSchema|toOpenApiSchema|schemaLastError|schemaAgentHint|ctSelect|ctSelectU64|aeadSeal|decrypt|declassify|sha256Hex|hmacSha256Hex|chachaSealStr|chachaOpenVerifyStr|x25519PublicHex|x25519SharedHex|sealPostQuantum|signJwtHs256|verifyBearerToken|wrappingAdd|wrappingSub|wrappingMul|saturatingAdd|saturatingSub|checkedAdd|checkedSub|checkedMul|checkedDiv|redisConnect|redisSet|redisGet|redisIncr|redisClose|queueOpen|queueAdd|queueTakeNext|queueComplete|queueFail|pgConnect|pgConnectStrict|pgExec|pgInsertLedger|pgCommittedTotalCents|pgClose|sqliteOpen|sqliteExec|sqliteInsert|sqliteCount|sqliteFindVal|sqliteClose|ringOpen|ringPush|ringPop|ringClose|monotonicNs|unixMs|loadDotEnv|envString|envInt|udpBindLocal|udpBoundPort|udpSendLocal|udpRecvLocal|udpClose|quantizeBf16Bits|dequantizeBf16|dotInt8Quad|dotInt4Packed|launchAcceleratorMatmul|dispatchAgentTool|submitHttp3Get|emitDataPipeline|decideSupervisorAction|superviseIsolatedWorker|matmul|tensorZeros|tensorOnes|reactorOpen|reactorPollTimerMs|reactorBackendName|reactorClose|staticArena|channel|some|none|assert|assertEq)\\b"
         }
       ]
     },
@@ -154,7 +154,7 @@
       "patterns": [
         {
           "name": "support.type.mulk",
-          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f16|bf16|f32|f64|int8|int4|bool|Bool|str|Int|Text|Decimal|Money|Timestamp|Bytes|Email|Uuid|Muid|Url|Ipv4|Hostname|Slug|MacAddress|IsoDate|SemVer|Port|OwnerScope|DbError|HttpError|WebError|Tensor|StaticArena|Channel|Slice|Radians|NewtonMeters|NmPerRad|Microseconds|Meters|BodyFrame|LidarFrame|WorldFrame|JointSpace)\\b"
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f16|bf16|f32|f64|int8|int4|bool|Bool|str|Int|Text|Decimal|Money|Timestamp|Bytes|Email|Uuid|Muid|Sealed|Duration|Url|Ipv4|Hostname|Slug|MacAddress|IsoDate|SemVer|Port|OwnerScope|DbError|HttpError|WebError|Tensor|StaticArena|Channel|Slice|Radians|NewtonMeters|NmPerRad|Microseconds|Meters|BodyFrame|LidarFrame|WorldFrame|JointSpace)\\b"
         }
       ]
     }

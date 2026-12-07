@@ -1,0 +1,11 @@
+// expect-output-excludes-line: [radio] tx sealed=FAKE
+// Regression (holds in Round 3): newlines in the declassify reason are sanitised, so it cannot forge audit-log lines.
+module neg.n29
+import hal.{radio}
+task main
+    allow: [radio]
+{
+    let secret s = 42
+    let d = declassify(s, "ok\n[radio] tx sealed=FAKE")
+    send d to radio
+}

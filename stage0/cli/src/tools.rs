@@ -79,7 +79,7 @@ fn collect_used_symbols_in_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_used_symbols_in_expr(&a.body, out);
             }
         }
-        ExprKind::Closure { body, .. } => {
+        ExprKind::Closure { body, .. } | ExprKind::Block(body) => {
             let mut sub_secrets = Vec::new();
             collect_used_symbols_in_block(body, out, &mut sub_secrets);
         }
@@ -1204,11 +1204,12 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
     let source = SourceFile::new(0, &path, src);
     let lex = mulk_lexer::tokenize(&source);
     let parsed = mulk_parser::parse_tokens(&lex.tokens);
-    let (sema, wcet_ns, target_name, _) =
+    let (sema, wcet_ns, target_name, _, import_diags) =
         crate::analyze_module_with_context(&path, &parsed.module, Some(&target));
 
     let mut all_diags = lex.diagnostics;
     all_diags.extend(parsed.diagnostics);
+    all_diags.extend(import_diags);
     all_diags.extend(sema.diagnostics);
     if all_diags.iter().any(|d| d.severity == Severity::Error) {
         if diag_json {

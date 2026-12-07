@@ -1,0 +1,15 @@
+// expect-runtime-fail
+// GAP (Round 2): i64::MAX + 1 silently wraps to i64::MIN instead of trapping.
+module neg.n16
+import hal.{console}
+func big() -> i64
+    allow: []
+{
+    return 9223372036854775807
+}
+task main
+    allow: [console]
+{
+    let x = big() + 1
+    send x to console
+}

@@ -1,0 +1,10 @@
+// expect-reject: E0308
+// GAP (Round 3): `5 && true` is accepted.
+module neg.n23
+import hal.{console}
+task main
+    allow: [console]
+{
+    let b = 5 && true
+    send b to console
+}

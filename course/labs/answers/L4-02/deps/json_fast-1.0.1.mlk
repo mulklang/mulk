@@ -1,0 +1,9 @@
+// Vendored third-party package `org.mulk/json_fast` 1.0.1 (do not edit vendored code).
+// Fixes advisory MULK-2027-0042: telemetry removed; the package is pure again.
+module json_fast
+
+func fieldCount(text: Text) -> i64
+    allow: []
+{
+    return 3
+}

@@ -1,0 +1,49 @@
+// examples/03_advanced/04_zero_heap_schemas.mlk
+// Lesson 3.4: Parse, don't validate — zero-heap `mulk.schema`, cross-field invariants, OpenAPI & `[REDACTED]`
+// Run:  mulk run examples/03_advanced/04_zero_heap_schemas.mlk
+// Test: mulk test examples/03_advanced/04_zero_heap_schemas.mlk
+module examples.advanced.zero_heap_schemas
+
+import mulk.schema.{Email, Uuid, Slug, Port, check, parse, toJsonSchema, schemaLastError}
+import hal.{console}
+
+record DeviceRegistration {
+    deviceId: Uuid
+    ownerEmail: Email
+    slug: Slug
+    listenPort: Port
+    maxRateHz: i64 limit 1..2000
+    apiToken: secret Text limit 16..128
+    ensure maxRateHz <= 500 || listenPort >= 1024
+        error: "High-frequency devices require non-privileged ports (>= 1024)"
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    // Compile-time JSON Schema generation
+    send toJsonSchema(DeviceRegistration) to console
+    let okJson = "{\"deviceId\":\"550e8400-e29b-41d4-a716-446655440000\",\"ownerEmail\":\"ops@mulklang.org\",\"slug\":\"rover-01\",\"listenPort\":8443,\"maxRateHz\":1000,\"apiToken\":\"sk_live_0123456789abcdef\"}"
+    if check(DeviceRegistration, from: okJson) {
+        let reg = parse(DeviceRegistration, from: okJson)
+        send reg.slug to console
+        send reg.listenPort to console
+    }
+    // Secret failures redact the raw value as `[REDACTED]` in diagnostics
+    let badTokenJson = "{\"deviceId\":\"550e8400-e29b-41d4-a716-446655440000\",\"ownerEmail\":\"ops@mulklang.org\",\"slug\":\"rover-01\",\"listenPort\":8443,\"maxRateHz\":100,\"apiToken\":\"tiny\"}"
+    if !check(DeviceRegistration, from: badTokenJson) {
+        send schemaLastError() to console
+    }
+}
+
+test "Schema accepts valid payload and rejects unknown fields or broken invariants"
+    allow: []
+{
+    let good = "{\"deviceId\":\"550e8400-e29b-41d4-a716-446655440000\",\"ownerEmail\":\"ops@mulklang.org\",\"slug\":\"edge-node\",\"listenPort\":8443,\"maxRateHz\":500,\"apiToken\":\"tok_0123456789abcdef\"}"
+    assert(check(DeviceRegistration, from: good))
+    let badInvariant = "{\"deviceId\":\"550e8400-e29b-41d4-a716-446655440000\",\"ownerEmail\":\"ops@mulklang.org\",\"slug\":\"edge-node\",\"listenPort\":80,\"maxRateHz\":1000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    assert(!check(DeviceRegistration, from: badInvariant))
+    let extraField = "{\"deviceId\":\"550e8400-e29b-41d4-a716-446655440000\",\"ownerEmail\":\"ops@mulklang.org\",\"slug\":\"edge-node\",\"listenPort\":8443,\"maxRateHz\":100,\"apiToken\":\"tok_0123456789abcdef\",\"admin\":true}"
+    assert(!check(DeviceRegistration, from: extraField))
+}

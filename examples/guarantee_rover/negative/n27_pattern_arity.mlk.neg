@@ -1,0 +1,18 @@
+// expect-reject: any
+// GAP (Round 3): binding two names to a one-field payload emits invalid C instead of a diagnostic.
+module neg.n27
+import hal.{console}
+enum E {
+    a(x: i64),
+    b
+}
+task main
+    allow: [console]
+{
+    let e = E.a(2)
+    let v = match e {
+        .a(x, y) => x,
+        .b => 1
+    }
+    send v to console
+}

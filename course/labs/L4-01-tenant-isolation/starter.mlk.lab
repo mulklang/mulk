@@ -1,0 +1,97 @@
+// lab: L4-01
+// expect-starter-errors: E0601 E0602 E0603 E0604
+// require: conn.scoped(to: org), db.only(tables:
+// forbid: @systemAdmin, declassify
+// allow-max: db, db.only, fs, console
+// require-tests: 1
+// expect-output: [console] 1
+// expect-output: [console] 24500
+//
+// Lab L4-01: Compile-time tenant isolation with mulk.db (Mulk Enterprise Architect)
+// A billing service stores invoices for many tenants in one SQLite database. This program has 4 seeded
+// ORM errors (E0601, E0602, E0603, E0604). Security requirements:
+//   - Every query on a `@tenantScoped` table goes through `conn.scoped(to: org)`. Escalating with
+//     `@systemAdmin` is NOT an acceptable fix.
+//   - Reporting functions keep least privilege: `db.only(tables: [...])` lists exactly the tables they read.
+//     Only `main`, `seed` and the test (which open, migrate and seed the database) hold the full `db` capability.
+//   - Projections (`select(Record)`) may only name real columns. The invoice amount column is `cents`.
+//   - Foreign keys reference real tables: invoices belong to a `TenantOrg`.
+module course.labs.tenant_isolation
+
+import mulk.db.{dbOpenSqlite, dbClose}
+import hal.{fs, console}
+
+@tenantScoped("orgId")
+table record TenantOrg {
+    @key id: Uuid
+    orgId: Uuid
+    @unique code: Text
+}
+
+@tenantScoped("orgId")
+table record LedgerInvoice {
+    @key id: Uuid
+    orgId: Uuid
+    @foreign(TenantOrgs.id, onDelete: .restrict) tenantId: Uuid
+    cents: i64 limit 1..10000000
+    status: Text = "Posted"
+}
+
+record InvoiceSummary {
+    id: Uuid
+    amount: i64
+}
+
+func countForTenant(conn: i64, org: Uuid) -> i64
+    memory: noHeap
+    allow: [db.only(tables:["ledger_invoice"]), fs]
+{
+    return conn.from(LedgerInvoice).count()
+}
+
+func largestForTenant(conn: i64, org: Uuid) -> i64
+    memory: noHeap
+    allow: [db.only(tables:["tenant_org"]), fs]
+{
+    if let top = conn.scoped(to: org).from(LedgerInvoice).select(InvoiceSummary).orderBy("cents DESC").limit(1).first() {
+        return top.cents
+    }
+    return 0
+}
+
+func seed(db: i64) -> i64
+    allow: [db, fs]
+{
+    assertEq(dbAutoMigrate(db, TenantOrg), 0)
+    assertEq(dbAutoMigrate(db, LedgerInvoice), 0)
+    assertEq(dbInsertRecord(db, TenantOrg { id: "o1", orgId: "t1", code: "ALPHA" }), 0)
+    assertEq(dbInsertRecord(db, TenantOrg { id: "o2", orgId: "t2", code: "BETA" }), 0)
+    assertEq(dbInsertRecord(db, LedgerInvoice { id: "i1", orgId: "t1", tenantId: "o1", cents: 24500, status: "Posted" }), 0)
+    assertEq(dbInsertRecord(db, LedgerInvoice { id: "i2", orgId: "t2", tenantId: "o2", cents: 99900, status: "Posted" }), 0)
+    assertEq(dbInsertRecord(db, LedgerInvoice { id: "i3", orgId: "t2", tenantId: "o2", cents: 1200, status: "Posted" }), 0)
+    return 0
+}
+
+task main
+    memory: noHeap
+    allow: [db, fs, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(seed(db), 0)
+    send countForTenant(db, "t1") to console
+    send largestForTenant(db, "t1") to console
+    assertEq(dbClose(db), 0)
+}
+
+test "each tenant sees only its own invoices"
+    allow: [db, fs, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assertEq(seed(db), 0)
+    assertEq(countForTenant(db, "t1"), 1)
+    assertEq(countForTenant(db, "t2"), 2)
+    assertEq(largestForTenant(db, "t1"), 24500)
+    assertEq(largestForTenant(db, "t2"), 99900)
+    assertEq(dbClose(db), 0)
+}

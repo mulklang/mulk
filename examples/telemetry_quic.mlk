@@ -1,7 +1,7 @@
 // examples/telemetry_quic.mlk
 module examples.telemetry_quic
 
-import std.crypto.{sealTelemetry}
+import std.crypto.{sealTelemetry, sealedTagU64}
 import std.net.{sendEncryptedTelemetry}
 import c "std/net/quic_rt.h"
 import hal.{net, console}
@@ -9,10 +9,10 @@ import hal.{net, console}
 task telemetryLoop
     every: 10.ms
     memory: noHeap
-    allow: [net, console]
+    allow: [net, console, ffi]
 {
     let sealed = sealTelemetry(14.7, secret 987654321)
-    let quicFrame = mulk_quic_pack_packet(42, 1, sealed)
+    let quicFrame = mulk_quic_pack_packet(42, 1, sealedTagU64(sealed))
     sendEncryptedTelemetry(quicFrame)
     send quicFrame to console
 }

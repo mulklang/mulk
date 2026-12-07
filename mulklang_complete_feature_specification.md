@@ -142,7 +142,7 @@ Built to pass CTO, CISO, and regulatory audits from day one.
 * [x] **Modular Formal & Deductive Contracts (`requires` / `ensures`):** Syntax parsed/formatted, compile-time call-site precondition & return `ensures` checking enforced (`[E0315]`). *(Full external SMT solver discharge planned for `v0.1-alpha-5`.)*
 * [x] **Automatic Signed SBOMs:** `mulk build --release --sign-key=...` emits **CycloneDX 1.5 SBOM**, **Capability Audit Report**, and Ed25519 `.provenance.json`, verified via `mulk verify`.
 * [x] **100% Offline & Air-Gapped Toolchains:** Reproducible builds with `mulk bundle` air-gapped tarballs + SHA-256 digests and zero telemetry.
-* [x] **Edition-Based Long-Term Support (LTS):** Supported `edition = "2026"` (LTS) and `"2027"` validated in `Mulk.toml`, `mulk new --edition=...`, and `mulk approve --check` (`v0.1-alpha-6`).
+* [x] **Edition-Based Long-Term Support (LTS):** Supported `edition = "2027"` onward (`2027`, `2028`, ...) validated in `Mulk.toml`, `mulk new --edition=...`, and `mulk approve --check`.
 * [x] **Built-In Observability:** `mulk otel --diag=json` emits OTLP spans with latency, `heap_alloc: 0`, redacted secrets, and declared capabilities (`v0.1-alpha-6`).
 
 ---
@@ -153,7 +153,7 @@ One standalone binary replacing Cargo, CMake, ROS `colcon`, PlatformIO, and Pyth
 
 | Category | Implemented (`v0.1-alpha` .. `v0.1-alpha-6`) | Future / External |
 | :--- | :--- | :--- |
-| **Core Lifecycle** | `mulk init`, `mulk new` (`2026`/`2027` LTS), `mulk check` (`--target=`), `mulk build` (`--debug`/`-g`, `--release`, `--emit-llvm`/`mlir`/`ptx`/`spirv`/`wasm`/`native-obj`/`standalone-elf`, `--target`), `mulk run`, `mulk play` (`wasm32-wasip3`), `mulk profile`, `mulk test`, `mulk bench`, `mulk selfhost`, `mulk clean`, `mulk uninstall`, `mulk version` | Full self-hosted replacement of bootstrap `stage0/` CLI |
+| **Core Lifecycle** | `mulk init`, `mulk new` (`2027`+ LTS), `mulk check` (`--target=`), `mulk build` (`--debug`/`-g`, `--release`, `--emit-llvm`/`mlir`/`ptx`/`spirv`/`wasm`/`native-obj`/`standalone-elf`, `--target`), `mulk run`, `mulk play` (`wasm32-wasip3`), `mulk profile`, `mulk test`, `mulk bench`, `mulk selfhost`, `mulk clean`, `mulk uninstall`, `mulk version` | Full self-hosted replacement of bootstrap `stage0/` CLI |
 | **Security & Supply Chain** | `mulk approve` (`--lock`, `--check`), `mulk add` (`MulkHub` + CycloneDX VEX `[E0503]`), `mulk audit` (`--diag=json`, Extended Multi-BOM + VEX), `mulk keygen`, `mulk verify`, `mulk bundle`, `--release --sign-key`, ChaCha20 AEAD + ML-KEM/ML-DSA PQ crypto, `ctSelect` + `CMOV`/`CSEL` audit | Remote `MulkHub` mirror daemon |
 | **Code Quality & Diagnostics** | `mulk fmt`, `mulk lint`, `mulk ci`, `mulk mcp`, `mulk debug` / `dap` (`MulkDbg`), `mulk otel`, `mulk bindgen`, `mulk doc`, `mulk doctor`, `mulk probe`, `toOpenApiSchema`, `from: form`/`env`, `@wire`, `@abi(stable)` | IDE DAP breakpoints UI polish |
 | **AI & Accelerators** | `--emit-mlir`, `--emit-ptx`, `--emit-spirv`, `--emit-wasm`, `mulk quant`, `on: npu0` fused inference kernel, `mulk.agent` | `mulk kernel`, `mulk serve` |
@@ -165,7 +165,7 @@ One standalone binary replacing Cargo, CMake, ROS `colcon`, PlatformIO, and Pyth
 
 | Feature Group | Shipped (`v0.1-alpha` .. `v0.1-alpha-6`) | Post-`v0.1-alpha-6` |
 | :--- | :--- | :--- |
-| **Syntax & Types** | **Done:** 29 keywords, `<T>` generics, `trait`/`impl` (`[E0318]`), `throws`/`or fail` (`[E0319]`), `if let`/`?.`, exhaustive `match` (`[E0314]`), `@abi(stable)`, `edition = "2026"`/`"2027"`, `mulk fmt`, `mulk-lsp`, `mulk.schema` (`OpenAPI 3.1`, `form`, `env`, `@wire`) | Full region inference |
+| **Syntax & Types** | **Done:** 29 keywords, `<T>` generics, `trait`/`impl` (`[E0318]`), `throws`/`or fail` (`[E0319]`), `if let`/`?.`, exhaustive `match` (`[E0314]`), `@abi(stable)`, `edition = "2027"`/`"2028"`, `mulk fmt`, `mulk-lsp`, `mulk.schema` (`OpenAPI 3.1`, `form`, `env`, `@wire`) | Full region inference |
 | **Memory & Ownership** | **Done:** `read`/`edit`/`take` (`[E0301]`–`[E0304]`), linear moves, `StaticArena<N>`, static bounds (`[E0316]`), `memory: noHeap` | Incremental lifetime elision extensions |
 | **Zero-Trust Security** | **Done:** `allow` (`[E0501]`), `secret` taint (`[E0510]`), `ctSelect` + `CMOV`/`CSEL` audit, ChaCha20 AEAD + ML-KEM/ML-DSA PQ crypto, `[E0315]` contracts, `mulk approve`, `mulk add` + CycloneDX VEX, Ed25519, CycloneDX 1.6 Multi-BOM, `mulk play`, `MulkDbg` secret redaction | Remote hosted `MulkHub` registry |
 | **Concurrency** | **Done:** `latest ... or ...`, SPSC rings, `parallel`, `race`, `within`, `supervise`, `Channel<T, limit: N>`, RT `[E0404]` guard, `io_uring` HTTP/3 ring | MCU ISR state machines |

@@ -9,11 +9,61 @@ struct VarState {
 }
 
 pub fn check_ownership(module: &Module, diags: &mut Vec<Diagnostic>) {
+    check_ownership_program(module, &[], diags);
+}
+
+pub fn check_ownership_program(
+    module: &Module,
+    imported: &[Module],
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut func_param_modes: HashMap<String, Vec<Option<OwnershipMode>>> = HashMap::new();
+    let mut method_param_modes: HashMap<(String, String), Vec<Option<OwnershipMode>>> = HashMap::new();
+    for m in imported.iter().chain(std::iter::once(module)) {
+        for item in &m.items {
+            match item {
+                Item::Func(f) => {
+                    func_param_modes.insert(
+                        f.name.clone(),
+                        f.params.iter().map(|p| p.mode).collect(),
+                    );
+                }
+                Item::Impl(im) => {
+                    for meth in &im.methods {
+                        let modes: Vec<Option<OwnershipMode>> = meth
+                            .params
+                            .iter()
+                            .filter(|p| p.name != "self")
+                            .map(|p| p.mode)
+                            .collect();
+                        method_param_modes.insert((im.target.name.clone(), meth.name.clone()), modes);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     for item in &module.items {
         match item {
             Item::Task(t) => {
                 let mut vars = HashMap::new();
-                let mut checker = OwnershipChecker { diags };
+                for p in &t.params {
+                    let mutable = matches!(p.mode, Some(OwnershipMode::Edit | OwnershipMode::Take));
+                    vars.insert(
+                        p.name.clone(),
+                        VarState {
+                            mutable,
+                            moved_at: None,
+                        },
+                    );
+                }
+                let mut checker = OwnershipChecker {
+                    diags,
+                    func_param_modes: &func_param_modes,
+                    method_param_modes: &method_param_modes,
+                    loop_outer_vars: Vec::new(),
+                };
                 checker.visit_block(&t.body, &mut vars);
             }
             Item::Func(f) => {
@@ -28,14 +78,19 @@ pub fn check_ownership(module: &Module, diags: &mut Vec<Diagnostic>) {
                         },
                     );
                 }
-                let mut checker = OwnershipChecker { diags };
+                let mut checker = OwnershipChecker {
+                    diags,
+                    func_param_modes: &func_param_modes,
+                    method_param_modes: &method_param_modes,
+                    loop_outer_vars: Vec::new(),
+                };
                 checker.visit_block(&f.body, &mut vars);
             }
             Item::Impl(im) => {
                 for f in &im.methods {
                     let mut vars = HashMap::new();
                     for p in &f.params {
-                        let mutable = p.mode == Some(OwnershipMode::Edit);
+                        let mutable = matches!(p.mode, Some(OwnershipMode::Edit | OwnershipMode::Take));
                         vars.insert(
                             p.name.clone(),
                             VarState {
@@ -44,14 +99,24 @@ pub fn check_ownership(module: &Module, diags: &mut Vec<Diagnostic>) {
                             },
                         );
                     }
-                    let mut checker = OwnershipChecker { diags };
+                    let mut checker = OwnershipChecker {
+                        diags,
+                        func_param_modes: &func_param_modes,
+                        method_param_modes: &method_param_modes,
+                        loop_outer_vars: Vec::new(),
+                    };
                     checker.visit_block(&f.body, &mut vars);
                 }
             }
             Item::Record(_) | Item::Enum(_) | Item::Trait(_) | Item::Test(_) => {}
             Item::Route(rt) => {
                 let mut vars = HashMap::new();
-                let mut checker = OwnershipChecker { diags };
+                let mut checker = OwnershipChecker {
+                    diags,
+                    func_param_modes: &func_param_modes,
+                    method_param_modes: &method_param_modes,
+                    loop_outer_vars: Vec::new(),
+                };
                 checker.visit_block(&rt.body, &mut vars);
             }
         }
@@ -60,6 +125,9 @@ pub fn check_ownership(module: &Module, diags: &mut Vec<Diagnostic>) {
 
 struct OwnershipChecker<'a> {
     diags: &'a mut Vec<Diagnostic>,
+    func_param_modes: &'a HashMap<String, Vec<Option<OwnershipMode>>>,
+    method_param_modes: &'a HashMap<(String, String), Vec<Option<OwnershipMode>>>,
+    loop_outer_vars: Vec<HashSet<String>>,
 }
 
 impl<'a> OwnershipChecker<'a> {
@@ -95,22 +163,45 @@ impl<'a> OwnershipChecker<'a> {
             }
             Stmt::Assign { target, value, .. } => {
                 self.visit_expr(value, vars);
-                if let ExprKind::Ident(name) = &target.kind {
-                    if let Some(state) = vars.get_mut(name) {
+                if let Some(name) = extract_ownership_root_ident(target) {
+                    if let Some(state) = vars.get_mut(&name) {
+                        if let Some(moved_span) = state.moved_at {
+                            if matches!(&target.kind, ExprKind::Ident(_)) {
+                                if state.mutable {
+                                    state.moved_at = None;
+                                }
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0301",
+                                    format!(
+                                        "use of moved value `{}` (previously moved via `take` at line {})",
+                                        name, moved_span.line
+                                    ),
+                                    target.span,
+                                ));
+                            }
+                        }
                         if !state.mutable {
                             self.diags.push(
                                 Diagnostic::error(
                                     "E0304",
-                                    format!("cannot reassign immutable `let` binding `{}`", name),
+                                    format!(
+                                        "cannot mutate immutable `let`/`read` binding `{}`",
+                                        name
+                                    ),
                                     target.span,
                                 )
-                                .with_hint(format!("declare `{}` with `var` if mutation is intended", name)),
+                                .with_hint(format!(
+                                    "declare `{}` with `var` or parameter mode `edit` if mutation is intended",
+                                    name
+                                )),
                             );
-                        } else {
+                        } else if matches!(&target.kind, ExprKind::Ident(_)) {
                             state.moved_at = None;
                         }
                     }
-                } else {
+                }
+                if !matches!(&target.kind, ExprKind::Ident(_)) {
                     self.visit_expr(target, vars);
                 }
             }
@@ -132,6 +223,7 @@ impl<'a> OwnershipChecker<'a> {
             } => {
                 self.visit_expr(start, vars);
                 self.visit_expr(end, vars);
+                let outer_names: HashSet<String> = vars.keys().cloned().collect();
                 let mut loop_vars = vars.clone();
                 loop_vars.insert(
                     var.clone(),
@@ -140,12 +232,22 @@ impl<'a> OwnershipChecker<'a> {
                         moved_at: None,
                     },
                 );
+                self.loop_outer_vars.push(outer_names);
                 self.visit_block(body, &mut loop_vars);
+                self.loop_outer_vars.pop();
+                for (name, st) in vars.iter_mut() {
+                    if let Some(m) = loop_vars.get(name).and_then(|s| s.moved_at) {
+                        st.moved_at = Some(m);
+                    }
+                }
             }
             Stmt::While { cond, body, .. } => {
                 self.visit_expr(cond, vars);
+                let outer_names: HashSet<String> = vars.keys().cloned().collect();
                 let mut loop_vars = vars.clone();
+                self.loop_outer_vars.push(outer_names);
                 self.visit_block(body, &mut loop_vars);
+                self.loop_outer_vars.pop();
                 for (name, st) in vars.iter_mut() {
                     if let Some(m) = loop_vars.get(name).and_then(|s| s.moved_at) {
                         st.moved_at = Some(m);
@@ -274,6 +376,19 @@ impl<'a> OwnershipChecker<'a> {
                                 }
                             }
                             OwnershipMode::Take => {
+                                if self.loop_outer_vars.iter().any(|outer| outer.contains(name)) {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            "E0301",
+                                            format!(
+                                                "cannot move outer binding `{}` via `take` inside a loop",
+                                                name
+                                            ),
+                                            expr.span,
+                                        )
+                                        .with_hint("borrow with `read` or `edit`, or move outside the loop"),
+                                    );
+                                }
                                 st.moved_at = Some(expr.span);
                             }
                         }
@@ -285,45 +400,125 @@ impl<'a> OwnershipChecker<'a> {
             ExprKind::Call { callee, args } => {
                 self.visit_expr(callee, vars);
 
-                // Check conflicting `edit` / `read` / `take` borrows in the same call expression
+                let param_modes: Option<Vec<Option<OwnershipMode>>> = match &callee.kind {
+                    ExprKind::Ident(fn_name) => self.func_param_modes.get(fn_name).cloned(),
+                    ExprKind::Member { target, member } => {
+                        if let ExprKind::Ident(type_or_var) = &target.kind {
+                            self.method_param_modes
+                                .get(&(type_or_var.clone(), member.clone()))
+                                .cloned()
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+
+                // Check conflicting `edit` / `read` / `take` borrows (both explicit and call-signature inferred)
                 let mut read_borrowed: HashSet<String> = HashSet::new();
                 let mut edit_borrowed: HashSet<String> = HashSet::new();
-                for arg in args {
-                    if let ExprKind::Ownership { mode, expr: inner } = &arg.value.kind {
-                        if let ExprKind::Ident(name) = &inner.kind {
-                            match mode {
-                                OwnershipMode::Read => {
-                                    if edit_borrowed.contains(name) {
-                                        self.diags.push(
-                                            Diagnostic::error(
-                                                "E0302",
-                                                format!(
-                                                    "cannot borrow `{}` as `read` while already borrowed as `edit` in the same call",
-                                                    name
-                                                ),
-                                                arg.value.span,
+                for (idx, arg) in args.iter().enumerate() {
+                    let sig_mode = param_modes.as_ref().and_then(|m| m.get(idx).copied()).flatten();
+                    let (eff_mode, target_expr) = match &arg.value.kind {
+                        ExprKind::Ownership { mode, expr: inner } => (Some(*mode), inner.as_ref()),
+                        _ => (sig_mode, &arg.value),
+                    };
+                    if let (Some(mode), Some(name)) =
+                        (eff_mode, extract_ownership_root_ident(target_expr))
+                    {
+                        match mode {
+                            OwnershipMode::Read => {
+                                if edit_borrowed.contains(&name) {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            "E0302",
+                                            format!(
+                                                "cannot borrow `{}` as `read` while already borrowed as `edit` in the same call",
+                                                name
                                             ),
-                                        );
-                                    }
-                                    read_borrowed.insert(name.clone());
+                                            arg.value.span,
+                                        ),
+                                    );
                                 }
-                                OwnershipMode::Edit => {
-                                    if edit_borrowed.contains(name) || read_borrowed.contains(name) {
-                                        self.diags.push(
-                                            Diagnostic::error(
-                                                "E0303",
+                                read_borrowed.insert(name);
+                            }
+                            OwnershipMode::Edit => {
+                                if edit_borrowed.contains(&name) || read_borrowed.contains(&name) {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            "E0303",
+                                            format!(
+                                                "cannot borrow `{}` as `edit` because it is already borrowed in the same call",
+                                                name
+                                            ),
+                                            arg.value.span,
+                                        )
+                                        .with_hint("Mulk enforces exclusive `edit` aliasing (one writer, or many readers)"),
+                                    );
+                                }
+                                edit_borrowed.insert(name.clone());
+                                if !matches!(&arg.value.kind, ExprKind::Ownership { .. }) {
+                                    if let Some(st) = vars.get(&name) {
+                                        if let Some(moved_span) = st.moved_at {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0301",
                                                 format!(
-                                                    "cannot borrow `{}` as `edit` because it is already borrowed in the same call",
-                                                    name
+                                                    "use of moved value `{}` (previously moved via `take` at line {})",
+                                                    name, moved_span.line
                                                 ),
                                                 arg.value.span,
-                                            )
-                                            .with_hint("Mulk enforces exclusive `edit` aliasing (one writer, or many readers)"),
-                                        );
+                                            ));
+                                        } else if !st.mutable {
+                                            self.diags.push(
+                                                Diagnostic::error(
+                                                    "E0304",
+                                                    format!(
+                                                        "cannot pass immutable `let`/`read` binding `{}` to `edit` parameter",
+                                                        name
+                                                    ),
+                                                    arg.value.span,
+                                                )
+                                                .with_hint(format!(
+                                                    "declare `{}` with `var` to pass as `edit`",
+                                                    name
+                                                )),
+                                            );
+                                        }
                                     }
-                                    edit_borrowed.insert(name.clone());
                                 }
-                                OwnershipMode::Take => {}
+                            }
+                            OwnershipMode::Take => {
+                                if !matches!(&arg.value.kind, ExprKind::Ownership { .. }) {
+                                    if let Some(st) = vars.get_mut(&name) {
+                                        if let Some(moved_span) = st.moved_at {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0301",
+                                                format!(
+                                                    "use of moved value `{}` (previously moved via `take` at line {})",
+                                                    name, moved_span.line
+                                                ),
+                                                arg.value.span,
+                                            ));
+                                        } else {
+                                            if self
+                                                .loop_outer_vars
+                                                .iter()
+                                                .any(|outer| outer.contains(&name))
+                                            {
+                                                self.diags.push(Diagnostic::error(
+                                                    "E0301",
+                                                    format!(
+                                                        "cannot move outer binding `{}` into `take` parameter inside a loop",
+                                                        name
+                                                    ),
+                                                    arg.value.span,
+                                                ));
+                                            }
+                                            st.moved_at = Some(arg.value.span);
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -375,7 +570,17 @@ impl<'a> OwnershipChecker<'a> {
             ExprKind::Match { subject, arms } => {
                 self.visit_expr(subject, vars);
                 for arm in arms {
-                    self.visit_expr(&arm.body, vars);
+                    let mut arm_vars = vars.clone();
+                    for b in &arm.bindings {
+                        arm_vars.insert(
+                            b.clone(),
+                            VarState {
+                                mutable: false,
+                                moved_at: None,
+                            },
+                        );
+                    }
+                    self.visit_expr(&arm.body, &mut arm_vars);
                 }
             }
             ExprKind::Int { .. }
@@ -396,6 +601,20 @@ impl<'a> OwnershipChecker<'a> {
                 }
                 self.visit_block(body, &mut closure_vars);
             }
+            ExprKind::Block(body) => {
+                self.visit_block(body, vars);
+            }
         }
+    }
+}
+
+fn extract_ownership_root_ident(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::Member { target, .. }
+        | ExprKind::Index { target, .. }
+        | ExprKind::Paren(target)
+        | ExprKind::Ownership { expr: target, .. } => extract_ownership_root_ident(target),
+        _ => None,
     }
 }

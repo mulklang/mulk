@@ -1,0 +1,17 @@
+// Support module for Lab L2-04 (correct as given; do not edit).
+module fleet.geo
+
+func manhattan(x: i64, y: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    var dx = x
+    if dx < 0 {
+        dx = -dx
+    }
+    var dy = y
+    if dy < 0 {
+        dy = -dy
+    }
+    return dx + dy
+}

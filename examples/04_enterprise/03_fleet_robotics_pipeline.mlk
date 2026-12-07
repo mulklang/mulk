@@ -1,0 +1,81 @@
+// examples/04_enterprise/03_fleet_robotics_pipeline.mlk
+// Lesson 4.3 (Enterprise): Physical AI Edge-to-Cloud Pipeline (2 kHz RT actuator + NPU + AEAD radio + SQLite WAL + TOML/JSON)
+// Run:  mulk run examples/04_enterprise/03_fleet_robotics_pipeline.mlk
+// Test: mulk test examples/04_enterprise/03_fleet_robotics_pipeline.mlk
+module examples.enterprise.fleet_robotics_pipeline
+
+import std.units.{Radians, NewtonMeters, NmPerRad}
+import std.fmt.text.{tomlGetStr, tomlGetI64, jsonValidate}
+import std.core.str.{strEq}
+import mulk.db.{dbOpenSqlite, dbOutboxPush, dbClose}
+import hal.{canBus, npu0, radio, fs, console}
+
+@tenantScoped("fleetId")
+@outbox
+table record FleetFrame {
+    @key id: Uuid
+    fleetId: Uuid
+    jointTempC: i64 limit 10..95
+    torqueNm: f64
+}
+
+func computeJointCommand(measured: Radians) -> NewtonMeters
+    memory: noHeap
+    allow: [npu0]
+{
+    let target = latest aiPolicy.predict(on: npu0) or 0.0.rad
+    let raw = (target - measured) * 38.0.NmPerRad
+    return raw.limit(between: -40.0.Nm, and: 40.0.Nm)
+}
+
+// Hard real-time 2 kHz actuation task (zero heap, bounded WCET, encrypted radio downlink)
+task controlLoop2kHz
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, npu0, radio]
+{
+    let secret fleetKey = "mulk-2027-fleet-radio-aead-key"
+    let q = read canBus.jointAngles()
+    let torque = computeJointCommand(q)
+    send torque to canBus
+    let sealedTelemetry = encrypt(torque, using: fleetKey)
+    send sealedTelemetry to radio
+}
+
+// Non-RT supervisor & edge persistence pipeline
+task main
+    memory: noHeap
+    allow: [canBus, npu0, radio, db, fs, console]
+{
+    let manifestToml = "[fleet]\nid = \"quad-north-01\"\nloop_hz = 2000\n"
+    let fleetId = tomlGetStr(manifestToml, "fleet.id")
+    let loopHz = tomlGetI64(manifestToml, "fleet.loop_hz", 0)
+    assert(strEq(fleetId, "quad-north-01"))
+    assertEq(loopHz, 2000)
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, FleetFrame), 0)
+    let frame = FleetFrame { id: "ff_001", fleetId: fleetId, jointTempC: 44, torqueNm: 14.5 }
+    assertEq(dbInsertRecord(db, frame), 0)
+    assert(dbOutboxPush(db, "fleet.telemetry", "ff_001") >= 0)
+    let eventJson = "{\"fleet\":\"quad-north-01\",\"hz\":2000,\"status\":\"nominal\"}"
+    assertEq(jsonValidate(eventJson), 1)
+    send fleetId to console
+    send loopHz to console
+    assertEq(dbClose(db), 0)
+}
+
+test "Physical AI fleet pipeline verifies bounds, format parsing & outbox persistence"
+    allow: [npu0, db, fs]
+{
+    let cmd = computeJointCommand(0.2.rad)
+    assert(cmd <= 40.0.Nm)
+    assert(cmd >= -40.0.Nm)
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, FleetFrame), 0)
+    assertEq(dbInsertRecord(db, FleetFrame { id: "f1", fleetId: "fl1", jointTempC: 40, torqueNm: 10.0 }), 0)
+    // Out-of-bounds thermal spike rejected natively by SQLite CHECK constraint
+    assert(dbInsertRecord(db, FleetFrame { id: "f2", fleetId: "fl1", jointTempC: 150, torqueNm: 10.0 }) < 0)
+    assertEq(dbClose(db), 0)
+}

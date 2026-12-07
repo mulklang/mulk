@@ -1,0 +1,74 @@
+// examples/05_domains/05_ai_npu_rag_and_agents.mlk
+// Domain Guide 5: AI & Physical AI (Compile-Time Tensors, BF16/INT8/INT4, Safetensors, Arrow, Vector RAG, Agents)
+// Run:  mulk run examples/05_domains/05_ai_npu_rag_and_agents.mlk
+// Test: mulk test examples/05_domains/05_ai_npu_rag_and_agents.mlk
+module examples.domains.ai_npu_rag_and_agents
+
+import std.tensor.{quantizeBf16Bits, dequantizeBf16, dotInt8Quad, dotInt4Packed, launchAcceleratorMatmul}
+import std.fmt.columnar.{stPackF32Weights4Hex, stDotF32Hex, colOpen, colAppendCsv, colExportArrowIpcHex, colVerifyArrowIpcHex, colClose}
+import std.db.vector.{vecOpen, vecUpsert4, vecSearch, vecClose}
+import std.net.agent.{dispatchAgentTool}
+import std.units.{Radians}
+import std.core.str.{strContains}
+import hal.{npu0, console}
+
+func inferPolicy(read w: Tensor<[2, 4], f16>, read x: Tensor<[4, 1], f16>) -> Tensor<[2, 1], f16>
+    memory: noHeap
+    allow: []
+{
+    return matmul(w, x)
+}
+
+task main
+    memory: noHeap
+    allow: [npu0, console]
+{
+    // 1. Compile-time shape-verified Tensor matmul + NPU fallback
+    let w = tensorOnes([2, 4])
+    let x = tensorOnes([4, 1])
+    let logits = inferPolicy(w, x)
+    let pose: Radians = latest aiPolicy.predict(on: npu0) or 0.0.rad
+    assert(logits[0] > 3.9)
+    // 2. Mixed-precision quantization (BF16 / INT8 / INT4) & accelerator kernel
+    let bfBits = quantizeBf16Bits(2.5)
+    let recon = dequantizeBf16(bfBits)
+    assert(recon > 2.4 && recon < 2.6)
+    let i8Score = dotInt8Quad(1, 2, 3, 4, 2, 2, 2, 2)
+    assertEq(i8Score, 20)
+    let i4Score = dotInt4Packed(0x12, 0x34)
+    assert(i4Score >= 0)
+    assert(launchAcceleratorMatmul(1, 4, 4, 1) >= 0)
+    // 3. HuggingFace Safetensors zero-copy dot + Apache Arrow IPC batch export
+    let stHex = stPackF32Weights4Hex("embed", 1.0, 2.0, 3.0, 4.0, 1, 4)
+    let stHexB = stPackF32Weights4Hex("query", 1.0, 1.0, 1.0, 1.0, 1, 4)
+    let stDot = stDotF32Hex(stHex, stHexB, 4)
+    assert(stDot > 9.9 && stDot < 10.1)
+    let col = colOpen("telemetry", 2)
+    assert(col >= 0)
+    assertEq(colAppendCsv(col, "0.5,10.0\n1.5,20.0\n", 0), 2)
+    let ipcHex = colExportArrowIpcHex(col)
+    assertEq(colVerifyArrowIpcHex(ipcHex), 1)
+    assertEq(colClose(col), 0)
+    // 4. Pre-filtered RAG VectorDB search + structured AI Agent tool call
+    let vdb = vecOpen("rag_docs", 4, "cosine")
+    assertEq(vecUpsert4(vdb, "kb_01", "{\"org\":\"acme\"}", 0.99, 0.1, 0.0, 0.0), 1)
+    let hits = vecSearch(vdb, "1.0,0.0,0.0,0.0", 3, "org", "acme")
+    assert(strContains(hits, "kb_01"))
+    assertEq(vecClose(vdb), 0)
+    let agentRc = dispatchAgentTool("rag_lookup", 2)
+    assert(agentRc >= 0)
+    send logits[0] to console
+    send pose to console
+    send i8Score to console
+}
+
+test "AI tensor shapes, BF16/INT8 kernels, Safetensors & RAG search"
+    allow: [npu0]
+{
+    let w = tensorOnes([2, 4])
+    let x = tensorOnes([4, 1])
+    let y = inferPolicy(w, x)
+    assert(y[0] > 3.9 && y[0] < 4.1)
+    assertEq(dotInt8Quad(2, 2, 2, 2, 1, 2, 3, 4), 20)
+    assert(dispatchAgentTool("check_file", 1) >= 0)
+}

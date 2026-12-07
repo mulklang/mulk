@@ -1,0 +1,17 @@
+// expect-runtime-fail
+// Regression (P1-21): `parse` traps loudly on invalid boundary input instead of returning zero-valued fields.
+module neg.n47
+
+import mulk.schema.{Port, parse}
+import hal.{console}
+
+record Reg {
+    listenPort: Port
+}
+
+task main
+    allow: [console]
+{
+    let r = parse(Reg, from: "{\"listenPort\":99999}")
+    send r.listenPort to console
+}

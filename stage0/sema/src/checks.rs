@@ -15,18 +15,23 @@ pub fn check_program_contracts_and_safety(
     diags: &mut Vec<Diagnostic>,
 ) {
     let mut enums: HashMap<String, Vec<String>> = HashMap::new();
+    let mut enum_decls: HashMap<String, &EnumDecl> = HashMap::new();
     let mut traits: HashMap<String, &TraitDecl> = HashMap::new();
     let mut records: HashMap<String, &RecordDecl> = HashMap::new();
     let mut func_sigs: HashMap<String, &FuncDecl> = HashMap::new();
     let mut impl_methods: HashMap<(String, String), &FuncDecl> = HashMap::new();
     let mut known_globals: HashSet<String> = [
-        "nil", "none", "some", "ok", "err", "deviceKey", "defaultPose",
+        "nil", "none", "some", "ok", "err",
         "canBus", "npu0", "npu1", "gpu0", "radio", "net", "fs", "files", "env", "clock",
         "console", "stdout", "stderr", "log", "print", "println", "assert", "assertEq",
         "matmul", "tensorZeros", "tensorOnes", "tensorScale", "staticArena", "predict",
-        "channel", "spawn", "await", "ctSelect", "ctSelectU64", "aeadSeal", "encrypt",
-        "seal", "sealTelemetry", "hash", "hmac", "sha256", "blake3",
-        "check", "parse", "toJsonSchema", "toOpenApiSchema", "schemaLastError",
+        "channel", "spawn", "await", "ctSelect", "ctSelectU64", "aeadSeal", "aeadOpen", "encrypt",
+        "decrypt", "seal", "sealTelemetry", "sealedTagU64", "sealedHex", "hash", "hmac",
+        "hmacSha256Hex", "sha256", "blake3", "declassify",
+        "wrappingAdd", "wrappingSub", "wrappingMul",
+        "saturatingAdd", "saturatingSub", "saturatingMul",
+        "checkedAdd", "checkedSub", "checkedMul",
+        "check", "parse", "tryParse", "toJsonSchema", "toOpenApiSchema", "schemaLastError",
         "schemaAgentHint", "checkForm", "parseForm", "checkEnv", "parseEnv", "checkWire",
         "fromFrames", "transform", "transformFrame", "supervisorTick",
         "LidarFrame", "BodyFrame", "WorldFrame", "JointSpace", "SensorFrame",
@@ -62,6 +67,7 @@ pub fn check_program_contracts_and_safety(
                         e.name.clone(),
                         e.variants.iter().map(|v| v.name.clone()).collect(),
                     );
+                    enum_decls.insert(e.name.clone(), e);
                 }
                 Item::Trait(tr) => {
                     known_globals.insert(tr.name.clone());
@@ -94,6 +100,7 @@ pub fn check_program_contracts_and_safety(
 
     let checker = SafetyChecker {
         enums,
+        enum_decls,
         traits,
         records,
         func_sigs,
@@ -105,6 +112,7 @@ pub fn check_program_contracts_and_safety(
         in_contract: false,
         loop_depth: 0,
         cur_return_type: None,
+        cur_return_type_name: None,
         cur_ensures: Vec::new(),
     };
     checker.check_module(module);
@@ -112,14 +120,28 @@ pub fn check_program_contracts_and_safety(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SimpleType {
-    Unknown,
+    /// Used strictly for external C header FFI calls / generic `T` / untyped polymorphic builtins
+    External,
+    /// Sentinel after emitting `E0308` so downstream checks do not cascade
+    Error,
     Int,
     Float,
     Bool,
     Str,
     Muid(Option<String>),
+    Sealed(Box<SimpleType>),
     Record(String),
     Enum(String),
+}
+
+fn extract_fixed_array_len(ty: &TypeExpr) -> Option<usize> {
+    if ty.name != "Array" {
+        return None;
+    }
+    match ty.generics.get(1) {
+        Some(TypeArg::Dim(DimArg::Const(n))) => Some(*n),
+        _ => None,
+    }
 }
 
 fn map_simple_type(ty: &TypeExpr) -> SimpleType {
@@ -130,18 +152,30 @@ fn map_simple_type(ty: &TypeExpr) -> SimpleType {
         });
         return SimpleType::Muid(entity);
     }
+    if ty.name == "Sealed" {
+        let inner = ty
+            .generics
+            .first()
+            .and_then(|g| match g {
+                TypeArg::Type(t) => Some(map_simple_type(t)),
+                _ => None,
+            })
+            .unwrap_or(SimpleType::External);
+        return SimpleType::Sealed(Box::new(inner));
+    }
     match ty.name.as_str() {
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "Int" | "Port" => SimpleType::Int,
         "f16" | "f32" | "f64" | "Float" => SimpleType::Float,
         "bool" | "Bool" => SimpleType::Bool,
         "str" | "Text" | "Email" | "Uuid" | "Url" | "Ipv4" | "Hostname" | "Slug"
         | "MacAddress" | "IsoDate" | "SemVer" | "Decimal" | "Timestamp" | "Bytes" => SimpleType::Str,
-        _ => SimpleType::Unknown,
+        _ => SimpleType::External,
     }
 }
 
 struct SafetyChecker<'a> {
     enums: HashMap<String, Vec<String>>,
+    enum_decls: HashMap<String, &'a EnumDecl>,
     traits: HashMap<String, &'a TraitDecl>,
     records: HashMap<String, &'a RecordDecl>,
     func_sigs: HashMap<String, &'a FuncDecl>,
@@ -153,6 +187,7 @@ struct SafetyChecker<'a> {
     in_contract: bool,
     loop_depth: usize,
     cur_return_type: Option<SimpleType>,
+    cur_return_type_name: Option<String>,
     cur_ensures: Vec<Expr>,
 }
 
@@ -160,6 +195,7 @@ struct SafetyChecker<'a> {
 struct LocalEnv {
     vars: HashSet<String>,
     var_types: HashMap<String, SimpleType>,
+    var_type_names: HashMap<String, String>,
     enum_types: HashMap<String, String>,
     fixed_lens: HashMap<String, usize>,
     const_ints: HashMap<String, i64>,
@@ -244,11 +280,13 @@ impl<'a> SafetyChecker<'a> {
                 Item::Task(t) => {
                     self.in_throws = t.throws.is_some();
                     self.cur_return_type = t.return_type.as_ref().map(|r| self.resolve_type(r));
+                    self.cur_return_type_name = t.return_type.as_ref().map(|r| r.name.clone());
                     self.cur_ensures.clear();
                     let mut env = LocalEnv::default();
                     for p in &t.params {
                         env.vars.insert(p.name.clone());
                         env.var_types.insert(p.name.clone(), self.resolve_type(&p.ty));
+                        env.var_type_names.insert(p.name.clone(), p.ty.name.clone());
                         if self.enums.contains_key(&p.ty.name) {
                             env.enum_types.insert(p.name.clone(), p.ty.name.clone());
                         }
@@ -303,6 +341,7 @@ impl<'a> SafetyChecker<'a> {
                     let mut env = LocalEnv::default();
                     self.in_throws = false;
                     self.cur_return_type = None;
+                    self.cur_return_type_name = None;
                     self.check_block(&t.body, &mut env);
                 }
                 Item::Route(rt) => {
@@ -312,6 +351,7 @@ impl<'a> SafetyChecker<'a> {
                     }
                     self.in_throws = rt.throws.is_some();
                     self.cur_return_type = None;
+                    self.cur_return_type_name = None;
                     self.check_block(&rt.body, &mut env);
                     self.in_throws = false;
                 }
@@ -374,10 +414,12 @@ impl<'a> SafetyChecker<'a> {
     fn check_func_decl(&mut self, f: &FuncDecl) {
         self.in_throws = f.throws.is_some();
         self.cur_return_type = f.return_type.as_ref().map(|t| self.resolve_type(t));
+        self.cur_return_type_name = f.return_type.as_ref().map(|t| t.name.clone());
         let mut env = LocalEnv::default();
         for p in &f.params {
             env.vars.insert(p.name.clone());
             env.var_types.insert(p.name.clone(), self.resolve_type(&p.ty));
+            env.var_type_names.insert(p.name.clone(), p.ty.name.clone());
             if self.enums.contains_key(&p.ty.name) {
                 env.enum_types.insert(p.name.clone(), p.ty.name.clone());
             }
@@ -385,6 +427,8 @@ impl<'a> SafetyChecker<'a> {
                 if let Some(cap) = extract_static_arena_cap(&p.ty) {
                     env.fixed_lens.insert(p.name.clone(), cap);
                 }
+            } else if let Some(cap) = extract_fixed_array_len(&p.ty) {
+                env.fixed_lens.insert(p.name.clone(), cap);
             }
         }
         self.in_contract = true;
@@ -404,10 +448,19 @@ impl<'a> SafetyChecker<'a> {
         self.in_contract = false;
         self.cur_ensures.clear();
         self.cur_return_type = None;
+        self.cur_return_type_name = None;
         self.in_throws = false;
     }
 
     fn resolve_type(&self, ty: &TypeExpr) -> SimpleType {
+        if matches!(
+            ty.name.as_str(),
+            "Radians" | "NewtonMeters" | "NmPerRad" | "Microseconds" | "Milliseconds"
+                | "Seconds" | "Meters" | "Kilometers" | "Millimeters" | "Degrees"
+                | "Nanoseconds" | "Hertz"
+        ) {
+            return SimpleType::Float;
+        }
         if self.records.contains_key(&ty.name) {
             SimpleType::Record(ty.name.clone())
         } else if self.enums.contains_key(&ty.name) {
@@ -419,13 +472,92 @@ impl<'a> SafetyChecker<'a> {
 
     fn infer_simple_expr_type(&self, expr: &Expr, env: &LocalEnv) -> SimpleType {
         match &expr.kind {
-            ExprKind::Int { unit: None, .. } => SimpleType::Int,
-            ExprKind::Float { unit: None, .. } => SimpleType::Float,
+            ExprKind::Int { .. } => SimpleType::Int,
+            ExprKind::Float { .. } => SimpleType::Float,
             ExprKind::Bool(_) => SimpleType::Bool,
             ExprKind::String(_) => SimpleType::Str,
-            ExprKind::Ident(n) => env.var_types.get(n).cloned().unwrap_or(SimpleType::Unknown),
+            ExprKind::Ident(n) => {
+                if let Some(ty) = env.var_types.get(n) {
+                    return ty.clone();
+                }
+                if self.enums.contains_key(n) {
+                    return SimpleType::Enum(n.clone());
+                }
+                if self.records.contains_key(n) {
+                    return SimpleType::Record(n.clone());
+                }
+                if matches!(
+                    n.as_str(),
+                    "canBus" | "npu0" | "npu1" | "gpu0" | "radio" | "net" | "fs" | "files"
+                        | "env" | "clock" | "console" | "stdout" | "stderr" | "db" | "dbReadOnly"
+                ) {
+                    return SimpleType::Int;
+                }
+                SimpleType::External
+            }
             ExprKind::RecordLit { name, .. } => SimpleType::Record(name.clone()),
-            ExprKind::Paren(inner) => self.infer_simple_expr_type(inner, env),
+            ExprKind::Paren(inner) | ExprKind::Secret(inner) | ExprKind::Ownership { expr: inner, .. } => {
+                self.infer_simple_expr_type(inner, env)
+            }
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Not => SimpleType::Bool,
+                UnaryOp::Neg => {
+                    let it = self.infer_simple_expr_type(inner, env);
+                    if matches!(it, SimpleType::Int | SimpleType::Float | SimpleType::External) {
+                        it
+                    } else {
+                        SimpleType::Error
+                    }
+                }
+            },
+            ExprKind::Binary { op, left, right } => {
+                let lt = self.infer_simple_expr_type(left, env);
+                let rt = self.infer_simple_expr_type(right, env);
+                match op {
+                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                    | BinaryOp::And | BinaryOp::Or => SimpleType::Bool,
+                    BinaryOp::Add => match (&lt, &rt) {
+                        (SimpleType::Error, _) | (_, SimpleType::Error) => SimpleType::Error,
+                        (SimpleType::Str, SimpleType::Str) => SimpleType::Str,
+                        (SimpleType::Str, SimpleType::External) | (SimpleType::External, SimpleType::Str) => {
+                            SimpleType::Str
+                        }
+                        (SimpleType::Float, SimpleType::Float | SimpleType::Int | SimpleType::External)
+                        | (SimpleType::Int | SimpleType::External, SimpleType::Float) => SimpleType::Float,
+                        (SimpleType::Int, SimpleType::Int | SimpleType::External)
+                        | (SimpleType::External, SimpleType::Int) => SimpleType::Int,
+                        (SimpleType::External, SimpleType::External) => SimpleType::External,
+                        _ => SimpleType::Error,
+                    },
+                    BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => match (&lt, &rt) {
+                        (SimpleType::Error, _) | (_, SimpleType::Error) => SimpleType::Error,
+                        (SimpleType::Float, SimpleType::Float | SimpleType::Int | SimpleType::External)
+                        | (SimpleType::Int | SimpleType::External, SimpleType::Float) => SimpleType::Float,
+                        (SimpleType::Int, SimpleType::Int | SimpleType::External)
+                        | (SimpleType::External, SimpleType::Int) => SimpleType::Int,
+                        (SimpleType::External, SimpleType::External) => SimpleType::External,
+                        _ => SimpleType::Error,
+                    },
+                }
+            }
+            ExprKind::Member { target, member } => {
+                if let ExprKind::Ident(enum_name) = &target.kind {
+                    if self.enums.contains_key(enum_name) {
+                        return SimpleType::Enum(enum_name.clone());
+                    }
+                }
+                if let SimpleType::Record(rec_name) = self.infer_simple_expr_type(target, env) {
+                    if let Some(rec) = self.records.get(&rec_name) {
+                        if let Some(rf) = rec.fields.iter().find(|f| &f.name == member) {
+                            return self.resolve_type(&rf.ty);
+                        }
+                    }
+                }
+                SimpleType::External
+            }
+            ExprKind::Coalesce { fallback, .. } | ExprKind::Latest { fallback, .. } => {
+                self.infer_simple_expr_type(fallback, env)
+            }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(fn_name) = &callee.kind {
                     if let Some(f) = self.func_sigs.get(fn_name) {
@@ -436,14 +568,42 @@ impl<'a> SafetyChecker<'a> {
                     if matches!(fn_name.as_str(), "check" | "checkForm" | "checkEnv" | "checkWire") {
                         return SimpleType::Bool;
                     }
-                    if matches!(fn_name.as_str(), "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint") {
+                    if matches!(fn_name.as_str(), "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint" | "parseForm" | "parseEnv") {
                         return SimpleType::Str;
                     }
                     if matches!(fn_name.as_str(), "dbAutoMigrate" | "dbInsertRecord" | "sql" | "dbTransaction" | "muidTimestampMs" | "muidSeedDeterministic") {
                         return SimpleType::Int;
                     }
-                    if fn_name == "muidIsValid" {
+                    if matches!(fn_name.as_str(), "muidIsValid") {
                         return SimpleType::Bool;
+                    }
+                    if fn_name == "declassify" && !args.is_empty() {
+                        return self.infer_simple_expr_type(&args[0].value, env);
+                    }
+                    if matches!(fn_name.as_str(), "encrypt" | "aeadSeal") && !args.is_empty() {
+                        let inner = self.infer_simple_expr_type(&args[0].value, env);
+                        return SimpleType::Sealed(Box::new(inner));
+                    }
+                    if fn_name == "sealTelemetry" {
+                        return SimpleType::Sealed(Box::new(SimpleType::Float));
+                    }
+                    if matches!(fn_name.as_str(), "decrypt" | "aeadOpen") && !args.is_empty() {
+                        let s_ty = self.infer_simple_expr_type(&args[0].value, env);
+                        if let SimpleType::Sealed(inner) = s_ty {
+                            return *inner;
+                        }
+                        return SimpleType::External;
+                    }
+                    if matches!(fn_name.as_str(), "sealedHex" | "hmacSha256Hex") {
+                        return SimpleType::Str;
+                    }
+                    if matches!(
+                        fn_name.as_str(),
+                        "sealedTagU64" | "seal" | "hash" | "hmac" | "ctSelect" | "ctSelectU64"
+                            | "wrappingAdd" | "wrappingSub" | "wrappingMul"
+                            | "saturatingAdd" | "saturatingSub" | "saturatingMul"
+                    ) {
+                        return SimpleType::Int;
                     }
                     if fn_name == "muidNewFor" {
                         let entity = args.first().and_then(|a| {
@@ -459,21 +619,46 @@ impl<'a> SafetyChecker<'a> {
                     if matches!(fn_name.as_str(), "muidNew" | "muidNewTyped" | "muidNewUuidV7" | "muidFrom" | "muidMask" | "muidUnmask") {
                         return SimpleType::Muid(None);
                     }
+                    if let Some(fn_name) = match &callee.kind {
+                        ExprKind::Ident(s) => Some(s),
+                        _ => None,
+                    } {
+                        if let Some(fdecl) = self.func_sigs.get(fn_name.as_str()).copied() {
+                            if let Some(rt) = &fdecl.return_type {
+                                return self.resolve_type(rt);
+                            }
+                        }
+                    }
                 }
-                if let ExprKind::Member { member, .. } = &callee.kind {
-                    if matches!(member.as_str(), "count" | "all" | "delete" | "transaction" | "savepoint") {
+                if let ExprKind::Member { target, .. } = &callee.kind {
+                    if let ExprKind::Ident(en) = &target.kind {
+                        if self.enums.contains_key(en) {
+                            return SimpleType::Enum(en.clone());
+                        }
+                    }
+                }
+                if let ExprKind::Member { target, member } = &callee.kind {
+                    if let SimpleType::Record(rec_name) = self.infer_simple_expr_type(target, env) {
+                        if let Some(meth) = self.impl_methods.get(&(rec_name, member.clone())) {
+                            if let Some(rt) = &meth.return_type {
+                                return self.resolve_type(rt);
+                            }
+                        }
+                    }
+                    if matches!(member.as_str(), "count" | "all" | "delete" | "transaction" | "savepoint" | "remaining" | "alloc") {
                         return SimpleType::Int;
                     }
                 }
-                SimpleType::Unknown
+                SimpleType::External
             }
-            _ => SimpleType::Unknown,
+            _ => SimpleType::External,
         }
     }
 
     fn is_type_compatible(expected: &SimpleType, actual: &SimpleType) -> bool {
         match (expected, actual) {
-            (SimpleType::Unknown, _) | (_, SimpleType::Unknown) => true,
+            (SimpleType::Error, _) | (_, SimpleType::Error) => true,
+            (SimpleType::External, _) | (_, SimpleType::External) => true,
             (SimpleType::Int, SimpleType::Int)
             | (SimpleType::Float, SimpleType::Float)
             | (SimpleType::Float, SimpleType::Int)
@@ -485,6 +670,7 @@ impl<'a> SafetyChecker<'a> {
             (SimpleType::Muid(_), SimpleType::Str) | (SimpleType::Str, SimpleType::Muid(_)) => true,
             (SimpleType::Record(a), SimpleType::Record(b)) => a == b,
             (SimpleType::Enum(a), SimpleType::Enum(b)) => a == b,
+            (SimpleType::Sealed(a), SimpleType::Sealed(b)) => Self::is_type_compatible(a, b),
             _ => false,
         }
     }
@@ -530,6 +716,19 @@ impl<'a> SafetyChecker<'a> {
                         ));
                     }
                     env.var_types.insert(name.clone(), expected);
+                    env.var_type_names.insert(name.clone(), t.name.clone());
+                    self.check_int_literal_range(&t.name, value);
+                    if let ExprKind::List(items) = &value.kind {
+                        let elem_name = match t.generics.first() {
+                            Some(TypeArg::Type(inner)) => inner.name.as_str(),
+                            _ => t.name.trim_start_matches('[').trim_end_matches(']'),
+                        };
+                        if !elem_name.is_empty() {
+                            for item in items {
+                                self.check_int_literal_range(elem_name, item);
+                            }
+                        }
+                    }
                     if self.enums.contains_key(&t.name) {
                         env.enum_types.insert(name.clone(), t.name.clone());
                     }
@@ -537,6 +736,8 @@ impl<'a> SafetyChecker<'a> {
                         if let Some(cap) = extract_static_arena_cap(t) {
                             env.fixed_lens.insert(name.clone(), cap);
                         }
+                    } else if let Some(cap) = extract_fixed_array_len(t) {
+                        env.fixed_lens.insert(name.clone(), cap);
                     }
                 } else {
                     env.var_types.insert(name.clone(), inferred);
@@ -565,11 +766,37 @@ impl<'a> SafetyChecker<'a> {
             Stmt::Assign { target, value, .. } => {
                 self.check_expr(target, env);
                 self.check_expr(value, env);
+                let target_ty = self.infer_simple_expr_type(target, env);
+                let val_ty = self.infer_simple_expr_type(value, env);
+                if !Self::is_type_compatible(&target_ty, &val_ty) {
+                    self.diags.push(Diagnostic::error(
+                        "E0308",
+                        format!(
+                            "assignment type mismatch: expected `{:?}`, found `{:?}`",
+                            target_ty, val_ty
+                        ),
+                        value.span,
+                    ));
+                }
                 if let ExprKind::Ident(name) = &target.kind {
+                    if let Some(tname) = env.var_type_names.get(name).cloned() {
+                        self.check_int_literal_range(&tname, value);
+                    }
                     if let Some(iv) = eval_static_int_env(value, env) {
                         env.const_ints.insert(name.clone(), iv);
                     } else {
                         env.const_ints.remove(name);
+                    }
+                } else if let ExprKind::Member { target: rec_target, member } = &target.kind {
+                    if let SimpleType::Record(rec_name) = self.infer_simple_expr_type(rec_target, env) {
+                        if let Some(rec) = self.records.get(&rec_name).copied() {
+                            if let Some(rf) = rec.fields.iter().find(|f| &f.name == member) {
+                                self.check_int_literal_range(&rf.ty.name, value);
+                                if !rec.is_table {
+                                    self.check_field_limit_clause(&rec_name, rf, value, env);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -592,6 +819,9 @@ impl<'a> SafetyChecker<'a> {
                                 v.span,
                             ));
                         }
+                    }
+                    if let Some(ref tname) = self.cur_return_type_name.clone() {
+                        self.check_int_literal_range(tname, v);
                     }
                     if !self.cur_ensures.is_empty() {
                         let mut post_env = env.clone();
@@ -633,6 +863,14 @@ impl<'a> SafetyChecker<'a> {
             }
             Stmt::While { cond, body, .. } => {
                 self.check_expr(cond, env);
+                let cond_ty = self.infer_simple_expr_type(cond, env);
+                if !Self::is_type_compatible(&SimpleType::Bool, &cond_ty) {
+                    self.diags.push(Diagnostic::error(
+                        "E0308",
+                        format!("`while` condition must have type `bool`, found `{:?}`", cond_ty),
+                        cond.span,
+                    ));
+                }
                 let mut child = env.clone();
                 self.loop_depth += 1;
                 self.check_block(body, &mut child);
@@ -654,6 +892,14 @@ impl<'a> SafetyChecker<'a> {
                 ..
             } => {
                 self.check_expr(cond, env);
+                let cond_ty = self.infer_simple_expr_type(cond, env);
+                if !Self::is_type_compatible(&SimpleType::Bool, &cond_ty) {
+                    self.diags.push(Diagnostic::error(
+                        "E0308",
+                        format!("`if` condition must have type `bool`, found `{:?}`", cond_ty),
+                        cond.span,
+                    ));
+                }
                 let mut t_env = env.clone();
                 tighten_interval_from_cond(cond, false, &mut t_env);
                 self.check_block(then_block, &mut t_env);
@@ -696,10 +942,147 @@ impl<'a> SafetyChecker<'a> {
         }
     }
 
+    fn check_int_literal_range(&mut self, ty_name: &str, expr: &Expr) {
+        let Some((min_v, max_v)) = int_type_bounds(ty_name) else {
+            return;
+        };
+        if let Some(res) = parse_int_literal_i128(expr) {
+            let out_of_range = match res {
+                Ok(v) => v < min_v || v > max_v,
+                Err(()) => true,
+            };
+            if out_of_range {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0308",
+                        format!(
+                            "integer literal out of range for `{}` (valid range: {}..={})",
+                            ty_name, min_v, max_v
+                        ),
+                        expr.span,
+                    )
+                    .with_hint(format!("widen the target type or choose a value in {}..={}", min_v, max_v)),
+                );
+            }
+        }
+    }
+
+    fn check_field_limit_clause(&mut self, rec_name: &str, rf: &FieldDecl, val: &Expr, env: &LocalEnv) {
+        let Some((lo_expr, hi_expr)) = &rf.limit else {
+            return;
+        };
+        let (Some(lo), Some(hi)) = (
+            eval_static_limit_num(lo_expr, env),
+            eval_static_limit_num(hi_expr, env),
+        ) else {
+            return;
+        };
+        if lo > hi {
+            return;
+        }
+        let is_str_ty = matches!(
+            rf.ty.name.as_str(),
+            "str" | "Text" | "Email" | "Uuid" | "Muid" | "Url" | "Hostname" | "Slug"
+                | "Ipv4" | "MacAddress" | "IsoDate" | "SemVer"
+        );
+        if is_str_ty {
+            if let Some(s) = extract_static_string(val) {
+                let len = s.len() as f64;
+                if len < lo || len > hi {
+                    let display_val = if rf.is_secret {
+                        "[REDACTED]".to_string()
+                    } else {
+                        format!("length {}", s.len())
+                    };
+                    self.diags.push(Diagnostic::error(
+                        "E0317",
+                        format!(
+                            "field `{}.{}` ({}) violates `limit {}..{}`",
+                            rec_name, rf.name, display_val, lo as i64, hi as i64
+                        ),
+                        val.span,
+                    ));
+                }
+            }
+            return;
+        }
+        if let Some(v) = eval_static_limit_num(val, env) {
+            if v < lo || v > hi {
+                let display_val = if rf.is_secret {
+                    "[REDACTED]".to_string()
+                } else {
+                    format!("value {}", v)
+                };
+                self.diags.push(Diagnostic::error(
+                    "E0317",
+                    format!(
+                        "field `{}.{}` ({}) violates `limit {}..{}`",
+                        rec_name, rf.name, display_val, lo, hi
+                    ),
+                    val.span,
+                ));
+            }
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr, env: &LocalEnv) {
         match &expr.kind {
-            ExprKind::Binary { left, right, .. }
-            | ExprKind::Coalesce { opt: left, fallback: right } => {
+            ExprKind::Binary { op, left, right } => {
+                self.check_expr(left, env);
+                self.check_expr(right, env);
+                let lt = self.infer_simple_expr_type(left, env);
+                let rt = self.infer_simple_expr_type(right, env);
+                let bad = match (&lt, &rt) {
+                    (SimpleType::Error, _) | (_, SimpleType::Error) => false,
+                    _ => match op {
+                        BinaryOp::Add => !matches!(
+                            (&lt, &rt),
+                            (SimpleType::Str, SimpleType::Str)
+                                | (SimpleType::Str, SimpleType::External)
+                                | (SimpleType::External, SimpleType::Str)
+                                | (
+                                    SimpleType::Int | SimpleType::Float | SimpleType::External,
+                                    SimpleType::Int | SimpleType::Float | SimpleType::External
+                                )
+                        ),
+                        BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => !matches!(
+                            (&lt, &rt),
+                            (
+                                SimpleType::Int | SimpleType::Float | SimpleType::External,
+                                SimpleType::Int | SimpleType::Float | SimpleType::External
+                            )
+                        ),
+                        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => !matches!(
+                            (&lt, &rt),
+                            (SimpleType::Str, SimpleType::Str)
+                                | (SimpleType::Str, SimpleType::External)
+                                | (SimpleType::External, SimpleType::Str)
+                                | (
+                                    SimpleType::Int | SimpleType::Float | SimpleType::External,
+                                    SimpleType::Int | SimpleType::Float | SimpleType::External
+                                )
+                        ),
+                        BinaryOp::Eq | BinaryOp::Ne => {
+                            !Self::is_type_compatible(&lt, &rt) && !Self::is_type_compatible(&rt, &lt)
+                        }
+                        BinaryOp::And | BinaryOp::Or => {
+                            !matches!(lt, SimpleType::Bool | SimpleType::External)
+                                || !matches!(rt, SimpleType::Bool | SimpleType::External)
+                        }
+                    },
+                };
+                if bad {
+                    self.diags.push(Diagnostic::error(
+                        "E0308",
+                        format!(
+                            "incompatible operand types for operator `{:?}`: `{:?}` and `{:?}`",
+                            op, lt, rt
+                        ),
+                        expr.span,
+                    ));
+                }
+            }
+            ExprKind::Coalesce { opt: left, fallback: right } => {
                 self.check_expr(left, env);
                 self.check_expr(right, env);
             }
@@ -737,8 +1120,31 @@ impl<'a> SafetyChecker<'a> {
                 self.check_expr(inner, env);
                 self.check_expr(err, env);
             }
-            ExprKind::Unary { expr: inner, .. }
-            | ExprKind::Ownership { expr: inner, .. }
+            ExprKind::Unary { op, expr: inner } => {
+                self.check_expr(inner, env);
+                let it = self.infer_simple_expr_type(inner, env);
+                match op {
+                    UnaryOp::Neg => {
+                        if matches!(it, SimpleType::Str | SimpleType::Bool | SimpleType::Record(_) | SimpleType::Enum(_)) {
+                            self.diags.push(Diagnostic::error(
+                                "E0308",
+                                format!("cannot apply unary `-` to `{:?}`", it),
+                                expr.span,
+                            ));
+                        }
+                    }
+                    UnaryOp::Not => {
+                        if !matches!(it, SimpleType::Bool | SimpleType::External | SimpleType::Error) {
+                            self.diags.push(Diagnostic::error(
+                                "E0308",
+                                format!("unary `!` requires `bool`, found `{:?}`", it),
+                                expr.span,
+                            ));
+                        }
+                    }
+                }
+            }
+            ExprKind::Ownership { expr: inner, .. }
             | ExprKind::Secret(inner)
             | ExprKind::Paren(inner)
             | ExprKind::Member { target: inner, .. }
@@ -775,6 +1181,7 @@ impl<'a> SafetyChecker<'a> {
                                             arg.value.span,
                                         ));
                                     }
+                                    self.check_int_literal_range(&param.ty.name, &arg.value);
                                 }
                             }
                             if !callee_fn.requires.is_empty() && callee_fn.params.len() == args.len() {
@@ -815,6 +1222,78 @@ impl<'a> SafetyChecker<'a> {
                                 format!("builtin `assertEq` expects 2 argument(s), found {}", args.len()),
                                 expr.span,
                             ));
+                        } else if matches!(
+                            fn_name.as_str(),
+                            "encrypt" | "aeadSeal" | "decrypt" | "aeadOpen"
+                        ) {
+                            if args.len() != 2 {
+                                self.diags.push(Diagnostic::error(
+                                    "E0307",
+                                    format!("builtin `{}` expects 2 argument(s), found {}", fn_name, args.len()),
+                                    expr.span,
+                                ));
+                            } else {
+                                let key_ty = self.infer_simple_expr_type(&args[1].value, env);
+                                if matches!(
+                                    key_ty,
+                                    SimpleType::Int | SimpleType::Float | SimpleType::Bool
+                                ) {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0308",
+                                        format!(
+                                            "`{}` requires a high-entropy string or 256-bit key, not a 64-bit `{:?}` scalar",
+                                            fn_name, key_ty
+                                        ),
+                                        args[1].value.span,
+                                    ));
+                                }
+                                if matches!(fn_name.as_str(), "encrypt" | "aeadSeal") {
+                                    if let ExprKind::String(s) = &args[0].value.kind {
+                                        if s.len() > 511 {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0308",
+                                                format!(
+                                                    "AEAD string literal length ({} bytes) exceeds 511-byte limit",
+                                                    s.len()
+                                                ),
+                                                args[0].value.span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(rec) = self.records.get(fn_name).copied() {
+                            if args.len() != rec.fields.len() {
+                                self.diags.push(Diagnostic::error(
+                                    "E0307",
+                                    format!(
+                                        "record `{}` expects {} positional field(s), found {}",
+                                        fn_name,
+                                        rec.fields.len(),
+                                        args.len()
+                                    ),
+                                    expr.span,
+                                ));
+                            } else {
+                                for (rf, arg) in rec.fields.iter().zip(args.iter()) {
+                                    let exp = self.resolve_type(&rf.ty);
+                                    let act = self.infer_simple_expr_type(&arg.value, env);
+                                    if !Self::is_type_compatible(&exp, &act) {
+                                        self.diags.push(Diagnostic::error(
+                                            "E0308",
+                                            format!(
+                                                "field `{}.{}` expected `{:?}`, found `{:?}`",
+                                                fn_name, rf.name, exp, act
+                                            ),
+                                            arg.value.span,
+                                        ));
+                                    }
+                                    self.check_int_literal_range(&rf.ty.name, &arg.value);
+                                    if !rec.is_table {
+                                        self.check_field_limit_clause(fn_name, rf, &arg.value, env);
+                                    }
+                                }
+                            }
                         } else if !self.known_globals.contains(fn_name)
                             && !env.vars.contains(fn_name)
                             && !(self.has_unloaded_c_headers && fn_name.starts_with("mulk_"))
@@ -850,6 +1329,47 @@ impl<'a> SafetyChecker<'a> {
                                 self.diags.push(Diagnostic::error(
                                     "E0306",
                                     format!("no method `{}` on type `{}`", member, rec_name),
+                                    callee.span,
+                                ));
+                            }
+                        } else if let Some(ed) = match &target.kind {
+                            ExprKind::Ident(id) => self.enum_decls.get(id).copied(),
+                            _ => None,
+                        } {
+                            if let Some(v) = ed.variants.iter().find(|v| &v.name == member) {
+                                if args.len() != v.fields.len() {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0307",
+                                        format!(
+                                            "enum variant `{}.{}` expects {} field(s), found {}",
+                                            ed.name,
+                                            member,
+                                            v.fields.len(),
+                                            args.len()
+                                        ),
+                                        expr.span,
+                                    ));
+                                } else {
+                                    for (ft, arg) in v.fields.iter().zip(args.iter()) {
+                                        let exp = self.resolve_type(ft);
+                                        let act = self.infer_simple_expr_type(&arg.value, env);
+                                        if !Self::is_type_compatible(&exp, &act) {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0308",
+                                                format!(
+                                                    "variant `{}.{}` argument expected `{:?}`, found `{:?}`",
+                                                    ed.name, member, exp, act
+                                                ),
+                                                arg.value.span,
+                                            ));
+                                        }
+                                        self.check_int_literal_range(&ft.name, &arg.value);
+                                    }
+                                }
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0306",
+                                    format!("no variant `{}` on enum `{}`", member, ed.name),
                                     callee.span,
                                 ));
                             }
@@ -918,6 +1438,10 @@ impl<'a> SafetyChecker<'a> {
                                         fval.span,
                                     ));
                                 }
+                                self.check_int_literal_range(&rf.ty.name, fval);
+                                if !rec.is_table {
+                                    self.check_field_limit_clause(name, rf, fval, env);
+                                }
                             }
                         }
                     }
@@ -969,8 +1493,51 @@ impl<'a> SafetyChecker<'a> {
             }
             ExprKind::Match { subject, arms } => {
                 self.check_expr(subject, env);
+                let target_enum = self
+                    .infer_enum_from_expr(subject, env)
+                    .or_else(|| self.infer_enum_from_arms(arms));
                 for arm in arms {
-                    self.check_expr(&arm.body, env);
+                    let mut arm_env = env.clone();
+                    let vp = arm
+                        .pattern
+                        .split_once('.')
+                        .map(|(_, v)| v)
+                        .unwrap_or(arm.pattern.as_str());
+                    let variant_fields = target_enum
+                        .as_deref()
+                        .and_then(|en| self.enum_decls.get(en))
+                        .and_then(|ed| ed.variants.iter().find(|v| v.name == vp))
+                        .map(|v| &v.fields);
+                    if vp != "_" {
+                        if let Some(fields) = variant_fields {
+                            if arm.bindings.len() != fields.len() {
+                                self.diags.push(Diagnostic::error(
+                                    "E0314",
+                                    format!(
+                                        "pattern `{}` binds {} field(s), but variant `{}` has {} field(s)",
+                                        arm.pattern,
+                                        arm.bindings.len(),
+                                        vp,
+                                        fields.len()
+                                    ),
+                                    arm.body.span,
+                                ));
+                            }
+                        }
+                    }
+                    for (idx, b) in arm.bindings.iter().enumerate() {
+                        arm_env.vars.insert(b.clone());
+                        if let Some(fields) = variant_fields {
+                            if let Some(fty) = fields.get(idx) {
+                                arm_env.var_types.insert(b.clone(), self.resolve_type(fty));
+                                arm_env.var_type_names.insert(b.clone(), fty.name.clone());
+                            }
+                        }
+                    }
+                    self.check_expr(&arm.body, &arm_env);
+                    for b in &arm.bindings {
+                        let _ = b;
+                    }
                 }
                 self.check_match_exhaustiveness(subject, arms, expr.span, env);
             }
@@ -991,6 +1558,10 @@ impl<'a> SafetyChecker<'a> {
                         .with_hint("declare with `let` / `var` or import the defining module"),
                     );
                 }
+            }
+            ExprKind::Block(body) => {
+                let mut child = env.clone();
+                self.check_block(body, &mut child);
             }
             ExprKind::Closure { params, body } => {
                 let mut child = env.clone();
@@ -1014,6 +1585,16 @@ impl<'a> SafetyChecker<'a> {
                 if let ExprKind::Ident(enum_name) = &target.kind {
                     if self.enums.contains_key(enum_name) {
                         return Some(enum_name.clone());
+                    }
+                }
+                None
+            }
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Member { target, .. } = &callee.kind {
+                    if let ExprKind::Ident(enum_name) = &target.kind {
+                        if self.enums.contains_key(enum_name) {
+                            return Some(enum_name.clone());
+                        }
                     }
                 }
                 None
@@ -1156,6 +1737,47 @@ fn extract_static_arena_cap(ty: &TypeExpr) -> Option<usize> {
     None
 }
 
+fn int_type_bounds(ty_name: &str) -> Option<(i128, i128)> {
+    match ty_name {
+        "i8" => Some((i8::MIN as i128, i8::MAX as i128)),
+        "i16" => Some((i16::MIN as i128, i16::MAX as i128)),
+        "i32" => Some((i32::MIN as i128, i32::MAX as i128)),
+        "i64" | "Int" => Some((i64::MIN as i128, i64::MAX as i128)),
+        "u8" => Some((0, u8::MAX as i128)),
+        "u16" | "Port" => Some((0, u16::MAX as i128)),
+        "u32" => Some((0, u32::MAX as i128)),
+        "u64" => Some((0, u64::MAX as i128)),
+        _ => None,
+    }
+}
+
+fn parse_int_literal_i128(expr: &Expr) -> Option<Result<i128, ()>> {
+    match &expr.kind {
+        ExprKind::Paren(inner) => parse_int_literal_i128(inner),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => match parse_int_literal_i128(inner)? {
+            Ok(v) => Some(v.checked_neg().ok_or(())),
+            Err(()) => Some(Err(())),
+        },
+        ExprKind::Int { raw, .. } => {
+            let clean = raw.replace('_', "");
+            let parsed = if let Some(h) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+                i128::from_str_radix(h, 16)
+            } else if let Some(b) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+                i128::from_str_radix(b, 2)
+            } else if let Some(o) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+                i128::from_str_radix(o, 8)
+            } else {
+                clean.parse::<i128>()
+            };
+            Some(parsed.map_err(|_| ()))
+        }
+        _ => None,
+    }
+}
+
 fn eval_static_int(expr: &Expr) -> Option<i64> {
     eval_static_int_env(expr, &LocalEnv::default())
 }
@@ -1182,6 +1804,34 @@ fn eval_static_int_env(expr: &Expr, env: &LocalEnv) -> Option<i64> {
             }
         }
         _ => None,
+    }
+}
+
+fn extract_static_string(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::String(s) => Some(s.as_str()),
+        ExprKind::Paren(inner) | ExprKind::Secret(inner) => extract_static_string(inner),
+        _ => None,
+    }
+}
+
+fn eval_static_limit_num(expr: &Expr, env: &LocalEnv) -> Option<f64> {
+    match &expr.kind {
+        ExprKind::Int { raw, unit } | ExprKind::Float { raw, unit } => {
+            let v = raw.replace('_', "").parse::<f64>().ok()?;
+            if let Some(u) = unit {
+                if let Some((scale, offset)) = mulk_ast::si_unit_scale_offset(u) {
+                    return Some(v * scale + offset);
+                }
+            }
+            Some(v)
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => eval_static_limit_num(inner, env).map(|v| -v),
+        ExprKind::Paren(inner) | ExprKind::Secret(inner) => eval_static_limit_num(inner, env),
+        _ => eval_static_int_env(expr, env).map(|i| i as f64),
     }
 }
 

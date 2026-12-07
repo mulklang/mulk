@@ -1,5 +1,5 @@
 // std/core/io_rt.h
-// Zero-heap 1 MiB / 2 MiB static buffers & standalone Stage-1/Stage-2 C23 compiler runtime
+// Zero-heap 1 MiB / 2 MiB static buffers & Stage-1/Stage-2 C bootstrap runtime template
 #ifndef MULK_IO_RT_H
 #define MULK_IO_RT_H
 
@@ -88,6 +88,7 @@ typedef struct {
     uint32_t off;
     uint16_t len;
     uint8_t kind; /* 1=ident/kw, 2=int, 3=float, 4=str, 5=punct/op */
+    uint32_t line;
 } MulkS1Tok;
 
 enum { MULK_S1_MAX_TOKS = 16384 };
@@ -106,23 +107,61 @@ static inline void mulk_s1_out_tok(const MulkS1Tok* t) {
 static inline const char* mulk_s1_map_type(const MulkS1Tok* t) {
     if (mulk_s1_tok_eq(t, "f64") || mulk_s1_tok_eq(t, "f32") || mulk_s1_tok_eq(t, "f16")) return "double";
     if (mulk_s1_tok_eq(t, "bool") || mulk_s1_tok_eq(t, "Bool")) return "bool";
-    if (mulk_s1_tok_eq(t, "str") || mulk_s1_tok_eq(t, "Text")) return "const char*";
+    if (mulk_s1_tok_eq(t, "str") || mulk_s1_tok_eq(t, "Text") || mulk_s1_tok_eq(t, "Muid") ||
+        mulk_s1_tok_eq(t, "Uuid") || mulk_s1_tok_eq(t, "Email") || mulk_s1_tok_eq(t, "Url") ||
+        mulk_s1_tok_eq(t, "Slug") || mulk_s1_tok_eq(t, "Ipv4") || mulk_s1_tok_eq(t, "Hostname") ||
+        mulk_s1_tok_eq(t, "IsoDate") || mulk_s1_tok_eq(t, "SemVer")) return "const char*";
     return "int64_t";
+}
+
+static inline size_t mulk_s1_skip_angles(size_t pos, size_t ntoks) {
+    if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], "<")) {
+        int depth = 1;
+        pos++;
+        while (pos < ntoks && depth > 0) {
+            if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "<")) depth++;
+            else if (mulk_s1_tok_eq(&mulk_s1_toks[pos], ">")) depth--;
+            pos++;
+        }
+    }
+    return pos;
+}
+
+static inline size_t mulk_s1_skip_attr(size_t pos, size_t ntoks) {
+    if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], "@")) {
+        pos++;
+        if (pos < ntoks) pos++;
+        if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], "(")) {
+            int p = 1;
+            pos++;
+            while (pos < ntoks && p > 0) {
+                if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "(")) p++;
+                else if (mulk_s1_tok_eq(&mulk_s1_toks[pos], ")")) p--;
+                pos++;
+            }
+        }
+    }
+    return pos;
 }
 
 static inline size_t mulk_s1_tokenize(int64_t byte_len) {
     size_t cnt = 0;
     int64_t i = 0;
+    uint32_t cur_line = 1;
     while (i < byte_len && cnt + 1u < MULK_S1_MAX_TOKS) {
         uint8_t b = mulk_static_src_buf[i];
-        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') { i++; continue; }
+        if (b == '\n') { cur_line++; i++; continue; }
+        if (b == ' ' || b == '\t' || b == '\r') { i++; continue; }
         if (b == '/' && i + 1 < byte_len && mulk_static_src_buf[i + 1] == '/') {
             while (i < byte_len && mulk_static_src_buf[i] != '\n') i++;
             continue;
         }
         if (b == '/' && i + 1 < byte_len && mulk_static_src_buf[i + 1] == '*') {
             i += 2;
-            while (i + 1 < byte_len && !(mulk_static_src_buf[i] == '*' && mulk_static_src_buf[i + 1] == '/')) i++;
+            while (i + 1 < byte_len && !(mulk_static_src_buf[i] == '*' && mulk_static_src_buf[i + 1] == '/')) {
+                if (mulk_static_src_buf[i] == '\n') cur_line++;
+                i++;
+            }
             i += 2;
             continue;
         }
@@ -130,16 +169,17 @@ static inline size_t mulk_s1_tokenize(int64_t byte_len) {
             int64_t st = i++;
             while (i < byte_len) {
                 if (mulk_static_src_buf[i] == '\\' && i + 1 < byte_len) { i += 2; continue; }
+                if (mulk_static_src_buf[i] == '\n') cur_line++;
                 if (mulk_static_src_buf[i] == '"') { i++; break; }
                 i++;
             }
-            mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), 4u};
+            mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), 4u, cur_line};
             continue;
         }
         if (isalpha((int)b) || b == '_') {
             int64_t st = i++;
             while (i < byte_len && (isalnum((int)mulk_static_src_buf[i]) || mulk_static_src_buf[i] == '_')) i++;
-            mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), 1u};
+            mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), 1u, cur_line};
             continue;
         }
         if (isdigit((int)b)) {
@@ -150,7 +190,7 @@ static inline size_t mulk_s1_tokenize(int64_t byte_len) {
                 if (mulk_static_src_buf[i] == '.') is_f = true;
                 i++;
             }
-            mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), is_f ? 3u : 2u};
+            mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), is_f ? 3u : 2u, cur_line};
             continue;
         }
         int64_t st = i;
@@ -165,13 +205,18 @@ static inline size_t mulk_s1_tokenize(int64_t byte_len) {
         } else {
             i += 1;
         }
-        mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), 5u};
+        mulk_s1_toks[cnt++] = (MulkS1Tok){(uint32_t)st, (uint16_t)(i - st), 5u, cur_line};
     }
     return cnt;
 }
 
+static inline bool mulk_s1_is_binop_tok(const MulkS1Tok* t) {
+    return t->kind == 5u && !mulk_s1_tok_eq(t, ")");
+}
+
 static inline size_t mulk_s1_emit_expr(size_t pos, size_t ntoks, const char* stop1, const char* stop2) {
     int pdepth = 0;
+    size_t start_pos = pos;
     while (pos < ntoks) {
         const MulkS1Tok* t = &mulk_s1_toks[pos];
         if (pdepth == 0) {
@@ -182,10 +227,13 @@ static inline size_t mulk_s1_emit_expr(size_t pos, size_t ntoks, const char* sto
                 mulk_s1_tok_eq(t, "else") || mulk_s1_tok_eq(t, "for") || mulk_s1_tok_eq(t, "while") ||
                 mulk_s1_tok_eq(t, "return") || mulk_s1_tok_eq(t, "send") || mulk_s1_tok_eq(t, "break") ||
                 mulk_s1_tok_eq(t, "continue")) break;
+            if (pos > start_pos && t->line > mulk_s1_toks[pos - 1u].line &&
+                !mulk_s1_is_binop_tok(&mulk_s1_toks[pos - 1u]) && !mulk_s1_is_binop_tok(t)) {
+                break;
+            }
             /* Heuristic: stop on next assignment target `ident =` unless inside parens */
             if (t->kind == 1u && pos + 1u < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos + 1u], "=") &&
                 pos > 0 && !mulk_s1_tok_eq(&mulk_s1_toks[pos - 1u], "(")) {
-                /* Only break if previous token wasn't an operator or comma */
                 const MulkS1Tok* prev = &mulk_s1_toks[pos - 1u];
                 if (prev->kind != 5u || mulk_s1_tok_eq(prev, ")") || mulk_s1_tok_eq(prev, "}") || mulk_s1_tok_eq(prev, ";")) {
                     break;
@@ -217,10 +265,18 @@ static inline size_t mulk_s1_emit_stmt_block(size_t pos, size_t ntoks) {
             if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], ":")) {
                 pos++;
                 if (pos < ntoks) cty = mulk_s1_map_type(&mulk_s1_toks[pos++]);
+                pos = mulk_s1_skip_angles(pos, ntoks);
             }
             if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], "=")) pos++;
             if (pos < ntoks && strcmp(cty, "int64_t") == 0) {
-                if (mulk_s1_toks[pos].kind == 4u) cty = "const char*";
+                if (mulk_s1_toks[pos].kind == 4u || mulk_s1_tok_eq(&mulk_s1_toks[pos], "muidNew") ||
+                    mulk_s1_tok_eq(&mulk_s1_toks[pos], "muidNewFor") || mulk_s1_tok_eq(&mulk_s1_toks[pos], "muidNewTyped") ||
+                    mulk_s1_tok_eq(&mulk_s1_toks[pos], "muidMask") || mulk_s1_tok_eq(&mulk_s1_toks[pos], "muidUnmask") ||
+                    mulk_s1_tok_eq(&mulk_s1_toks[pos], "muidFrom") || mulk_s1_tok_eq(&mulk_s1_toks[pos], "webWsAcceptKey") ||
+                    mulk_s1_tok_eq(&mulk_s1_toks[pos], "webWsHandshake") || mulk_s1_tok_eq(&mulk_s1_toks[pos], "webSsePollSince") ||
+                    mulk_s1_tok_eq(&mulk_s1_toks[pos], "webSseFormatEvent")) {
+                    cty = "const char*";
+                }
                 else if (mulk_s1_toks[pos].kind == 3u) cty = "double";
                 else if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "true") || mulk_s1_tok_eq(&mulk_s1_toks[pos], "false")) cty = "bool";
             }
@@ -360,17 +416,76 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
         return mulk_io_out_flush_env();
     }
 
+    bool uses_muid = false;
+    bool uses_web = false;
+    for (size_t i = 0; i < ntoks; ++i) {
+        if (mulk_s1_tok_eq(&mulk_s1_toks[i], "Muid") || mulk_s1_tok_eq(&mulk_s1_toks[i], "muidNew") ||
+            mulk_s1_tok_eq(&mulk_s1_toks[i], "muidNewFor") || mulk_s1_tok_eq(&mulk_s1_toks[i], "muidIsValid")) {
+            uses_muid = true;
+        }
+        if (mulk_s1_tok_eq(&mulk_s1_toks[i], "route") || mulk_s1_tok_eq(&mulk_s1_toks[i], "endpoint") ||
+            mulk_s1_tok_eq(&mulk_s1_toks[i], "webWsAcceptKey") || mulk_s1_tok_eq(&mulk_s1_toks[i], "webSseStreamOpen")) {
+            uses_web = true;
+        }
+    }
+
+    mulk_io_out_cstr("/* Compiled by Stage-1 mulkc (real C17 lowering) */\n");
+    if (uses_muid || uses_web) {
+        mulk_io_out_cstr(
+            "#if defined(__linux__)\n"
+            "#ifndef _DEFAULT_SOURCE\n#define _DEFAULT_SOURCE 1\n#endif\n"
+            "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n"
+            "#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n"
+            "#endif\n"
+        );
+    }
     mulk_io_out_cstr(
-        "/* Compiled by Stage-1 mulkc (real C17 lowering) */\n"
-        "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+        "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    );
+    if (uses_muid) {
+        mulk_io_out_cstr(
+            "#include \"std/id/muid_rt.h\"\n"
+            "#define muidNew() mulk_muid_new()\n"
+            "#define muidNewFor(T) mulk_muid_new_prefixed(#T)\n"
+            "#define muidIsValid(S) mulk_muid_is_valid(S)\n"
+        );
+    }
+    if (uses_web) {
+        mulk_io_out_cstr(
+            "#include \"std/web/web_rt.h\"\n"
+            "#define webWsAcceptKey(K) mulk_ws_accept_key(K)\n"
+            "#define webWsHandshake(R) mulk_ws_handshake_response(R)\n"
+            "#define webWsVerifyHandshake(K, R) mulk_ws_verify_handshake_resp(K, R)\n"
+            "#define webSseStreamOpen(T) mulk_sse_stream_open(T)\n"
+            "#define webSsePublish(S, E, D, R) mulk_sse_publish(S, E, D, R)\n"
+            "#define webSsePollSince(S, ID) mulk_sse_poll_since(S, ID)\n"
+            "#define webSseStreamClose(S) mulk_sse_stream_close(S)\n"
+        );
+    }
+    mulk_io_out_cstr(
         "#if defined(__GNUC__) || defined(__clang__)\n#define MULK_S1_UNUSED __attribute__((unused))\n#else\n#define MULK_S1_UNUSED\n#endif\n"
         "MULK_S1_UNUSED static inline void assert(bool c) { if (!c) abort(); }\n"
-        "MULK_S1_UNUSED static inline void assertEq(int64_t a, int64_t b) { if (a != b) abort(); }\n\n"
+        "MULK_S1_UNUSED static inline void assertEq(int64_t a, int64_t b) { if (a != b) abort(); }\n"
+        "MULK_S1_UNUSED static inline bool strEq(const char* a, const char* b) { return a && b && strcmp(a, b) == 0; }\n"
+        "MULK_S1_UNUSED static inline bool strContains(const char* h, const char* n) { return h && n && strstr(h, n) != NULL; }\n\n"
     );
     const MulkS1Tok* first_task = NULL;
     size_t test_count = 0;
+    size_t route_count = 0;
     size_t pos = 0;
     while (pos < ntoks) {
+        if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "@")) {
+            pos = mulk_s1_skip_attr(pos, ntoks);
+            continue;
+        }
+        if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "import") && pos + 2u < ntoks &&
+            mulk_s1_tok_eq(&mulk_s1_toks[pos + 1u], "c") && mulk_s1_toks[pos + 2u].kind == 4u) {
+            mulk_io_out_cstr("#include ");
+            mulk_s1_out_tok(&mulk_s1_toks[pos + 2u]);
+            mulk_io_out_byte('\n');
+            pos += 3u;
+            continue;
+        }
         if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "enum") && pos + 1u < ntoks) {
             const MulkS1Tok* ename = &mulk_s1_toks[pos + 1u];
             pos += 2u;
@@ -390,6 +505,10 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
             mulk_io_out_cstr(" } "); mulk_s1_out_tok(ename); mulk_io_out_cstr(";\n\n");
             continue;
         }
+        if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "table") && pos + 1u < ntoks &&
+            mulk_s1_tok_eq(&mulk_s1_toks[pos + 1u], "record")) {
+            pos++;
+        }
         if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "record") && pos + 1u < ntoks) {
             const MulkS1Tok* rname = &mulk_s1_toks[pos + 1u];
             pos += 2u;
@@ -397,11 +516,16 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
             if (pos < ntoks) pos++;
             mulk_io_out_cstr("typedef struct "); mulk_s1_out_tok(rname); mulk_io_out_cstr(" {\n");
             while (pos < ntoks && !mulk_s1_tok_eq(&mulk_s1_toks[pos], "}")) {
+                if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "@")) {
+                    pos = mulk_s1_skip_attr(pos, ntoks);
+                    continue;
+                }
                 if (mulk_s1_toks[pos].kind == 1u && pos + 2u < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos + 1u], ":")) {
                     const MulkS1Tok* fn = &mulk_s1_toks[pos];
                     pos += 2u;
                     if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], "secret")) pos++;
                     const char* ft = (pos < ntoks) ? mulk_s1_map_type(&mulk_s1_toks[pos++]) : "int64_t";
+                    pos = mulk_s1_skip_angles(pos, ntoks);
                     mulk_io_out_cstr("    "); mulk_io_out_cstr(ft); mulk_io_out_byte(' '); mulk_s1_out_tok(fn); mulk_io_out_cstr(";\n");
                 } else {
                     pos++;
@@ -427,6 +551,7 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
                     if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], ":")) {
                         pos++;
                         if (pos < ntoks) ptypes[np] = mulk_s1_map_type(&mulk_s1_toks[pos++]);
+                        pos = mulk_s1_skip_angles(pos, ntoks);
                     }
                     np++;
                 }
@@ -437,6 +562,7 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
             if (pos < ntoks && mulk_s1_tok_eq(&mulk_s1_toks[pos], "->")) {
                 pos++;
                 if (pos < ntoks) rty = mulk_s1_map_type(&mulk_s1_toks[pos++]);
+                pos = mulk_s1_skip_angles(pos, ntoks);
             }
             while (pos < ntoks && !mulk_s1_tok_eq(&mulk_s1_toks[pos], "{")) pos++;
             mulk_io_out_cstr("static "); mulk_io_out_cstr(rty); mulk_io_out_byte(' ');
@@ -461,6 +587,16 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
             mulk_io_out_cstr("}\n\n");
             continue;
         }
+        if ((mulk_s1_tok_eq(&mulk_s1_toks[pos], "route") || mulk_s1_tok_eq(&mulk_s1_toks[pos], "endpoint") ||
+             mulk_s1_tok_eq(&mulk_s1_toks[pos], "durable")) && pos + 2u < ntoks) {
+            char rbuf[64];
+            snprintf(rbuf, sizeof(rbuf), "MULK_S1_UNUSED static void mulk_s1_route_%zu(void) {\n", route_count++);
+            while (pos < ntoks && !mulk_s1_tok_eq(&mulk_s1_toks[pos], "{")) pos++;
+            mulk_io_out_cstr(rbuf);
+            pos = mulk_s1_emit_stmt_block(pos, ntoks);
+            mulk_io_out_cstr("}\n\n");
+            continue;
+        }
         if (mulk_s1_tok_eq(&mulk_s1_toks[pos], "test") && pos + 1u < ntoks) {
             char tbuf[48];
             snprintf(tbuf, sizeof(tbuf), "static void mulk_s1_test_%zu(void) {\n", test_count++);
@@ -472,6 +608,7 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
         }
         pos++;
     }
+    (void)route_count;
     mulk_io_out_cstr("int main(void) {\n");
     if (first_task) {
         mulk_io_out_cstr("    mulk_task_"); mulk_s1_out_tok(first_task); mulk_io_out_cstr("();\n");
@@ -488,7 +625,7 @@ static inline int64_t mulk_s1_compile_to_c(int64_t byte_len) {
     return mulk_io_out_flush_env();
 }
 
-/// Emits a deterministic, zero-Rust Stage-2 C23 self-hosted compiler driver when `MULK_STAGE2_OUT` is set.
+/// Emits a deterministic C bootstrap driver template when `MULK_STAGE2_OUT` is set (Stage-0 remains the full toolchain).
 static inline int64_t mulk_io_emit_stage2_bootstrap(int64_t src_bytes, int64_t tok_count, int64_t decl_count) {
     const char* out_path = getenv("MULK_STAGE2_OUT");
     if (!out_path || !*out_path) return 0;

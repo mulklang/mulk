@@ -14,6 +14,8 @@ use mulk_ast::*;
 
 pub struct SemaResult {
     pub diagnostics: Vec<Diagnostic>,
+    /// Audited trusted `@declassifies` functions referenced during checking: `(qualified_fn, resolved_file)`.
+    pub trusted_declassifiers: Vec<(String, String)>,
 }
 
 pub fn analyze_module(module: &Module) -> SemaResult {
@@ -34,17 +36,42 @@ pub fn analyze_program_for_target(
     target: Option<&str>,
     c_symbols: &[String],
 ) -> (SemaResult, Option<u64>, &'static str) {
+    let empty_wcets = HashMap::new();
+    analyze_program_for_target_with_wcets(module, imported, target, c_symbols, &empty_wcets)
+}
+
+pub fn analyze_program_for_target_with_wcets(
+    module: &Module,
+    imported: &[Module],
+    target: Option<&str>,
+    c_symbols: &[String],
+    c_wcets: &HashMap<String, u64>,
+) -> (SemaResult, Option<u64>, &'static str) {
     let mut diagnostics = Vec::new();
-    check_capabilities_program(module, imported, &mut diagnostics);
-    check_secret_taint_program(module, imported, &mut diagnostics);
-    ownership::check_ownership(module, &mut diagnostics);
-    units::check_units(module, &mut diagnostics);
-    tensor::check_tensors(module, &mut diagnostics);
-    let wcet_ns = realtime::check_realtime_for_target(module, target, &mut diagnostics);
+    check_capabilities_program(module, imported, c_symbols, &mut diagnostics);
+    let trusted_declassifiers = check_secret_taint_program(module, imported, &mut diagnostics);
+    ownership::check_ownership_program(module, imported, &mut diagnostics);
     checks::check_program_contracts_and_safety(module, imported, c_symbols, &mut diagnostics);
+    units::check_units_program(module, imported, &mut diagnostics);
+    tensor::check_tensors(module, &mut diagnostics);
+    let wcet_ns = realtime::check_realtime_program_with_ffi_for_target(
+        module,
+        imported,
+        target,
+        c_symbols,
+        c_wcets,
+        &mut diagnostics,
+    );
     db::check_db_and_web_program(module, imported, &mut diagnostics);
     let target_name = realtime::WcetTarget::from_triple(target).profile().name;
-    (SemaResult { diagnostics }, wcet_ns, target_name)
+    (
+        SemaResult {
+            diagnostics,
+            trusted_declassifiers,
+        },
+        wcet_ns,
+        target_name,
+    )
 }
 
 // ============================================================================
@@ -54,7 +81,7 @@ pub fn analyze_program_for_target(
 const BUILTIN_CAPABILITIES: &[&str] = &[
     "canBus", "npu0", "npu1", "gpu0", "radio", "net", "fs", "files", "env", "clock", "console",
     "stdout", "stderr", "log", "print", "println", "gpio", "uart", "spi", "i2c", "socket", "db",
-    "dbReadOnly",
+    "dbReadOnly", "ffi",
 ];
 
 const CAPABILITY_IMPORT_ROOTS: &[&str] = &["hal", "io", "net", "fs", "env", "clock"];
@@ -83,139 +110,716 @@ fn collect_declared_capabilities(module: &Module) -> HashSet<String> {
     caps
 }
 
-fn collect_func_allows(module: &Module, imported: &[Module]) -> HashMap<String, Vec<String>> {
-    let mut map = HashMap::new();
-    for m in imported.iter().chain(std::iter::once(module)) {
+fn cap_satisfied(allowed: &HashSet<String>, req_cap: &str) -> bool {
+    if allowed.contains(req_cap) {
+        return true;
+    }
+    if let Some(root) = req_cap.split('.').next() {
+        if root != req_cap && allowed.contains(root) {
+            return true;
+        }
+    }
+    allowed.contains("db") && req_cap == "dbReadOnly"
+}
+
+fn is_trusted_stdlib_module(m: &Module, std_root: Option<&std::path::Path>) -> bool {
+    let is_std_path = m.path.as_ref().is_some_and(|p| {
+        matches!(
+            p.path.first().map(|s| s.as_str()),
+            Some("std") | Some("mulk")
+        )
+    });
+    if !is_std_path {
+        return false;
+    }
+    match m.source_file.as_deref() {
+        Some(sf) => imports::is_path_in_toolchain_std(sf, std_root),
+        None => false,
+    }
+}
+
+fn module_display_name(m: &Module, idx: usize) -> String {
+    if let Some(p) = &m.path {
+        p.path.join(".")
+    } else if let Some(sf) = &m.source_file {
+        sf.clone()
+    } else {
+        format!("<module#{}>", idx)
+    }
+}
+
+#[derive(Clone)]
+struct CapFnInfo {
+    short_name: String,
+    owner_name: String,
+    declared_allow: HashSet<String>,
+    direct_caps: HashMap<String, Span>,
+    callees: Vec<(usize, Span)>,
+}
+
+struct CapProgramIndex<'a> {
+    modules: Vec<&'a Module>,
+    module_names: Vec<String>,
+    is_stdlib: Vec<bool>,
+    mod_has_c_imports: Vec<bool>,
+    c_sym_set: HashSet<String>,
+    known_caps_per_mod: Vec<HashSet<String>>,
+    fns: Vec<CapFnInfo>,
+    /// `(mod_idx, short_name)` -> list of FnIds
+    by_mod_short: HashMap<(usize, String), Vec<usize>>,
+    /// `(mod_idx, TypeName, method_name)` -> FnId
+    by_mod_method: HashMap<(usize, String, String), usize>,
+    /// `short_name` -> all FnIds globally (only used as fallback when no explicit import matches)
+    by_short_global: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> CapProgramIndex<'a> {
+    fn resolve_callee(&self, caller_mod: usize, callee: &Expr) -> Vec<usize> {
+        match &callee.kind {
+            ExprKind::Ident(fn_name) => {
+                if let Some(ids) = self.by_mod_short.get(&(caller_mod, fn_name.clone())) {
+                    return ids.clone();
+                }
+                let mut matched = Vec::new();
+                let caller = self.modules[caller_mod];
+                for imp in &caller.imports {
+                    if imp.c_header.is_some() {
+                        continue;
+                    }
+                    let imp_mod_name = imp.path.join(".");
+                    let symbol_allowed = imp.symbols.is_empty() || imp.symbols.contains(fn_name);
+                    if !symbol_allowed {
+                        continue;
+                    }
+                    for (midx, mname) in self.module_names.iter().enumerate() {
+                        if mname == &imp_mod_name {
+                            if let Some(ids) = self.by_mod_short.get(&(midx, fn_name.clone())) {
+                                matched.extend(ids.iter().copied());
+                            }
+                        }
+                    }
+                }
+                if !matched.is_empty() {
+                    return matched;
+                }
+                // Fallback for synthetic multi-module tests where `module` declarations omit explicit `import` paths
+                if caller.imports.is_empty() {
+                    if let Some(ids) = self.by_short_global.get(fn_name) {
+                        return ids.clone();
+                    }
+                }
+                Vec::new()
+            }
+            ExprKind::Member { target, member } => {
+                if let ExprKind::Ident(prefix) = &target.kind {
+                    let mut matched = Vec::new();
+                    if let Some(&id) = self.by_mod_method.get(&(caller_mod, prefix.clone(), member.clone())) {
+                        matched.push(id);
+                    }
+                    let caller = self.modules[caller_mod];
+                    for imp in &caller.imports {
+                        if imp.c_header.is_some() {
+                            continue;
+                        }
+                        let imp_mod_name = imp.path.join(".");
+                        let sym_ok = imp.symbols.is_empty()
+                            || imp.symbols.contains(prefix)
+                            || imp.symbols.contains(member);
+                        for (midx, mname) in self.module_names.iter().enumerate() {
+                            if mname == &imp_mod_name {
+                                if sym_ok {
+                                    if let Some(&id) =
+                                        self.by_mod_method.get(&(midx, prefix.clone(), member.clone()))
+                                    {
+                                        matched.push(id);
+                                    }
+                                }
+                                if imp.path.last().is_some_and(|l| l == prefix) {
+                                    if let Some(ids) = self.by_mod_short.get(&(midx, member.clone())) {
+                                        matched.extend(ids.iter().copied());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return matched;
+                }
+                // Dotted module path like `lib.evil.exfil`
+                let mut parts = Vec::new();
+                let mut cur = target.as_ref();
+                loop {
+                    match &cur.kind {
+                        ExprKind::Member { target: inner, member: m } => {
+                            parts.push(m.clone());
+                            cur = inner.as_ref();
+                        }
+                        ExprKind::Ident(head) => {
+                            parts.push(head.clone());
+                            break;
+                        }
+                        _ => return Vec::new(),
+                    }
+                }
+                parts.reverse();
+                let target_mod = parts.join(".");
+                let mut matched = Vec::new();
+                for (midx, mname) in self.module_names.iter().enumerate() {
+                    if mname == &target_mod {
+                        if let Some(ids) = self.by_mod_short.get(&(midx, member.clone())) {
+                            matched.extend(ids.iter().copied());
+                        }
+                    }
+                }
+                matched
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn is_direct_c_ffi_call(&self, mod_idx: usize, callee: &Expr, locals: &HashSet<String>) -> bool {
+        if self.is_stdlib[mod_idx] {
+            return false;
+        }
+        let ExprKind::Ident(fn_name) = &callee.kind else {
+            return false;
+        };
+        if locals.contains(fn_name)
+            || matches!(
+                fn_name.as_str(),
+                "assert"
+                    | "assertEq"
+                    | "some"
+                    | "none"
+                    | "ok"
+                    | "err"
+                    | "matmul"
+                    | "tensorZeros"
+                    | "tensorOnes"
+                    | "tensorScale"
+                    | "staticArena"
+                    | "predict"
+                    | "channel"
+                    | "spawn"
+                    | "await"
+                    | "ctSelect"
+                    | "ctSelectU64"
+                    | "aeadSeal"
+                    | "aeadOpen"
+                    | "encrypt"
+                    | "decrypt"
+                    | "seal"
+                    | "sealTelemetry"
+                    | "sealedTagU64"
+                    | "sealedHex"
+                    | "hmac"
+                    | "hmacSha256Hex"
+                    | "wrappingAdd"
+                    | "wrappingSub"
+                    | "wrappingMul"
+                    | "saturatingAdd"
+                    | "saturatingSub"
+                    | "saturatingMul"
+                    | "checkedAdd"
+                    | "checkedSub"
+                    | "checkedMul"
+                    | "sha256"
+                    | "blake3"
+                    | "check"
+                    | "parse"
+                    | "toJsonSchema"
+                    | "toOpenApiSchema"
+                    | "schemaLastError"
+                    | "schemaAgentHint"
+                    | "checkForm"
+                    | "parseForm"
+                    | "checkEnv"
+                    | "parseEnv"
+                    | "checkWire"
+                    | "fromFrames"
+                    | "transform"
+                    | "transformFrame"
+                    | "supervisorTick"
+                    | "dbAutoMigrate"
+                    | "dbInsertRecord"
+                    | "sql"
+                    | "dbTransaction"
+                    | "muidNew"
+                    | "muidNewTyped"
+                    | "muidNewFor"
+                    | "muidNewUuidV7"
+                    | "muidFrom"
+                    | "muidMask"
+                    | "muidUnmask"
+                    | "muidIsValid"
+                    | "muidTimestampMs"
+                    | "muidSeedDeterministic"
+                    | "step"
+                    | "waitSignal"
+            )
+        {
+            return false;
+        }
+        // Check if resolved to a native Mulk function in scope
+        if !self.resolve_callee(mod_idx, callee).is_empty() {
+            return false;
+        }
+        if self.c_sym_set.contains(fn_name) {
+            return true;
+        }
+        // Fallback only when C headers were imported but c_symbols were not extracted by caller
+        self.mod_has_c_imports[mod_idx]
+            && self.c_sym_set.is_empty()
+            && !self.known_caps_per_mod[mod_idx].contains(fn_name)
+            && !self.by_short_global.contains_key(fn_name)
+    }
+}
+
+fn check_capabilities_program(
+    module: &Module,
+    imported: &[Module],
+    c_symbols: &[String],
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut modules: Vec<&Module> = imported.iter().collect();
+    modules.push(module);
+    let main_idx = modules.len() - 1;
+
+    let module_names: Vec<String> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| module_display_name(m, i))
+        .collect();
+    let std_root = imports::find_toolchain_std_root();
+    let is_stdlib: Vec<bool> = modules
+        .iter()
+        .map(|m| is_trusted_stdlib_module(m, std_root.as_deref()))
+        .collect();
+    let mod_has_c_imports: Vec<bool> = modules
+        .iter()
+        .map(|m| m.imports.iter().any(|imp| imp.c_header.is_some()))
+        .collect();
+    let known_caps_per_mod: Vec<HashSet<String>> = modules
+        .iter()
+        .map(|m| collect_declared_capabilities(m))
+        .collect();
+    let c_sym_set: HashSet<String> = c_symbols.iter().cloned().collect();
+
+    let mut fns: Vec<CapFnInfo> = Vec::new();
+    let mut by_mod_short: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+    let mut by_mod_method: HashMap<(usize, String, String), usize> = HashMap::new();
+    let mut by_short_global: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (midx, m) in modules.iter().enumerate() {
         for item in &m.items {
             match item {
                 Item::Func(f) => {
-                    map.insert(f.name.clone(), f.allow.clone().unwrap_or_default());
+                    let id = fns.len();
+                    let declared_allow: HashSet<String> =
+                        f.allow.clone().unwrap_or_default().into_iter().collect();
+                    fns.push(CapFnInfo {
+                        short_name: f.name.clone(),
+                        owner_name: f.name.clone(),
+                        declared_allow,
+                        direct_caps: HashMap::new(),
+                        callees: Vec::new(),
+                    });
+                    by_mod_short.entry((midx, f.name.clone())).or_default().push(id);
+                    by_short_global.entry(f.name.clone()).or_default().push(id);
                 }
                 Item::Impl(im) => {
                     for method in &im.methods {
-                        map.insert(method.name.clone(), method.allow.clone().unwrap_or_default());
-                        map.insert(
-                            format!("{}.{}", im.target.name, method.name),
-                            method.allow.clone().unwrap_or_default(),
-                        );
+                        let id = fns.len();
+                        let owner_name = format!("{}.{}", im.target.name, method.name);
+                        let declared_allow: HashSet<String> =
+                            method.allow.clone().unwrap_or_default().into_iter().collect();
+                        fns.push(CapFnInfo {
+                            short_name: owner_name.clone(),
+                            owner_name,
+                            declared_allow,
+                            direct_caps: HashMap::new(),
+                            callees: Vec::new(),
+                        });
+                        by_mod_method.insert((midx, im.target.name.clone(), method.name.clone()), id);
+                        by_short_global.entry(method.name.clone()).or_default().push(id);
                     }
                 }
                 _ => {}
             }
         }
     }
-    map
-}
 
-fn check_capabilities_program(module: &Module, imported: &[Module], diags: &mut Vec<Diagnostic>) {
-    let known_caps = collect_declared_capabilities(module);
-    let func_allows = collect_func_allows(module, imported);
+    let mut idx = CapProgramIndex {
+        modules,
+        module_names,
+        is_stdlib,
+        mod_has_c_imports,
+        c_sym_set,
+        known_caps_per_mod,
+        fns,
+        by_mod_short,
+        by_mod_method,
+        by_short_global,
+    };
 
-    for item in &module.items {
-        match item {
-            Item::Task(t) => {
-                let mut allowed: HashSet<String> = HashSet::new();
-                for raw in t.allow.as_deref().unwrap_or(&[]) {
-                    allowed.insert(raw.clone());
-                    allowed.insert(raw.split('.').next().unwrap_or(raw).to_string());
-                }
-                let mut locals: HashSet<String> = t.params.iter().map(|p| p.name.clone()).collect();
-                let mut checker = CapChecker {
-                    owner_kind: "task",
-                    owner_name: &t.name,
-                    allowed: &allowed,
-                    known_caps: &known_caps,
-                    func_allows: &func_allows,
-                    diags,
-                };
-                checker.visit_block(&t.body, &mut locals);
-            }
-            Item::Func(f) => {
-                let mut allowed: HashSet<String> = HashSet::new();
-                for raw in f.allow.as_deref().unwrap_or(&[]) {
-                    allowed.insert(raw.clone());
-                    allowed.insert(raw.split('.').next().unwrap_or(raw).to_string());
-                }
-                let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-                let mut checker = CapChecker {
-                    owner_kind: "func",
-                    owner_name: &f.name,
-                    allowed: &allowed,
-                    known_caps: &known_caps,
-                    func_allows: &func_allows,
-                    diags,
-                };
-                checker.visit_block(&f.body, &mut locals);
-            }
-            Item::Impl(im) => {
-                for f in &im.methods {
-                    let allowed: HashSet<String> = f.allow.clone().unwrap_or_default().into_iter().collect();
+    // Pass 1a: collect direct capability uses and outgoing edges for every Func / Impl method across ALL modules
+    let fn_count = idx.fns.len();
+    let mut collected_bodies: Vec<(HashMap<String, Span>, Vec<(usize, Span)>)> =
+        Vec::with_capacity(fn_count);
+    for (midx, m) in idx.modules.iter().enumerate() {
+        for item in &m.items {
+            match item {
+                Item::Func(f) => {
                     let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-                    let mut checker = CapChecker {
-                        owner_kind: "func",
-                        owner_name: &f.name,
-                        allowed: &allowed,
-                        known_caps: &known_caps,
-                        func_allows: &func_allows,
-                        diags,
+                    let mut collector = CapBodyCollector {
+                        idx: &idx,
+                        mod_idx: midx,
+                        direct_caps: HashMap::new(),
+                        callees: Vec::new(),
                     };
-                    checker.visit_block(&f.body, &mut locals);
+                    collector.visit_block(&f.body, &mut locals);
+                    collected_bodies.push((collector.direct_caps, collector.callees));
+                }
+                Item::Impl(im) => {
+                    for method in &im.methods {
+                        let mut locals: HashSet<String> =
+                            method.params.iter().map(|p| p.name.clone()).collect();
+                        let mut collector = CapBodyCollector {
+                            idx: &idx,
+                            mod_idx: midx,
+                            direct_caps: HashMap::new(),
+                            callees: Vec::new(),
+                        };
+                        collector.visit_block(&method.body, &mut locals);
+                        collected_bodies.push((collector.direct_caps, collector.callees));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    debug_assert_eq!(collected_bodies.len(), fn_count);
+    for (i, (direct_caps, callees)) in collected_bodies.into_iter().enumerate() {
+        idx.fns[i].direct_caps = direct_caps;
+        idx.fns[i].callees = callees;
+    }
+
+    // Pass 1b: transitive fixpoint over the whole-program call graph (handles chains + mutual recursion)
+    // `eff_req[fn_id]` maps `cap_name -> transitive call chain (empty if direct in fn_id)`
+    let mut eff_req: Vec<HashMap<String, String>> = vec![HashMap::new(); fn_count];
+    for (id, info) in idx.fns.iter().enumerate() {
+        for cap in &info.declared_allow {
+            eff_req[id].entry(cap.clone()).or_default();
+        }
+        for cap in info.direct_caps.keys() {
+            eff_req[id].entry(cap.clone()).or_default();
+        }
+    }
+    loop {
+        let mut changed = false;
+        for u in 0..fn_count {
+            let edges = idx.fns[u].callees.clone();
+            for (v, _) in edges {
+                let v_name = idx.fns[v].short_name.clone();
+                let v_reqs: Vec<(String, String)> = eff_req[v]
+                    .iter()
+                    .map(|(k, chain)| (k.clone(), chain.clone()))
+                    .collect();
+                for (cap, v_chain) in v_reqs {
+                    if !eff_req[u].contains_key(&cap) {
+                        let next_chain = if v_chain.is_empty() {
+                            v_name.clone()
+                        } else {
+                            format!("{} -> {}", v_name, v_chain)
+                        };
+                        eff_req[u].insert(cap, next_chain);
+                        changed = true;
+                    }
                 }
             }
-            Item::Test(t) => {
-                if let Some(allow_list) = &t.allow {
-                    let allowed: HashSet<String> = allow_list.iter().cloned().collect();
-                    let mut locals = HashSet::new();
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Pass 1c: verify EVERY callable item across imported modules AND main module against its own `allow`
+    let mut fn_cursor = 0usize;
+    for (midx, m) in idx.modules.iter().enumerate() {
+        let file_tag = if midx != main_idx {
+            m.source_file
+                .clone()
+                .or_else(|| m.path.as_ref().map(|p| format!("{}.mlk", p.path.join("/"))))
+        } else {
+            None
+        };
+
+        for item in &m.items {
+            match item {
+                Item::Task(t) => {
+                    let allowed: HashSet<String> =
+                        t.allow.clone().unwrap_or_default().into_iter().collect();
+                    let mut locals: HashSet<String> = t.params.iter().map(|p| p.name.clone()).collect();
                     let mut checker = CapChecker {
-                        owner_kind: "test",
+                        idx: &idx,
+                        eff_req: &eff_req,
+                        mod_idx: midx,
+                        file_tag: &file_tag,
+                        owner_kind: "task",
                         owner_name: &t.name,
                         allowed: &allowed,
-                        known_caps: &known_caps,
-                        func_allows: &func_allows,
                         diags,
                     };
                     checker.visit_block(&t.body, &mut locals);
                 }
-            }
-            Item::Record(_) | Item::Enum(_) | Item::Trait(_) => {}
-            Item::Route(rt) => {
-                let allowed: HashSet<String> = rt
-                    .allow
-                    .as_ref()
-                    .map(|a| {
-                        a.iter()
-                            .map(|cap| cap.split('.').next().unwrap_or(cap).to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut locals: HashSet<String> = ["db", "req", "path", "query", "headers", "body", "auth", "redis", "queue", "sse", "fleet", "net", "tx", "sp", "out", "row", "o", "orgRow"]
+                Item::Func(f) => {
+                    let allowed: HashSet<String> =
+                        f.allow.clone().unwrap_or_default().into_iter().collect();
+                    let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                    let mut checker = CapChecker {
+                        idx: &idx,
+                        eff_req: &eff_req,
+                        mod_idx: midx,
+                        file_tag: &file_tag,
+                        owner_kind: "func",
+                        owner_name: &f.name,
+                        allowed: &allowed,
+                        diags,
+                    };
+                    checker.visit_block(&f.body, &mut locals);
+                    fn_cursor += 1;
+                }
+                Item::Impl(im) => {
+                    for f in &im.methods {
+                        let allowed: HashSet<String> =
+                            f.allow.clone().unwrap_or_default().into_iter().collect();
+                        let mut locals: HashSet<String> =
+                            f.params.iter().map(|p| p.name.clone()).collect();
+                        let mut checker = CapChecker {
+                            idx: &idx,
+                            eff_req: &eff_req,
+                            mod_idx: midx,
+                            file_tag: &file_tag,
+                            owner_kind: "func",
+                            owner_name: &idx.fns[fn_cursor].owner_name,
+                            allowed: &allowed,
+                            diags,
+                        };
+                        checker.visit_block(&f.body, &mut locals);
+                        fn_cursor += 1;
+                    }
+                }
+                Item::Test(t) => {
+                    if let Some(allow_list) = &t.allow {
+                        let allowed: HashSet<String> = allow_list.iter().cloned().collect();
+                        let mut locals = HashSet::new();
+                        let mut checker = CapChecker {
+                            idx: &idx,
+                            eff_req: &eff_req,
+                            mod_idx: midx,
+                            file_tag: &file_tag,
+                            owner_kind: "test",
+                            owner_name: &t.name,
+                            allowed: &allowed,
+                            diags,
+                        };
+                        checker.visit_block(&t.body, &mut locals);
+                    }
+                }
+                Item::Record(_) | Item::Enum(_) | Item::Trait(_) => {}
+                Item::Route(rt) => {
+                    let allowed: HashSet<String> =
+                        rt.allow.clone().unwrap_or_default().into_iter().collect();
+                    let mut locals: HashSet<String> = [
+                        "db", "req", "path", "query", "headers", "body", "auth", "redis", "queue",
+                        "sse", "fleet", "net", "tx", "sp", "out", "row", "o", "orgRow",
+                    ]
                     .into_iter()
                     .map(str::to_string)
                     .collect();
-                let mut checker = CapChecker {
-                    owner_kind: "route",
-                    owner_name: &rt.path,
-                    allowed: &allowed,
-                    known_caps: &known_caps,
-                    func_allows: &func_allows,
-                    diags,
-                };
-                checker.visit_block(&rt.body, &mut locals);
+                    let mut checker = CapChecker {
+                        idx: &idx,
+                        eff_req: &eff_req,
+                        mod_idx: midx,
+                        file_tag: &file_tag,
+                        owner_kind: "route",
+                        owner_name: &rt.path,
+                        allowed: &allowed,
+                        diags,
+                    };
+                    checker.visit_block(&rt.body, &mut locals);
+                }
             }
         }
     }
 }
 
+struct CapBodyCollector<'a> {
+    idx: &'a CapProgramIndex<'a>,
+    mod_idx: usize,
+    direct_caps: HashMap<String, Span>,
+    callees: Vec<(usize, Span)>,
+}
+
+impl<'a> CapBodyCollector<'a> {
+    fn visit_block(&mut self, block: &Block, locals: &mut HashSet<String>) {
+        let mut scoped_locals = locals.clone();
+        for stmt in &block.stmts {
+            self.visit_stmt(stmt, &mut scoped_locals);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt, locals: &mut HashSet<String>) {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                self.visit_expr(value, locals);
+                locals.insert(name.clone());
+            }
+            Stmt::Assign { target, value, .. } | Stmt::Send { value, target, .. } => {
+                self.visit_expr(target, locals);
+                self.visit_expr(value, locals);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.visit_expr(v, locals);
+                }
+            }
+            Stmt::For { var, start, end, body, .. } => {
+                self.visit_expr(start, locals);
+                self.visit_expr(end, locals);
+                let mut loop_locals = locals.clone();
+                loop_locals.insert(var.clone());
+                self.visit_block(body, &mut loop_locals);
+            }
+            Stmt::While { cond, body, .. } => {
+                self.visit_expr(cond, locals);
+                let mut loop_locals = locals.clone();
+                self.visit_block(body, &mut loop_locals);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::If { cond, then_block, else_block, .. } => {
+                self.visit_expr(cond, locals);
+                self.visit_block(then_block, locals);
+                if let Some(eb) = else_block {
+                    self.visit_block(eb, locals);
+                }
+            }
+            Stmt::IfLet { name, expr, then_block, else_block, .. } => {
+                self.visit_expr(expr, locals);
+                let mut then_locals = locals.clone();
+                then_locals.insert(name.clone());
+                self.visit_block(then_block, &mut then_locals);
+                if let Some(eb) = else_block {
+                    self.visit_block(eb, locals);
+                }
+            }
+            Stmt::Structured { deadline, body, .. } => {
+                if let Some(d) = deadline {
+                    self.visit_expr(d, locals);
+                }
+                self.visit_block(body, locals);
+            }
+            Stmt::Block(b) => self.visit_block(b, locals),
+            Stmt::Expr { expr, .. } => self.visit_expr(expr, locals),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr, locals: &HashSet<String>) {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if !locals.contains(name) && self.idx.known_caps_per_mod[self.mod_idx].contains(name) {
+                    self.direct_caps.entry(name.clone()).or_insert(expr.span);
+                }
+            }
+            ExprKind::List(items) => {
+                for it in items {
+                    self.visit_expr(it, locals);
+                }
+            }
+            ExprKind::RecordLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.visit_expr(v, locals);
+                }
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Ownership { expr: inner, .. }
+            | ExprKind::Secret(inner)
+            | ExprKind::Paren(inner)
+            | ExprKind::Member { target: inner, .. }
+            | ExprKind::OptionalChain { target: inner, .. } => self.visit_expr(inner, locals),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index { target: left, index: right }
+            | ExprKind::Latest { expr: left, fallback: right }
+            | ExprKind::Coalesce { opt: left, fallback: right }
+            | ExprKind::OrFail { expr: left, err: right } => {
+                self.visit_expr(left, locals);
+                self.visit_expr(right, locals);
+            }
+            ExprKind::Call { callee, args } => {
+                if self.idx.is_direct_c_ffi_call(self.mod_idx, callee, locals) {
+                    self.direct_caps.entry("ffi".to_string()).or_insert(callee.span);
+                }
+                let resolved = self.idx.resolve_callee(self.mod_idx, callee);
+                for cid in &resolved {
+                    self.callees.push((*cid, callee.span));
+                }
+                if resolved.is_empty() {
+                    self.visit_expr(callee, locals);
+                }
+                for arg in args {
+                    self.visit_expr(&arg.value, locals);
+                }
+            }
+            ExprKind::Match { subject, arms } => {
+                self.visit_expr(subject, locals);
+                for arm in arms {
+                    let mut arm_locals = locals.clone();
+                    for b in &arm.bindings {
+                        arm_locals.insert(b.clone());
+                    }
+                    self.visit_expr(&arm.body, &mut arm_locals);
+                }
+            }
+            ExprKind::Closure { params, body } => {
+                let mut closure_locals = locals.clone();
+                for p in params {
+                    closure_locals.insert(p.clone());
+                }
+                self.visit_block(body, &mut closure_locals);
+            }
+            ExprKind::Block(body) => {
+                let mut blk_locals = locals.clone();
+                self.visit_block(body, &mut blk_locals);
+            }
+            ExprKind::Int { .. }
+            | ExprKind::Float { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::String(_)
+            | ExprKind::LeadingDot(_) => {}
+        }
+    }
+}
+
 struct CapChecker<'a> {
+    idx: &'a CapProgramIndex<'a>,
+    eff_req: &'a [HashMap<String, String>],
+    mod_idx: usize,
+    file_tag: &'a Option<String>,
     owner_kind: &'a str,
     owner_name: &'a str,
     allowed: &'a HashSet<String>,
-    known_caps: &'a HashSet<String>,
-    func_allows: &'a HashMap<String, Vec<String>>,
     diags: &'a mut Vec<Diagnostic>,
 }
 
 impl<'a> CapChecker<'a> {
+    fn push_diag(&mut self, mut d: Diagnostic) {
+        if let Some(f) = self.file_tag {
+            if d.file.is_none() {
+                d = d.with_file(f.clone());
+            }
+        }
+        self.diags.push(d);
+    }
+
     fn visit_block(&mut self, block: &Block, locals: &mut HashSet<String>) {
         let mut scoped_locals = locals.clone();
         for stmt in &block.stmts {
@@ -242,13 +846,7 @@ impl<'a> CapChecker<'a> {
                     self.visit_expr(v, locals);
                 }
             }
-            Stmt::For {
-                var,
-                start,
-                end,
-                body,
-                ..
-            } => {
+            Stmt::For { var, start, end, body, .. } => {
                 self.visit_expr(start, locals);
                 self.visit_expr(end, locals);
                 let mut loop_locals = locals.clone();
@@ -261,25 +859,14 @@ impl<'a> CapChecker<'a> {
                 self.visit_block(body, &mut loop_locals);
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
-            Stmt::If {
-                cond,
-                then_block,
-                else_block,
-                ..
-            } => {
+            Stmt::If { cond, then_block, else_block, .. } => {
                 self.visit_expr(cond, locals);
                 self.visit_block(then_block, locals);
                 if let Some(eb) = else_block {
                     self.visit_block(eb, locals);
                 }
             }
-            Stmt::IfLet {
-                name,
-                expr,
-                then_block,
-                else_block,
-                ..
-            } => {
+            Stmt::IfLet { name, expr, then_block, else_block, .. } => {
                 self.visit_expr(expr, locals);
                 let mut then_locals = locals.clone();
                 then_locals.insert(name.clone());
@@ -288,9 +875,7 @@ impl<'a> CapChecker<'a> {
                     self.visit_block(eb, locals);
                 }
             }
-            Stmt::Structured {
-                deadline, body, ..
-            } => {
+            Stmt::Structured { deadline, body, .. } => {
                 if let Some(d) = deadline {
                     self.visit_expr(d, locals);
                 }
@@ -308,7 +893,10 @@ impl<'a> CapChecker<'a> {
     fn visit_expr(&mut self, expr: &Expr, locals: &HashSet<String>) {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if !locals.contains(name) && self.known_caps.contains(name) && !self.allowed.contains(name) {
+                if !locals.contains(name)
+                    && self.idx.known_caps_per_mod[self.mod_idx].contains(name)
+                    && !cap_satisfied(self.allowed, name)
+                {
                     self.report_missing_cap(name, expr.span);
                 }
             }
@@ -341,30 +929,54 @@ impl<'a> CapChecker<'a> {
                 self.visit_expr(index, locals);
             }
             ExprKind::Call { callee, args } => {
-                // Check capability attenuation when calling a local function
-                if let ExprKind::Ident(fn_name) = &callee.kind {
-                    if let Some(req_caps) = self.func_allows.get(fn_name) {
-                        for cap in req_caps {
-                            let ok = self.allowed.contains(cap)
-                                || (self.allowed.contains("db")
-                                    && (cap.starts_with("db.") || cap == "dbReadOnly"));
-                            if !ok {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        "E0501",
-                                        format!(
-                                            "{} `{}` calls `{}` which requires undeclared capability `{}`",
-                                            self.owner_kind, self.owner_name, fn_name, cap
-                                        ),
-                                        callee.span,
-                                    )
-                                    .with_hint(format!("add `{}` to `allow: [...]` on `{}`", cap, self.owner_name)),
-                                );
-                            }
+                if self.idx.is_direct_c_ffi_call(self.mod_idx, callee, locals)
+                    && !cap_satisfied(self.allowed, "ffi")
+                {
+                    let c_name = extract_callee_name(callee).unwrap_or_else(|| "c_ffi".to_string());
+                    self.push_diag(
+                        Diagnostic::error(
+                            "E0501",
+                            format!(
+                                "{} `{}` calls C FFI symbol `{}` without declaring capability `ffi`",
+                                self.owner_kind, self.owner_name, c_name
+                            ),
+                            callee.span,
+                        )
+                        .with_hint(format!(
+                            "add `ffi` to `allow: [...]` on `{}` or wrap in a `std` module",
+                            self.owner_name
+                        )),
+                    );
+                }
+                let resolved = self.idx.resolve_callee(self.mod_idx, callee);
+                for cid in &resolved {
+                    let callee_name = &self.idx.fns[*cid].short_name;
+                    let mut reqs: Vec<(&String, &String)> = self.eff_req[*cid].iter().collect();
+                    reqs.sort_by(|a, b| a.0.cmp(b.0));
+                    for (cap, chain) in reqs {
+                        if !cap_satisfied(self.allowed, cap) {
+                            let chain_note = if chain.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" transitively via `{} -> {}`", callee_name, chain)
+                            };
+                            self.push_diag(
+                                Diagnostic::error(
+                                    "E0501",
+                                    format!(
+                                        "{} `{}` calls `{}` which{} requires undeclared capability `{}`",
+                                        self.owner_kind, self.owner_name, callee_name, chain_note, cap
+                                    ),
+                                    callee.span,
+                                )
+                                .with_hint(format!("add `{}` to `allow: [...]` on `{}`", cap, self.owner_name)),
+                            );
                         }
                     }
                 }
-                self.visit_expr(callee, locals);
+                if resolved.is_empty() {
+                    self.visit_expr(callee, locals);
+                }
                 for arg in args {
                     self.visit_expr(&arg.value, locals);
                 }
@@ -378,7 +990,11 @@ impl<'a> CapChecker<'a> {
             ExprKind::Match { subject, arms } => {
                 self.visit_expr(subject, locals);
                 for arm in arms {
-                    self.visit_expr(&arm.body, locals);
+                    let mut arm_locals = locals.clone();
+                    for b in &arm.bindings {
+                        arm_locals.insert(b.clone());
+                    }
+                    self.visit_expr(&arm.body, &mut arm_locals);
                 }
             }
             ExprKind::Closure { params, body } => {
@@ -387,6 +1003,10 @@ impl<'a> CapChecker<'a> {
                     closure_locals.insert(p.clone());
                 }
                 self.visit_block(body, &mut closure_locals);
+            }
+            ExprKind::Block(body) => {
+                let mut blk_locals = locals.clone();
+                self.visit_block(body, &mut blk_locals);
             }
             ExprKind::Int { .. }
             | ExprKind::Float { .. }
@@ -400,7 +1020,7 @@ impl<'a> CapChecker<'a> {
         let mut suggested: Vec<&str> = self.allowed.iter().map(|s| s.as_str()).collect();
         suggested.sort_unstable();
         suggested.push(cap);
-        self.diags.push(
+        self.push_diag(
             Diagnostic::error(
                 "E0501",
                 format!(
@@ -422,153 +1042,627 @@ const SECRET_SINK_FUNCTIONS: &[&str] = &[
     "log", "print", "println", "debug", "trace", "warn", "error", "write", "emit",
 ];
 
-const CRYPTO_SEALING_FUNCTIONS: &[&str] = &[
-    "encrypt",
-    "seal",
-    "sealTelemetry",
-    "hash",
-    "hmac",
-    "sha256",
-    "blake3",
-    "aeadSeal",
-    "ctSelect",
-    "ctSelectU64",
-    "sealPostQuantum",
-    "mulk_aead_chacha_seal",
-    "mulk_muid_mask",
-    "muidMask",
-];
+fn is_trusted_declassify_module(m: &Module, std_root: Option<&std::path::Path>) -> bool {
+    if !is_trusted_stdlib_module(m, std_root) {
+        return false;
+    }
+    let Some(p) = &m.path else {
+        return false;
+    };
+    let joined = p.path.join(".");
+    joined == "std.crypto" || joined.starts_with("std.crypto.") || joined == "std.id"
+}
 
-fn check_secret_taint_program(module: &Module, imported: &[Module], diags: &mut Vec<Diagnostic>) {
+#[derive(Clone, Default)]
+struct SecretState {
+    vars: HashSet<String>,
+    fields: HashSet<(String, String)>,
+    recs_with_secret: HashSet<String>,
+    var_types: HashMap<String, String>,
+}
+
+impl SecretState {
+    fn clear_var(&mut self, name: &str) {
+        self.vars.remove(name);
+        self.recs_with_secret.remove(name);
+        self.var_types.remove(name);
+        self.fields.retain(|(v, _)| v != name);
+    }
+
+    fn merge_outer_from(&mut self, child: &SecretState, outer_vars: &HashSet<String>) {
+        for v in outer_vars {
+            if child.vars.contains(v) {
+                self.vars.insert(v.clone());
+            }
+            if child.recs_with_secret.contains(v) {
+                self.recs_with_secret.insert(v.clone());
+            }
+            if let Some(rt) = child.var_types.get(v) {
+                self.var_types.insert(v.clone(), rt.clone());
+            }
+        }
+        for (v, f) in &child.fields {
+            if outer_vars.contains(v) {
+                self.fields.insert((v.clone(), f.clone()));
+            }
+        }
+    }
+
+    fn outer_snapshot(&self) -> HashSet<String> {
+        let mut out: HashSet<String> = self.vars.iter().cloned().collect();
+        out.extend(self.recs_with_secret.iter().cloned());
+        out.extend(self.var_types.keys().cloned());
+        for (v, _) in &self.fields {
+            out.insert(v.clone());
+        }
+        out
+    }
+}
+
+struct SecretProgramContext<'a> {
+    modules: Vec<&'a Module>,
+    module_names: Vec<String>,
+    /// Functions validated with `@declassifies` inside trusted `std.crypto*` / `std.id`: key = (mod_idx, fn_name)
+    trusted_declassifiers: HashSet<(usize, String)>,
+    /// Functions defined in user/program modules by short name (preventing shadowing of built-in primitives)
+    defined_fn_fqns: HashMap<(usize, String), usize>,
+    by_mod_short: HashMap<(usize, String), usize>,
+    known_records: HashSet<String>,
+    rec_secret_fields: HashMap<String, HashSet<String>>,
+    rec_field_types: HashMap<(String, String), String>,
+    fn_return_types: HashMap<(usize, String), String>,
+    /// Functions whose return value is verified free of un-declassified secrets along every return path
+    clean_return_funcs: HashSet<(usize, String)>,
+}
+
+impl<'a> SecretProgramContext<'a> {
+    fn record_has_any_secret(&self, rec_name: &str, visited: &mut HashSet<String>) -> bool {
+        if !visited.insert(rec_name.to_string()) {
+            return false;
+        }
+        if self
+            .rec_secret_fields
+            .get(rec_name)
+            .is_some_and(|fs| !fs.is_empty())
+        {
+            return true;
+        }
+        for ((r, _), fty) in &self.rec_field_types {
+            if r == rec_name && self.known_records.contains(fty) && self.record_has_any_secret(fty, visited) {
+                return true;
+            }
+        }
+        false
+    }
+    fn resolve_func(&self, caller_mod: usize, callee: &Expr) -> Option<(usize, String)> {
+        match &callee.kind {
+            ExprKind::Ident(fn_name) => {
+                if self.by_mod_short.contains_key(&(caller_mod, fn_name.clone())) {
+                    return Some((caller_mod, fn_name.clone()));
+                }
+                let caller = self.modules[caller_mod];
+                for imp in &caller.imports {
+                    if imp.c_header.is_some() {
+                        continue;
+                    }
+                    let imp_mod_name = imp.path.join(".");
+                    let sym_ok = imp.symbols.is_empty() || imp.symbols.contains(fn_name);
+                    if !sym_ok {
+                        continue;
+                    }
+                    for (midx, mname) in self.module_names.iter().enumerate() {
+                        if mname == &imp_mod_name && self.by_mod_short.contains_key(&(midx, fn_name.clone())) {
+                            return Some((midx, fn_name.clone()));
+                        }
+                    }
+                }
+                None
+            }
+            ExprKind::Member { target, member } => {
+                if let ExprKind::Ident(prefix) = &target.kind {
+                    let caller = self.modules[caller_mod];
+                    for imp in &caller.imports {
+                        if imp.c_header.is_some() {
+                            continue;
+                        }
+                        let imp_mod_name = imp.path.join(".");
+                        if imp.path.last().is_some_and(|l| l == prefix) {
+                            for (midx, mname) in self.module_names.iter().enumerate() {
+                                if mname == &imp_mod_name
+                                    && self.by_mod_short.contains_key(&(midx, member.clone()))
+                                {
+                                    return Some((midx, member.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+fn check_secret_taint_program(
+    module: &Module,
+    imported: &[Module],
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<(String, String)> {
+    let std_root = imports::find_toolchain_std_root();
     let mut secret_table_cols: HashSet<String> = HashSet::new();
-    for m in imported.iter().chain(std::iter::once(module)) {
+    let mut modules: Vec<&Module> = imported.iter().collect();
+    modules.push(module);
+    let main_idx = modules.len() - 1;
+
+    let module_names: Vec<String> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| module_display_name(m, i))
+        .collect();
+
+    let mut trusted_declassifiers: HashSet<(usize, String)> = HashSet::new();
+    let mut trusted_declassifier_sources: Vec<(String, String)> = Vec::new();
+    let mut defined_fn_fqns: HashMap<(usize, String), usize> = HashMap::new();
+    let mut by_mod_short: HashMap<(usize, String), usize> = HashMap::new();
+    let mut known_records: HashSet<String> = HashSet::new();
+    let mut rec_secret_fields: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut rec_field_types: HashMap<(String, String), String> = HashMap::new();
+    let mut fn_return_types: HashMap<(usize, String), String> = HashMap::new();
+
+    for (midx, m) in modules.iter().enumerate() {
+        let is_crypto_std = is_trusted_declassify_module(m, std_root.as_deref());
+        let file_tag = if midx != main_idx {
+            m.source_file
+                .clone()
+                .or_else(|| m.path.as_ref().map(|p| format!("{}.mlk", p.path.join("/"))))
+        } else {
+            None
+        };
+        if let Some(p) = &m.path {
+            let is_reserved_ns = matches!(
+                p.path.first().map(|s| s.as_str()),
+                Some("std") | Some("mulk")
+            );
+            if is_reserved_ns && !is_trusted_stdlib_module(m, std_root.as_deref()) {
+                let mut d = Diagnostic::error(
+                    "E0510",
+                    format!(
+                        "module namespace `{}` is reserved for the Mulk toolchain standard library",
+                        p.path.join(".")
+                    ),
+                    p.span,
+                )
+                .with_hint("only modules resolved from the toolchain `std/` root may declare `std.*` or `mulk.*`");
+                if let Some(ref ft) = file_tag {
+                    d = d.with_file(ft.clone());
+                }
+                diags.push(d);
+            }
+        }
         for item in &m.items {
-            if let Item::Record(r) = item {
-                if r.is_table {
+            match item {
+                Item::Record(r) => {
+                    known_records.insert(r.name.clone());
+                    let entry = rec_secret_fields.entry(r.name.clone()).or_default();
                     for fl in &r.fields {
+                        rec_field_types.insert((r.name.clone(), fl.name.clone()), fl.ty.name.clone());
                         if fl.is_secret || fl.annotations.iter().any(|a| a.starts_with("@encrypted")) {
-                            secret_table_cols.insert(fl.name.clone());
+                            entry.insert(fl.name.clone());
+                            if r.is_table {
+                                secret_table_cols.insert(fl.name.clone());
+                            }
                         }
                     }
                 }
+                Item::Func(f) => {
+                    by_mod_short.insert((midx, f.name.clone()), midx);
+                    defined_fn_fqns.insert((midx, f.name.clone()), midx);
+                    if let Some(rt) = &f.return_type {
+                        fn_return_types.insert((midx, f.name.clone()), rt.name.clone());
+                    }
+                    if f.declassifies {
+                        if is_crypto_std {
+                            trusted_declassifiers.insert((midx, f.name.clone()));
+                            let src = m
+                                .source_file
+                                .clone()
+                                .unwrap_or_else(|| "<unknown>".to_string());
+                            trusted_declassifier_sources.push((
+                                format!("{}.{}", module_names[midx], f.name),
+                                src,
+                            ));
+                        } else {
+                            let mut d = Diagnostic::error(
+                                "E0510",
+                                format!(
+                                    "`@declassifies` on `{}` is restricted to modules resolved from the toolchain `std/crypto` or `std/id` root",
+                                    f.name
+                                ),
+                                f.span,
+                            )
+                            .with_hint("use explicit `declassify(expr, \"reason\")` for audited declassification in user code");
+                            if let Some(ref ft) = file_tag {
+                                d = d.with_file(ft.clone());
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    for item in &module.items {
-        match item {
-            Item::Task(t) => {
-                let mut tainted = HashSet::new();
-                for p in &t.params {
-                    if p.is_secret {
-                        tainted.insert(p.name.clone());
-                    }
-                }
-                let mut checker = SecretChecker { diags, secret_table_cols: &secret_table_cols };
-                checker.visit_block(&t.body, &mut tainted);
+
+fn seed_secret_params(
+    params: &[Param],
+    ctx: &SecretProgramContext<'_>,
+    declared_vars: &mut HashSet<String>,
+    st: &mut SecretState,
+) {
+    for p in params {
+        declared_vars.insert(p.name.clone());
+        if ctx.known_records.contains(&p.ty.name) {
+            st.var_types.insert(p.name.clone(), p.ty.name.clone());
+            if ctx.record_has_any_secret(&p.ty.name, &mut HashSet::new()) {
+                st.recs_with_secret.insert(p.name.clone());
             }
-            Item::Func(f) => {
-                let mut tainted = HashSet::new();
-                for p in &f.params {
-                    if p.is_secret {
-                        tainted.insert(p.name.clone());
-                    }
+            if let Some(fs) = ctx.rec_secret_fields.get(&p.ty.name) {
+                for f in fs {
+                    st.fields.insert((p.name.clone(), f.clone()));
                 }
-                let mut checker = SecretChecker { diags, secret_table_cols: &secret_table_cols };
-                checker.visit_block(&f.body, &mut tainted);
             }
-            Item::Impl(im) => {
-                for f in &im.methods {
-                    let mut tainted = HashSet::new();
+        }
+        if p.is_secret {
+            st.vars.insert(p.name.clone());
+        }
+    }
+}
+
+    let mut ctx = SecretProgramContext {
+        modules: modules.clone(),
+        module_names,
+        trusted_declassifiers,
+        defined_fn_fqns,
+        by_mod_short,
+        known_records,
+        rec_secret_fields,
+        rec_field_types,
+        fn_return_types,
+        clean_return_funcs: HashSet::new(),
+    };
+
+    // Pre-pass (3-iteration fixpoint): determine which functions clean all returned secrets
+    // via `declassify(...)` or public literals so callers can use the returned public value
+    // directly without redundant call-site declassification (P1-18).
+    for _pass in 0..3 {
+        let mut discovered_clean = HashSet::new();
+        for (midx, m) in modules.iter().enumerate() {
+            let is_crypto_std = is_trusted_declassify_module(m, std_root.as_deref());
+            for item in &m.items {
+                if let Item::Func(f) = item {
+                    let returns_secret_record = f.return_type.as_ref().is_some_and(|rt| {
+                        ctx.known_records.contains(&rt.name)
+                            && ctx.record_has_any_secret(&rt.name, &mut HashSet::new())
+                    });
+                    if returns_secret_record || f.return_type.as_ref().is_some_and(|rt| rt.name == "Sealed") {
+                        continue;
+                    }
+                    let mut st = SecretState::default();
+                    let mut declared_vars = HashSet::new();
+                    seed_secret_params(&f.params, &ctx, &mut declared_vars, &mut st);
+                    // Also seed non-secret params so pass-through `id(x)` stays taint-sensitive
+                    // while explicit `declassify(...)` returns cleanly.
                     for p in &f.params {
-                        if p.is_secret {
-                            tainted.insert(p.name.clone());
-                        }
+                        st.vars.insert(p.name.clone());
                     }
-                    let mut checker = SecretChecker { diags, secret_table_cols: &secret_table_cols };
-                    checker.visit_block(&f.body, &mut tainted);
+                    let mut scratch_diags = Vec::new();
+                    let mut checker = SecretChecker {
+                        ctx: &ctx,
+                        mod_idx: midx,
+                        file_tag: &None,
+                        in_trusted_crypto: is_crypto_std,
+                        diags: &mut scratch_diags,
+                        secret_table_cols: &secret_table_cols,
+                        declared_vars,
+                        returns_secret: false,
+                    };
+                    checker.visit_block(&f.body, &mut st);
+                    if !checker.returns_secret {
+                        discovered_clean.insert((midx, f.name.clone()));
+                    }
                 }
             }
-            Item::Test(t) => {
-                let mut tainted = HashSet::new();
-                let mut checker = SecretChecker { diags, secret_table_cols: &secret_table_cols };
-                checker.visit_block(&t.body, &mut tainted);
-            }
-            Item::Record(_) | Item::Enum(_) | Item::Trait(_) => {}
-            Item::Route(rt) => {
-                let mut tainted = HashSet::new();
-                let mut checker = SecretChecker { diags, secret_table_cols: &secret_table_cols };
-                checker.visit_block(&rt.body, &mut tainted);
+        }
+        ctx.clean_return_funcs = discovered_clean;
+    }
+
+    for (midx, m) in modules.iter().enumerate() {
+        let file_tag = if midx != main_idx {
+            m.source_file
+                .clone()
+                .or_else(|| m.path.as_ref().map(|p| format!("{}.mlk", p.path.join("/"))))
+        } else {
+            None
+        };
+        let is_crypto_std = is_trusted_declassify_module(m, std_root.as_deref());
+        for item in &m.items {
+            match item {
+                Item::Task(t) => {
+                    let mut st = SecretState::default();
+                    let mut declared_vars = HashSet::new();
+                    seed_secret_params(&t.params, &ctx, &mut declared_vars, &mut st);
+                    let mut checker = SecretChecker {
+                        ctx: &ctx,
+                        mod_idx: midx,
+                        file_tag: &file_tag,
+                        in_trusted_crypto: is_crypto_std,
+                        diags,
+                        secret_table_cols: &secret_table_cols,
+                        declared_vars,
+                        returns_secret: false,
+                    };
+                    checker.visit_block(&t.body, &mut st);
+                }
+                Item::Func(f) => {
+                    let mut st = SecretState::default();
+                    let mut declared_vars = HashSet::new();
+                    seed_secret_params(&f.params, &ctx, &mut declared_vars, &mut st);
+                    let mut checker = SecretChecker {
+                        ctx: &ctx,
+                        mod_idx: midx,
+                        file_tag: &file_tag,
+                        in_trusted_crypto: is_crypto_std,
+                        diags,
+                        secret_table_cols: &secret_table_cols,
+                        declared_vars,
+                        returns_secret: false,
+                    };
+                    checker.visit_block(&f.body, &mut st);
+                }
+                Item::Impl(im) => {
+                    for f in &im.methods {
+                        let mut st = SecretState::default();
+                        let mut declared_vars = HashSet::new();
+                        seed_secret_params(&f.params, &ctx, &mut declared_vars, &mut st);
+                        let mut checker = SecretChecker {
+                            ctx: &ctx,
+                            mod_idx: midx,
+                            file_tag: &file_tag,
+                            in_trusted_crypto: is_crypto_std,
+                            diags,
+                            secret_table_cols: &secret_table_cols,
+                            declared_vars,
+                            returns_secret: false,
+                        };
+                        checker.visit_block(&f.body, &mut st);
+                    }
+                }
+                Item::Test(t) => {
+                    let mut st = SecretState::default();
+                    let mut checker = SecretChecker {
+                        ctx: &ctx,
+                        mod_idx: midx,
+                        file_tag: &file_tag,
+                        in_trusted_crypto: is_crypto_std,
+                        diags,
+                        secret_table_cols: &secret_table_cols,
+                        declared_vars: HashSet::new(),
+                        returns_secret: false,
+                    };
+                    checker.visit_block(&t.body, &mut st);
+                }
+                Item::Record(_) | Item::Enum(_) | Item::Trait(_) => {}
+                Item::Route(rt) => {
+                    let mut st = SecretState::default();
+                    let mut checker = SecretChecker {
+                        ctx: &ctx,
+                        mod_idx: midx,
+                        file_tag: &file_tag,
+                        in_trusted_crypto: is_crypto_std,
+                        diags,
+                        secret_table_cols: &secret_table_cols,
+                        declared_vars: HashSet::new(),
+                        returns_secret: false,
+                    };
+                    checker.visit_block(&rt.body, &mut st);
+                }
             }
         }
     }
+    trusted_declassifier_sources
 }
 
 struct SecretChecker<'a> {
+    ctx: &'a SecretProgramContext<'a>,
+    mod_idx: usize,
+    file_tag: &'a Option<String>,
+    in_trusted_crypto: bool,
     diags: &'a mut Vec<Diagnostic>,
     secret_table_cols: &'a HashSet<String>,
+    declared_vars: HashSet<String>,
+    returns_secret: bool,
 }
 
 impl<'a> SecretChecker<'a> {
-    fn visit_block(&mut self, block: &Block, tainted: &mut HashSet<String>) {
-        let mut scoped_tainted = tainted.clone();
-        for stmt in &block.stmts {
-            self.visit_stmt(stmt, &mut scoped_tainted);
+    fn push_diag(&mut self, mut d: Diagnostic) {
+        if let Some(f) = self.file_tag {
+            if d.file.is_none() {
+                d = d.with_file(f.clone());
+            }
         }
+        self.diags.push(d);
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt, tainted: &mut HashSet<String>) {
+    fn visit_block(&mut self, block: &Block, st: &mut SecretState) {
+        let saved_declared = self.declared_vars.clone();
+        let mut child_st = st.clone();
+        for stmt in &block.stmts {
+            self.visit_stmt(stmt, &mut child_st);
+        }
+        let outer = saved_declared.union(&st.outer_snapshot()).cloned().collect();
+        st.merge_outer_from(&child_st, &outer);
+        self.declared_vars = saved_declared;
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt, st: &mut SecretState) {
         match stmt {
             Stmt::Let {
                 is_secret,
                 name,
+                ty,
                 value,
                 ..
             } => {
-                let val_tainted = self.eval_expr_taint(value, tainted);
-                if *is_secret || val_tainted {
-                    tainted.insert(name.clone());
+                self.declared_vars.insert(name.clone());
+                st.clear_var(name);
+                let rec_ty = ty
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .filter(|n| self.ctx.known_records.contains(n))
+                    .or_else(|| self.infer_record_type(value, st));
+                if let ExprKind::RecordLit { name: rlit_name, fields } = &value.kind {
+                    let mut any_secret_field = false;
+                    for (fname, fval) in fields {
+                        if self.eval_expr_taint(fval, st)
+                            || self.ctx.rec_secret_fields.get(rlit_name).is_some_and(|fs| fs.contains(fname))
+                        {
+                            st.fields.insert((name.clone(), fname.clone()));
+                            any_secret_field = true;
+                        }
+                    }
+                    if let Some(ref rt) = rec_ty {
+                        st.var_types.insert(name.clone(), rt.clone());
+                        if let Some(fs) = self.ctx.rec_secret_fields.get(rt) {
+                            for f in fs {
+                                st.fields.insert((name.clone(), f.clone()));
+                                any_secret_field = true;
+                            }
+                        }
+                        if self.ctx.record_has_any_secret(rt, &mut HashSet::new()) {
+                            any_secret_field = true;
+                        }
+                    }
+                    if *is_secret {
+                        st.vars.insert(name.clone());
+                    } else if any_secret_field {
+                        st.recs_with_secret.insert(name.clone());
+                    }
+                } else if let ExprKind::Ident(src) = &value.kind {
+                    let val_tainted = self.eval_expr_taint(value, st);
+                    let src_fields: Vec<String> = st
+                        .fields
+                        .iter()
+                        .filter(|(v, _)| v == src)
+                        .map(|(_, f)| f.clone())
+                        .collect();
+                    let has_src_fields = !src_fields.is_empty() || st.recs_with_secret.contains(src);
+                    if let Some(rt) = rec_ty {
+                        st.var_types.insert(name.clone(), rt);
+                    }
+                    if *is_secret || (val_tainted && !has_src_fields) {
+                        st.vars.insert(name.clone());
+                    }
+                    if has_src_fields {
+                        st.recs_with_secret.insert(name.clone());
+                        for f in src_fields {
+                            st.fields.insert((name.clone(), f));
+                        }
+                    }
                 } else {
-                    tainted.remove(name);
+                    let val_tainted = self.eval_expr_taint(value, st);
+                    if let Some(ref rt) = rec_ty {
+                        st.var_types.insert(name.clone(), rt.clone());
+                        let mut any_field = false;
+                        if let Some(fs) = self.ctx.rec_secret_fields.get(rt) {
+                            for f in fs {
+                                st.fields.insert((name.clone(), f.clone()));
+                                any_field = true;
+                            }
+                        }
+                        if self.ctx.record_has_any_secret(rt, &mut HashSet::new()) {
+                            any_field = true;
+                        }
+                        if *is_secret {
+                            st.vars.insert(name.clone());
+                        } else if any_field {
+                            st.recs_with_secret.insert(name.clone());
+                        } else if val_tainted {
+                            st.vars.insert(name.clone());
+                        }
+                    } else if *is_secret || val_tainted {
+                        st.vars.insert(name.clone());
+                    }
                 }
             }
             Stmt::Assign { target, value, .. } => {
-                let val_tainted = self.eval_expr_taint(value, tainted);
-                if let ExprKind::Ident(name) = &target.kind {
-                    if val_tainted {
-                        tainted.insert(name.clone());
-                    } else {
-                        tainted.remove(name);
+                match &target.kind {
+                    ExprKind::Ident(name) => {
+                        let val_tainted = self.eval_expr_taint(value, st);
+                        st.clear_var(name);
+                        if let ExprKind::RecordLit { fields, .. } = &value.kind {
+                            let mut any = false;
+                            for (fname, fval) in fields {
+                                if self.eval_expr_taint(fval, st) {
+                                    st.fields.insert((name.clone(), fname.clone()));
+                                    any = true;
+                                }
+                            }
+                            if any {
+                                st.recs_with_secret.insert(name.clone());
+                            }
+                        } else if val_tainted {
+                            st.vars.insert(name.clone());
+                        }
+                    }
+                    ExprKind::Member { target: rec_target, member } => {
+                        let val_tainted = self.eval_expr_taint(value, st);
+                        if let Some(root) = extract_root_ident(rec_target) {
+                            if val_tainted {
+                                st.fields.insert((root.clone(), member.clone()));
+                                st.recs_with_secret.insert(root);
+                            } else {
+                                st.fields.remove(&(root.clone(), member.clone()));
+                                if !st.fields.iter().any(|(v, _)| v == &root) {
+                                    st.recs_with_secret.remove(&root);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let val_tainted = self.eval_expr_taint(value, st);
+                        if val_tainted {
+                            if let Some(root) = extract_root_ident(target) {
+                                st.vars.insert(root);
+                            }
+                        }
                     }
                 }
             }
             Stmt::Send { value, target, .. } => {
-                let val_tainted = self.eval_expr_taint(value, tainted);
-                let _ = self.eval_expr_taint(target, tainted);
+                let val_tainted = self.eval_expr_taint(value, st);
+                let _ = self.eval_expr_taint(target, st);
                 if val_tainted {
-                    self.diags.push(
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot send unencrypted `secret` value to an output sink",
                             value.span,
                         )
-                        .with_hint("encrypt or seal the value first, e.g. `encrypt(data, using: secret key)`"),
+                        .with_hint("encrypt/seal via `std.crypto` or explicit `declassify(expr, \"reason\")`"),
                     );
                 }
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    let _ = self.eval_expr_taint(v, tainted);
+                    if self.eval_expr_taint(v, st) {
+                        self.returns_secret = true;
+                    }
                 }
             }
-            Stmt::For {
-                var,
-                start,
-                end,
-                body,
-                ..
-            } => {
-                if self.eval_expr_taint(start, tainted) {
-                    self.diags.push(
+            Stmt::For { var, start, end, body, .. } => {
+                if self.eval_expr_taint(start, st) {
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot use a `secret` value as a loop bound (timing side-channel)",
@@ -577,8 +1671,8 @@ impl<'a> SecretChecker<'a> {
                         .with_hint("loop bounds must be non-secret constants or public values"),
                     );
                 }
-                if self.eval_expr_taint(end, tainted) {
-                    self.diags.push(
+                if self.eval_expr_taint(end, st) {
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot use a `secret` value as a loop bound (timing side-channel)",
@@ -587,13 +1681,15 @@ impl<'a> SecretChecker<'a> {
                         .with_hint("loop bounds must be non-secret constants or public values"),
                     );
                 }
-                let mut loop_tainted = tainted.clone();
-                loop_tainted.remove(var);
-                self.visit_block(body, &mut loop_tainted);
+                let mut loop_st = st.clone();
+                loop_st.clear_var(var);
+                self.visit_block(body, &mut loop_st);
+                let outer = self.declared_vars.union(&st.outer_snapshot()).cloned().collect();
+                st.merge_outer_from(&loop_st, &outer);
             }
             Stmt::While { cond, body, .. } => {
-                if self.eval_expr_taint(cond, tainted) {
-                    self.diags.push(
+                if self.eval_expr_taint(cond, st) {
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot branch loop on a `secret` condition (timing side-channel)",
@@ -602,18 +1698,15 @@ impl<'a> SecretChecker<'a> {
                         .with_hint("loop conditions must not depend on `secret` values"),
                     );
                 }
-                let mut loop_tainted = tainted.clone();
-                self.visit_block(body, &mut loop_tainted);
+                let mut loop_st = st.clone();
+                self.visit_block(body, &mut loop_st);
+                let outer = self.declared_vars.union(&st.outer_snapshot()).cloned().collect();
+                st.merge_outer_from(&loop_st, &outer);
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
-            Stmt::If {
-                cond,
-                then_block,
-                else_block,
-                ..
-            } => {
-                if self.eval_expr_taint(cond, tainted) {
-                    self.diags.push(
+            Stmt::If { cond, then_block, else_block, .. } => {
+                if self.eval_expr_taint(cond, st) {
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot branch on a `secret` condition (timing side-channel)",
@@ -622,20 +1715,19 @@ impl<'a> SecretChecker<'a> {
                         .with_hint("use constant-time selection instead of branching on secret data"),
                     );
                 }
-                self.visit_block(then_block, tainted);
+                let outer = self.declared_vars.union(&st.outer_snapshot()).cloned().collect();
+                let mut then_st = st.clone();
+                self.visit_block(then_block, &mut then_st);
+                st.merge_outer_from(&then_st, &outer);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, tainted);
+                    let mut else_st = st.clone();
+                    self.visit_block(eb, &mut else_st);
+                    st.merge_outer_from(&else_st, &outer);
                 }
             }
-            Stmt::IfLet {
-                name,
-                expr,
-                then_block,
-                else_block,
-                ..
-            } => {
-                if self.eval_expr_taint(expr, tainted) {
-                    self.diags.push(
+            Stmt::IfLet { name, expr, then_block, else_block, .. } => {
+                if self.eval_expr_taint(expr, st) {
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot branch on a `secret` optional via `if let` (timing side-channel)",
@@ -644,53 +1736,155 @@ impl<'a> SecretChecker<'a> {
                         .with_hint("use constant-time selection instead of branching on secret data"),
                     );
                 }
-                let mut then_tainted = tainted.clone();
-                then_tainted.remove(name);
-                self.visit_block(then_block, &mut then_tainted);
+                let outer = self.declared_vars.union(&st.outer_snapshot()).cloned().collect();
+                let mut then_st = st.clone();
+                then_st.clear_var(name);
+                if let Some(ref rt) = self.infer_record_type(expr, st) {
+                    then_st.var_types.insert(name.clone(), rt.clone());
+                    let mut any_field = false;
+                    if let Some(fs) = self.ctx.rec_secret_fields.get(rt) {
+                        for f in fs {
+                            then_st.fields.insert((name.clone(), f.clone()));
+                            any_field = true;
+                        }
+                    }
+                    if self.ctx.record_has_any_secret(rt, &mut HashSet::new()) {
+                        any_field = true;
+                    }
+                    if any_field {
+                        then_st.recs_with_secret.insert(name.clone());
+                    }
+                }
+                self.visit_block(then_block, &mut then_st);
+                st.merge_outer_from(&then_st, &outer);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, tainted);
+                    let mut else_st = st.clone();
+                    self.visit_block(eb, &mut else_st);
+                    st.merge_outer_from(&else_st, &outer);
                 }
             }
-            Stmt::Structured {
-                deadline, body, ..
-            } => {
+            Stmt::Structured { deadline, body, .. } => {
                 if let Some(d) = deadline {
-                    let _ = self.eval_expr_taint(d, tainted);
+                    let _ = self.eval_expr_taint(d, st);
                 }
-                self.visit_block(body, tainted);
+                self.visit_block(body, st);
             }
-            Stmt::Block(b) => {
-                self.visit_block(b, tainted);
-            }
+            Stmt::Block(b) => self.visit_block(b, st),
             Stmt::Expr { expr, .. } => {
-                let _ = self.eval_expr_taint(expr, tainted);
+                let _ = self.eval_expr_taint(expr, st);
             }
         }
     }
 
-    fn eval_expr_taint(&mut self, expr: &Expr, tainted: &HashSet<String>) -> bool {
+    fn infer_record_type(&self, expr: &Expr, st: &SecretState) -> Option<String> {
         match &expr.kind {
-            ExprKind::Ident(name) => tainted.contains(name),
+            ExprKind::Ident(name) => st.var_types.get(name).cloned(),
+            ExprKind::RecordLit { name, .. } => {
+                if self.ctx.known_records.contains(name) {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            }
+            ExprKind::Paren(inner)
+            | ExprKind::Ownership { expr: inner, .. }
+            | ExprKind::Secret(inner) => self.infer_record_type(inner, st),
+            ExprKind::Latest { expr: inner, .. }
+            | ExprKind::Coalesce { opt: inner, .. }
+            | ExprKind::OrFail { expr: inner, .. } => self.infer_record_type(inner, st),
+            ExprKind::Member { target, member } | ExprKind::OptionalChain { target, member } => {
+                let rec = self.infer_record_type(target, st)?;
+                let fty = self.ctx.rec_field_types.get(&(rec, member.clone()))?;
+                if self.ctx.known_records.contains(fty) {
+                    Some(fty.clone())
+                } else {
+                    None
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if matches!(fn_name.as_str(), "parse" | "tryParse") {
+                        if let Some(arg0) = args.first() {
+                            if let ExprKind::Ident(rec_name) = &arg0.value.kind {
+                                if self.ctx.known_records.contains(rec_name) {
+                                    return Some(rec_name.clone());
+                                }
+                            }
+                        }
+                    }
+                    if self.ctx.known_records.contains(fn_name) {
+                        return Some(fn_name.clone());
+                    }
+                }
+                let resolved = self.ctx.resolve_func(self.mod_idx, callee)?;
+                let ret_ty = self.ctx.fn_return_types.get(&resolved)?;
+                if self.ctx.known_records.contains(ret_ty) {
+                    Some(ret_ty.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_expr_taint(&mut self, expr: &Expr, st: &SecretState) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(name) => st.vars.contains(name) || st.recs_with_secret.contains(name),
             ExprKind::Secret(inner) => {
-                let _ = self.eval_expr_taint(inner, tainted);
+                let _ = self.eval_expr_taint(inner, st);
                 true
             }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Ownership { expr: inner, .. }
-            | ExprKind::Paren(inner) => self.eval_expr_taint(inner, tainted),
+            | ExprKind::Paren(inner) => self.eval_expr_taint(inner, st),
             ExprKind::Binary { left, right, .. } => {
-                let l = self.eval_expr_taint(left, tainted);
-                let r = self.eval_expr_taint(right, tainted);
+                let l = self.eval_expr_taint(left, st);
+                let r = self.eval_expr_taint(right, st);
                 l || r
             }
             ExprKind::Member { target, member }
             | ExprKind::OptionalChain { target, member } => {
-                self.secret_table_cols.contains(member) || self.eval_expr_taint(target, tainted)
+                if self.secret_table_cols.contains(member) {
+                    return true;
+                }
+                if let Some(rec_ty) = self.infer_record_type(target, st) {
+                    if self
+                        .ctx
+                        .rec_secret_fields
+                        .get(&rec_ty)
+                        .is_some_and(|fs| fs.contains(member))
+                    {
+                        return true;
+                    }
+                    if let Some(fty) = self.ctx.rec_field_types.get(&(rec_ty, member.clone())) {
+                        if self.ctx.known_records.contains(fty)
+                            && self.ctx.record_has_any_secret(fty, &mut HashSet::new())
+                        {
+                            return true;
+                        }
+                    }
+                    // Target is a resolved record type and this specific field is non-secret.
+                    return match &target.kind {
+                        ExprKind::Ident(var_name) => {
+                            st.vars.contains(var_name)
+                                || st.fields.contains(&(var_name.clone(), member.clone()))
+                        }
+                        _ => false,
+                    };
+                }
+                if let ExprKind::Ident(var_name) = &target.kind {
+                    if st.vars.contains(var_name) {
+                        return true;
+                    }
+                    return st.fields.contains(&(var_name.clone(), member.clone()));
+                }
+                self.eval_expr_taint(target, st)
             }
             ExprKind::Index { target, index } => {
-                let t = self.eval_expr_taint(target, tainted);
-                if self.eval_expr_taint(index, tainted) {
-                    self.diags.push(
+                let t = self.eval_expr_taint(target, st);
+                if self.eval_expr_taint(index, st) {
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot index array/slice with a `secret` value (cache timing side-channel)",
@@ -704,16 +1898,16 @@ impl<'a> SecretChecker<'a> {
             ExprKind::List(items) => {
                 let mut any = false;
                 for it in items {
-                    if self.eval_expr_taint(it, tainted) {
+                    if self.eval_expr_taint(it, st) {
                         any = true;
                     }
                 }
                 any
             }
-            ExprKind::RecordLit { fields, .. } => {
-                let mut any = false;
+            ExprKind::RecordLit { name, fields } => {
+                let mut any = self.ctx.record_has_any_secret(name, &mut HashSet::new());
                 for (_, v) in fields {
-                    if self.eval_expr_taint(v, tainted) {
+                    if self.eval_expr_taint(v, st) {
                         any = true;
                     }
                 }
@@ -722,8 +1916,8 @@ impl<'a> SecretChecker<'a> {
             ExprKind::Latest { expr: primary, fallback }
             | ExprKind::Coalesce { opt: primary, fallback }
             | ExprKind::OrFail { expr: primary, err: fallback } => {
-                let p = self.eval_expr_taint(primary, tainted);
-                let f = self.eval_expr_taint(fallback, tainted);
+                let p = self.eval_expr_taint(primary, st);
+                let f = self.eval_expr_taint(fallback, st);
                 p || f
             }
             ExprKind::Call { callee, args } => {
@@ -731,16 +1925,66 @@ impl<'a> SecretChecker<'a> {
                 let is_sink = callee_name
                     .as_deref()
                     .is_some_and(|n| SECRET_SINK_FUNCTIONS.contains(&n));
-                let is_sealer = callee_name
-                    .as_deref()
-                    .is_some_and(|n| CRYPTO_SEALING_FUNCTIONS.contains(&n));
+
+                // Explicit `declassify(expr, "reason")`
+                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if fn_name == "declassify" {
+                        let valid_reason = args.len() == 2
+                            && matches!(&args[1].value.kind, ExprKind::String(r) if !r.trim().is_empty());
+                        if !valid_reason {
+                            self.push_diag(
+                                Diagnostic::error(
+                                    "E0510",
+                                    "`declassify(expr, \"reason\")` requires 2 arguments and a non-empty string literal reason",
+                                    expr.span,
+                                )
+                                .with_hint("example: `let pubVal = declassify(secretVal, \"authenticated AEAD tag\")`"),
+                            );
+                        }
+                        if let Some(first) = args.first() {
+                            let _ = self.eval_expr_taint(&first.value, st);
+                        }
+                        return !valid_reason;
+                    }
+                }
+
+                // Resolve native Mulk function in module/imports so user functions CANNOT spoof crypto builtins
+                let resolved_fn = self.ctx.resolve_func(self.mod_idx, callee);
+                let is_trusted_declassifier = resolved_fn
+                    .as_ref()
+                    .is_some_and(|k| self.ctx.trusted_declassifiers.contains(k));
+                let is_key_material_output = resolved_fn
+                    .as_ref()
+                    .is_some_and(|(_, name)| name == "x25519SharedHex")
+                    || (resolved_fn.is_none() && callee_name.as_deref() == Some("x25519SharedHex"));
+
+                let is_unshadowed_builtin_sealer = resolved_fn.is_none()
+                    && match &callee.kind {
+                        ExprKind::Ident(fn_name) => {
+                            !self.ctx.defined_fn_fqns.contains_key(&(self.mod_idx, fn_name.clone()))
+                                && matches!(fn_name.as_str(), "encrypt" | "aeadSeal")
+                        }
+                        _ => false,
+                    };
+                let is_unshadowed_ct_select = resolved_fn.is_none()
+                    && match &callee.kind {
+                        ExprKind::Ident(fn_name) => fn_name == "ctSelect",
+                        _ => false,
+                    };
+
+                if is_unshadowed_ct_select && args.len() == 3 {
+                    let _ = self.eval_expr_taint(&args[0].value, st);
+                    let t1 = self.eval_expr_taint(&args[1].value, st);
+                    let t2 = self.eval_expr_taint(&args[2].value, st);
+                    return t1 || t2;
+                }
 
                 let mut any_arg_tainted = false;
                 for arg in args {
-                    if self.eval_expr_taint(&arg.value, tainted) {
+                    if self.eval_expr_taint(&arg.value, st) {
                         any_arg_tainted = true;
                         if is_sink {
-                            self.diags.push(
+                            self.push_diag(
                                 Diagnostic::error(
                                     "E0510",
                                     format!(
@@ -749,22 +1993,30 @@ impl<'a> SecretChecker<'a> {
                                     ),
                                     arg.value.span,
                                 )
-                                .with_hint("remove secret data from logs/outputs or seal it first"),
+                                .with_hint("remove secret data from logs/outputs or seal via `std.crypto` / `declassify`"),
                             );
                         }
                     }
                 }
 
-                if is_sealer {
-                    // Cryptographic sealing produces ciphertext/digest safe for transmission
+                if is_key_material_output {
+                    true
+                } else if is_trusted_declassifier || is_unshadowed_builtin_sealer {
+                    // Explicit `@declassifies` in trusted `std.crypto*`/`std.id` or unshadowed AEAD primitive
+                    false
+                } else if resolved_fn
+                    .as_ref()
+                    .is_some_and(|k| self.ctx.clean_return_funcs.contains(k))
+                {
                     false
                 } else {
-                    self.eval_expr_taint(callee, tainted) || any_arg_tainted
+                    let _ = self.in_trusted_crypto;
+                    self.eval_expr_taint(callee, st) || any_arg_tainted
                 }
             }
             ExprKind::Match { subject, arms } => {
-                if self.eval_expr_taint(subject, tainted) {
-                    self.diags.push(
+                if self.eval_expr_taint(subject, st) {
+                    self.push_diag(
                         Diagnostic::error(
                             "E0510",
                             "cannot `match` on a `secret` value (timing side-channel)",
@@ -775,17 +2027,26 @@ impl<'a> SecretChecker<'a> {
                 }
                 let mut any = false;
                 for arm in arms {
-                    if self.eval_expr_taint(&arm.body, tainted) {
+                    let mut arm_st = st.clone();
+                    for b in &arm.bindings {
+                        arm_st.clear_var(b);
+                    }
+                    if self.eval_expr_taint(&arm.body, &arm_st) {
                         any = true;
                     }
                 }
                 any
             }
             ExprKind::Closure { params, body } => {
-                let mut sub = tainted.clone();
+                let mut sub = st.clone();
                 for p in params {
-                    sub.remove(p);
+                    sub.clear_var(p);
                 }
+                self.visit_block(body, &mut sub);
+                false
+            }
+            ExprKind::Block(body) => {
+                let mut sub = st.clone();
                 self.visit_block(body, &mut sub);
                 false
             }
@@ -795,6 +2056,16 @@ impl<'a> SecretChecker<'a> {
             | ExprKind::String(_)
             | ExprKind::LeadingDot(_) => false,
         }
+    }
+}
+
+fn extract_root_ident(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::Member { target, .. } | ExprKind::Index { target, .. } => {
+            extract_root_ident(target)
+        }
+        _ => None,
     }
 }
 
@@ -885,6 +2156,7 @@ mod tests {
     fn secret_send_unencrypted_rejected_e0510() {
         let src = r#"
         task t allow: [radio] {
+            let deviceKey = "test-device-key"
             let k = secret deviceKey
             send k to radio
         }
@@ -940,6 +2212,7 @@ mod tests {
     fn encrypt_seals_secret_for_radio() {
         let src = r#"
         task t allow: [radio] {
+            let deviceKey = "test-device-key"
             let sealed = encrypt(42, using: secret deviceKey)
             send sealed to radio
         }

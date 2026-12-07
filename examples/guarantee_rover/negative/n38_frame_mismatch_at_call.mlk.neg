@@ -1,0 +1,14 @@
+// expect-reject: E0313
+module neg.n38
+import hal.{console}
+func alignSensors(read l: LidarFrame) -> BodyFrame
+    allow: []
+{
+    return transform(l)
+}
+task main
+    allow: [console]
+{
+    let b: BodyFrame = defaultBody()
+    send alignSensors(b) to console
+}

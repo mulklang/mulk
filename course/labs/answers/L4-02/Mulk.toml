@@ -1,0 +1,12 @@
+[package]
+name = "door_gateway"
+version = "0.1.0"
+edition = "2027"
+
+[security]
+allowBuildScripts = false
+requireSignedPackages = true
+emitSbom = "cyclonedx"
+
+[dependencies]
+json_fast = { from = "org.mulk/json_fast", version = "1.0.1", allow = [] }

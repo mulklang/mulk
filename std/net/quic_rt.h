@@ -1,4 +1,5 @@
 // std/net/quic_rt.h
+// @mulk-wcet-ns: 1500
 // Zero-heap QUIC framing + real stateful POSIX UDP loopback sockets
 #ifndef MULK_QUIC_RT_H
 #define MULK_QUIC_RT_H

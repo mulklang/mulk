@@ -1,0 +1,74 @@
+// examples/05_domains/02_databases_sql_nosql_vector.mlk
+// Domain Guide 2: Databases (`mulk.db` ORM, SQLite, PostgreSQL Wire v3, MongoDB OP_MSG, Native VectorDB)
+// Run:  mulk run examples/05_domains/02_databases_sql_nosql_vector.mlk
+// Test: mulk test examples/05_domains/02_databases_sql_nosql_vector.mlk
+module examples.domains.databases_sql_nosql_vector
+
+import mulk.db.{dbOpenSqlite, dbSavepoint, dbRollbackTo, dbReleaseSavepoint, dbPgWireCheck, dbClose}
+import std.data.postgres.{pgConnect, pgInsertLedger, pgCommittedTotalCents, pgClose}
+import std.data.mongo.{mongoConnect, mongoInsertOne, mongoFindOne, mongoCount, mongoEncodeOpMsgHex, mongoVerifyOpMsgHex, mongoClose}
+import std.db.vector.{vecOpen, vecUpsert4, vecBestId, vecBestScore, vecQuantizeI8, vecClose}
+import std.core.str.{strContains, strEq}
+import hal.{fs, net, console}
+
+@tenantScoped("orgId")
+table record Account {
+    @key id: Uuid
+    orgId: Uuid
+    balanceCents: i64 limit 0..100000000
+    @version rev: u64 = 1
+}
+
+task main
+    memory: noHeap
+    allow: [db, fs, net, console]
+{
+    // 1. Embedded SQLite3 via compile-time `mulk.db` ORM + SAVEPOINT safety
+    let sdb = dbOpenSqlite(":memory:")
+    assert(sdb >= 0)
+    assertEq(dbAutoMigrate(sdb, Account), 0)
+    assertEq(dbInsertRecord(sdb, Account { id: "acc_1", orgId: "org_a", balanceCents: 50000, rev: 1 }), 0)
+    assert(dbSavepoint(sdb, "sp_debit") >= 0)
+    assertEq(dbInsertRecord(sdb, Account { id: "acc_tmp", orgId: "org_a", balanceCents: 100, rev: 1 }), 0)
+    assert(dbRollbackTo(sdb, "sp_debit") >= 0)
+    assert(dbReleaseSavepoint(sdb, "sp_debit") >= 0)
+    assertEq(sdb.scoped(to: "org_a").from(Account).count(), 1)
+    assertEq(dbClose(sdb), 0)
+    // 2. PostgreSQL Wire v3 framing & ledger check
+    assert(dbPgWireCheck("SELECT id, balance_cents FROM account WHERE org_id = $1", "org_a") > 20)
+    let pg = pgConnect("postgres://mulk:local@127.0.0.1:5432/ledger")
+    assert(pg >= 0)
+    let _ = pgInsertLedger(pg, "pg_ref_01", 4200)
+    assert(pgCommittedTotalCents(pg) >= 4200)
+    assertEq(pgClose(pg), 0)
+    // 3. MongoDB OP_MSG + BSON document store
+    let opHex = mongoEncodeOpMsgHex("insert", "devices", "fleet_db", 7)
+    assertEq(mongoVerifyOpMsgHex(opHex), 1)
+    let mg = mongoConnect("mongodb://127.0.0.1:27017/fleet_db")
+    assert(mg >= 0)
+    assertEq(mongoInsertOne(mg, "devices", "dev_1", "{\"kind\":\"lidar\",\"hz\":20}"), 1)
+    assert(strContains(mongoFindOne(mg, "devices", "_id", "dev_1"), "lidar"))
+    assertEq(mongoCount(mg, "devices"), 1)
+    assertEq(mongoClose(mg), 0)
+    // 4. Native VectorDB cosine search + Int8 quantization checksum
+    let col = vecOpen("sensor_kb", 4, "cosine")
+    assert(col >= 0)
+    assertEq(vecUpsert4(col, "doc_nav", "{\"topic\":\"nav\"}", 0.96, 0.20, 0.05, 0.0), 1)
+    assertEq(vecUpsert4(col, "doc_bat", "{\"topic\":\"power\"}", 0.10, 0.98, 0.10, 0.0), 1)
+    let best = vecBestId(col, "0.95,0.21,0.04,0.0", "topic", "nav")
+    assert(strEq(best, "doc_nav"))
+    assert(vecBestScore(col, "0.95,0.21,0.04,0.0", "topic", "nav") > 0.99)
+    assert(vecQuantizeI8("0.95,0.21,0.04,0.0", 4) != 0)
+    assertEq(vecClose(col), 0)
+    send best to console
+}
+
+test "Multi-database ORM, Mongo OP_MSG, PG wire & VectorDB verification"
+    allow: [db, fs, net]
+{
+    let col = vecOpen("unit_vec", 4, "cosine")
+    assertEq(vecUpsert4(col, "v1", "{\"env\":\"prod\"}", 1.0, 0.0, 0.0, 0.0), 1)
+    assert(strEq(vecBestId(col, "0.99,0.01,0.0,0.0", "env", "prod"), "v1"))
+    assertEq(vecClose(col), 0)
+    assertEq(mongoVerifyOpMsgHex(mongoEncodeOpMsgHex("find", "items", "app", 1)), 1)
+}

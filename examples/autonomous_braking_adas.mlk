@@ -30,12 +30,12 @@ func selectBrakeMode(distanceCm: i64, thresholdCm: i64) -> BrakeCommand
     return BrakeCommand.Release
 }
 
-func brakeTorqueNm(cmd: BrakeCommand, maxDecel: f64) -> f64
+func brakeTorqueNm(cmd: BrakeCommand, maxDecel: NewtonMeters) -> NewtonMeters
     memory: noHeap
     allow: []
 {
     return match cmd {
-        BrakeCommand.Release => 0.0,
+        BrakeCommand.Release => 0.0.Nm,
         BrakeCommand.GentleDecel => -0.4 * maxDecel,
         BrakeCommand.EmergencyStop => -1.0 * maxDecel
     }
@@ -59,7 +59,7 @@ task aebLoop
     let cal = parse(AdasCalibration, from: calJson)
     let fusedRange = fuseRadarToBody(8.5, 0.4)
     let cmd = selectBrakeMode(900, cal.minGapMeters * 100)
-    let appliedTorque = brakeTorqueNm(cmd, 40.0).limit(between: -40.0.Nm, and: 40.0.Nm)
+    let appliedTorque = brakeTorqueNm(cmd, 40.0.Nm).limit(between: -40.0.Nm, and: 40.0.Nm)
     if okCal {
         send appliedTorque to canBus
         send fusedRange + cal.minGapMeters to console

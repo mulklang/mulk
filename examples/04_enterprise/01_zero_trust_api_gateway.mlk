@@ -1,0 +1,78 @@
+// examples/04_enterprise/01_zero_trust_api_gateway.mlk
+// Lesson 4.1 (Enterprise): `.env` config + `mulk.schema` validation + HS256 JWT + `Muid<T>` + AEAD sealing
+// Run:  mulk run examples/04_enterprise/01_zero_trust_api_gateway.mlk
+// Test: mulk test examples/04_enterprise/01_zero_trust_api_gateway.mlk
+module examples.enterprise.zero_trust_api_gateway
+
+import std.net.auth.{signJwtHs256, verifyBearerToken}
+import std.id.{muidNewFor, muidMask, muidUnmask, muidIsValid}
+import std.crypto.{sha256Hex}
+import std.core.str.{strEq, strStartsWith}
+import mulk.schema.{Email, Slug, Port, check, parse}
+import hal.{clock, radio, console}
+
+record GatewayConfig {
+    serviceSlug: Slug
+    port: Port
+    jwtSecret: secret Text limit 16..128
+}
+
+record ApiOrderRequest {
+    customerEmail: Email
+    tenantSlug: Slug
+    amountCents: i64 limit 100..5000000
+    cardToken: secret Text limit 16..64
+}
+
+record OrderReceipt {
+    id: Muid<OrderReceipt>
+}
+
+func loadConfig() -> GatewayConfig
+    memory: noHeap
+    allow: []
+{
+    let rawEnv = "SERVICE_SLUG=payments-edge-gw\nPORT=8443\nJWT_SECRET=mulk-2027-enterprise-hmac-key\n"
+    return parse(GatewayConfig, env: rawEnv)
+}
+
+task main
+    memory: noHeap
+    allow: [clock, radio, console]
+{
+    let cfg = loadConfig()
+    let secret auditKey = "mulk-2027-gateway-aead-audit-key"
+    // 1. Validate untrusted JSON boundary payload with zero heap allocation
+    let body = "{\"customerEmail\":\"cto@acme-robotics.io\",\"tenantSlug\":\"acme-robotics\",\"amountCents\":125000,\"cardToken\":\"tok_live_9876543210abcdef\"}"
+    assert(check(ApiOrderRequest, from: body, maxBytes: 4096, maxDepth: 8))
+    let req = parse(ApiOrderRequest, from: body, maxBytes: 4096, maxDepth: 8)
+    // 2. Mint post-quantum entity-scoped MUID and blind it before external API exposure
+    let internalId = muidNewFor(OrderReceipt)
+    let publicId = muidMask(internalId, secret "gw-blinding-secret-v1")
+    assert(muidIsValid(internalId))
+    assert(strStartsWith(publicId, "pub_"))
+    // 3. Issue and verify RFC 7519 HS256 bearer token
+    let jwt = signJwtHs256("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"acme-robotics\"}", declassify(cfg.jwtSecret, "HS256 internal verification"))
+    assertEq(verifyBearerToken(jwt, "mulk-2027-enterprise-hmac-key"), 1)
+    assertEq(verifyBearerToken(jwt, "forged-key"), 0)
+    // 4. Seal sensitive settlement telemetry for transmission
+    let sealedTotal = encrypt(req.amountCents, using: auditKey)
+    send sealedTotal to radio
+    send cfg.port to console
+    send publicId to console
+    send sha256Hex(publicId) to console
+}
+
+test "Enterprise gateway validates schema, MUID masking, JWT & AEAD roundtrip"
+    allow: [clock]
+{
+    let cfg = loadConfig()
+    assertEq(cfg.port, 8443)
+    let id = muidNewFor(OrderReceipt)
+    let masked = muidMask(id, secret "blind-v1")
+    let unmasked = muidUnmask(masked, secret "blind-v1", "order_receipt")
+    assert(strEq(id, unmasked))
+    let secret k = "enterprise-test-key"
+    let s = encrypt(99500, using: k)
+    assertEq(decrypt(s, using: k), 99500)
+}

@@ -1,0 +1,56 @@
+// examples/01_basics/04_records_and_methods.mlk
+// Lesson 1.4: Structured data with `record` and attached behavior with `impl`
+// Run:  mulk run examples/01_basics/04_records_and_methods.mlk
+// Test: mulk test examples/01_basics/04_records_and_methods.mlk
+module examples.basics.records_and_methods
+
+import hal.{console}
+
+record Waypoint {
+    x: i64
+    y: i64
+    altitudeM: i64
+}
+
+impl Waypoint {
+    func manhattanDistance(read self: Waypoint) -> i64
+        memory: noHeap
+        allow: []
+    {
+        var dx = self.x
+        if dx < 0 {
+            dx = -dx
+        }
+        var dy = self.y
+        if dy < 0 {
+            dy = -dy
+        }
+        return dx + dy
+    }
+
+    func climbBy(read self: Waypoint, deltaM: i64) -> Waypoint
+        memory: noHeap
+        allow: []
+    {
+        return Waypoint { x: self.x, y: self.y, altitudeM: self.altitudeM + deltaM }
+    }
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let home = Waypoint { x: 3, y: -4, altitudeM: 120 }
+    let elevated = home.climbBy(30)
+    send home.manhattanDistance() to console
+    send elevated.altitudeM to console
+}
+
+test "Records and impl methods work without heap allocation"
+    allow: []
+{
+    let p = Waypoint { x: -6, y: 8, altitudeM: 50 }
+    assertEq(p.manhattanDistance(), 14)
+    let p2 = p.climbBy(25)
+    assertEq(p2.altitudeM, 75)
+}

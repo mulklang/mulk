@@ -1,0 +1,57 @@
+// lab: L3-02
+// expect-starter-errors: E0402 E0404
+// require: memory: noHeap, ch.send(, latest ch.tryRecv() or
+// forbid: parallel, race, .wait(, while, to ch
+// allow-max: console
+// require-tests: 2
+// expect-output: [console] 2021
+//
+// ANSWER KEY: Lab L3-02: Bounded channels without silent loss (Mulk Professional Engineer)
+// A sensor burst of 4 readings is pushed into a bounded SPSC channel of capacity 2, then drained.
+// `pumpBurst` is deterministic, heap-free code (`memory: noHeap`), so the real-time rules apply.
+// This program has 3 seeded real-time errors (E0404 x2, E0402) and 1 logic bug the tests catch.
+// Requirements:
+//   - No thread fan-out (`parallel`/`race`) and no blocking (`wait`) in `noHeap` code.
+//   - Drain with a statically bounded `for` loop and the non-blocking `latest ch.tryRecv() or 0`.
+//   - A full channel must never lose data SILENTLY: `send x to ch` discards the result.
+//     Use `ch.send(x)`, which returns `false` when the channel is full, and count the drops.
+//   - Result encoding: dropped * 1000 + sum of the values that were delivered.
+module course.labs.bounded_channels
+
+import hal.{console}
+
+func pumpBurst(base: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    let ch = channel(2)
+    var dropped: i64 = 0
+    for i in 0..<4 {
+        if !ch.send(base + i) {
+            dropped = dropped + 1
+        }
+    }
+    var total: i64 = 0
+    for k in 0..<4 {
+        total = total + (latest ch.tryRecv() or 0)
+    }
+    return dropped * 1000 + total
+}
+
+task main
+    allow: [console]
+{
+    send pumpBurst(10) to console
+}
+
+test "a full channel reports drops"
+    allow: []
+{
+    assertEq(pumpBurst(10), 2021)
+}
+
+test "every delivered value is counted once"
+    allow: []
+{
+    assertEq(pumpBurst(0), 2001)
+}

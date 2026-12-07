@@ -2,7 +2,7 @@
 // Native RFC 6455 WebSocket + Server-Sent Events (SSE) Zero-Heap Verification Suite
 module tests.ws_sse_test
 
-import mulk.web.{webWsAcceptKey, webWsHandshake, webWsVerifyHandshake, webWsEncodeFrameHex, webWsBuildCloseHex, webWsDecodeFrameHex, webWsChannelOpen, webWsSendText, webWsRecvText, webWsPing, webWsPongCount, webWsClose, webWsListenLocal, webWsBoundPort, webWsAcceptClient, webWsConnectLocal, webWsCloseListener, webSseHeaders, webSseFormatEvent, webSseStreamOpen, webSsePublish, webSseStreamCount, webSsePollSince, webSseServeOnce, webSseFetchLocal, webSseStreamClose}
+import mulk.web.{webWsAcceptKey, webWsHandshake, webWsVerifyHandshake, webWsEncodeFrameHex, webWsBuildCloseHex, webWsDecodeFrameHex, webWsChannelOpen, webWsSendText, webWsRecvText, webWsPing, webWsPongCount, webWsClose, webWsListenLocal, webWsBoundPort, webWsAcceptClient, webWsConnectLocal, webWsCloseListener, webSseHeaders, webSseFormatEvent, webSseStreamOpen, webSsePublish, webSseStreamCount, webSsePollSince, webSseServeOnce, webSseFetchLocal, webSseStreamClose, webAlpnSelect, webTlsHandshake, webReactorOpen, webReactorPoll, webReactorBackend, webReactorClose, webRegisterRoute, webTestRequest, webProtoRegister, webProtoNegotiate, webHttpDetectVersion, webH2EncodeFrameHex, webH2DecodeFrameHex, webH3EncodeHeadersHex, webH3DecodeFrameHex, webDispatchVersioned}
 import std.core.str.{strContains, strEq, strLen}
 import hal.{console, net}
 
@@ -13,13 +13,13 @@ test "RFC 6455 Sec-WebSocket-Accept cryptographic vector and Upgrade 101 handsha
     let clientKey = "dGhlIHNhbXBsZSBub25jZQ=="
     let accept = webWsAcceptKey(clientKey)
     assert(strEq(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
-    let req = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let req = "GET /chat HTTP/1.1\r\nHost: ws.mulklang.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     let resp = webWsHandshake(req)
     assert(strContains(resp, "101 Switching Protocols"))
     assert(strContains(resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
     assertEq(webWsVerifyHandshake(clientKey, resp), 1)
     // Missing Upgrade header must fail with 400 Bad Request
-    let badReq = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\n\r\n"
+    let badReq = "GET /chat HTTP/1.1\r\nHost: ws.mulklang.org\r\n\r\n"
     let badResp = webWsHandshake(badReq)
     assert(strContains(badResp, "400 Bad Request"))
     assertEq(webWsVerifyHandshake(clientKey, badResp), 0)
@@ -51,10 +51,10 @@ test "RFC 6455 binary frame XOR masking, unmasking, Ping/Pong and Close codes"
 test "Native SSE framing, multiline data, newline sanitization and Last-Event-ID replay"
     allow: []
 {
-    let hdr = webSseHeaders("https://fleet.mulk.dev")
+    let hdr = webSseHeaders("https://fleet.mulklang.org")
     assert(strContains(hdr, "Content-Type: text/event-stream; charset=utf-8"))
     assert(strContains(hdr, "Cache-Control: no-cache"))
-    assert(strContains(hdr, "Access-Control-Allow-Origin: https://fleet.mulk.dev"))
+    assert(strContains(hdr, "Access-Control-Allow-Origin: https://fleet.mulklang.org"))
     let single = webSseFormatEvent(7, "alert\r\ninject", "line1\nline2", 3000)
     assert(strContains(single, "id: 7\n"))
     assert(strContains(single, "event: alertinject\n"))
@@ -149,4 +149,46 @@ test "Live POSIX TCP loopback SSE text/event-stream and Last-Event-ID"
         assertEq(webSseStreamClose(sseId), 0)
         assertEq(webWsCloseListener(sseSrv), 0)
     }
+}
+
+test "mulk.web TLS 1.3 ALPN negotiation, 0-RTT replay policy, and OS kernel reactor"
+    allow: [net]
+{
+    assert(strEq(webAlpnSelect("http/1.1,h2,h3"), "h3"))
+    assert(strEq(webAlpnSelect("http/1.1,h2"), "h2"))
+    assert(strEq(webAlpnSelect("http/1.1"), "http/1.1"))
+    assert(strEq(webAlpnSelect("ftp"), "err"))
+    assert(strEq(webTlsHandshake("api.mulklang.org", "h2,h3", 1, 1), "tls1.3|h3|ok"))
+    assert(strContains(webTlsHandshake("api.mulklang.org", "h3", 1, 0), "0rtt_replay_blocked"))
+    let rx = webReactorOpen()
+    assert(rx >= 0)
+    assert(webReactorPoll(2) >= 0)
+    let bname = webReactorBackend()
+    assert(strContains(bname, "kqueue") || strContains(bname, "io_uring") || strContains(bname, "epoll") || strContains(bname, "poll"))
+    assertEq(webReactorClose(), 0)
+}
+
+test "multi-version HTTP 1.0/1.1, HTTP/2 binary frames, HTTP/3 QPACK framing, and extensible ALPN registry"
+    allow: [net]
+{
+    assert(strEq(webHttpDetectVersion("GET / HTTP/1.0\r\nHost: x\r\n\r\n"), "HTTP/1.0"))
+    assert(strEq(webHttpDetectVersion("GET / HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1"))
+    assert(strEq(webHttpDetectVersion("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), "HTTP/2.0"))
+    let h2Frame = webH2EncodeFrameHex(0, 1, 1, "{\"v\":2}")
+    assert(strContains(webH2DecodeFrameHex(h2Frame), "ok|7|0|1|1|{\"v\":2}"))
+    let h3Hdr = webH3EncodeHeadersHex("GET", "/v1/health", "edge.mulklang.org")
+    assert(strContains(webH3DecodeFrameHex(h3Hdr), "ok|h3|1|"))
+    let _ = webRegisterRoute("GET", "/v1/multi", 200, "{\"multi\":true}")
+    let d10 = webTestRequest("GET /v1/multi HTTP/1.0\r\nHost: edge.mulklang.org\r\n\r\n")
+    assert(strContains(d10, "HTTP/1.0 200 OK"))
+    assert(strContains(d10, "Alt-Svc: h3=\":443\"; ma=86400"))
+    let d2 = webDispatchVersioned("h2,http/1.1", "GET", "/v1/multi", "edge.mulklang.org")
+    assert(strContains(d2, "proto=HTTP/2.0|alpn=h2|status=200|frames=SETTINGS+HEADERS+DATA"))
+    let d3 = webDispatchVersioned("h3,h2,http/1.1", "GET", "/v1/multi", "edge.mulklang.org")
+    assert(strContains(d3, "proto=HTTP/3.0|alpn=h3|status=200"))
+    // Extensible custom ALPN protocol registration
+    assert(webProtoRegister("mulk-rpc/2", "MULK-RPC/2.0", 2, 1) >= 0)
+    assert(strEq(webProtoNegotiate("http/1.1,h2,mulk-rpc/2"), "mulk-rpc/2"))
+    let dCustom = webDispatchVersioned("mulk-rpc/2,h2", "GET", "/v1/multi", "edge.mulklang.org")
+    assert(strContains(dCustom, "MULK-RPC/2.0"))
 }

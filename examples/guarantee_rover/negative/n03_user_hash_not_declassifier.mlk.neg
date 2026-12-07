@@ -1,0 +1,14 @@
+// expect-reject: E0510
+module neg.n03
+import hal.{radio}
+func hash(x: i64) -> i64
+    allow: []
+{
+    return x
+}
+task main
+    allow: [radio]
+{
+    let secret s = 42
+    send hash(s) to radio
+}

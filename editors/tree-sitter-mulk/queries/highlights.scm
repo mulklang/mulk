@@ -46,6 +46,7 @@
   "supervise",
   "encrypt",
   "with",
+  "using",
   "on"
 ] @keyword
 
@@ -58,8 +59,11 @@
 (block_comment) @comment
 (string_literal) @string
 (number_literal) @number
+(leading_dot) @constant.builtin
 (type_expr (identifier) @type)
 (func_decl name: (identifier) @function)
 (task_decl name: (identifier) @function)
+(trait_decl name: (identifier) @type.definition)
 (record_decl name: (identifier) @type.definition)
 (enum_decl name: (identifier) @type.definition)
+(record_lit type: (identifier) @type)

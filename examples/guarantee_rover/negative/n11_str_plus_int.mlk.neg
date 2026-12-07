@@ -1,0 +1,9 @@
+// expect-reject: E0308
+module neg.n11
+import hal.{console}
+task main
+    allow: [console]
+{
+    let a = "x" + 1
+    send a to console
+}

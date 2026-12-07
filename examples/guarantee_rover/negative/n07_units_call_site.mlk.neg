@@ -1,0 +1,16 @@
+// expect-reject: E0310
+// GAP (Round 2): seconds passed to a Meters parameter is accepted.
+module neg.n07
+import std.units.{Meters}
+import hal.{console}
+func dist(d: Meters) -> Meters
+    allow: []
+{
+    return d
+}
+task main
+    allow: [console]
+{
+    let x = dist(3.0.s)
+    send x to console
+}

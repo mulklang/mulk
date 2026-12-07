@@ -36,3 +36,15 @@ Tasks with `every: <deadline>` or `memory: noHeap` must pass all seven static ru
 5. `[E0405]` **No Unbounded Syscalls:** Blocking file/network/DNS syscalls are forbidden in hard-RT loops.
 6. `[E0406]` **No Implicit Aborts:** Unchecked panics/div-by-zero traps are rejected where statically detectable.
 7. `[E0407]` **Static WCET Budget:** Estimated worst-case execution time `WCET_est` (in microseconds/cycles) must not exceed the `every:` deadline.
+
+## 4. Task Scheduling (`every:` vs. One-Shot Tasks)
+
+- **One-Shot Startup Tasks** (`task main ...` without `every:`): Execute **exactly once** at process startup before any periodic loop runs (even when the same module defines one or more `every:` tasks).
+- **Periodic Control Tasks** (`task control every: <period> ...`): Execute repeatedly at the configured periodic cadence (bounded by `MULK_TICKS`, default `1`).
+- **Wait-Free Channel Statements vs. Non-Blocking Methods:** Statement `send val to ch` traps cleanly if the bounded ring is full or closed (preventing silent telemetry drops); `ch.send(val) -> bool` returns `false` when full so hard real-time callers handle backpressure explicitly.
+
+## 4. Startup vs. Periodic Task Scheduling (`every:` & `MULK_TICKS`)
+
+- Tasks without an `every:` period (such as `task main`) execute **once** at process startup before periodic tasks begin ticking.
+- Periodic `every:` tasks execute for `MULK_TICKS` iterations (defaulting to `1` when unset) at the minimum declared task cadence.
+- Statement-form `send value to ch` on a bounded `Channel` traps loudly (`abort()`) if the ring is full or closed; use `ch.send(value) -> bool` when a full queue should be handled without trapping.

@@ -16,7 +16,7 @@ func quantizePolicy(read weights: Tensor<[4, 16], f16>, read input: Tensor<[16, 
 task fieldbusLoop
     every: 500.us
     memory: noHeap
-    allow: [npu0, console]
+    allow: [npu0, console, ffi]
 {
     let bus = mulk_canfd_open("can0")
     let targetPose = latest aiPolicy.predict(on: npu0) or 0.5

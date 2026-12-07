@@ -67,50 +67,140 @@ impl fmt::Display for Dim {
 enum UnitType {
     Known(Dim),
     Unknown,
+    Unresolved,
 }
 
-pub fn lookup_unit_dim(unit: &str) -> Option<Dim> {
+/// Lookup `(SI_Dim, scale_to_si_base, offset_to_si_base)` for a physical unit suffix or type name.
+pub fn lookup_unit_spec(unit: &str) -> Option<(Dim, f64, f64)> {
     match unit {
-        // Length
-        "m" | "Meters" | "mm" | "cm" | "km" => Some(Dim::new(1, 0, 0, 0, 0, 0)),
-        // Mass
-        "kg" | "g" | "Kilograms" => Some(Dim::new(0, 1, 0, 0, 0, 0)),
-        // Time
-        "s" | "ms" | "us" | "ns" | "Seconds" | "Milliseconds" | "Microseconds" => {
-            Some(Dim::new(0, 0, 1, 0, 0, 0))
-        }
-        // Frequency
-        "Hz" | "kHz" | "MHz" | "Hertz" => Some(Dim::new(0, 0, -1, 0, 0, 0)),
-        // Electric Current
-        "A" | "mA" | "Amperes" => Some(Dim::new(0, 0, 0, 1, 0, 0)),
-        // Temperature
-        "K" | "Kelvin" => Some(Dim::new(0, 0, 0, 0, 1, 0)),
-        // Angle
-        "rad" | "deg" | "Radians" | "Degrees" => Some(Dim::new(0, 0, 0, 0, 0, 1)),
-        // Kinematics
-        "mPerS" => Some(Dim::new(1, 0, -1, 0, 0, 0)),
-        "mPerS2" => Some(Dim::new(1, 0, -2, 0, 0, 0)),
-        "radPerS" => Some(Dim::new(0, 0, -1, 0, 0, 1)),
-        // Force, Torque, Stiffness, Energy, Power, Voltage
-        "N" | "Newtons" => Some(Dim::new(1, 1, -2, 0, 0, 0)),
-        "Nm" | "NewtonMeters" => Some(Dim::new(2, 1, -2, 0, 0, 0)),
-        "NmPerRad" => Some(Dim::new(2, 1, -2, 0, 0, -1)),
-        "J" | "Joules" => Some(Dim::new(2, 1, -2, 0, 0, 0)),
-        "W" | "Watts" => Some(Dim::new(2, 1, -3, 0, 0, 0)),
-        "V" | "Volts" => Some(Dim::new(2, 1, -3, -1, 0, 0)),
+        // Length (base: meter)
+        "m" | "Meters" => Some((Dim::new(1, 0, 0, 0, 0, 0), 1.0, 0.0)),
+        "km" | "Kilometers" => Some((Dim::new(1, 0, 0, 0, 0, 0), 1000.0, 0.0)),
+        "cm" => Some((Dim::new(1, 0, 0, 0, 0, 0), 0.01, 0.0)),
+        "mm" | "Millimeters" => Some((Dim::new(1, 0, 0, 0, 0, 0), 0.001, 0.0)),
+        // Mass (base: kilogram)
+        "kg" | "Kilograms" => Some((Dim::new(0, 1, 0, 0, 0, 0), 1.0, 0.0)),
+        "g" => Some((Dim::new(0, 1, 0, 0, 0, 0), 0.001, 0.0)),
+        // Time (base: second)
+        "s" | "Seconds" => Some((Dim::new(0, 0, 1, 0, 0, 0), 1.0, 0.0)),
+        "ms" | "Milliseconds" => Some((Dim::new(0, 0, 1, 0, 0, 0), 0.001, 0.0)),
+        "us" | "Microseconds" => Some((Dim::new(0, 0, 1, 0, 0, 0), 1e-6, 0.0)),
+        "ns" | "Nanoseconds" => Some((Dim::new(0, 0, 1, 0, 0, 0), 1e-9, 0.0)),
+        // Frequency (base: Hz)
+        "Hz" | "Hertz" => Some((Dim::new(0, 0, -1, 0, 0, 0), 1.0, 0.0)),
+        "kHz" => Some((Dim::new(0, 0, -1, 0, 0, 0), 1000.0, 0.0)),
+        "MHz" => Some((Dim::new(0, 0, -1, 0, 0, 0), 1_000_000.0, 0.0)),
+        // Electric Current (base: Ampere)
+        "A" | "Amperes" => Some((Dim::new(0, 0, 0, 1, 0, 0), 1.0, 0.0)),
+        "mA" => Some((Dim::new(0, 0, 0, 1, 0, 0), 0.001, 0.0)),
+        // Temperature (base: Kelvin)
+        "K" | "Kelvin" => Some((Dim::new(0, 0, 0, 0, 1, 0), 1.0, 0.0)),
+        // Angle (base: radian)
+        "rad" | "Radians" => Some((Dim::new(0, 0, 0, 0, 0, 1), 1.0, 0.0)),
+        "deg" | "Degrees" => Some((
+            Dim::new(0, 0, 0, 0, 0, 1),
+            std::f64::consts::PI / 180.0,
+            0.0,
+        )),
+        // Kinematics / Force / Torque / Energy / Power / Voltage
+        "mPerS" => Some((Dim::new(1, 0, -1, 0, 0, 0), 1.0, 0.0)),
+        "mPerS2" => Some((Dim::new(1, 0, -2, 0, 0, 0), 1.0, 0.0)),
+        "radPerS" => Some((Dim::new(0, 0, -1, 0, 0, 1), 1.0, 0.0)),
+        "N" | "Newtons" => Some((Dim::new(1, 1, -2, 0, 0, 0), 1.0, 0.0)),
+        "Nm" | "NewtonMeters" => Some((Dim::new(2, 1, -2, 0, 0, 0), 1.0, 0.0)),
+        "NmPerRad" => Some((Dim::new(2, 1, -2, 0, 0, -1), 1.0, 0.0)),
+        "J" | "Joules" => Some((Dim::new(2, 1, -2, 0, 0, 0), 1.0, 0.0)),
+        "W" | "Watts" => Some((Dim::new(2, 1, -3, 0, 0, 0), 1.0, 0.0)),
+        "V" | "Volts" => Some((Dim::new(2, 1, -3, -1, 0, 0), 1.0, 0.0)),
         _ => None,
     }
 }
 
+pub fn lookup_unit_dim(unit: &str) -> Option<Dim> {
+    lookup_unit_spec(unit).map(|(dim, _, _)| dim)
+}
+
+fn is_scalar_dimensionless_type(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "Int"
+            | "Float"
+            | "Port"
+            | "bool"
+            | "Bool"
+            | "str"
+            | "Text"
+    )
+}
+
 pub fn check_units(module: &Module, diags: &mut Vec<Diagnostic>) {
-    check_spatial_frames(module, diags);
+    check_units_program(module, &[], diags);
+}
+
+pub fn check_units_program(module: &Module, imported: &[Module], diags: &mut Vec<Diagnostic>) {
+    check_spatial_frames(module, imported, diags);
+    let mut func_rets: HashMap<String, (UnitType, String)> = HashMap::new();
+    let mut func_params: HashMap<String, Vec<(UnitType, String)>> = HashMap::new();
+    let mut record_fields: HashMap<String, HashMap<String, (UnitType, String)>> = HashMap::new();
+    let resolve_ut = |ty: &TypeExpr| -> (UnitType, String) {
+        if let Some(d) = lookup_unit_dim(&ty.name) {
+            (UnitType::Known(d), ty.name.clone())
+        } else if is_scalar_dimensionless_type(&ty.name) {
+            (UnitType::Known(Dim::ZERO), ty.name.clone())
+        } else {
+            (UnitType::Unknown, ty.name.clone())
+        }
+    };
+    for m in imported.iter().chain(std::iter::once(module)) {
+        for item in &m.items {
+            match item {
+                Item::Func(f) => {
+                    let rt = f
+                        .return_type
+                        .as_ref()
+                        .map(&resolve_ut)
+                        .unwrap_or_else(|| (UnitType::Known(Dim::ZERO), "void".to_string()));
+                    func_rets.insert(f.name.clone(), rt);
+                    let params: Vec<(UnitType, String)> =
+                        f.params.iter().map(|p| resolve_ut(&p.ty)).collect();
+                    func_params.insert(f.name.clone(), params);
+                }
+                Item::Record(r) => {
+                    let mut flds = HashMap::new();
+                    for fl in &r.fields {
+                        flds.insert(fl.name.clone(), resolve_ut(&fl.ty));
+                    }
+                    record_fields.insert(r.name.clone(), flds);
+                }
+                _ => {}
+            }
+        }
+    }
+
     for item in &module.items {
         match item {
             Item::Task(t) => {
                 if let Some(every) = &t.every {
                     let mut env = HashMap::new();
-                    let mut checker = UnitChecker { diags };
-                    let dim = checker.eval_expr(every, &mut env);
+                    let mut var_records = HashMap::new();
+                    let mut checker = UnitChecker {
+                        diags,
+                        func_rets: &func_rets,
+                        func_params: &func_params,
+                        record_fields: &record_fields,
+                        cur_ret: None,
+                    };
+                    let dim = checker.eval_expr(every, &mut env, &mut var_records);
                     if let UnitType::Known(d) = dim {
                         if d != Dim::new(0, 0, 1, 0, 0, 0) {
                             checker.diags.push(
@@ -125,40 +215,92 @@ pub fn check_units(module: &Module, diags: &mut Vec<Diagnostic>) {
                     }
                 }
                 let mut env = HashMap::new();
-                let mut checker = UnitChecker { diags };
-                checker.visit_block(&t.body, &mut env);
+                let mut var_records = HashMap::new();
+                let mut checker = UnitChecker {
+                    diags,
+                    func_rets: &func_rets,
+                    func_params: &func_params,
+                    record_fields: &record_fields,
+                    cur_ret: None,
+                };
+                checker.visit_block(&t.body, &mut env, &mut var_records);
             }
             Item::Func(f) => {
                 let mut env = HashMap::new();
+                let mut var_records = HashMap::new();
                 for p in &f.params {
                     if let Some(d) = lookup_unit_dim(&p.ty.name) {
                         env.insert(p.name.clone(), UnitType::Known(d));
+                    } else if is_scalar_dimensionless_type(&p.ty.name) {
+                        env.insert(p.name.clone(), UnitType::Known(Dim::ZERO));
                     } else {
                         env.insert(p.name.clone(), UnitType::Unknown);
+                        if record_fields.contains_key(&p.ty.name) {
+                            var_records.insert(p.name.clone(), p.ty.name.clone());
+                        }
                     }
                 }
-                let mut checker = UnitChecker { diags };
-                checker.visit_block(&f.body, &mut env);
+                let cur_ret = f.return_type.as_ref().map(&resolve_ut);
+                let mut checker = UnitChecker {
+                    diags,
+                    func_rets: &func_rets,
+                    func_params: &func_params,
+                    record_fields: &record_fields,
+                    cur_ret,
+                };
+                checker.visit_block(&f.body, &mut env, &mut var_records);
             }
             Item::Impl(im) => {
                 for f in &im.methods {
                     let mut env = HashMap::new();
+                    let mut var_records = HashMap::new();
                     for p in &f.params {
                         if let Some(d) = lookup_unit_dim(&p.ty.name) {
                             env.insert(p.name.clone(), UnitType::Known(d));
+                        } else if is_scalar_dimensionless_type(&p.ty.name) {
+                            env.insert(p.name.clone(), UnitType::Known(Dim::ZERO));
                         } else {
                             env.insert(p.name.clone(), UnitType::Unknown);
+                            if record_fields.contains_key(&p.ty.name) {
+                                var_records.insert(p.name.clone(), p.ty.name.clone());
+                            }
                         }
                     }
-                    let mut checker = UnitChecker { diags };
-                    checker.visit_block(&f.body, &mut env);
+                    let cur_ret = f.return_type.as_ref().map(&resolve_ut);
+                    let mut checker = UnitChecker {
+                        diags,
+                        func_rets: &func_rets,
+                        func_params: &func_params,
+                        record_fields: &record_fields,
+                        cur_ret,
+                    };
+                    checker.visit_block(&f.body, &mut env, &mut var_records);
                 }
             }
-            Item::Record(_) | Item::Enum(_) | Item::Trait(_) | Item::Test(_) => {}
+            Item::Record(_) | Item::Enum(_) | Item::Trait(_) => {}
+            Item::Test(t) => {
+                let mut env = HashMap::new();
+                let mut var_records = HashMap::new();
+                let mut checker = UnitChecker {
+                    diags,
+                    func_rets: &func_rets,
+                    func_params: &func_params,
+                    record_fields: &record_fields,
+                    cur_ret: None,
+                };
+                checker.visit_block(&t.body, &mut env, &mut var_records);
+            }
             Item::Route(rt) => {
                 let mut env = HashMap::new();
-                let mut checker = UnitChecker { diags };
-                checker.visit_block(&rt.body, &mut env);
+                let mut var_records = HashMap::new();
+                let mut checker = UnitChecker {
+                    diags,
+                    func_rets: &func_rets,
+                    func_params: &func_params,
+                    record_fields: &record_fields,
+                    cur_ret: None,
+                };
+                checker.visit_block(&rt.body, &mut env, &mut var_records);
             }
         }
     }
@@ -166,22 +308,56 @@ pub fn check_units(module: &Module, diags: &mut Vec<Diagnostic>) {
 
 struct UnitChecker<'a> {
     diags: &'a mut Vec<Diagnostic>,
+    func_rets: &'a HashMap<String, (UnitType, String)>,
+    func_params: &'a HashMap<String, Vec<(UnitType, String)>>,
+    record_fields: &'a HashMap<String, HashMap<String, (UnitType, String)>>,
+    cur_ret: Option<(UnitType, String)>,
 }
 
 impl<'a> UnitChecker<'a> {
-    fn visit_block(&mut self, block: &Block, env: &mut HashMap<String, UnitType>) {
+    fn visit_block(
+        &mut self,
+        block: &Block,
+        env: &mut HashMap<String, UnitType>,
+        var_records: &mut HashMap<String, String>,
+    ) {
         let mut scoped = env.clone();
+        let mut scoped_recs = var_records.clone();
         for stmt in &block.stmts {
-            self.visit_stmt(stmt, &mut scoped);
+            self.visit_stmt(stmt, &mut scoped, &mut scoped_recs);
         }
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt, env: &mut HashMap<String, UnitType>) {
+    fn visit_stmt(
+        &mut self,
+        stmt: &Stmt,
+        env: &mut HashMap<String, UnitType>,
+        var_records: &mut HashMap<String, String>,
+    ) {
         match stmt {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                let val_dim = self.eval_expr(value, env);
+                let val_dim = self.eval_expr(value, env, var_records);
+                if let ExprKind::RecordLit { name: rec_name, .. } = &value.kind {
+                    var_records.insert(name.clone(), rec_name.clone());
+                } else if let ExprKind::Call { callee, args } = &value.kind {
+                    if let ExprKind::Ident(fn_n) = &callee.kind {
+                        if matches!(fn_n.as_str(), "parse" | "tryParse" | "parseForm" | "parseEnv") {
+                            if let Some(arg0) = args.first() {
+                                if let ExprKind::Ident(rec_name) = &arg0.value.kind {
+                                    if self.record_fields.contains_key(rec_name) {
+                                        var_records.insert(name.clone(), rec_name.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(t) = ty {
+                    if self.record_fields.contains_key(&t.name) {
+                        var_records.insert(name.clone(), t.name.clone());
+                    }
+                }
                 let final_dim = if let Some(t) = ty {
                     if let Some(expected) = lookup_unit_dim(&t.name) {
                         if let UnitType::Known(actual) = val_dim {
@@ -199,6 +375,20 @@ impl<'a> UnitChecker<'a> {
                             }
                         }
                         UnitType::Known(expected)
+                    } else if is_scalar_dimensionless_type(&t.name) {
+                        if let UnitType::Known(actual) = val_dim {
+                            if actual != Dim::ZERO {
+                                self.diags.push(Diagnostic::error(
+                                    "E0310",
+                                    format!(
+                                        "unit mismatch in binding `{}`: expected dimensionless `{}`, found `{}`",
+                                        name, t.name, actual
+                                    ),
+                                    value.span,
+                                ));
+                            }
+                        }
+                        UnitType::Known(Dim::ZERO)
                     } else {
                         val_dim
                     }
@@ -208,8 +398,8 @@ impl<'a> UnitChecker<'a> {
                 env.insert(name.clone(), final_dim);
             }
             Stmt::Assign { target, value, .. } => {
-                let val_dim = self.eval_expr(value, env);
-                let target_dim = self.eval_expr(target, env);
+                let val_dim = self.eval_expr(value, env, var_records);
+                let target_dim = self.eval_expr(target, env, var_records);
                 if let (UnitType::Known(td), UnitType::Known(vd)) = (target_dim, val_dim) {
                     if td != vd {
                         self.diags.push(Diagnostic::error(
@@ -221,12 +411,28 @@ impl<'a> UnitChecker<'a> {
                 }
             }
             Stmt::Send { value, target, .. } => {
-                let _ = self.eval_expr(value, env);
-                let _ = self.eval_expr(target, env);
+                let _ = self.eval_expr(value, env, var_records);
+                let _ = self.eval_expr(target, env, var_records);
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    let _ = self.eval_expr(v, env);
+                    let actual_ut = self.eval_expr(v, env, var_records);
+                    if let Some((UnitType::Known(ed), ref ename)) = self.cur_ret {
+                        if ed != Dim::ZERO {
+                            if let UnitType::Known(ad) = actual_ut {
+                                if ad != ed {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "return unit mismatch: expected `{}` ({}), found `{}`",
+                                            ename, ed, ad
+                                        ),
+                                        v.span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Stmt::For {
@@ -236,16 +442,18 @@ impl<'a> UnitChecker<'a> {
                 body,
                 ..
             } => {
-                let _ = self.eval_expr(start, env);
-                let _ = self.eval_expr(end, env);
+                let _ = self.eval_expr(start, env, var_records);
+                let _ = self.eval_expr(end, env, var_records);
                 let mut loop_env = env.clone();
+                let mut loop_recs = var_records.clone();
                 loop_env.insert(var.clone(), UnitType::Known(Dim::ZERO));
-                self.visit_block(body, &mut loop_env);
+                self.visit_block(body, &mut loop_env, &mut loop_recs);
             }
             Stmt::While { cond, body, .. } => {
-                let _ = self.eval_expr(cond, env);
+                let _ = self.eval_expr(cond, env, var_records);
                 let mut loop_env = env.clone();
-                self.visit_block(body, &mut loop_env);
+                let mut loop_recs = var_records.clone();
+                self.visit_block(body, &mut loop_env, &mut loop_recs);
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::If {
@@ -254,10 +462,10 @@ impl<'a> UnitChecker<'a> {
                 else_block,
                 ..
             } => {
-                let _ = self.eval_expr(cond, env);
-                self.visit_block(then_block, env);
+                let _ = self.eval_expr(cond, env, var_records);
+                self.visit_block(then_block, env, var_records);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, env);
+                    self.visit_block(eb, env, var_records);
                 }
             }
             Stmt::IfLet {
@@ -266,32 +474,37 @@ impl<'a> UnitChecker<'a> {
                 else_block,
                 ..
             } => {
-                let _ = self.eval_expr(expr, env);
-                self.visit_block(then_block, env);
+                let _ = self.eval_expr(expr, env, var_records);
+                self.visit_block(then_block, env, var_records);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, env);
+                    self.visit_block(eb, env, var_records);
                 }
             }
             Stmt::Structured {
                 deadline, body, ..
             } => {
                 if let Some(d) = deadline {
-                    let _ = self.eval_expr(d, env);
+                    let _ = self.eval_expr(d, env, var_records);
                 }
-                self.visit_block(body, env);
+                self.visit_block(body, env, var_records);
             }
             Stmt::Block(b) => {
-                self.visit_block(b, env);
+                self.visit_block(b, env, var_records);
             }
             Stmt::Expr { expr, .. } => {
-                let _ = self.eval_expr(expr, env);
+                let _ = self.eval_expr(expr, env, var_records);
             }
         }
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: &mut HashMap<String, UnitType>) -> UnitType {
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut HashMap<String, UnitType>,
+        var_records: &mut HashMap<String, String>,
+    ) -> UnitType {
         match &expr.kind {
-            ExprKind::Ident(name) => env.get(name).copied().unwrap_or(UnitType::Unknown),
+            ExprKind::Ident(name) => env.get(name).copied().unwrap_or(UnitType::Unresolved),
             ExprKind::Int { unit, .. } | ExprKind::Float { unit, .. } => match unit {
                 Some(u) => {
                     if let Some(d) = lookup_unit_dim(u) {
@@ -303,20 +516,20 @@ impl<'a> UnitChecker<'a> {
                                 format!("unknown physical unit suffix `{}`", u),
                                 expr.span,
                             )
-                            .with_hint("examples of valid SI units: `us`, `ms`, `s`, `m`, `rad`, `Nm`, `NmPerRad`"),
+                            .with_hint("examples of valid SI units: `us`, `ms`, `s`, `m`, `km`, `mm`, `rad`, `Nm`, `NmPerRad`"),
                         );
                         UnitType::Unknown
                     }
                 }
-                None => UnitType::Unknown,
+                None => UnitType::Known(Dim::ZERO),
             },
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Ownership { expr: inner, .. }
             | ExprKind::Secret(inner)
-            | ExprKind::Paren(inner) => self.eval_expr(inner, env),
+            | ExprKind::Paren(inner) => self.eval_expr(inner, env, var_records),
             ExprKind::Binary { op, left, right } => {
-                let l = self.eval_expr(left, env);
-                let r = self.eval_expr(right, env);
+                let l = self.eval_expr(left, env, var_records);
+                let r = self.eval_expr(right, env, var_records);
                 match op {
                     BinaryOp::Add | BinaryOp::Sub => match (l, r) {
                         (UnitType::Known(ld), UnitType::Known(rd)) => {
@@ -338,7 +551,24 @@ impl<'a> UnitChecker<'a> {
                             }
                         }
                         (UnitType::Known(d), UnitType::Unknown)
-                        | (UnitType::Unknown, UnitType::Known(d)) => UnitType::Known(d),
+                        | (UnitType::Unknown, UnitType::Known(d)) => {
+                            if d != Dim::ZERO {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "dimensional unit mismatch in `{}`: cannot combine `{}` with unknown dimension",
+                                            op, d
+                                        ),
+                                        expr.span,
+                                    )
+                                    .with_hint("annotate the operand with an explicit SI unit before adding/subtracting"),
+                                );
+                            }
+                            UnitType::Unknown
+                        }
+                        (UnitType::Known(_), UnitType::Unresolved)
+                        | (UnitType::Unresolved, UnitType::Known(_)) => UnitType::Unresolved,
                         _ => UnitType::Unknown,
                     },
                     BinaryOp::Eq
@@ -363,26 +593,71 @@ impl<'a> UnitChecker<'a> {
                     }
                     BinaryOp::Mul => match (l, r) {
                         (UnitType::Known(ld), UnitType::Known(rd)) => UnitType::Known(ld.mul(rd)),
+                        (UnitType::Known(d), UnitType::Unknown)
+                        | (UnitType::Unknown, UnitType::Known(d)) => {
+                            if d != Dim::ZERO {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "dimensional unit error in `{}`: cannot multiply `{}` by unknown unit",
+                                            op, d
+                                        ),
+                                        expr.span,
+                                    ),
+                                );
+                            }
+                            UnitType::Unknown
+                        }
+                        (UnitType::Known(_), UnitType::Unresolved)
+                        | (UnitType::Unresolved, UnitType::Known(_)) => UnitType::Unresolved,
                         _ => UnitType::Unknown,
                     },
                     BinaryOp::Div => match (l, r) {
                         (UnitType::Known(ld), UnitType::Known(rd)) => UnitType::Known(ld.div(rd)),
+                        (UnitType::Known(d), UnitType::Unknown)
+                        | (UnitType::Unknown, UnitType::Known(d)) => {
+                            if d != Dim::ZERO {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "dimensional unit error in `{}`: cannot divide `{}` with unknown unit",
+                                            op, d
+                                        ),
+                                        expr.span,
+                                    ),
+                                );
+                            }
+                            UnitType::Unknown
+                        }
+                        (UnitType::Known(_), UnitType::Unresolved)
+                        | (UnitType::Unresolved, UnitType::Known(_)) => UnitType::Unresolved,
                         _ => UnitType::Unknown,
                     },
                     BinaryOp::Mod | BinaryOp::And | BinaryOp::Or => UnitType::Known(Dim::ZERO),
                 }
             }
             ExprKind::Call { callee, args } => {
-                let _ = self.eval_expr(callee, env);
+                let _ = self.eval_expr(callee, env, var_records);
                 let mut arg_dims = Vec::new();
                 for arg in args {
-                    arg_dims.push((arg.label.as_deref(), self.eval_expr(&arg.value, env), arg.value.span));
+                    arg_dims.push((
+                        arg.label.as_deref(),
+                        self.eval_expr(&arg.value, env, var_records),
+                        arg.value.span,
+                    ));
                 }
 
                 // Special-case `.limit(between: lo, and: hi)`: bounds must share identical SI dimensions
                 if let ExprKind::Member { target, member } = &callee.kind {
+                    if let ExprKind::Ident(h) = &target.kind {
+                        if h == "canBus" && member == "jointAngles" {
+                            return UnitType::Known(Dim::new(0, 0, 0, 0, 0, 1));
+                        }
+                    }
                     if member == "limit" && arg_dims.len() == 2 {
-                        let t_dim = self.eval_expr(target, env);
+                        let t_dim = self.eval_expr(target, env, var_records);
                         if let (UnitType::Known(d1), UnitType::Known(d2)) = (arg_dims[0].1, arg_dims[1].1) {
                             if d1 != d2 {
                                 self.diags.push(Diagnostic::error(
@@ -409,26 +684,81 @@ impl<'a> UnitChecker<'a> {
                         }
                     }
                 }
+                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if let Some(expected_params) = self.func_params.get(fn_name) {
+                        for ((_, actual_ut, arg_span), (expected_ut, expected_name)) in
+                            arg_dims.iter().zip(expected_params.iter())
+                        {
+                            if let UnitType::Known(ed) = *expected_ut {
+                                if ed != Dim::ZERO {
+                                    if let UnitType::Known(ad) = *actual_ut {
+                                        if ad != ed {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0310",
+                                                format!(
+                                                    "unit mismatch in argument to `{}`: expected `{}` ({}), found `{}`",
+                                                    fn_name, expected_name, ed, ad
+                                                ),
+                                                *arg_span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((rt, _)) = self.func_rets.get(fn_name) {
+                        return *rt;
+                    }
+                }
                 UnitType::Unknown
             }
-            ExprKind::Member { target, .. } => {
-                let _ = self.eval_expr(target, env);
+            ExprKind::Member { target, member } => {
+                let _ = self.eval_expr(target, env, var_records);
+                if let ExprKind::Ident(var) = &target.kind {
+                    if let Some(rec) = var_records.get(var) {
+                        if let Some(flds) = self.record_fields.get(rec) {
+                            if let Some((ut, _)) = flds.get(member) {
+                                return *ut;
+                            }
+                        }
+                    }
+                }
                 UnitType::Unknown
             }
             ExprKind::Index { target, index } => {
-                let _ = self.eval_expr(target, env);
-                let _ = self.eval_expr(index, env);
+                let _ = self.eval_expr(target, env, var_records);
+                let _ = self.eval_expr(index, env, var_records);
                 UnitType::Unknown
             }
             ExprKind::List(items) => {
                 for it in items {
-                    let _ = self.eval_expr(it, env);
+                    let _ = self.eval_expr(it, env, var_records);
                 }
                 UnitType::Unknown
             }
-            ExprKind::RecordLit { fields, .. } => {
-                for (_, v) in fields {
-                    let _ = self.eval_expr(v, env);
+            ExprKind::RecordLit { name, fields } => {
+                let flds_opt = self.record_fields.get(name);
+                for (fname, v) in fields {
+                    let actual_ut = self.eval_expr(v, env, var_records);
+                    if let Some(flds) = flds_opt {
+                        if let Some((UnitType::Known(ed), ename)) = flds.get(fname) {
+                            if *ed != Dim::ZERO {
+                                if let UnitType::Known(ad) = actual_ut {
+                                    if ad != *ed {
+                                        self.diags.push(Diagnostic::error(
+                                            "E0310",
+                                            format!(
+                                                "unit mismatch in field `{}.{}`: expected `{}` ({}), found `{}`",
+                                                name, fname, ename, ed, ad
+                                            ),
+                                            v.span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 UnitType::Unknown
             }
@@ -444,30 +774,42 @@ impl<'a> UnitChecker<'a> {
                 expr: primary,
                 err: fallback,
             } => {
-                let p = self.eval_expr(primary, env);
-                let f = self.eval_expr(fallback, env);
+                let p = self.eval_expr(primary, env, var_records);
+                let f = self.eval_expr(fallback, env, var_records);
                 match (p, f) {
                     (UnitType::Known(d), _) | (_, UnitType::Known(d)) => UnitType::Known(d),
                     _ => UnitType::Unknown,
                 }
             }
             ExprKind::Match { subject, arms } => {
-                let _ = self.eval_expr(subject, env);
+                let _ = self.eval_expr(subject, env, var_records);
                 for arm in arms {
-                    let _ = self.eval_expr(&arm.body, env);
+                    let mut arm_env = env.clone();
+                    let mut arm_recs = var_records.clone();
+                    for b in &arm.bindings {
+                        arm_env.insert(b.clone(), UnitType::Known(Dim::ZERO));
+                    }
+                    let _ = self.eval_expr(&arm.body, &mut arm_env, &mut arm_recs);
                 }
                 UnitType::Unknown
             }
             ExprKind::OptionalChain { target, .. } => {
-                let _ = self.eval_expr(target, env);
+                let _ = self.eval_expr(target, env, var_records);
                 UnitType::Unknown
             }
             ExprKind::Closure { params, body } => {
                 let mut child = env.clone();
+                let mut child_recs = var_records.clone();
                 for p in params {
                     child.insert(p.clone(), UnitType::Unknown);
                 }
-                self.visit_block(body, &mut child);
+                self.visit_block(body, &mut child, &mut child_recs);
+                UnitType::Unknown
+            }
+            ExprKind::Block(body) => {
+                let mut child = env.clone();
+                let mut child_recs = var_records.clone();
+                self.visit_block(body, &mut child, &mut child_recs);
                 UnitType::Unknown
             }
             ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::LeadingDot(_) => UnitType::Known(Dim::ZERO),
@@ -479,12 +821,35 @@ fn is_frame_name(name: &str) -> bool {
     name.ends_with("Frame") || name == "JointSpace"
 }
 
-fn check_spatial_frames(module: &Module, diags: &mut Vec<Diagnostic>) {
+fn check_spatial_frames(module: &Module, imported: &[Module], diags: &mut Vec<Diagnostic>) {
+    let mut func_frames: HashMap<String, (Vec<Option<String>>, Option<String>)> = HashMap::new();
+    for m in imported.iter().chain(std::iter::once(module)) {
+        for item in &m.items {
+            if let Item::Func(f) = item {
+                let pf: Vec<Option<String>> = f
+                    .params
+                    .iter()
+                    .map(|p| is_frame_name(&p.ty.name).then(|| p.ty.name.clone()))
+                    .collect();
+                let rf = f
+                    .return_type
+                    .as_ref()
+                    .filter(|t| is_frame_name(&t.name))
+                    .map(|t| t.name.clone());
+                func_frames.insert(f.name.clone(), (pf, rf));
+            }
+        }
+    }
+
     for item in &module.items {
         match item {
             Item::Task(t) => {
                 let mut env = HashMap::new();
-                let mut fc = FrameChecker { ret_frame: None, diags };
+                let mut fc = FrameChecker {
+                    ret_frame: None,
+                    func_frames: &func_frames,
+                    diags,
+                };
                 fc.visit_block(&t.body, &mut env);
             }
             Item::Func(f) => {
@@ -499,7 +864,11 @@ fn check_spatial_frames(module: &Module, diags: &mut Vec<Diagnostic>) {
                     .as_ref()
                     .filter(|t| is_frame_name(&t.name))
                     .map(|t| t.name.clone());
-                let mut fc = FrameChecker { ret_frame, diags };
+                let mut fc = FrameChecker {
+                    ret_frame,
+                    func_frames: &func_frames,
+                    diags,
+                };
                 fc.visit_block(&f.body, &mut env);
             }
             Item::Impl(im) => {
@@ -515,7 +884,11 @@ fn check_spatial_frames(module: &Module, diags: &mut Vec<Diagnostic>) {
                         .as_ref()
                         .filter(|t| is_frame_name(&t.name))
                         .map(|t| t.name.clone());
-                    let mut fc = FrameChecker { ret_frame, diags };
+                    let mut fc = FrameChecker {
+                        ret_frame,
+                        func_frames: &func_frames,
+                        diags,
+                    };
                     fc.visit_block(&f.body, &mut env);
                 }
             }
@@ -526,6 +899,7 @@ fn check_spatial_frames(module: &Module, diags: &mut Vec<Diagnostic>) {
 
 struct FrameChecker<'a> {
     ret_frame: Option<String>,
+    func_frames: &'a HashMap<String, (Vec<Option<String>>, Option<String>)>,
     diags: &'a mut Vec<Diagnostic>,
 }
 
@@ -743,6 +1117,34 @@ impl<'a> FrameChecker<'a> {
                     }
                     if to_f.is_some() {
                         return to_f;
+                    }
+                }
+                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if let Some((param_frames, ret_frame)) = self.func_frames.get(fn_name) {
+                        for (idx, a) in args.iter().enumerate() {
+                            let actual_f = self.eval_expr(&a.value, env);
+                            if let (Some(Some(exp_f)), Some(act_f)) =
+                                (param_frames.get(idx), actual_f)
+                            {
+                                if exp_f != &act_f {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            "E0313",
+                                            format!(
+                                                "spatial frame mismatch in call to `{}`: expected `{}`, found `{}`",
+                                                fn_name, exp_f, act_f
+                                            ),
+                                            a.value.span,
+                                        )
+                                        .with_hint(format!(
+                                            "transform argument `{}` into `{}` via `transform(..., to: {})`",
+                                            act_f, exp_f, exp_f
+                                        )),
+                                    );
+                                }
+                            }
+                        }
+                        return ret_frame.clone();
                     }
                 }
                 for a in args {

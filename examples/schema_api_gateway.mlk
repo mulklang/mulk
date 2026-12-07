@@ -25,7 +25,7 @@ task schemaBoundaryDemo
     let schema = toJsonSchema(CreateAgentRequest)
     send schema to console
 
-    let validJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulk.dev\",\"webhook\":\"https://hook.mulk.dev/cb\",\"maxRate\":250,\"torqueCap\":24.5,\"apiKey\":\"sk_live_0123456789abcdef\"}"
+    let validJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulklang.org\",\"webhook\":\"https://hook.mulklang.org/cb\",\"maxRate\":250,\"torqueCap\":24.5,\"apiKey\":\"sk_live_0123456789abcdef\"}"
     if check(CreateAgentRequest, from: validJson, maxBytes: 4096, maxDepth: 8) {
         let req = parse(CreateAgentRequest, from: validJson, maxBytes: 4096, maxDepth: 8)
         send req.email to console
@@ -34,12 +34,12 @@ task schemaBoundaryDemo
     }
 
     // Secret field failure redacts value ([REDACTED]); unknown fields and cross-field invariants fail safely
-    let badSecretJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulk.dev\",\"maxRate\":50,\"torqueCap\":10.0,\"apiKey\":\"short\"}"
+    let badSecretJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulklang.org\",\"maxRate\":50,\"torqueCap\":10.0,\"apiKey\":\"short\"}"
     if !check(CreateAgentRequest, from: badSecretJson) {
         send schemaLastError() to console
     }
 
-    let unknownFieldJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulk.dev\",\"maxRate\":50,\"torqueCap\":10.0,\"apiKey\":\"sk_live_0123456789abcdef\",\"admin\":true}"
+    let unknownFieldJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulklang.org\",\"maxRate\":50,\"torqueCap\":10.0,\"apiKey\":\"sk_live_0123456789abcdef\",\"admin\":true}"
     if !check(CreateAgentRequest, from: unknownFieldJson) {
         send schemaLastError() to console
     }

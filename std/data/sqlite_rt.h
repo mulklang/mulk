@@ -1,8 +1,9 @@
 // std/data/sqlite_rt.h
-// Zero-dependency persistent SQLite3-format embedded storage engine for Mulk (`:memory:` or disk `.db`)
+// Compatibility SQLite KV/SQL runtime backed directly by genuine `libsqlite3` via `std/db/sqlite_driver_rt.h`
 #ifndef MULK_SQLITE_RT_H
 #define MULK_SQLITE_RT_H
 
+#include "std/db/sqlite_driver_rt.h"
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,124 +17,24 @@
 #define MULK_SQ_UNUSED
 #endif
 
-#define MULK_SQLITE_MAX_DBS 4
-#define MULK_SQLITE_MAX_ROWS 128
-
-typedef struct MulkSqliteRow {
-    bool active;
-    char table[32];
-    int64_t id;
-    char col_key[64];
-    char col_val[192];
-    int64_t amount;
-} MulkSqliteRow;
+#define MULK_SQLITE_MAX_DBS 8
 
 typedef struct MulkSqliteDb {
     bool open;
-    bool persistent;
-    char path[256];
-    MulkSqliteRow rows[MULK_SQLITE_MAX_ROWS];
-    size_t row_count;
-    int64_t last_insert_id;
-    char last_query_str[192];
+    int64_t sq3;
+    char last_query_str[512];
 } MulkSqliteDb;
 
 static MulkSqliteDb mulk_sqlite_dbs[MULK_SQLITE_MAX_DBS];
-
-MULK_SQ_UNUSED static inline void mulk_sqlite_flush(MulkSqliteDb* db) {
-    if (!db || !db->open || !db->persistent || !db->path[0]) return;
-    FILE* fp = fopen(db->path, "wb");
-    if (!fp) return;
-    // Standard 100-byte SQLite format 3 header magic (page size = 4096)
-    uint8_t hdr[100];
-    memset(hdr, 0, sizeof(hdr));
-    memcpy(hdr, "SQLite format 3\0", 16);
-    hdr[16] = 0x10;
-    hdr[17] = 0x00;
-    hdr[18] = 1;
-    hdr[19] = 1;
-    hdr[21] = 64;
-    hdr[22] = 32;
-    hdr[23] = 32;
-    fwrite(hdr, 1, sizeof(hdr), fp);
-    uint64_t n = (uint64_t)db->row_count;
-    fwrite(&n, sizeof(n), 1, fp);
-    if (n > 0) fwrite(db->rows, sizeof(MulkSqliteRow), (size_t)n, fp);
-    fclose(fp);
-}
-
-MULK_SQ_UNUSED static inline void mulk_sqlite_load(MulkSqliteDb* db) {
-    if (!db || !db->persistent || !db->path[0]) return;
-    FILE* fp = fopen(db->path, "rb");
-    if (!fp) return;
-    uint8_t hdr[100];
-    if (fread(hdr, 1, sizeof(hdr), fp) == sizeof(hdr) &&
-        memcmp(hdr, "SQLite format 3\0", 16) == 0) {
-        uint64_t n = 0;
-        if (fread(&n, sizeof(n), 1, fp) == 1 && n <= MULK_SQLITE_MAX_ROWS) {
-            size_t got = fread(db->rows, sizeof(MulkSqliteRow), (size_t)n, fp);
-            db->row_count = got;
-            for (size_t i = 0; i < got; ++i) {
-                if (db->rows[i].id > db->last_insert_id) db->last_insert_id = db->rows[i].id;
-            }
-        }
-    }
-    fclose(fp);
-}
-
-MULK_SQ_UNUSED static inline int64_t mulk_sqlite_open(const char* path) {
-    int slot = -1;
-    for (int i = 0; i < MULK_SQLITE_MAX_DBS; ++i) {
-        if (!mulk_sqlite_dbs[i].open) { slot = i; break; }
-    }
-    if (slot < 0) return -1;
-    MulkSqliteDb* db = &mulk_sqlite_dbs[slot];
-    memset(db, 0, sizeof(*db));
-    db->open = true;
-    db->persistent = (path && *path && strcmp(path, ":memory:") != 0);
-    if (db->persistent) {
-        snprintf(db->path, sizeof(db->path), "%s", path);
-        mulk_sqlite_load(db);
-        mulk_sqlite_flush(db);
-    }
-    return (int64_t)(slot + 1);
-}
-
-MULK_SQ_UNUSED static inline MulkSqliteDb* mulk_sqlite_slot(int64_t handle) {
-    int idx = (int)handle - 1;
-    if (idx < 0 || idx >= MULK_SQLITE_MAX_DBS || !mulk_sqlite_dbs[idx].open) return NULL;
-    return &mulk_sqlite_dbs[idx];
-}
-
-MULK_SQ_UNUSED static inline int64_t mulk_sqlite_insert_kv(
-    int64_t handle,
-    const char* table,
-    const char* key,
-    const char* val,
-    int64_t amount
-) {
-    MulkSqliteDb* db = mulk_sqlite_slot(handle);
-    if (!db || !table || !key || !val || db->row_count >= MULK_SQLITE_MAX_ROWS) return -1;
-    MulkSqliteRow* r = &db->rows[db->row_count++];
-    memset(r, 0, sizeof(*r));
-    r->active = true;
-    r->id = ++db->last_insert_id;
-    r->amount = amount;
-    snprintf(r->table, sizeof(r->table), "%s", table);
-    snprintf(r->col_key, sizeof(r->col_key), "%s", key);
-    snprintf(r->col_val, sizeof(r->col_val), "%s", val);
-    mulk_sqlite_flush(db);
-    return r->id;
-}
 
 MULK_SQ_UNUSED static inline int mulk_sq_strncasecmp(const char* a, const char* b, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         unsigned char ca = (unsigned char)a[i];
         unsigned char cb = (unsigned char)b[i];
-        int da = tolower(ca);
-        int db = tolower(cb);
-        if (da != db) return da - db;
-        if (ca == '\0') return 0;
+        if (!ca && !cb) return 0;
+        if (!ca) return -1;
+        if (!cb) return 1;
+        if (tolower(ca) != tolower(cb)) return (int)tolower(ca) - (int)tolower(cb);
     }
     return 0;
 }
@@ -147,168 +48,266 @@ MULK_SQ_UNUSED static inline const char* mulk_sq_strcasestr(const char* hay, con
     return NULL;
 }
 
+MULK_SQ_UNUSED static inline MulkSqliteDb* mulk_sqlite_slot(int64_t handle) {
+    int64_t idx = handle - 1;
+    if (idx < 0 || idx >= MULK_SQLITE_MAX_DBS || !mulk_sqlite_dbs[idx].open) return NULL;
+    return &mulk_sqlite_dbs[idx];
+}
+
+MULK_SQ_UNUSED static inline void mulk_sq_extract_quoted(const char* start, char* out, size_t cap) {
+    out[0] = '\0';
+    if (!start) return;
+    const char* q1 = strchr(start, '\'');
+    const char* q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
+    if (q1 && q2) {
+        size_t len = (size_t)(q2 - q1 - 1);
+        if (len >= cap) len = cap - 1;
+        memcpy(out, q1 + 1, len);
+        out[len] = '\0';
+    }
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_open(const char* path) {
+    int slot = -1;
+    for (int i = 0; i < MULK_SQLITE_MAX_DBS; ++i) {
+        if (!mulk_sqlite_dbs[i].open) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    int64_t sq3 = mulk_sq3_open(path && path[0] ? path : ":memory:");
+    if (sq3 < 0) return -1;
+    if (mulk_sq3_exec(sq3, "CREATE TABLE IF NOT EXISTS _mulk_kv (tbl TEXT NOT NULL, col_key TEXT NOT NULL, col_val TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0);") < 0) {
+        mulk_sq3_close(sq3);
+        return -1;
+    }
+    MulkSqliteDb* db = &mulk_sqlite_dbs[slot];
+    memset(db, 0, sizeof(MulkSqliteDb));
+    db->open = true;
+    db->sq3 = sq3;
+    return (int64_t)(slot + 1);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_insert_kv(
+    int64_t handle, const char* table, const char* key, const char* val, int64_t amount
+) {
+    MulkSqliteDb* db = mulk_sqlite_slot(handle);
+    if (!db) return -1;
+    int64_t st = mulk_sq3_prepare(
+        db->sq3,
+        "INSERT INTO _mulk_kv (tbl, col_key, col_val, amount) VALUES (?1, ?2, ?3, ?4);"
+    );
+    if (st < 0) return -1;
+    mulk_sq3_bind_str(st, 1, table ? table : "default");
+    mulk_sq3_bind_str(st, 2, key ? key : "");
+    mulk_sq3_bind_str(st, 3, val ? val : "");
+    mulk_sq3_bind_i64(st, 4, amount);
+    int64_t rc = mulk_sq3_step(st);
+    mulk_sq3_finish(st);
+    if (rc < 0) return -1;
+    return 1;
+}
+
 MULK_SQ_UNUSED static inline int64_t mulk_sqlite_exec(int64_t handle, const char* sql) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
     if (!db || !sql) return -1;
     if (mulk_sq_strncasecmp(sql, "CREATE ", 7) == 0 || mulk_sq_strncasecmp(sql, "BEGIN", 5) == 0 ||
-        mulk_sq_strncasecmp(sql, "COMMIT", 6) == 0) {
-        return 1;
+        mulk_sq_strncasecmp(sql, "COMMIT", 6) == 0 || mulk_sq_strncasecmp(sql, "ROLLBACK", 8) == 0 ||
+        mulk_sq_strncasecmp(sql, "PRAGMA", 6) == 0) {
+        return mulk_sq3_exec(db->sq3, sql) >= 0 ? 1 : -1;
     }
     if (mulk_sq_strncasecmp(sql, "INSERT INTO ", 12) == 0) {
-        char tbl[32] = "default";
+        char tbl[64] = "default";
         const char* p = sql + 12;
         while (*p == ' ') p++;
         size_t i = 0;
         while (*p && *p != ' ' && *p != '(' && i + 1 < sizeof(tbl)) tbl[i++] = *p++;
         tbl[i] = '\0';
         const char* vp = mulk_sq_strcasestr(sql, "VALUES");
-        char key[64] = "row";
-        char val[192] = "";
+        char key[128] = "row", val[256] = "";
         int64_t amt = 0;
         if (vp) {
             const char* q1 = strchr(vp, '\'');
-            if (q1) {
-                const char* q2 = strchr(q1 + 1, '\'');
-                if (q2) {
-                    size_t kl = (size_t)(q2 - q1 - 1);
-                    if (kl >= sizeof(key)) kl = sizeof(key) - 1;
-                    memcpy(key, q1 + 1, kl);
-                    key[kl] = '\0';
-                    const char* q3 = strchr(q2 + 1, '\'');
-                    if (q3) {
-                        const char* q4 = strchr(q3 + 1, '\'');
-                        if (q4) {
-                            size_t vl = (size_t)(q4 - q3 - 1);
-                            if (vl >= sizeof(val)) vl = sizeof(val) - 1;
-                            memcpy(val, q3 + 1, vl);
-                            val[vl] = '\0';
-                            const char* d = q4 + 1;
-                            while (*d && (*d == ',' || *d == ' ')) d++;
-                            if (isdigit((unsigned char)*d) || *d == '-') amt = (int64_t)atoll(d);
-                        }
-                    }
+            const char* q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
+            if (q1 && q2) {
+                size_t kl = (size_t)(q2 - q1 - 1);
+                if (kl >= sizeof(key)) kl = sizeof(key) - 1;
+                memcpy(key, q1 + 1, kl);
+                key[kl] = '\0';
+                const char* q3 = strchr(q2 + 1, '\'');
+                const char* q4 = q3 ? strchr(q3 + 1, '\'') : NULL;
+                if (q3 && q4) {
+                    size_t vl = (size_t)(q4 - q3 - 1);
+                    if (vl >= sizeof(val)) vl = sizeof(val) - 1;
+                    memcpy(val, q3 + 1, vl);
+                    val[vl] = '\0';
+                    const char* d = q4 + 1;
+                    while (*d && (*d == ',' || *d == ' ')) d++;
+                    if (isdigit((unsigned char)*d) || *d == '-') amt = (int64_t)atoll(d);
                 }
             }
         }
         return mulk_sqlite_insert_kv(handle, tbl, key, val, amt);
     }
     if (mulk_sq_strncasecmp(sql, "SELECT ", 7) == 0) {
-        const char* wp = mulk_sq_strcasestr(sql, "WHERE ");
-        char wkey[64] = "";
-        if (wp) {
-            const char* q1 = strchr(wp, '\'');
-            const char* q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
-            if (q1 && q2) {
-                size_t kl = (size_t)(q2 - q1 - 1);
-                if (kl >= sizeof(wkey)) kl = sizeof(wkey) - 1;
-                memcpy(wkey, q1 + 1, kl);
-                wkey[kl] = '\0';
-            }
+        const char* fp = mulk_sq_strcasestr(sql, "FROM ");
+        char tbl[64] = "";
+        if (fp) {
+            fp += 5;
+            while (*fp == ' ') fp++;
+            size_t ti = 0;
+            while (*fp && *fp != ' ' && *fp != ';' && ti + 1 < sizeof(tbl)) tbl[ti++] = *fp++;
+            tbl[ti] = '\0';
         }
+        const char* wp = mulk_sq_strcasestr(sql, "WHERE ");
+        char wkey[128] = "";
+        if (wp) mulk_sq_extract_quoted(wp, wkey, sizeof(wkey));
+        int64_t st = mulk_sq3_prepare(
+            db->sq3,
+            "SELECT col_val FROM _mulk_kv WHERE (?1 = '' OR tbl = ?1) AND (?2 = '' OR col_key = ?2);"
+        );
+        if (st < 0) return 0;
+        mulk_sq3_bind_str(st, 1, tbl);
+        mulk_sq3_bind_str(st, 2, wkey);
         int64_t matched = 0;
         db->last_query_str[0] = '\0';
-        for (size_t i = 0; i < db->row_count; ++i) {
-            if (!db->rows[i].active) continue;
-            if (wkey[0] && strcmp(db->rows[i].col_key, wkey) != 0) continue;
-            snprintf(db->last_query_str, sizeof(db->last_query_str), "%s", db->rows[i].col_val);
+        while (mulk_sq3_step(st) == 1) {
+            snprintf(db->last_query_str, sizeof(db->last_query_str), "%s", mulk_sq3_col_str(st, 0));
             matched++;
         }
+        mulk_sq3_finish(st);
         return matched;
     }
     if (mulk_sq_strncasecmp(sql, "UPDATE ", 7) == 0) {
+        char tbl[64] = "";
+        const char* p = sql + 7;
+        while (*p == ' ') p++;
+        size_t ti = 0;
+        while (*p && *p != ' ' && ti + 1 < sizeof(tbl)) tbl[ti++] = *p++;
+        tbl[ti] = '\0';
         const char* sp = mulk_sq_strcasestr(sql, "SET ");
         const char* wp = mulk_sq_strcasestr(sql, "WHERE ");
-        char nval[192] = "", wkey[64] = "";
-        if (sp) {
-            const char* q1 = strchr(sp, '\'');
-            const char* q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
-            if (q1 && q2) {
-                size_t vl = (size_t)(q2 - q1 - 1);
-                if (vl >= sizeof(nval)) vl = sizeof(nval) - 1;
-                memcpy(nval, q1 + 1, vl);
-                nval[vl] = '\0';
-            }
-        }
-        if (wp) {
-            const char* q1 = strchr(wp, '\'');
-            const char* q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
-            if (q1 && q2) {
-                size_t kl = (size_t)(q2 - q1 - 1);
-                if (kl >= sizeof(wkey)) kl = sizeof(wkey) - 1;
-                memcpy(wkey, q1 + 1, kl);
-                wkey[kl] = '\0';
-            }
-        }
-        int64_t updated = 0;
-        for (size_t i = 0; i < db->row_count; ++i) {
-            if (!db->rows[i].active) continue;
-            if (wkey[0] && strcmp(db->rows[i].col_key, wkey) != 0) continue;
-            snprintf(db->rows[i].col_val, sizeof(db->rows[i].col_val), "%s", nval);
-            updated++;
-        }
-        mulk_sqlite_flush(db);
-        return updated;
+        char nval[256] = "", wkey[128] = "";
+        if (sp) mulk_sq_extract_quoted(sp, nval, sizeof(nval));
+        if (wp) mulk_sq_extract_quoted(wp, wkey, sizeof(wkey));
+        int64_t st = mulk_sq3_prepare(
+            db->sq3,
+            "UPDATE _mulk_kv SET col_val = ?1 WHERE (?2 = '' OR tbl = ?2) AND (?3 = '' OR col_key = ?3);"
+        );
+        if (st < 0) return -1;
+        mulk_sq3_bind_str(st, 1, nval);
+        mulk_sq3_bind_str(st, 2, tbl);
+        mulk_sq3_bind_str(st, 3, wkey);
+        int64_t rc = mulk_sq3_step(st);
+        mulk_sq3_finish(st);
+        if (rc < 0) return -1;
+        return mulk_sq3_changes(db->sq3);
     }
     if (mulk_sq_strncasecmp(sql, "DELETE ", 7) == 0) {
+        const char* fp = mulk_sq_strcasestr(sql, "FROM ");
+        char tbl[64] = "";
+        if (fp) {
+            fp += 5;
+            while (*fp == ' ') fp++;
+            size_t ti = 0;
+            while (*fp && *fp != ' ' && *fp != ';' && ti + 1 < sizeof(tbl)) tbl[ti++] = *fp++;
+            tbl[ti] = '\0';
+        }
         const char* wp = mulk_sq_strcasestr(sql, "WHERE ");
-        char wkey[64] = "";
-        if (wp) {
-            const char* q1 = strchr(wp, '\'');
-            const char* q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
-            if (q1 && q2) {
-                size_t kl = (size_t)(q2 - q1 - 1);
-                if (kl >= sizeof(wkey)) kl = sizeof(wkey) - 1;
-                memcpy(wkey, q1 + 1, kl);
-                wkey[kl] = '\0';
-            }
-        }
-        size_t cleared = 0;
-        for (size_t i = 0; i < db->row_count; ++i) {
-            if (!db->rows[i].active) continue;
-            if (wkey[0] && strcmp(db->rows[i].col_key, wkey) != 0) continue;
-            db->rows[i].active = false; cleared++;
-        }
-        mulk_sqlite_flush(db);
-        return (int64_t)cleared;
+        char wkey[128] = "";
+        if (wp) mulk_sq_extract_quoted(wp, wkey, sizeof(wkey));
+        int64_t st = mulk_sq3_prepare(
+            db->sq3,
+            "DELETE FROM _mulk_kv WHERE (?1 = '' OR tbl = ?1) AND (?2 = '' OR col_key = ?2);"
+        );
+        if (st < 0) return -1;
+        mulk_sq3_bind_str(st, 1, tbl);
+        mulk_sq3_bind_str(st, 2, wkey);
+        int64_t rc = mulk_sq3_step(st);
+        mulk_sq3_finish(st);
+        if (rc < 0) return -1;
+        return mulk_sq3_changes(db->sq3);
     }
-    return 1;
+    return mulk_sq3_exec(db->sq3, sql);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_update_versioned(
+    int64_t handle, const char* table, const char* key, int64_t expected_rev, const char* new_val
+) {
+    MulkSqliteDb* db = mulk_sqlite_slot(handle);
+    if (!db || !table || !key) return -1;
+    int64_t st = mulk_sq3_prepare(
+        db->sq3,
+        "SELECT amount FROM _mulk_kv WHERE tbl = ?1 AND col_key = ?2 LIMIT 1;"
+    );
+    if (st < 0) return -1;
+    mulk_sq3_bind_str(st, 1, table);
+    mulk_sq3_bind_str(st, 2, key);
+    if (mulk_sq3_step(st) != 1) {
+        mulk_sq3_finish(st);
+        return -1;
+    }
+    int64_t cur = mulk_sq3_col_i64(st, 0);
+    mulk_sq3_finish(st);
+    if (cur != expected_rev) return -2;
+    int64_t ust = mulk_sq3_prepare(
+        db->sq3,
+        "UPDATE _mulk_kv SET amount = ?1, col_val = ?2 WHERE tbl = ?3 AND col_key = ?4 AND amount = ?5;"
+    );
+    if (ust < 0) return -1;
+    mulk_sq3_bind_i64(ust, 1, expected_rev + 1);
+    mulk_sq3_bind_str(ust, 2, new_val ? new_val : "");
+    mulk_sq3_bind_str(ust, 3, table);
+    mulk_sq3_bind_str(ust, 4, key);
+    mulk_sq3_bind_i64(ust, 5, expected_rev);
+    int64_t urc = mulk_sq3_step(ust);
+    mulk_sq3_finish(ust);
+    if (urc < 0) return -1;
+    return mulk_sq3_changes(db->sq3) > 0 ? (expected_rev + 1) : -2;
 }
 
 MULK_SQ_UNUSED static inline int64_t mulk_sqlite_count_table(int64_t handle, const char* table) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
     if (!db) return -1;
-    int64_t cnt = 0;
-    for (size_t i = 0; i < db->row_count; ++i) {
-        if (db->rows[i].active && (!table || !*table || strcmp(db->rows[i].table, table) == 0)) {
-            cnt++;
-        }
-    }
+    int64_t st = mulk_sq3_prepare(
+        db->sq3,
+        "SELECT COUNT(*) FROM _mulk_kv WHERE (?1 = '' OR tbl = ?1);"
+    );
+    if (st < 0) return -1;
+    mulk_sq3_bind_str(st, 1, table ? table : "");
+    int64_t cnt = (mulk_sq3_step(st) == 1) ? mulk_sq3_col_i64(st, 0) : 0;
+    mulk_sq3_finish(st);
     return cnt;
 }
 
 MULK_SQ_UNUSED static inline int64_t mulk_sqlite_sum_table(int64_t handle, const char* table) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
     if (!db) return 0;
-    int64_t sum = 0;
-    for (size_t i = 0; i < db->row_count; ++i) {
-        if (db->rows[i].active && (!table || !*table || strcmp(db->rows[i].table, table) == 0)) {
-            sum += db->rows[i].amount;
-        }
-    }
+    int64_t st = mulk_sq3_prepare(
+        db->sq3,
+        "SELECT COALESCE(SUM(amount), 0) FROM _mulk_kv WHERE (?1 = '' OR tbl = ?1);"
+    );
+    if (st < 0) return 0;
+    mulk_sq3_bind_str(st, 1, table ? table : "");
+    int64_t sum = (mulk_sq3_step(st) == 1) ? mulk_sq3_col_i64(st, 0) : 0;
+    mulk_sq3_finish(st);
     return sum;
 }
 
 MULK_SQ_UNUSED static inline const char* mulk_sqlite_find_val(int64_t handle, const char* table, const char* key) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
     if (!db || !key) return "";
-    for (size_t i = db->row_count; i > 0; --i) {
-        MulkSqliteRow* r = &db->rows[i - 1];
-        if (r->active && (!table || !*table || strcmp(r->table, table) == 0) && strcmp(r->col_key, key) == 0) {
-            snprintf(db->last_query_str, sizeof(db->last_query_str), "%s", r->col_val);
-            return db->last_query_str;
-        }
+    int64_t st = mulk_sq3_prepare(
+        db->sq3,
+        "SELECT col_val FROM _mulk_kv WHERE (?1 = '' OR tbl = ?1) AND col_key = ?2 ORDER BY rowid DESC LIMIT 1;"
+    );
+    if (st < 0) return "";
+    mulk_sq3_bind_str(st, 1, table ? table : "");
+    mulk_sq3_bind_str(st, 2, key);
+    db->last_query_str[0] = '\0';
+    if (mulk_sq3_step(st) == 1) {
+        snprintf(db->last_query_str, sizeof(db->last_query_str), "%s", mulk_sq3_col_str(st, 0));
     }
-    return "";
+    mulk_sq3_finish(st);
+    return db->last_query_str;
 }
 
 MULK_SQ_UNUSED static inline const char* mulk_sqlite_last_str(int64_t handle) {
@@ -319,8 +318,9 @@ MULK_SQ_UNUSED static inline const char* mulk_sqlite_last_str(int64_t handle) {
 MULK_SQ_UNUSED static inline int64_t mulk_sqlite_close(int64_t handle) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
     if (!db) return 0;
-    mulk_sqlite_flush(db);
+    if (db->sq3 >= 0) mulk_sq3_close(db->sq3);
     db->open = false;
+    db->sq3 = -1;
     return 1;
 }
 

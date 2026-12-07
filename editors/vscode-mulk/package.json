@@ -1,8 +1,8 @@
 {
   "name": "mulk-lang",
   "displayName": "Mulk Programming Language",
-  "description": "Official intelligent Mulk (.mlk) IDE support: mulk-lsp diagnostics/completions/hovers/outline, mulk.db ORM, MUID-256 PQ, mulk.web routes, native test suites, canonical formatter, and MulkDbg DAP",
-  "version": "0.2.0",
+  "description": "Official intelligent Mulk (.mlk) IDE support: mulk-lsp (diagnostics, completions, signatureHelp, inlay hints, codeLens, hover, references, rename, quick fixes), mulk.db ORM, MUID-256 PQ, mulk.web, BullMQ/IoT/AI/Cloud snippets & MulkDbg DAP",
+  "version": "0.3.0",
   "publisher": "mulklang",
   "license": "Apache-2.0 OR MIT",
   "icon": "icon.png",
@@ -23,8 +23,14 @@
     "orm",
     "sqlite",
     "postgres",
+    "mongodb",
+    "dynamodb",
+    "nosql",
+    "vectordb",
     "muid",
     "post-quantum",
+    "websocket",
+    "sse",
     "http3"
   ],
   "engines": {
@@ -49,7 +55,12 @@
     "onCommand:mulk.dbDiff",
     "onCommand:mulk.dbMigrate",
     "onCommand:mulk.webOpenApi",
-    "onCommand:mulk.webServe"
+    "onCommand:mulk.webServe",
+    "onCommand:mulk.fmtCheckFile",
+    "onCommand:mulk.auditFile",
+    "onCommand:mulk.doctor",
+    "onCommand:mulk.ciExamples",
+    "onCommand:mulk.restartLsp"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -121,6 +132,26 @@
       {
         "command": "mulk.webServe",
         "title": "Mulk: Serve Route File (mulk serve)"
+      },
+      {
+        "command": "mulk.fmtCheckFile",
+        "title": "Mulk: Format Check Current File (mulk fmt --check)"
+      },
+      {
+        "command": "mulk.auditFile",
+        "title": "Mulk: Security & WCET Audit (mulk audit)"
+      },
+      {
+        "command": "mulk.doctor",
+        "title": "Mulk: Toolchain Doctor (mulk doctor)"
+      },
+      {
+        "command": "mulk.ciExamples",
+        "title": "Mulk: Run CI Examples Gate (mulk ci examples)"
+      },
+      {
+        "command": "mulk.restartLsp",
+        "title": "Mulk: Restart Language Server (mulk-lsp)"
       }
     ],
     "breakpoints": [
@@ -154,6 +185,16 @@
           "type": "string",
           "default": "mulk",
           "description": "Path to the mulk compiler CLI binary"
+        },
+        "mulk.lsp.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred type and SI unit inlay hints for untyped let/var bindings"
+        },
+        "mulk.lsp.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline Run / Check / Test / OpenAPI / Verify Schema CodeLens actions"
         }
       }
     },

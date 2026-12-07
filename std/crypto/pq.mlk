@@ -1,5 +1,5 @@
 // std/crypto/pq.mlk
-// Branchless AEAD + FIPS 203/204 Post-Quantum (ML-KEM / ML-DSA) Wrappers
+// Branchless ChaCha20 AEAD + lightweight NTT / signature prototype wrappers (NOT production FIPS 203/204)
 module std.crypto.pq
 
 import c "std/crypto/pq_aead_rt.h"

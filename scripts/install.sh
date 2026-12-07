@@ -4,7 +4,7 @@ set -euo pipefail
 # Mulk Installer (macOS & Linux)
 # Supports:
 #   curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/main/scripts/install.sh | bash
-#   ./scripts/install.sh --local dist/mulk-0.1.0-alpha-aarch64-apple-darwin.tar.gz
+#   ./scripts/install.sh --local dist/mulk-0.1.0-alpha-4-aarch64-apple-darwin.tar.gz
 #   ./scripts/install.sh --from-source
 
 INSTALL_DIR="${MULK_INSTALL:-$HOME/.mulk}"
@@ -95,7 +95,7 @@ else
   if [ "$VERSION" = "latest" ]; then
     VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [ -z "$VERSION" ]; then
-      echo "error: failed to detect latest release tag for ${REPO}; pass MULK_VERSION=v0.1.0-alpha or --local" >&2
+      echo "error: failed to detect latest release tag for ${REPO}; pass MULK_VERSION=v0.1.0-alpha-4 or --local" >&2
       exit 1
     fi
   fi

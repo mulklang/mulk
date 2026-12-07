@@ -1,5 +1,5 @@
 // examples/alpha6_stage2_ecosystem.mlk
-// v0.1-alpha-6: @abi(stable) versioned native exports, Multi-Edition 2026 LTS,
+// v0.1-alpha-6: @abi(stable) versioned native exports, Multi-Edition 2027 LTS,
 // MulkDbg secret redaction, deterministic sim/ota/otel & Stage-2 self-hosting parity
 module examples.alpha6_stage2_ecosystem
 
@@ -20,7 +20,7 @@ task ecosystemMain
 {
     let secret apiToken: u64 = 0xABCDEF0123456789
     let stableOut = computeStableChecksum(42, 100)
-    let sealed = sealPostQuantum(apiToken, stableOut, 7)
+    let sealed = declassify(sealPostQuantum(apiToken, stableOut, 7), "PQ prototype digest for demo console")
     send stableOut to console
     send sealed to console
 }

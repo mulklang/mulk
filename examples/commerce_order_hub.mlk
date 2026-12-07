@@ -46,10 +46,10 @@ func loadAndValidateEnv(envPath: str) -> AppEnvConfig
     if loaded >= 0 {
         send loaded to console
         let envOk = check(AppEnvConfig, env: "")
-        if !envOk {
-            send "env_invalid" to console
+        if envOk {
+            return parse(AppEnvConfig, env: "")
         }
-        return parse(AppEnvConfig, env: "")
+        send "env_invalid" to console
     }
     let fallbackEnv = "SERVICE_SLUG=commerce-order-hub\nPORT=8443\nREDIS_URL=valkey://127.0.0.1:6379\nDATABASE_URL=postgres://mulk:secret@127.0.0.1:5432/orders\nSQLITE_PATH=:memory:\nJWT_SECRET=mulk-prod-jwt-signing-key-2026\n"
     send 0 to console
@@ -108,7 +108,7 @@ task runOrderHub
     queueComplete(q, retry2)
     // 8. Seal audit digest with Post-Quantum AEAD and close connections cleanly
     let secret rootKey: u64 = 0x123456789ABCDEF0
-    let sealedDigest = sealPostQuantum(rootKey, ledgerCents + auditRows + reqCount + h3Status + authCheck + (authOk * 0), j1 + j2)
+    let sealedDigest = declassify(sealPostQuantum(rootKey, ledgerCents + auditRows + reqCount + h3Status + authCheck + (authOk * 0), j1 + j2), "PQ prototype audit digest")
     sqliteClose(sqDb)
     pgClose(pgConn)
     redisClose(rConn)

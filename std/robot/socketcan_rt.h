@@ -4,6 +4,8 @@
 #define MULK_SOCKETCAN_RT_H
 
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #if defined(__linux__)
@@ -28,6 +30,7 @@ static inline int mulk_socketcan_open(const char* ifname) {
     int s = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (s < 0) return -1;
     struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
     if (ioctl(s, SIOCGIFINDEX, &ifr) < 0) {
         close(s);
@@ -35,7 +38,7 @@ static inline int mulk_socketcan_open(const char* ifname) {
     }
     struct sockaddr_can addr = {0};
     addr.can_family = AF_CAN;
-    addr.can_ifindex = ifr.can_ifindex;
+    addr.can_ifindex = ifr.ifr_ifindex;
     if (bind(s, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         close(s);
         return -1;

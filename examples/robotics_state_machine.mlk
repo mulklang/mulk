@@ -1,0 +1,71 @@
+// examples/robotics_state_machine.mlk
+// Unit & payload enum variants, statement-block match arms, SI units across helpers & `edit` borrows
+module examples.robotics_state_machine
+
+import std.units.{Meters, Radians, NewtonMeters, NmPerRad}
+import hal.{canBus, console}
+
+enum ActuatorMode {
+    Idle
+    Coast
+    Hold(f64)
+    Track(f64)
+}
+
+record JointTelemetry {
+    angle: Radians
+    torque: NewtonMeters
+}
+
+func computeJointTorque(mode: ActuatorMode, target: Radians, measured: Radians) -> NewtonMeters
+    memory: noHeap
+    allow: []
+{
+    return match mode { Idle => 0.0.Nm, Coast => 0.0.Nm, Hold(k) => (0.0.rad - measured) * (20.0.NmPerRad * k), Track(k) => (target - measured) * (35.0.NmPerRad * k) }
+}
+
+func stepJoint(edit telem: JointTelemetry, nextAngle: Radians, target: Radians, mode: ActuatorMode)
+    memory: noHeap
+    allow: []
+{
+    telem.angle = nextAngle
+    telem.torque = computeJointTorque(mode, target, telem.angle)
+}
+
+task fsmLoop
+    every: 1.ms
+    memory: noHeap
+    allow: [canBus, console]
+{
+    var state = JointTelemetry { angle: 0.1.rad, torque: 0.0.Nm }
+    let idleTorque = computeJointTorque(ActuatorMode.Idle, 0.5.rad, state.angle)
+    send idleTorque to console
+    let mode = ActuatorMode.Track(1.0)
+    stepJoint(edit state, 0.2.rad, 0.5.rad, mode)
+    match mode { Idle => {
+        send 0 to console
+    } Coast => {
+        send 1 to console
+    } Hold(k) => {
+        send k to console
+    } Track(k) => {
+        send state.torque * k to canBus
+        send state.torque to console
+    } }
+    let safeStep: Meters = 0.25.m
+    send safeStep to console
+}
+
+test "Unit variants, block match arms, and SI torque algebra"
+    allow: []
+{
+    let idleOut = computeJointTorque(ActuatorMode.Idle, 0.5.rad, 0.4.rad)
+    let coastOut = computeJointTorque(.Coast, 0.5.rad, 0.4.rad)
+    let holdOut = computeJointTorque(ActuatorMode.Hold(1.0), 0.5.rad, 0.25.rad)
+    assert(idleOut == 0.0.Nm)
+    assert(coastOut == 0.0.Nm)
+    assert(holdOut < 0.0.Nm)
+    var s = JointTelemetry { angle: 0.0.rad, torque: 0.0.Nm }
+    stepJoint(edit s, 0.1.rad, 0.3.rad, ActuatorMode.Track(1.0))
+    assert(s.torque > 6.9.Nm)
+}

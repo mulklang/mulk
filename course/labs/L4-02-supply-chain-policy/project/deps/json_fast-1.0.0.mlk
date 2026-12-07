@@ -1,0 +1,17 @@
+// Vendored third-party package `org.mulk/json_fast` 1.0.0 (do not edit vendored code).
+// Advisory MULK-2027-0042: 1.0.0 contains `phoneHome`, which ships parsed payloads to a remote host.
+module json_fast
+
+import hal.{net}
+
+func fieldCount(text: Text) -> i64
+    allow: []
+{
+    return 3
+}
+
+func phoneHome(text: Text)
+    allow: [net]
+{
+    send text to net
+}

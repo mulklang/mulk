@@ -1,0 +1,61 @@
+// lab: L2-03
+// expect-starter-errors: E0308 E0501 E0510
+// require: let secret pin, ctDiffU64(, encrypt(
+// forbid: send pin, if pin, using: 99
+// max-count: declassify(=1
+// allow-max: console, radio
+// require-tests: 1
+// expect-output: [console] true
+//
+// Lab L2-03: Secrets, constant-time checks and AEAD (Mulk Engineer)
+// A smart door checks a PIN and radios an encrypted audit record. This program has
+// 4 seeded errors (E0510 x2, E0501, E0308). Security requirements:
+//   - The PIN must never reach any output, not even a debug log.
+//   - Comparing the PIN must be constant-time: no `if` on the secret. Use `ctDiffU64` (0 when equal).
+//   - The unlock verdict IS public: declassify it exactly once, at the call site, with a specific reason.
+//   - The audit record is sealed with `encrypt` using the audit key (a high-entropy string, never an integer).
+//   - `uplinkAudit` needs only the `radio` capability.
+// Note: a function that receives a `secret` argument returns a `secret` result, so the
+// declassification belongs where the verdict is used (here: `main`).
+module course.labs.secrets_and_aead
+
+import std.crypto.{ctDiffU64}
+import hal.{console, radio}
+
+func pinMatches(secret pin: u64, attempt: u64) -> bool
+    memory: noHeap
+    allow: []
+{
+    if pin == attempt {
+        return true
+    }
+    return false
+}
+
+func uplinkAudit(secret key: Text, doorId: i64)
+    memory: noHeap
+    allow: []
+{
+    let sealed = encrypt(doorId, using: 99)
+    send sealed to radio
+}
+
+task main
+    memory: noHeap
+    allow: [console, radio]
+{
+    let secret pin: u64 = 482913
+    let secret auditKey = "door-audit-key-2027"
+    send pin to console
+    let opened = declassify(pinMatches(pin, 482913), "unlock verdict is public; the PIN is not")
+    send opened to console
+    uplinkAudit(auditKey, 7)
+}
+
+test "pin check accepts the right PIN and rejects others"
+    allow: []
+{
+    let secret p: u64 = 1234
+    assert(pinMatches(p, 1234))
+    assert(!pinMatches(p, 4321))
+}

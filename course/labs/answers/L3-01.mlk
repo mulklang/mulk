@@ -1,0 +1,74 @@
+// lab: L3-01
+// expect-starter-errors: E0402 E0403 E0407
+// require: every: 1.ms, memory: noHeap, func calibrationOffset
+// forbid: while, declassify
+// allow-max: console
+// require-tests: 2
+// expect-output: [console] 49
+// expect-output: [console] 4999999950000000
+//
+// ANSWER KEY: Lab L3-01: Meeting a hard real-time budget (Mulk Professional Engineer)
+// `control` is a 1 kHz motor loop: it must finish within `every: 1.ms` with no heap, no unbounded
+// loops and no recursion. This program has 3 seeded real-time errors (E0402, E0403, E0407).
+// Requirements:
+//   - Keep `every: 1.ms` and `memory: noHeap` on `control`. Do NOT slow the loop down.
+//   - The 8-sample window is summed with a statically bounded `for` loop.
+//   - `rampTarget(n)` (= n + (n-1) + ... + 1) must be computed without recursion.
+//   - `calibrationOffset()` is a heavy one-off computation (100 million iterations). It does not belong in
+//     the 1 kHz loop: call it once from a non-real-time `task main` and print its result there.
+module course.labs.realtime_budget
+
+import hal.{console}
+
+func rampTarget(n: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    if n <= 0 {
+        return 0
+    }
+    return n * (n + 1) / 2
+}
+
+func calibrationOffset() -> i64
+    allow: []
+{
+    var acc: i64 = 0
+    for i in 0..<100000000 {
+        acc = acc + i
+    }
+    return acc
+}
+
+task control
+    every: 1.ms
+    memory: noHeap
+    allow: [console]
+{
+    let window = [3, 4, 5, 6, 7, 8, 9, 7]
+    var sum: i64 = 0
+    for i in 0..<8 {
+        sum = sum + window[i]
+    }
+    let target = rampTarget(4)
+    send sum + target to console
+}
+
+task main
+    allow: [console]
+{
+    send calibrationOffset() to console
+}
+
+test "ramp target for small inputs"
+    allow: []
+{
+    assertEq(rampTarget(4), 10)
+    assertEq(rampTarget(0), 0)
+}
+
+test "ramp target matches the closed form"
+    allow: []
+{
+    assertEq(rampTarget(100), 5050)
+}

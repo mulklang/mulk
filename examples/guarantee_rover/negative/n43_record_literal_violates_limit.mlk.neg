@@ -1,0 +1,15 @@
+// expect-reject: any
+// GAP (Round 4a, P1-20): a record literal violates the field's own `limit` clauses
+// (rateHz 5000 > 2000; token shorter than 16) and is accepted. Literal values must meet `limit` like JSON does.
+module neg.n43
+import hal.{console}
+record Reg {
+    rateHz: i64 limit 1..2000
+    token: secret Text limit 16..128
+}
+task main
+    allow: [console]
+{
+    let r = Reg { rateHz: 5000, token: "short" }
+    send r.rateHz to console
+}

@@ -1,0 +1,11 @@
+// expect-reject: E0501
+// A pure-console task must not reach radio through an imported module.
+module neg.n01
+import examples.guarantee_rover.link.{publishBatteryLevel}
+import hal.{console}
+task main
+    allow: [console]
+{
+    let secret b = 50
+    publishBatteryLevel(b)
+}

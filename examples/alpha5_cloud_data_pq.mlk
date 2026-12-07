@@ -16,7 +16,7 @@ record ServiceForm {
 
 func runCloudDataPipeline(authHint: i64) -> u64
     memory: noHeap
-    allow: [net, npu0]
+    allow: [net, npu0, ffi]
 {
     let h3Status = mulk_uring_submit_h3_get("/v1/predict", 101 + net)
     let agentRes = mulk_agent_tool_call("query_wcet", 2 + npu0)
@@ -30,16 +30,16 @@ func runCloudDataPipeline(authHint: i64) -> u64
 
 task cloudDataGateway
     memory: noHeap
-    allow: [net, npu0, console]
+    allow: [net, npu0, console, ffi]
 {
     let secret rootKey: u64 = 0x123456789ABCDEF0
     let secret maskBit: i64 = 1
     let authOk = mulk_auth_verify_bearer_hs256("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJtdWxrIiwic2NvcGUiOiJlZGdlIn0.RZ5ZoyCk0MTxlheAkmi5c0flIQI6ZBx_BCcP2ATL2DE", "signing-secret-key")
     let payloadDigest = runCloudDataPipeline(authOk)
     let ntt = mulk_mlkem_ntt_checksum(99)
-    let sealed = mulk_aead_chacha_seal(payloadDigest, rootKey, ntt)
+    let sealed = declassify(mulk_aead_chacha_seal(payloadDigest, rootKey, ntt), "authenticated ChaCha20-Poly1305 tag")
     let ctChoice = ctSelect(maskBit, 1, 2)
-    let mldsaOk = mulk_mldsa_verify_sig(4242, 4242)
+    let mldsaOk = mulk_mldsa_verify_sig_prototype(4242, 4242)
     send sealed to console
     send ctChoice to console
     send mldsaOk to console

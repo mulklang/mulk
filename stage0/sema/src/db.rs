@@ -546,9 +546,21 @@ fn check_expr_db(
     row_envs: &HashMap<String, (String, Vec<String>)>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    check_expr_db_inner(expr, tables, records, ctx, row_envs, true, diags);
+}
+
+fn check_expr_db_inner(
+    expr: &Expr,
+    tables: &HashMap<String, DbTableMeta>,
+    records: &HashMap<String, &RecordDecl>,
+    ctx: &DbAllowCtx,
+    row_envs: &HashMap<String, (String, Vec<String>)>,
+    check_builder: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
     match &expr.kind {
         ExprKind::Member { target, member } | ExprKind::OptionalChain { target, member } => {
-            check_expr_db(target, tables, records, ctx, row_envs, diags);
+            check_expr_db_inner(target, tables, records, ctx, row_envs, check_builder, diags);
             if let ExprKind::Ident(var_name) = &target.kind {
                 if let Some((_tbl, joined)) = row_envs.get(var_name) {
                     let mem_low = member.to_lowercase();
@@ -568,15 +580,19 @@ fn check_expr_db(
             }
         }
         ExprKind::Call { callee, args } => {
-            check_expr_db(callee, tables, records, ctx, row_envs, diags);
+            // Recurse into callee with `check_builder = false` so chained calls
+            // (`db.from(...).select(...).first()`) are verified once at the outermost node.
+            check_expr_db_inner(callee, tables, records, ctx, row_envs, false, diags);
             for a in args {
-                check_expr_db(&a.value, tables, records, ctx, row_envs, diags);
+                check_expr_db_inner(&a.value, tables, records, ctx, row_envs, true, diags);
             }
 
-            let mut chain: Vec<(String, &[CallArg])> = Vec::new();
-            collect_chain_calls(expr, &mut chain);
-            if chain.iter().any(|(m, _)| m == "from") {
-                verify_builder_chain(&chain, expr.span, tables, records, ctx, diags);
+            if check_builder {
+                let mut chain: Vec<(String, &[CallArg])> = Vec::new();
+                collect_chain_calls(expr, &mut chain);
+                if chain.iter().any(|(m, _)| m == "from") {
+                    verify_builder_chain(&chain, expr.span, tables, records, ctx, diags);
+                }
             }
 
             let leaf = match &callee.kind {
@@ -626,17 +642,24 @@ fn check_expr_db(
                 ));
             }
         }
-        ExprKind::Closure { body, .. } => check_block_db(body, tables, records, ctx, row_envs, diags),
+        ExprKind::Closure { body, .. } | ExprKind::Block(body) => {
+            check_block_db(body, tables, records, ctx, row_envs, diags);
+        }
         ExprKind::Binary { left, right, .. }
         | ExprKind::Latest { expr: left, fallback: right }
         | ExprKind::Coalesce { opt: left, fallback: right }
-        | ExprKind::OrFail { expr: left, err: right }
         | ExprKind::Index { target: left, index: right } => {
             check_expr_db(left, tables, records, ctx, row_envs, diags);
             check_expr_db(right, tables, records, ctx, row_envs, diags);
         }
+        ExprKind::OrFail { expr: inner, err } => {
+            check_expr_db_inner(inner, tables, records, ctx, row_envs, check_builder, diags);
+            check_expr_db(err, tables, records, ctx, row_envs, diags);
+        }
+        ExprKind::Paren(inner) => {
+            check_expr_db_inner(inner, tables, records, ctx, row_envs, check_builder, diags);
+        }
         ExprKind::Unary { expr: inner, .. }
-        | ExprKind::Paren(inner)
         | ExprKind::Secret(inner)
         | ExprKind::Ownership { expr: inner, .. } => check_expr_db(inner, tables, records, ctx, row_envs, diags),
         _ => {}

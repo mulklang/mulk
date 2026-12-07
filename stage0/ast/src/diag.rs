@@ -21,6 +21,7 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub span: Span,
+    pub file: Option<String>,
     pub hint: Option<String>,
 }
 
@@ -31,6 +32,7 @@ impl Diagnostic {
             severity: Severity::Error,
             message: message.into(),
             span,
+            file: None,
             hint: None,
         }
     }
@@ -39,11 +41,17 @@ impl Diagnostic {
         self.hint = Some(hint.into());
         self
     }
+
+    pub fn with_file(mut self, file: impl Into<String>) -> Self {
+        self.file = Some(file.into());
+        self
+    }
 }
 
 pub fn format_diagnostics_human(diags: &[Diagnostic], source: &SourceFile) -> String {
     let mut out = String::new();
     for d in diags {
+        let dpath = d.file.as_deref().unwrap_or(&source.path);
         out.push_str(&format!(
             "{}[{}]: {}\n",
             d.severity.as_str(),
@@ -52,16 +60,18 @@ pub fn format_diagnostics_human(diags: &[Diagnostic], source: &SourceFile) -> St
         ));
         out.push_str(&format!(
             "  --> {}:{}:{}\n",
-            source.path, d.span.line, d.span.col
+            dpath, d.span.line, d.span.col
         ));
-        if let Some(line_txt) = source.line_text(d.span.line) {
-            let line_label = d.span.line.to_string();
-            let pad = " ".repeat(line_label.len());
-            out.push_str(&format!("   {} |\n", pad));
-            out.push_str(&format!("   {} | {}\n", line_label, line_txt));
-            let caret_pad = " ".repeat(d.span.col.saturating_sub(1));
-            let carets = "^".repeat(d.span.len.max(1));
-            out.push_str(&format!("   {} | {}{}\n", pad, caret_pad, carets));
+        if d.file.is_none() || dpath == source.path {
+            if let Some(line_txt) = source.line_text(d.span.line) {
+                let line_label = d.span.line.to_string();
+                let pad = " ".repeat(line_label.len());
+                out.push_str(&format!("   {} |\n", pad));
+                out.push_str(&format!("   {} | {}\n", line_label, line_txt));
+                let caret_pad = " ".repeat(d.span.col.saturating_sub(1));
+                let carets = "^".repeat(d.span.len.max(1));
+                out.push_str(&format!("   {} | {}{}\n", pad, caret_pad, carets));
+            }
         }
         if let Some(hint) = &d.hint {
             out.push_str(&format!("   = help: {}\n", hint));
@@ -76,7 +86,7 @@ pub fn format_diagnostics_json(diags: &[Diagnostic], source: &SourceFile) -> Str
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"tool\": \"mulk\",\n");
-    out.push_str("  \"version\": \"0.1.0-stage0\",\n");
+    out.push_str(&format!("  \"version\": \"{}\",\n", crate::MULK_VERSION));
     out.push_str(&format!("  \"ok\": {},\n", ok));
     out.push_str(&format!("  \"file\": \"{}\",\n", json_escape(&source.path)));
     out.push_str("  \"diagnostics\": [");
@@ -95,9 +105,10 @@ pub fn format_diagnostics_json(diags: &[Diagnostic], source: &SourceFile) -> Str
                 "      \"message\": \"{}\",\n",
                 json_escape(&d.message)
             ));
+            let dpath = d.file.as_deref().unwrap_or(&source.path);
             out.push_str(&format!(
                 "      \"file\": \"{}\",\n",
-                json_escape(&source.path)
+                json_escape(dpath)
             ));
             out.push_str(&format!("      \"line\": {},\n", d.span.line));
             out.push_str(&format!("      \"col\": {},\n", d.span.col));

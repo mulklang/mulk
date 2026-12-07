@@ -1,0 +1,66 @@
+// examples/02_intermediate/02_contracts_and_bounds.mlk
+// Lesson 2.2: `requires:`/`ensures:` contracts, fixed arrays `[T; N]`, and typed `throws`/`or fail`
+// Run:  mulk run examples/02_intermediate/02_contracts_and_bounds.mlk
+// Test: mulk test examples/02_intermediate/02_contracts_and_bounds.mlk
+module examples.intermediate.contracts_and_bounds
+
+import hal.{console}
+
+// Deductive compile-time contracts (`requires` / `ensures`) validate invariants statically.
+func clampDutyCycle(pct: i64) -> i64
+    memory: noHeap
+    allow: []
+    requires: pct >= 0
+    ensures: result <= 100
+{
+    if pct > 100 {
+        return 100
+    }
+    return pct
+}
+
+func validatePort(port: i64) -> i64 throws(Text)
+    memory: noHeap
+    allow: []
+    requires: port >= 1
+    ensures: result >= 1
+{
+    if port > 65535 {
+        return 8443
+    }
+    return port
+}
+
+func resolveServicePort(port: i64) -> i64 throws(Text)
+    memory: noHeap
+    allow: []
+    requires: port >= 1
+{
+    let checked = validatePort(port) or fail "invalid_port"
+    return checked
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let duty = clampDutyCycle(135)
+    let port = resolveServicePort(9000) ?? 8080
+    // Fixed-size array with statically bounded iteration (`[E0316]` blocks OOB literals)
+    let samples = [12, 18, 20, 14]
+    var sum = 0
+    for i in 0..<4 {
+        sum = sum + samples[i]
+    }
+    send duty to console
+    send port to console
+    send sum to console
+}
+
+test "Contracts, fixed-array bounds, and typed error propagation"
+    allow: []
+{
+    assertEq(clampDutyCycle(45), 45)
+    assertEq(clampDutyCycle(140), 100)
+    assertEq(resolveServicePort(8443) ?? 0, 8443)
+}

@@ -1,0 +1,105 @@
+// tests/nosql_vector_db_test.mlk
+// Native Verification Suite for Non-SQL Databases (`std.data.mongo`, `std.data.dynamo`) & VectorDB (`std.db.vector`)
+module tests.nosql_vector_db_test
+
+import std.data.mongo.{mongoConnect, mongoInsertOne, mongoFindOne, mongoUpdateOne, mongoDeleteOne, mongoCount, mongoCreateIndex, mongoEncodeOpMsgHex, mongoVerifyOpMsgHex, mongoClose}
+import std.data.dynamo.{dynamoOpen, dynamoPutItem, dynamoPutIfAbsent, dynamoUpdateConditional, dynamoGetItem, dynamoQueryPkPrefix, dynamoDeleteItem, dynamoStreamPoll, dynamoSignSigV4, dynamoClose}
+import std.db.vector.{vecOpen, vecUpsert, vecUpsert4, vecSearch, vecBestId, vecBestScore, vecDelete, vecCount, vecGetMeta, vecQuantizeI8, vecSaveSnapshot, vecLoadSnapshot, vecHttpSearchJson, vecClose}
+import std.id.{muidNewTyped, muidIsValid}
+import std.fs.file.{deleteFile}
+import std.core.str.{strContains, strEq, strLen}
+import hal.{clock, fs, net}
+
+test "MongoDB BSON OP_MSG wire protocol, document CRUD, _id duplicate check & JSON filters"
+    allow: [clock, net]
+{
+    let opHex = mongoEncodeOpMsgHex("insert", "catalog", "shop_prod", 42)
+    assert(strLen(opHex) >= 52)
+    assertEq(mongoVerifyOpMsgHex(opHex), 1)
+    assertEq(mongoVerifyOpMsgHex("deadbeef"), 0)
+    let m = mongoConnect("mongodb://127.0.0.1:27017/shop_prod")
+    assert(m >= 0)
+    assertEq(mongoCreateIndex(m, "products", "sku"), 1)
+    let id1 = muidNewTyped("prod")
+    let id2 = muidNewTyped("prod")
+    assert(muidIsValid(id1) && muidIsValid(id2))
+    assertEq(mongoInsertOne(m, "products", id1, "{\"sku\":\"arm-x1\",\"price\":19900}"), 1)
+    // Duplicate _id returns -2 (E11000 duplicate key)
+    assertEq(mongoInsertOne(m, "products", id1, "{\"sku\":\"dup\"}"), -2)
+    assertEq(mongoInsertOne(m, "products", id2, "{\"sku\":\"lidar-pro\",\"price\":45000}"), 1)
+    assertEq(mongoCount(m, "products"), 2)
+    assert(strContains(mongoFindOne(m, "products", "_id", id1), "arm-x1"))
+    assert(strContains(mongoFindOne(m, "products", "sku", "lidar-pro"), "45000"))
+    assertEq(mongoUpdateOne(m, "products", id1, "{\"sku\":\"arm-x1\",\"price\":21000}"), 2)
+    assert(strContains(mongoFindOne(m, "products", "_id", id1), "21000"))
+    assertEq(mongoDeleteOne(m, "products", id2), 1)
+    assertEq(mongoCount(m, "products"), 1)
+    assertEq(mongoClose(m), 0)
+}
+
+test "DynamoDB PK/SK range query, conditional put, optimistic rev, Streams & AWS SigV4"
+    allow: [net]
+{
+    let sig1 = dynamoSignSigV4(secret "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20261207", "us-east-1", "DynamoDB_20120810.PutItem", "{\"TableName\":\"Orders\"}")
+    let sig2 = dynamoSignSigV4(secret "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20261207", "us-east-1", "DynamoDB_20120810.PutItem", "{\"TableName\":\"Orders\"}")
+    assertEq(strLen(sig1), 64)
+    assert(strEq(sig1, sig2))
+    let tbl = dynamoOpen("Orders", "local://dynamodb")
+    assert(tbl >= 0)
+    assertEq(dynamoPutIfAbsent(tbl, "TENANT#org1", "ORDER#1001", "{\"status\":\"NEW\"}"), 1)
+    // Duplicate PK+SK with if_absent must reject (-2 ConditionalCheckFailed)
+    assertEq(dynamoPutIfAbsent(tbl, "TENANT#org1", "ORDER#1001", "{\"status\":\"DUP\"}"), -2)
+    assertEq(dynamoPutItem(tbl, "TENANT#org1", "ORDER#1002", "{\"status\":\"PAID\"}"), 1)
+    assertEq(dynamoPutItem(tbl, "TENANT#org1", "PROFILE#meta", "{\"tier\":\"pro\"}"), 1)
+    assert(strContains(dynamoGetItem(tbl, "TENANT#org1", "ORDER#1001"), "NEW"))
+    let range = dynamoQueryPkPrefix(tbl, "TENANT#org1", "ORDER#")
+    assert(strContains(range, "ORDER#1001") && strContains(range, "ORDER#1002"))
+    assert(!strContains(range, "PROFILE#meta"))
+    assertEq(dynamoUpdateConditional(tbl, "TENANT#org1", "ORDER#1001", 1, "{\"status\":\"SHIPPED\"}"), 2)
+    assertEq(dynamoUpdateConditional(tbl, "TENANT#org1", "ORDER#1001", 1, "{\"status\":\"STALE\"}"), -2)
+    assertEq(dynamoDeleteItem(tbl, "TENANT#org1", "PROFILE#meta"), 1)
+    let changes = dynamoStreamPoll(tbl, 0)
+    assert(strContains(changes, "INSERT|TENANT#org1|ORDER#1001"))
+    assert(strContains(changes, "MODIFY|TENANT#org1|ORDER#1001"))
+    assert(strContains(changes, "REMOVE|TENANT#org1|PROFILE#meta"))
+    assertEq(dynamoClose(tbl), 0)
+}
+
+test "Native VectorDB cosine/l2/dot search, metadata filtering, Int8 quant & MVEC1 snapshots"
+    allow: [clock, fs]
+{
+    let col = vecOpen("knowledge_vdb", 4, "cosine")
+    assert(col >= 0)
+    let idA = muidNewTyped("vec")
+    let idB = muidNewTyped("vec")
+    let idC = muidNewTyped("vec")
+    assertEq(vecUpsert4(col, idA, "{\"tenant\":\"acme\",\"tag\":\"robotics\"}", 0.98, 0.12, 0.05, 0.0), 1)
+    assertEq(vecUpsert(col, idB, "0.97,0.14,0.02,0.0", "{\"tenant\":\"other\",\"tag\":\"robotics\"}"), 1)
+    assertEq(vecUpsert(col, idC, "0.10,0.95,0.20,0.0", "{\"tenant\":\"acme\",\"tag\":\"finance\"}"), 1)
+    assertEq(vecCount(col), 3)
+    // Pre-filtered top-K search restricted strictly to tenant=acme
+    let bestAcme = vecBestId(col, "0.99,0.10,0.0,0.0", "tenant", "acme")
+    assert(strEq(bestAcme, idA))
+    assert(vecBestScore(col, "0.99,0.10,0.0,0.0", "tenant", "acme") > 0.99)
+    let qJson = vecHttpSearchJson(col, "0.99,0.10,0.0,0.0", 2, "tenant", "acme")
+    assert(strContains(qJson, "\"status\":200") && strContains(qJson, idA) && !strContains(qJson, idB))
+    assert(strContains(vecGetMeta(col, idC), "finance"))
+    assertEq(vecQuantizeI8("1.0,0.5,-0.5,0.0", 4), 127 + 63 - 63)
+    // Save & reload binary MVEC1 snapshot
+    let snapPath = "/tmp/mulk_test_vdb.mvec"
+    let _ = deleteFile(snapPath)
+    assertEq(vecSaveSnapshot(col, snapPath), 3)
+    assertEq(vecDelete(col, idA), 1)
+    assertEq(vecCount(col), 2)
+    assertEq(vecLoadSnapshot(col, snapPath), 3)
+    assertEq(vecCount(col), 3)
+    let _ = deleteFile(snapPath)
+    // L2 Euclidean metric check
+    let l2Col = vecOpen("poses_l2", 3, "l2")
+    assertEq(vecUpsert(l2Col, "near", "1.0,2.0,3.0", "{}"), 1)
+    assertEq(vecUpsert(l2Col, "far", "10.0,10.0,10.0", "{}"), 1)
+    assert(strEq(vecBestId(l2Col, "1.1,2.0,3.0", "", ""), "near"))
+    assert(strContains(vecSearch(l2Col, "1.1,2.0,3.0", 2, "", ""), "near"))
+    assertEq(vecClose(l2Col), 0)
+    assertEq(vecClose(col), 0)
+}

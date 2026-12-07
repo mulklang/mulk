@@ -1,0 +1,56 @@
+// examples/01_basics/05_enums_optionals_and_match.mlk
+// Lesson 1.5: Exhaustive `enum` matching, Optionals (`T?`), `if let`, and `latest ... or`
+// Run:  mulk run examples/01_basics/05_enums_optionals_and_match.mlk
+// Test: mulk test examples/01_basics/05_enums_optionals_and_match.mlk
+module examples.basics.enums_optionals_and_match
+
+import hal.{console}
+
+enum LinkStatus {
+    Offline
+    Connecting
+    Online(i64)
+}
+
+func linkScore(status: LinkStatus) -> i64
+    memory: noHeap
+    allow: []
+{
+    return match status { Offline => 0, Connecting => 1, Online(rtt) => 100 - rtt }
+}
+
+func findSensorSlot(id: i64) -> i64?
+    memory: noHeap
+    allow: []
+{
+    if id >= 1 && id <= 4 {
+        return some(id * 100)
+    }
+    return none()
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let s1 = LinkStatus.Online(12)
+    let score = linkScore(s1)
+    send score to console
+    // Safe Optional unwrap with `if let`
+    if let port = findSensorSlot(2) {
+        send port to console
+    }
+    // Concise default fallback with `latest ... or`
+    let missingSlot = latest findSensorSlot(99) or -1
+    send missingSlot to console
+}
+
+test "Exhaustive enum match and safe Optional unwrapping"
+    allow: []
+{
+    assertEq(linkScore(LinkStatus.Offline), 0)
+    assertEq(linkScore(LinkStatus.Connecting), 1)
+    assertEq(linkScore(LinkStatus.Online(15)), 85)
+    assertEq(latest findSensorSlot(3) or 0, 300)
+    assertEq(latest findSensorSlot(9) or -1, -1)
+}

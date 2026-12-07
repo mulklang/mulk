@@ -1,0 +1,10 @@
+// expect-reject: any
+// GAP (Round 3): a missing name in a std brace import passes sema and only fails inside clang.
+module neg.n22
+import std.crypto.{doesNotExistFn}
+import hal.{console}
+task main
+    allow: [console]
+{
+    send doesNotExistFn(3) to console
+}

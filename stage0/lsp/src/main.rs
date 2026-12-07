@@ -5,16 +5,17 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 
 use intel::{
-    DocState, handle_code_actions, handle_completion, handle_definition, handle_document_symbols,
-    handle_formatting, handle_hover, json_escape,
+    DocState, handle_code_actions, handle_code_lens, handle_completion, handle_definition,
+    handle_document_symbols, handle_formatting, handle_hover, handle_inlay_hints,
+    handle_prepare_rename, handle_references, handle_rename, handle_signature_help, json_escape,
 };
 use mulk_ast::{Diagnostic, Module, Severity, SourceFile};
 use mulk_lexer::tokenize;
 use mulk_parser::parse_tokens;
-use mulk_sema::analyze_program_for_target;
+use mulk_sema::analyze_program_for_target_with_wcets;
 use mulk_sema::imports::{
-    collect_c_header_symbols_for_modules, collect_search_roots, find_module_import_candidates,
-    find_workspace_root, lsp_uri_to_path,
+    collect_c_header_symbols_and_wcets_for_modules, collect_search_roots,
+    find_module_import_candidates, find_workspace_root, lsp_uri_to_path,
 };
 
 fn main() {
@@ -37,8 +38,8 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
             "initialize" => {
                 if let Some(req_id) = id {
                     let body = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"0.1.0-alpha6\"}}}}}}",
-                        req_id
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"{}\"}}}}}}",
+                        req_id, mulk_ast::MULK_VERSION
                     );
                     write_lsp_message(writer, &body)?;
                 }
@@ -143,6 +144,81 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
                     write_lsp_message(writer, &body)?;
                 }
             }
+            "textDocument/signatureHelp" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_signature_help(d, line, ch))
+                        .unwrap_or_else(|| "null".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/references" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_references(d, line, ch))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/prepareRename" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_prepare_rename(d, line, ch))
+                        .unwrap_or_else(|| "null".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/rename" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let new_name = extract_json_string(&msg, "newName").unwrap_or_default();
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_rename(d, line, ch, &new_name))
+                        .unwrap_or_else(|| "null".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/codeLens" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let res = docs
+                        .get(&uri)
+                        .map(handle_code_lens)
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let res = docs
+                        .get(&uri)
+                        .map(handle_inlay_hints)
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
             _ => {
                 if let Some(req_id) = id {
                     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", req_id);
@@ -179,7 +255,8 @@ fn resolve_lsp_imports_rec(
         if let Ok(src) = fs::read_to_string(&key) {
             let sf = SourceFile::new(0, &key, src);
             let lex = tokenize(&sf);
-            let parsed = parse_tokens(&lex.tokens);
+            let mut parsed = parse_tokens(&lex.tokens);
+            parsed.module.source_file = Some(key.clone());
             let has_syntax_err = lex.diagnostics.iter().any(|d| d.severity == Severity::Error)
                 || parsed
                     .diagnostics
@@ -198,7 +275,8 @@ pub fn build_doc_state(uri: &str, text: &str) -> DocState {
     let path = lsp_uri_to_path(uri);
     let source = SourceFile::new(0, &path, text);
     let lex = tokenize(&source);
-    let parsed = parse_tokens(&lex.tokens);
+    let mut parsed = parse_tokens(&lex.tokens);
+    parsed.module.source_file = Some(path.clone());
 
     let ws_root = find_workspace_root(&path);
     let search_roots = collect_search_roots(&ws_root);
@@ -206,9 +284,19 @@ pub fn build_doc_state(uri: &str, text: &str) -> DocState {
     let mut visited = HashSet::new();
     resolve_lsp_imports_rec(&path, &search_roots, &parsed.module, &mut visited, &mut imported_pairs);
     let imported_mods: Vec<Module> = imported_pairs.iter().map(|(_, m)| m.clone()).collect();
-    let c_symbols =
-        collect_c_header_symbols_for_modules(&path, &search_roots, &parsed.module, &imported_mods);
-    let (sema, _, _) = analyze_program_for_target(&parsed.module, &imported_mods, None, &c_symbols);
+    let (c_symbols, c_wcets) = collect_c_header_symbols_and_wcets_for_modules(
+        &path,
+        &search_roots,
+        &parsed.module,
+        &imported_mods,
+    );
+    let (sema, _, _) = analyze_program_for_target_with_wcets(
+        &parsed.module,
+        &imported_mods,
+        None,
+        &c_symbols,
+        &c_wcets,
+    );
 
     let mut diags = Vec::new();
     diags.extend(lex.diagnostics);
@@ -493,5 +581,75 @@ test "orm and muid" allow: [clock, db, fs] {
         assert!(hov_route.contains("mulk.web"), "missing hover on route: {hov_route}");
         let hov_muid = handle_hover(&doc, 3, 14);
         assert!(hov_muid.contains("MUID-256"), "missing hover on Muid: {hov_muid}");
+    }
+
+    #[test]
+    fn lsp_signature_help_references_rename_codelens_and_inlay_hints() {
+        let src = r#"module demo.intel
+import hal.{console}
+@tenantScoped("orgId")
+table record Ticket {
+    @key id: Muid<Ticket>
+    orgId: Uuid
+}
+func computeScaled(base: i64, gain: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return base * gain
+}
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let angle = 0.5.rad
+    let total = computeScaled(10, 2)
+    send angle to console
+    send total to console
+}
+test "math check"
+    allow: []
+{
+    assertEq(computeScaled(3, 4), 12)
+}
+"#;
+        let open_body = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///intel.mlk\",\"text\":\"{}\"}}}}}}",
+            json_escape(src)
+        );
+        // Line 18: `    let total = computeScaled(10, 2)` -> col 34 is inside 2nd arg after `,`
+        let sig_req = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/signatureHelp\",\"params\":{\"textDocument\":{\"uri\":\"file:///intel.mlk\"},\"position\":{\"line\":18,\"character\":34}}}";
+        let refs_req = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"file:///intel.mlk\"},\"position\":{\"line\":7,\"character\":8}}}";
+        let prep_req = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":\"file:///intel.mlk\"},\"position\":{\"line\":7,\"character\":8}}}";
+        let ren_req = "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file:///intel.mlk\"},\"position\":{\"line\":7,\"character\":8},\"newName\":\"scaleValue\"}}";
+        let lens_req = "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"file:///intel.mlk\"}}}";
+        let hint_req = "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"file:///intel.mlk\"}}}";
+        let exit = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+
+        let input = format!(
+            "{}{}{}{}{}{}{}{}",
+            frame(&open_body),
+            frame(sig_req),
+            frame(refs_req),
+            frame(prep_req),
+            frame(ren_req),
+            frame(lens_req),
+            frame(hint_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        run_server(&mut reader, &mut out).unwrap();
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.contains("computeScaled(base: i64, gain: i64)"), "sig: {resp}");
+        assert!(resp.contains("\"activeParameter\":1"), "activeParam: {resp}");
+        assert!(resp.contains("\"line\":25"), "expected ref in test at line 25: {resp}");
+        assert!(resp.contains("\"placeholder\":\"computeScaled\""), "prep: {resp}");
+        assert!(resp.contains("\"newText\":\"scaleValue\""), "rename: {resp}");
+        assert!(resp.contains("\"command\":\"mulk.runFile\""), "codeLens run: {resp}");
+        assert!(resp.contains("\"command\":\"mulk.testFile\""), "codeLens test: {resp}");
+        assert!(resp.contains("\"command\":\"mulk.dbVerify\""), "codeLens dbVerify: {resp}");
+        assert!(resp.contains("\": Radians\""), "inlay hint Radians: {resp}");
     }
 }

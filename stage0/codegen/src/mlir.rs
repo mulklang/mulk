@@ -261,6 +261,9 @@ fn map_mlir_type(ty: &TypeExpr) -> MlirType {
         }
         return MlirType::Tensor(shape.0, shape.1, elem);
     }
+    if mulk_ast::si_unit_scale_offset(&ty.name).is_some() {
+        return MlirType::F64;
+    }
     match ty.name.as_str() {
         "f16" | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" => MlirType::F64,
         _ => MlirType::I64,

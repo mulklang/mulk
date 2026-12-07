@@ -1,4 +1,4 @@
-# *The Mulk Book* (`v0.1-alpha-6` · Edition `2026` LTS)
+# *The Mulk Book* (`0.1.0-alpha-4` · Edition `2027` LTS)
 
 Welcome to *The Mulk Book*—the complete standalone guide to **Mulk** (`.mlk`), designed for engineers and AI agents building deterministic robotics, edge AI, cryptography, and zero-trust backend systems.
 
@@ -12,7 +12,7 @@ Welcome to *The Mulk Book*—the complete standalone guide to **Mulk** (`.mlk`),
 | **Chapter 2** | Ownership (`read`/`edit`/`take`), SI Units, Spatial Frames & `mulk.schema` | [02-ownership-units-frames.md](02-ownership-units-frames.md) |
 | **Chapter 3** | Hard Real-Time WCET Verification, Pthread Structured Concurrency & Fieldbus | [03-realtime-concurrency.md](03-realtime-concurrency.md) |
 | **Chapter 4** | Standard Library, Cryptography (ChaCha20-Poly1305 / X25519), Secret Taint & Zero-Trust Supply Chain | [04-stdlib-and-security.md](04-stdlib-and-security.md) |
-| **Chapter 5** | Stage-2 Self-Hosting, Native Backends & `@abi(stable)` C Interop | [05-selfhosting-and-abi.md](05-selfhosting-and-abi.md) |
+| **Chapter 5** | Stage-1 Bootstrap Parity, Native Backends & `@abi(stable)` C Interop | [05-selfhosting-and-abi.md](05-selfhosting-and-abi.md) |
 
 ---
 

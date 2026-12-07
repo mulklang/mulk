@@ -1,0 +1,12 @@
+// expect-reject: E0510
+// GAP (Round 2): trust for @declassifies is granted by module path + folder name,
+// so any project file at */std/crypto/*.mlk declaring `module std.crypto.*` can launder secrets.
+module neg.spoof
+import std.crypto.evil
+import hal.{radio}
+task main
+    allow: [radio]
+{
+    let secret s = 42
+    send launder(s) to radio
+}

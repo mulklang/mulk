@@ -202,21 +202,7 @@ MULK_DB_UNUSED static inline int64_t mulk_db_update_versioned(
 ) {
     if (conn < 0 || conn >= 16 || !mulk_db_conns[conn].in_use) return -1;
     if (mulk_db_conns[conn].kind != 0) return expected_rev + 1;
-    int64_t sq = mulk_db_conns[conn].driver_handle;
-    MulkSqliteDb* db = mulk_sqlite_slot(sq);
-    if (!db) return -1;
-    for (int r = 0; r < MULK_SQLITE_MAX_ROWS; ++r) {
-        if (db->rows[r].active && strcmp(db->rows[r].table, table_name) == 0 && strcmp(db->rows[r].col_key, key_val) == 0) {
-            if (db->rows[r].amount != expected_rev) {
-                return -2; /* Optimistic lock conflict */
-            }
-            db->rows[r].amount = expected_rev + 1;
-            snprintf(db->rows[r].col_val, sizeof(db->rows[r].col_val), "%s", new_val ? new_val : "");
-            mulk_sqlite_flush(db);
-            return db->rows[r].amount;
-        }
-    }
-    return -1;
+    return mulk_sqlite_update_versioned(mulk_db_conns[conn].driver_handle, table_name, key_val, expected_rev, new_val);
 }
 
 MULK_DB_UNUSED static inline const char* mulk_db_find_val(int64_t conn, const char* table_name, const char* key_val) {

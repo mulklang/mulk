@@ -1,0 +1,101 @@
+// lab: L2-01
+// expect-starter-errors: E0301 E0302 E0303 E0304
+// forbid: declassify
+// allow-max: console
+// require-tests: 2
+// expect-output: [console] 1500
+// expect-output: [console] 1500002
+//
+// ANSWER KEY: Lab L2-01: Ownership with read / edit / take (Mulk Engineer)
+// A two-joint robot arm is calibrated. This program has 4 seeded ownership errors.
+// Intended behaviour (read it before fixing):
+//   1. `arm` is nudged by 1500 millidegrees.
+//   2. `spare` copies `arm`'s angle (dst = spare, src = arm).
+//   3. `balance` averages the two joints (a = arm, b = spare).
+//   4. `arm` is retired with `retire(take arm)`; print the retirement code, not the moved arm.
+// Fix the ownership errors so the program does exactly that. Keep every `take`, `edit` and `read`
+// parameter mode in the function signatures; fix the call sites and bindings instead.
+module course.labs.ownership
+
+import hal.{console}
+
+record Joint {
+    angleMdeg: i64
+    moves: i64
+}
+
+func inspect(read j: Joint) -> i64
+    memory: noHeap
+    allow: []
+{
+    return j.angleMdeg
+}
+
+func nudge(edit j: Joint, delta: i64)
+    memory: noHeap
+    allow: []
+{
+    j.angleMdeg = j.angleMdeg + delta
+    j.moves = j.moves + 1
+}
+
+func copyAngle(edit dst: Joint, read src: Joint)
+    memory: noHeap
+    allow: []
+{
+    dst.angleMdeg = src.angleMdeg
+    dst.moves = dst.moves + 1
+}
+
+func balance(edit a: Joint, edit b: Joint)
+    memory: noHeap
+    allow: []
+{
+    let mid = (a.angleMdeg + b.angleMdeg) / 2
+    a.angleMdeg = mid
+    b.angleMdeg = mid
+    a.moves = a.moves + 1
+    b.moves = b.moves + 1
+}
+
+func retire(take j: Joint) -> i64
+    memory: noHeap
+    allow: []
+{
+    return j.angleMdeg * 1000 + j.moves
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    var arm = Joint { angleMdeg: 0, moves: 0 }
+    var spare = Joint { angleMdeg: 0, moves: 0 }
+    nudge(edit arm, 1500)
+    copyAngle(edit spare, read arm)
+    balance(edit arm, edit spare)
+    send inspect(spare) to console
+    let code = retire(take arm)
+    send code to console
+}
+
+test "nudge and copy keep both joints in sync"
+    allow: []
+{
+    var a = Joint { angleMdeg: 0, moves: 0 }
+    var b = Joint { angleMdeg: 900, moves: 0 }
+    nudge(edit a, 300)
+    copyAngle(edit b, read a)
+    assertEq(inspect(b), 300)
+    assertEq(b.moves, 1)
+}
+
+test "balance averages and retire encodes angle and moves"
+    allow: []
+{
+    var a = Joint { angleMdeg: 1000, moves: 0 }
+    var b = Joint { angleMdeg: 3000, moves: 0 }
+    balance(edit a, edit b)
+    assertEq(inspect(a), 2000)
+    assertEq(retire(take b), 2000001)
+}

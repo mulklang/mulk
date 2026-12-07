@@ -1,0 +1,15 @@
+module door.main
+
+import hal.{console}
+
+task main
+    allow: [console]
+{
+    send 3 to console
+}
+
+test "gateway builds under the zero-trust policy"
+    allow: []
+{
+    assertEq(1 + 2, 3)
+}

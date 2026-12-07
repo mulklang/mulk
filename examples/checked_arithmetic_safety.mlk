@@ -1,0 +1,57 @@
+// examples/checked_arithmetic_safety.mlk
+// Narrow integer bounds, wrapping/saturating/checked math, and `latest ... or` on Optionals & Channels
+module examples.checked_arithmetic_safety
+
+import hal.{console}
+
+func computeBoundedBudget(base: u16, headRoom: u8) -> u16
+    memory: noHeap
+    allow: []
+{
+    let next = base + headRoom
+    return next
+}
+
+task safetyMain
+    memory: noHeap
+    allow: [console]
+{
+    let portBase: u16 = 8000
+    let offset: u8 = 80
+    let activePort = computeBoundedBudget(portBase, offset)
+    send activePort to console
+    let ch = channel(4)
+    let initialVal = latest ch.tryRecv() or -1
+    send 512 to ch
+    let pushedVal = latest ch.tryRecv() or -1
+    let optFallback = latest none() or 99
+    send initialVal to console
+    send pushedVal to console
+    send optFallback to console
+    let maxSigned: i64 = 9223372036854775807
+    let wrapped = wrappingAdd(maxSigned, 1)
+    let saturated = saturatingAdd(maxSigned, 1)
+    let checked: i64? = checkedAdd(maxSigned, 1)
+    let resolved = latest checked or 0
+    send wrapped to console
+    send saturated to console
+    send resolved to console
+}
+
+test "Explicit overflow modes and latest-or channel fallback"
+    allow: []
+{
+    let maxVal: i64 = 9223372036854775807
+    assertEq(wrappingAdd(maxVal, 1), -9223372036854775808)
+    assertEq(saturatingAdd(maxVal, 1), 9223372036854775807)
+    let ovf: i64? = checkedAdd(maxVal, 1)
+    assertEq(latest ovf or -42, -42)
+    let okSum: i64? = checkedAdd(100, 23)
+    assertEq(latest okSum or -1, 123)
+    let ch = channel(4)
+    assertEq(latest ch.tryRecv() or -9, -9)
+    send 777 to ch
+    assertEq(latest ch.tryRecv() or -9, 777)
+    let narrow: i8 = -128
+    assertEq(narrow + 8, -120)
+}

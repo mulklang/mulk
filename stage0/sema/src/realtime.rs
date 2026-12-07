@@ -7,6 +7,10 @@ const BLOCKING_LOCK_APIS: &[&str] = &["lock", "mutex", "condvar", "sleep", "wait
 const UNBOUNDED_SYSCALL_APIS: &[&str] = &[
     "openFile", "readFile", "writeFile", "dnsLookup", "tcpConnect", "accept", "exec", "spawn",
 ];
+const HARD_RT_BLOCKING_IO_APIS: &[&str] = &[
+    "httpGet", "httpPost", "fetch", "pgConnect", "pgQuery", "pgExec", "sqliteOpen", "sqliteExec",
+    "redisConnect", "redisGet", "redisSet", "connect",
+];
 const IMPLICIT_ABORT_APIS: &[&str] = &["panic", "abort", "unwrap", "unreachable"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,9 +112,50 @@ pub fn check_realtime_for_target(
     target: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<u64> {
+    check_realtime_program_for_target(module, &[], target, diags)
+}
+
+pub fn check_realtime_program_for_target(
+    module: &Module,
+    imported: &[Module],
+    target: Option<&str>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<u64> {
+    let empty_wcets = HashMap::new();
+    check_realtime_program_with_ffi_for_target(module, imported, target, &[], &empty_wcets, diags)
+}
+
+pub fn check_realtime_program_with_ffi_for_target(
+    module: &Module,
+    imported: &[Module],
+    target: Option<&str>,
+    c_symbols: &[String],
+    c_wcets: &HashMap<String, u64>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<u64> {
     let profile = WcetTarget::from_triple(target).profile();
     let mut first_wcet_ns = None;
+    let c_symbol_set: HashSet<&str> = c_symbols.iter().map(|s| s.as_str()).collect();
     let mut func_map: HashMap<String, &FuncDecl> = HashMap::new();
+    let mut qualified_func_map: HashMap<(String, String), &FuncDecl> = HashMap::new();
+    for imp in imported {
+        let mod_segs: &[String] = imp
+            .path
+            .as_ref()
+            .map(|p| p.path.as_slice())
+            .unwrap_or(&[]);
+        let mod_full = mod_segs.join(".");
+        let short_mod = mod_segs.last().map(|s| s.as_str()).unwrap_or("");
+        for item in &imp.items {
+            if let Item::Func(f) = item {
+                func_map.insert(f.name.clone(), f);
+                if !mod_full.is_empty() {
+                    qualified_func_map.insert((mod_full.clone(), f.name.clone()), f);
+                    qualified_func_map.insert((short_mod.to_string(), f.name.clone()), f);
+                }
+            }
+        }
+    }
     for item in &module.items {
         if let Item::Func(f) = item {
             func_map.insert(f.name.clone(), f);
@@ -124,7 +169,11 @@ pub fn check_realtime_for_target(
                 if is_rt {
                     let mut checker = RtChecker {
                         func_map: &func_map,
+                        qualified_func_map: &qualified_func_map,
+                        c_symbol_set: &c_symbol_set,
+                        c_wcets,
                         arena_vars: HashSet::new(),
+                        is_hard_rt: t.every.is_some(),
                         profile,
                         diags,
                     };
@@ -163,7 +212,11 @@ pub fn check_realtime_for_target(
                     }
                     let mut checker = RtChecker {
                         func_map: &func_map,
+                        qualified_func_map: &qualified_func_map,
+                        c_symbol_set: &c_symbol_set,
+                        c_wcets,
                         arena_vars,
+                        is_hard_rt: false,
                         profile,
                         diags,
                     };
@@ -182,7 +235,11 @@ pub fn check_realtime_for_target(
                         }
                         let mut checker = RtChecker {
                             func_map: &func_map,
+                            qualified_func_map: &qualified_func_map,
+                            c_symbol_set: &c_symbol_set,
+                            c_wcets,
                             arena_vars,
+                            is_hard_rt: false,
                             profile,
                             diags,
                         };
@@ -195,7 +252,11 @@ pub fn check_realtime_for_target(
             Item::Route(rt) => {
                 let mut checker = RtChecker {
                     func_map: &func_map,
+                    qualified_func_map: &qualified_func_map,
+                    c_symbol_set: &c_symbol_set,
+                    c_wcets,
                     arena_vars: HashSet::new(),
+                    is_hard_rt: false,
                     profile,
                     diags,
                 };
@@ -209,7 +270,11 @@ pub fn check_realtime_for_target(
 
 struct RtChecker<'a> {
     func_map: &'a HashMap<String, &'a FuncDecl>,
+    qualified_func_map: &'a HashMap<(String, String), &'a FuncDecl>,
+    c_symbol_set: &'a HashSet<&'a str>,
+    c_wcets: &'a HashMap<String, u64>,
     arena_vars: HashSet<String>,
+    is_hard_rt: bool,
     profile: WcetProfile,
     diags: &'a mut Vec<Diagnostic>,
 }
@@ -351,7 +416,7 @@ impl<'a> RtChecker<'a> {
             | ExprKind::String(_)
             | ExprKind::Ident(_)
             | ExprKind::LeadingDot(_) => 2,
-            ExprKind::Closure { body, .. } => self.verify_block(body, call_stack),
+            ExprKind::Closure { body, .. } | ExprKind::Block(body) => self.verify_block(body, call_stack),
             ExprKind::List(items) => items
                 .iter()
                 .fold(5u64, |acc, it| acc.saturating_add(self.verify_expr(it, call_stack))),
@@ -443,7 +508,9 @@ impl<'a> RtChecker<'a> {
                             .with_hint("use `latest ... or ...` or wait-free SPSC channels"),
                         );
                     }
-                    if UNBOUNDED_SYSCALL_APIS.contains(&name) {
+                    if UNBOUNDED_SYSCALL_APIS.contains(&name)
+                        || (self.is_hard_rt && HARD_RT_BLOCKING_IO_APIS.contains(&name))
+                    {
                         self.diags.push(
                             Diagnostic::error(
                                 "E0405",
@@ -464,25 +531,60 @@ impl<'a> RtChecker<'a> {
                         );
                     }
 
-                    // Recursion check + transitive WCET accumulation for local functions
-                    if let ExprKind::Ident(fn_name) = &callee.kind {
-                        if let Some(target_fn) = self.func_map.get(fn_name.as_str()) {
-                            let seen: HashSet<&str> = call_stack.iter().map(|s| s.as_str()).collect();
-                            if seen.contains(fn_name.as_str()) {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        "E0403",
-                                        format!("recursion detected calling `{}` inside real-time context", fn_name),
-                                        callee.span,
-                                    )
-                                    .with_hint("replace recursion with a statically bounded `for` loop"),
-                                );
+                    // Recursion check + transitive WCET accumulation for local & imported functions
+                    let resolved_fn: Option<(String, &FuncDecl)> = match &callee.kind {
+                        ExprKind::Ident(fn_name) => self
+                            .func_map
+                            .get(fn_name.as_str())
+                            .copied()
+                            .map(|f| (fn_name.clone(), f)),
+                        ExprKind::Member { target, member } => {
+                            if let ExprKind::Ident(mod_alias) = &target.kind {
+                                self.qualified_func_map
+                                    .get(&(mod_alias.clone(), member.clone()))
+                                    .copied()
+                                    .map(|f| (format!("{}.{}", mod_alias, member), f))
                             } else {
-                                call_stack.push(fn_name.clone());
-                                let fn_cost = self.verify_block(&target_fn.body, call_stack);
-                                call_stack.pop();
-                                total = total.saturating_add(fn_cost);
+                                None
                             }
+                        }
+                        _ => None,
+                    };
+                    let is_local_mulk = resolved_fn.is_some();
+                    if let Some((call_key, target_fn)) = resolved_fn {
+                        let seen: HashSet<&str> = call_stack.iter().map(|s| s.as_str()).collect();
+                        if seen.contains(call_key.as_str()) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0403",
+                                    format!("recursion detected calling `{}` inside real-time context", call_key),
+                                    callee.span,
+                                )
+                                .with_hint("replace recursion with a statically bounded `for` loop"),
+                            );
+                        } else {
+                            call_stack.push(call_key);
+                            let fn_cost = self.verify_block(&target_fn.body, call_stack);
+                            call_stack.pop();
+                            total = total.saturating_add(fn_cost);
+                        }
+                    }
+
+                    if !is_local_mulk {
+                        if let Some(&ffi_ns) = self.c_wcets.get(name) {
+                            total = total.saturating_add(ffi_ns);
+                        } else if self.is_hard_rt && self.c_symbol_set.contains(name) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0407",
+                                    format!(
+                                        "unannotated C FFI call `{}` lacks a `@wcet(ns: N)` bound in hard real-time context",
+                                        name
+                                    ),
+                                    callee.span,
+                                )
+                                .with_hint("annotate `import c` with `@wcet(ns: N)` or move FFI out of the `every:` loop"),
+                            );
                         }
                     }
 

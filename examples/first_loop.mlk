@@ -9,6 +9,8 @@ task balanceRobot
     memory: noHeap
     allow: [canBus, npu0, radio]
 {
+    let defaultPose = 0.0.rad
+    let deviceKey = "mulk-edge-root-key"
     let measured  = read canBus.jointAngles()
     let target    = latest aiPolicy.predict(on: npu0) or defaultPose
 

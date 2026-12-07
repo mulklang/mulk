@@ -1,0 +1,12 @@
+// Support module for Lab L2-04 (correct as given; do not edit).
+// `reportDistance` needs the `radio` capability, so every caller must declare it too.
+module fleet.link
+
+import hal.{radio}
+
+func reportDistance(meters: i64)
+    memory: noHeap
+    allow: [radio]
+{
+    send meters to radio
+}

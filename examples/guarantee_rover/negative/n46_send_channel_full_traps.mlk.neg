@@ -1,0 +1,14 @@
+// expect-runtime-fail
+module negative.n46_send_channel_full_traps
+
+import hal.{console}
+
+task main
+    allow: [console]
+{
+    let ch = channel(2)
+    send 10 to ch
+    send 20 to ch
+    send 30 to ch
+    send "unreachable" to console
+}

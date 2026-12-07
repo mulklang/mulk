@@ -1,0 +1,123 @@
+// examples/fintech_payment_clearing/main.mlk
+// End-to-End Real-World FinTech Payment Clearing Hub:
+// .env Config -> HS256 JWT Auth -> MUID-256 PQ -> SQLite ACID Ledger -> Live HTTP/WS/SSE Routes
+module examples.fintech_payment_clearing.main
+
+import examples.fintech_payment_clearing.ledger_models.{ClearingEnvConfig, TransferRequest, LedgerTx, feeBasisPointsCents}
+import std.core.env.{loadDotEnv, envString}
+import mulk.schema.{check, parse}
+import std.id.{muidNewFor, muidIsValid, muidFrom}
+import std.net.auth.{signJwtHs256, verifyBearerToken}
+import mulk.db.{dbOpenSqlite, dbSql, dbInsertRow, dbUpdateVersioned, dbFindValue, dbSealEncryptedCol, dbVerifyEncryptedCol, dbBeginTx, dbSavepoint, dbRollbackTo, dbCommitTx, dbOutboxPush, dbClose}
+import mulk.web.{webRegisterRoute, webTestRequest, webDurableStep, webScittReceipt, webAlpnSelect, webSseStreamOpen, webSsePublish, webSsePollSince, webSseStreamClose, webWsChannelOpen, webWsSendText, webWsRecvText, webWsClose}
+import std.core.str.{strContains, strEq, strLen}
+import hal.{fs, env, net, console}
+
+@idempotent
+@receipt(.scitt)
+durable endpoint POST "/v1/transfers"
+    expose: [.http, .mcpTool]
+    crypto: .pqcHybrid
+    allow: [net, console]
+    within: 2.s
+{
+    let stepOk = webDurableStep("clear_transfer", "settled")
+    send stepOk to console
+}
+
+route WS "/v1/ledger/ws"
+    expose: [.http]
+    allow: [net, console]
+{
+    let ch = webWsChannelOpen("/v1/ledger/ws")
+    let _ = webWsSendText(ch, "{\"stream\":\"fintech.ledger\",\"status\":\"subscribed\"}")
+    let frame = webWsRecvText(ch)
+    send frame to console
+    let _ = webWsClose(ch, 1000)
+}
+
+route SSE "/v1/settlements/stream"
+    expose: [.http]
+    allow: [net, console]
+{
+    let stream = webSseStreamOpen("/v1/settlements/stream")
+    let _ = webSsePublish(stream, "settled", "{\"batch\":\"batch_1\",\"cents\":250000}", 3000)
+    let wire = webSsePollSince(stream, 0)
+    send wire to console
+    let _ = webSseStreamClose(stream)
+}
+
+task main
+    memory: noHeap
+    allow: [fs, env, net, console]
+{
+    // 1. Load optional `.env` file when run from workspace root and verify `.env` config schema
+    let _ = loadDotEnv("examples/fintech_payment_clearing/fintech.env")
+    let inlineEnv = "SERVICE_SLUG=fintech-clearing-hub\nPORT=8443\nJWT_SECRET=mulk-fintech-hs256-clearing-key-2026\n"
+    assert(check(ClearingEnvConfig, env: inlineEnv))
+    let cfg = parse(ClearingEnvConfig, env: inlineEnv)
+    assertEq(cfg.port, 8443)
+    let envPath = envString("SQLITE_PATH", ":memory:")
+    assert(strEq(envPath, ":memory:"))
+    
+    // 2. Authenticate caller with HS256 JWT and validate incoming payload schema
+    let jwt = signJwtHs256("{\"alg\":\"HS256\"}", "{\"org\":\"org_us_1\",\"role\":\"clearing\"}", cfg.jwtSecret)
+    assertEq(verifyBearerToken(jwt, cfg.jwtSecret), 1)
+    let payload = "{\"merchantEmail\":\"treasury@mulklang.org\",\"amountCents\":250000,\"currencySlug\":\"usd-fedwire\"}"
+    assert(check(TransferRequest, json: payload))
+    let req = parse(TransferRequest, json: payload)
+    let fee = feeBasisPointsCents(req.amountCents, 29)
+    assertEq(fee, 725)
+    
+    // 3. Generate MUID-256 PQ & content-addressed SHA-256 settlement digest (`cid_...`)
+    let txId = muidNewFor(LedgerTx)
+    assert(muidIsValid(txId))
+    let cid = muidFrom("fintech.settlement", payload)
+    assert(strContains(cid, "cid_"))
+    
+    // 4. Execute ACID SQLite ledger write + SAVEPOINT abort guard + AEAD webhook secret
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assert(dbSql(db, "CREATE TABLE IF NOT EXISTS clearing_tx (id TEXT, status TEXT, rev INT, key TEXT, value TEXT, amount INT)") >= 0)
+    dbBeginTx(db)
+    assert(dbInsertRow(db, "clearing_tx", txId, "Pending", 1) >= 0)
+    assert(dbSavepoint(db, "sp_fee_hold") >= 0)
+    assert(dbRollbackTo(db, "sp_fee_hold") >= 0)
+    assertEq(dbUpdateVersioned(db, "clearing_tx", txId, 1, "Cleared"), 2)
+    assertEq(dbUpdateVersioned(db, "clearing_tx", txId, 1, "DuplicateReplay"), -2)
+    assert(strEq(dbFindValue(db, "clearing_tx", txId), "Cleared"))
+    assert(dbOutboxPush(db, "clearing.settled", txId) >= 0)
+    dbCommitTx(db)
+    
+    let aeadK = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let aeadN = "000102030405060708090a0b"
+    let sealedWebhook = dbSealEncryptedCol(aeadK, aeadN, "whsec_live_treasury")
+    assert(dbVerifyEncryptedCol(aeadK, aeadN, sealedWebhook, "whsec_live_treasury"))
+    assertEq(dbClose(db), 0)
+    
+    // 5. Verify TLS 1.3 ALPN + HTTP dispatch + live WebSocket & SSE settlement push
+    assert(strEq(webAlpnSelect("http/1.1,h2,h3"), "h3"))
+    
+    let _ = webRegisterRoute("POST", "/v1/transfers", 201, "{\"status\":\"cleared\"}")
+    let httpResp = webTestRequest("POST /v1/transfers HTTP/1.1\r\nHost: clearing.mulklang.org\r\n\r\n")
+    assert(strContains(httpResp, "201 Created"))
+    
+    let receipt = webScittReceipt("post_v1_transfers", txId)
+    assertEq(strLen(receipt), 64)
+    
+    let sse = webSseStreamOpen("/v1/settlements/stream")
+    assertEq(webSsePublish(sse, "cleared", txId, 3000), 1)
+    assertEq(webSsePublish(sse, "audited", cid, 0), 2)
+    
+    let sseDelta = webSsePollSince(sse, 1)
+    assert(strContains(sseDelta, "id: 2\nevent: audited\n"))
+    assertEq(webSseStreamClose(sse), 0)
+    
+    let ws = webWsChannelOpen("/v1/ledger/ws")
+    assert(webWsSendText(ws, txId) > 0)
+    assert(strEq(webWsRecvText(ws), txId))
+    assertEq(webWsClose(ws, 1000), 1000)
+    
+    send "fintech_payment_clearing ok" to console
+    send txId to console
+}

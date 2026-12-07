@@ -36,7 +36,7 @@ task plcInterlock
     let arena: StaticArena<256> = staticArena(256)
     let logOff = arena.alloc(64)
     let cmd = evaluateRelay(RelayState.Closed, channelGains[3])
-    let dampedTorque = (sumGain * 0.1).limit(between: -20.0.Nm, and: 20.0.Nm)
+    let dampedTorque = (sumGain * 0.1.Nm).limit(between: -20.0.Nm, and: 20.0.Nm)
 
     send dampedTorque to canBus
     send cmd + logOff + arena.remaining() to console

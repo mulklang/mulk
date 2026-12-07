@@ -1,0 +1,21 @@
+// expect-build-ok
+// GAP (Round 2): statement/block match arms (`.a(x) => { ... }`) do not parse.
+module neg.n19
+import hal.{console}
+enum Shape {
+    circle(r: i64),
+    square(w: i64)
+}
+task main
+    allow: [console]
+{
+    let s = Shape.square(4)
+    match s {
+        .circle(r) => {
+            send r to console
+        }
+        .square(w) => {
+            send w to console
+        }
+    }
+}

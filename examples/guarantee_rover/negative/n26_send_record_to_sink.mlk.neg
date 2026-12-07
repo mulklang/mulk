@@ -1,0 +1,15 @@
+// expect-build-ok
+// GAP (Round 3): sending a record to a sink passes sema but emits invalid C.
+// Either serialise records at sinks (preferred) or reject in sema; never fail inside clang.
+module neg.n26
+import hal.{radio}
+record Pose {
+    x: f64
+    y: f64
+}
+task main
+    allow: [radio]
+{
+    let p = Pose { x: 1.5, y: 2.5 }
+    send p to radio
+}

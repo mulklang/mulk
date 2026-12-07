@@ -1,0 +1,60 @@
+// examples/05_domains/04_iot_mqtt_quic_edge.mlk
+// Domain Guide 4: IoT Edge Telemetry (MQTT 5, UDP/QUIC Loopback, Zero-Heap Schema & AEAD Radio)
+// Run:  mulk run examples/05_domains/04_iot_mqtt_quic_edge.mlk
+// Test: mulk test examples/05_domains/04_iot_mqtt_quic_edge.mlk
+module examples.domains.iot_mqtt_quic_edge
+
+import c "std/data/data_rt.h"
+import std.net.quic.{QuicFrameHeader, udpBindLocal, udpBoundPort, udpSendLocal, udpRecvLocal, udpClose}
+import mulk.schema.{Slug, check, parse}
+import std.core.str.{strEq}
+import hal.{net, radio, console, ffi}
+
+record SensorFrame {
+    nodeSlug: Slug
+    tempC: i64 limit -40..125
+    batteryMv: i64 limit 2800..4400
+}
+
+task main
+    allow: [net, radio, console, ffi]
+{
+    // 1. Validate zero-heap inbound sensor telemetry JSON
+    let json = "{\"nodeSlug\":\"soil-node-07\",\"tempC\":24,\"batteryMv\":3920}"
+    assert(check(SensorFrame, from: json))
+    let reading = parse(SensorFrame, from: json)
+    // 2. Publish MQTT 5 QoS-1 packet header
+    let mqttBytes = mulk_mqtt5_publish("farm/sector-a/telemetry", 1)
+    assert(mqttBytes > 0)
+    // 3. Seal wireless telemetry with XChaCha20-Poly1305 AEAD (`Sealed<T>`)
+    let secret radioKey = "mulk-2027-iot-lora-root-key"
+    let sealedTemp = encrypt(reading.tempC, using: radioKey)
+    send sealedTemp to radio
+    let qHdr = QuicFrameHeader { streamId: 1, payloadLen: 64, encrypted: true }
+    // 4. Live non-blocking POSIX UDP datagram transport roundtrip
+    let rx = udpBindLocal(0)
+    let tx = udpBindLocal(0)
+    if rx >= 0 && tx >= 0 {
+        let port = udpBoundPort(rx)
+        let sent = udpSendLocal(tx, port, "iot_beacon_ok")
+        assertEq(sent, 13)
+        let got = udpRecvLocal(rx, 500)
+        assert(strEq(got, "iot_beacon_ok"))
+        send got to console
+    }
+    let _ = udpClose(tx)
+    let _ = udpClose(rx)
+    send qHdr.streamId to console
+    send reading.batteryMv to console
+}
+
+test "IoT schema bounds, MQTT5 publish, UDP loopback & AEAD roundtrip"
+    allow: [net, ffi]
+{
+    assert(check(SensorFrame, from: "{\"nodeSlug\":\"gw-1\",\"tempC\":18,\"batteryMv\":3700}"))
+    assert(!check(SensorFrame, from: "{\"nodeSlug\":\"gw-1\",\"tempC\":250,\"batteryMv\":3700}"))
+    assert(mulk_mqtt5_publish("iot/ping", 1) > 0)
+    let secret k = "iot-test-key"
+    let s = encrypt(3920, using: k)
+    assertEq(decrypt(s, using: k), 3920)
+}

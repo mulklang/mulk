@@ -52,7 +52,7 @@ task infusionControlTick
     }
 
     if rxValid {
-        let pumpDrive = (rx.rateMlHr * 0.25 * drive).limit(between: 0.0.Nm, and: 30.0.Nm)
+        let pumpDrive = (rx.rateMlHr * 0.25.Nm * drive).limit(between: 0.0.Nm, and: 30.0.Nm)
         send pumpDrive to canBus
         send avgPressure + logSlot + arena.remaining() to console
     }

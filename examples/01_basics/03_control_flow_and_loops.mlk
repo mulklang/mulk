@@ -1,0 +1,75 @@
+// examples/01_basics/03_control_flow_and_loops.mlk
+// Lesson 1.3: `if`/`else`, `for` bounded ranges, `while`/`break`/`continue`, and checked math
+// Run:  mulk run examples/01_basics/03_control_flow_and_loops.mlk
+// Test: mulk test examples/01_basics/03_control_flow_and_loops.mlk
+module examples.basics.control_flow_and_loops
+
+import hal.{console}
+
+func classifyBattery(pct: i64) -> Text
+    memory: noHeap
+    allow: []
+{
+    if pct >= 80 {
+        return "full"
+    } else {
+        if pct >= 25 {
+            return "nominal"
+        } else {
+            return "low"
+        }
+    }
+}
+
+func sumRange(limitVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    var acc: i64 = 0
+    for i in 0..<5 {
+        if i < limitVal {
+            acc = acc + i
+        }
+    }
+    return acc
+}
+
+func firstMultipleAbove(threshold: i64, step: i64) -> i64
+    allow: []
+{
+    // General functions (outside `memory: noHeap` / `every:`) may use `while` with `break`/`continue`.
+    var cur: i64 = 0
+    while cur < 1000 {
+        cur = cur + step
+        if cur <= threshold {
+            continue
+        }
+        break
+    }
+    return cur
+}
+
+task main
+    allow: [console]
+{
+    let state = classifyBattery(62)
+    let total = sumRange(5)
+    let hit = firstMultipleAbove(20, 7)
+    // Standard `+` traps on signed overflow; use explicit modes when wrapping/clamping is desired.
+    let clamped = saturatingAdd(9223372036854775807, 10)
+    send state to console
+    send total to console
+    send hit to console
+    send clamped to console
+}
+
+test "Branches, loops, and explicit saturating arithmetic"
+    allow: []
+{
+    assertEq(classifyBattery(90), "full")
+    assertEq(classifyBattery(50), "nominal")
+    assertEq(classifyBattery(10), "low")
+    assertEq(sumRange(5), 10)
+    assertEq(firstMultipleAbove(20, 7), 21)
+    assertEq(saturatingAdd(9223372036854775807, 1), 9223372036854775807)
+}

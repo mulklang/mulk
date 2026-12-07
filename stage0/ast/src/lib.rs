@@ -8,12 +8,15 @@ pub use diag::{Diagnostic, Severity, format_diagnostics_human, format_diagnostic
 pub use fmt::format_module;
 pub use span::{SourceFile, Span};
 
+pub const MULK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub path: Option<ModuleDecl>,
     pub imports: Vec<ImportDecl>,
     pub items: Vec<Item>,
     pub span: Span,
+    pub source_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +30,7 @@ pub struct ImportDecl {
     pub path: Vec<String>,
     pub symbols: Vec<String>,
     pub c_header: Option<String>,
+    pub wcet_ns: Option<u64>,
     pub span: Span,
 }
 
@@ -125,6 +129,7 @@ pub struct FuncDecl {
     pub memory: Option<String>,
     pub abi_stable: bool,
     pub system_admin: bool,
+    pub declassifies: bool,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub body: Block,
@@ -373,6 +378,7 @@ pub enum ExprKind {
         params: Vec<String>,
         body: Box<Block>,
     },
+    Block(Box<Block>),
     Paren(Box<Expr>),
 }
 
@@ -386,6 +392,7 @@ pub struct CallArg {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: String,
+    pub bindings: Vec<String>,
     pub body: Expr,
     pub span: Span,
 }
@@ -801,10 +808,38 @@ fn dump_expr_inline(expr: &Expr, out: &mut String) {
                 out.push_str(&format!("{{ {} in ... }}", params.join(", ")));
             }
         }
+        ExprKind::Block(_) => out.push_str("{ ... }"),
         ExprKind::Paren(inner) => {
             out.push('(');
             dump_expr_inline(inner, out);
             out.push(')');
         }
+    }
+}
+
+/// Returns `(scale_to_si_base, offset_to_si_base)` for a recognized physical unit suffix.
+pub fn si_unit_scale_offset(unit: &str) -> Option<(f64, f64)> {
+    match unit {
+        "m" | "Meters" => Some((1.0, 0.0)),
+        "km" | "Kilometers" => Some((1000.0, 0.0)),
+        "cm" => Some((0.01, 0.0)),
+        "mm" | "Millimeters" => Some((0.001, 0.0)),
+        "kg" | "Kilograms" => Some((1.0, 0.0)),
+        "g" => Some((0.001, 0.0)),
+        "s" | "Seconds" => Some((1.0, 0.0)),
+        "ms" | "Milliseconds" => Some((0.001, 0.0)),
+        "us" | "Microseconds" => Some((1e-6, 0.0)),
+        "ns" | "Nanoseconds" => Some((1e-9, 0.0)),
+        "Hz" | "Hertz" => Some((1.0, 0.0)),
+        "kHz" => Some((1000.0, 0.0)),
+        "MHz" => Some((1_000_000.0, 0.0)),
+        "A" | "Amperes" => Some((1.0, 0.0)),
+        "mA" => Some((0.001, 0.0)),
+        "K" | "Kelvin" => Some((1.0, 0.0)),
+        "rad" | "Radians" => Some((1.0, 0.0)),
+        "deg" | "Degrees" => Some((std::f64::consts::PI / 180.0, 0.0)),
+        "mPerS" | "mPerS2" | "radPerS" | "N" | "Newtons" | "Nm" | "NewtonMeters" | "NmPerRad"
+        | "J" | "Joules" | "W" | "Watts" | "V" | "Volts" => Some((1.0, 0.0)),
+        _ => None,
     }
 }

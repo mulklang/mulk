@@ -1,0 +1,73 @@
+// examples/web_search_fetch_engine/indexer.mlk
+// Hybrid Polyglot Indexer: DynamoDB Frontier + MongoDB Archive + Okapi BM25 + Native VectorDB + Snippets
+module examples.web_search_fetch_engine.indexer
+
+import std.net.websearch.{webSearchSnippet, searchIndexOpen, searchIndexAdd, searchQueryBM25, searchBestUrl, searchBestTitle, searchIndexCount, searchIndexClose}
+import std.data.mongo.{mongoConnect, mongoInsertOne, mongoFindOne, mongoCount, mongoClose}
+import std.data.dynamo.{dynamoOpen, dynamoPutIfAbsent, dynamoGetItem, dynamoSignSigV4, dynamoClose}
+import std.db.vector.{vecOpen, vecUpsert4, vecBestId, vecCount, vecClose}
+import std.core.str.{strContains, strEq}
+import hal.{net}
+
+func frontierClaimUrl(tbl: i64, host: str, urlPath: str, metaJson: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return dynamoPutIfAbsent(tbl, host, urlPath, metaJson)
+}
+
+func storeCrawledPage(mongoConn: i64, docId: str, docJson: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mongoInsertOne(mongoConn, "pages", docId, docJson)
+}
+
+func buildSnippet(cleanText: str, query: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return webSearchSnippet(cleanText, query, 96)
+}
+
+func signCrawlWebhook(secretKey: str, payload: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return dynamoSignSigV4(secretKey, "20261207", "us-east-1", "DynamoDB_20120810.PutItem", payload)
+}
+
+test "Hybrid indexer frontier deduplication, Mongo archive, BM25, VectorDB & snippets"
+    allow: [net]
+{
+    let _ = net
+    let ft = dynamoOpen("crawl_frontier_test", "https://dynamodb.us-east-1.amazonaws.com")
+    assert(ft >= 0)
+    assertEq(frontierClaimUrl(ft, "docs.mulklang.org", "/docs/robotics", "{\"proto\":\"h2c\",\"state\":\"crawled\"}"), 1)
+    assertEq(frontierClaimUrl(ft, "docs.mulklang.org", "/docs/robotics", "{\"proto\":\"h2c\",\"state\":\"crawled\"}"), -2)
+    assert(strContains(dynamoGetItem(ft, "docs.mulklang.org", "/docs/robotics"), "h2c"))
+    assertEq(dynamoClose(ft), 0)
+    let sig = signCrawlWebhook("mulk-crawl-key", "{\"url\":\"/docs/robotics\"}")
+    assert(strEq(sig, signCrawlWebhook("mulk-crawl-key", "{\"url\":\"/docs/robotics\"}")))
+    let body = "Zero-heap real-time HTTP/3 QPACK framing with static WCET loops and CAN-FD motor actuation."
+    let snip = buildSnippet(body, "QPACK loops")
+    assert(strContains(snip, "QPACK"))
+    let m = mongoConnect("mongodb://127.0.0.1:27017/web_idx_test")
+    assert(m >= 0)
+    assertEq(storeCrawledPage(m, "cid_robotics", "{\"url\":\"https://docs.mulklang.org/docs/robotics\",\"title\":\"Robotics HTTP/3\"}"), 1)
+    assertEq(mongoCount(m, "pages"), 1)
+    assert(strContains(mongoFindOne(m, "pages", "_id", "cid_robotics"), "Robotics HTTP/3"))
+    assertEq(mongoClose(m), 0)
+    let idx = searchIndexOpen("hybrid_test")
+    assertEq(searchIndexAdd(idx, "cid_robotics", "https://docs.mulklang.org/docs/robotics", "Robotics HTTP/3", body), 1)
+    assertEq(searchIndexCount(idx), 1)
+    assert(strContains(searchQueryBM25(idx, "HTTP QPACK actuation", 1), "cid_robotics"))
+    assert(strEq(searchBestUrl(idx, "QPACK"), "https://docs.mulklang.org/docs/robotics"))
+    assert(strEq(searchBestTitle(idx, "QPACK"), "Robotics HTTP/3"))
+    assertEq(searchIndexClose(idx), 0)
+    let vdb = vecOpen("hybrid_vec_test", 4, "cosine")
+    assertEq(vecUpsert4(vdb, "https://docs.mulklang.org/docs/robotics", "{\"domain\":\"robotics\"}", 0.95, 0.2, 0.1, 0.0), 1)
+    assertEq(vecCount(vdb), 1)
+    assert(strEq(vecBestId(vdb, "0.90,0.2,0.1,0.0", "domain", "robotics"), "https://docs.mulklang.org/docs/robotics"))
+    assertEq(vecClose(vdb), 0)
+}

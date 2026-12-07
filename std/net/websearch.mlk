@@ -1,0 +1,177 @@
+// std/net/websearch.mlk
+// Zero-heap Real Web Fetch (POSIX HTTP/1.1 + libcurl HTTPS via dlopen), HTML Parser & Okapi BM25 Search Index
+module std.net.websearch
+
+import c "std/net/websearch_rt.h"
+import hal.{net}
+
+func webFetch(url: str) -> str
+    memory: noHeap
+    allow: [net]
+{
+    let _ = net
+    return mulk_web_fetch_url(url)
+}
+
+func webFetchWithProto(url: str, proto: str) -> str
+    memory: noHeap
+    allow: [net]
+{
+    let _ = net
+    return mulk_web_fetch_url_proto(url, proto)
+}
+
+func webFetchStatus() -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_web_fetch_last_status() + (net - net)
+}
+
+func webBuildLocalUrl(port: i64, path: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_build_local_url(port, path)
+}
+
+func webServeHtmlOnce(listenFd: i64, htmlBody: str, timeoutMs: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_web_serve_html_once(listenFd + (net - net), htmlBody, timeoutMs)
+}
+
+func webUrlEncode(raw: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_url_encode(raw)
+}
+
+func webExtractTitle(html: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_extract_title(html)
+}
+
+func webHtmlToText(html: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_html_to_text(html)
+}
+
+func webExtractLinks(html: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_extract_links(html)
+}
+
+func searchIndexOpen(name: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_index_open(name)
+}
+
+func searchIndexAdd(idx: i64, docId: str, url: str, title: str, cleanText: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_index_add(idx, docId, url, title, cleanText)
+}
+
+func searchQueryBM25(idx: i64, query: str, topK: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_query_bm25(idx, query, topK)
+}
+
+func searchBestUrl(idx: i64, query: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_best_url(idx, query)
+}
+
+func searchBestTitle(idx: i64, query: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_best_title(idx, query)
+}
+
+func searchIndexCount(idx: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_count(idx)
+}
+
+func searchIndexClose(idx: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_index_close(idx)
+}
+
+func webRobotsAllowed(robotsTxt: str, userAgent: str, path: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_robots_allowed(robotsTxt, userAgent, path)
+}
+
+func webResolveUrl(baseUrl: str, href: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_resolve_url(baseUrl, href)
+}
+
+func webSearchSnippet(cleanText: str, query: str, maxLen: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_search_snippet(cleanText, query, maxLen)
+}
+
+func webOriginReset() -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_origin_reset()
+}
+
+func webOriginRoute(path: str, contentType: str, body: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_origin_route(path, contentType, body)
+}
+
+func webOriginServeN(listenFd: i64, maxReqs: i64, timeoutMs: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_web_origin_serve_n(listenFd + (net - net), maxReqs, timeoutMs)
+}
+
+func searchQueryJson(idx: i64, query: str, topK: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_search_query_json(idx, query, topK)
+}
+
+func webFetchGatewayJson(url: str, proto: str) -> str
+    memory: noHeap
+    allow: [net]
+{
+    let _ = net
+    return mulk_web_fetch_gateway_json(url, proto)
+}

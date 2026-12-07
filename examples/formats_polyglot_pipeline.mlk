@@ -1,0 +1,62 @@
+// examples/formats_polyglot_pipeline.mlk
+// Multi-Format Zero-Heap Pipeline: JSONC/TOML/YAML/CSV/XML -> Protobuf/CBOR/MessagePack/MZCF -> Safetensors & Arrow IPC
+module examples.formats_polyglot_pipeline
+
+import std.fmt.text.{jsonValidate, jsonStripComments, jsonGetStr, jsonGetI64, ndjsonAt, tomlGetStr, tomlGetI64, yamlGetStr, yamlToJson, csvCellByCol, csvSumColF64, xmlGetText, xmlGetAttr, iniGetStr}
+import std.fmt.bin.{mpackEncodeMap2Hex, mpackGetI64Hex, cborEncodeMap2Hex, cborGetStrHex, pbEncodeMsg3Hex, pbReadStrHex, pbReadI64Hex, zcPackHex, zcReadF64Hex}
+import std.fmt.columnar.{stPackF32Weights4Hex, stReadHeaderJsonHex, stDotF32Hex, colOpen, colAppendCsv, colDotF64, colExportArrowIpcHex, colVerifyArrowIpcHex, colClose}
+import std.core.str.{strContains, strEq}
+import hal.{console}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    // 1. Ingest TOML, YAML, JSONC, NDJSON, CSV & XML manifests/feeds
+    let tomlCfg = "[gateway]\nregion = \"us-west\"\nmax_conns = 4_096\n"
+    let yamlDeploy = "cluster:\n  tier: edge-npu\n  replicas: 3\n"
+    let jsoncPolicy = "{ /* active */ \"route\": \"/v1/infer\", \"timeout_ms\": 250, }"
+    let ndLogs = "{\"status\":200,\"node\":\"n0\"}\n{\"status\":201,\"node\":\"n1\"}\n"
+    let xmlMeta = "<manifest ver=\"2\"><service><owner>mulk-core</owner></service></manifest>"
+    let region = tomlGetStr(tomlCfg, "gateway.region")
+    let maxConns = tomlGetI64(tomlCfg, "gateway.max_conns", 0)
+    assert(strEq(region, "us-west"))
+    assertEq(maxConns, 4096)
+    let yamlJson = yamlToJson(yamlDeploy)
+    assertEq(jsonValidate(yamlJson), 1)
+    assert(strEq(yamlGetStr(yamlDeploy, "cluster.tier"), "edge-npu"))
+    let policyJson = jsonStripComments(jsoncPolicy)
+    assertEq(jsonGetI64(policyJson, "timeout_ms", 0), 250)
+    assert(strEq(jsonGetStr(ndjsonAt(ndLogs, 1), "node"), "n1"))
+    assert(strEq(xmlGetText(xmlMeta, "manifest.service.owner"), "mulk-core"))
+    assert(strEq(xmlGetAttr(xmlMeta, "manifest", "ver"), "2"))
+    assert(strEq(iniGetStr("[env]\nmode=prod", "env", "mode"), "prod"))
+    // 2. Pack telemetry into MessagePack, CBOR, Protobuf & Zero-Copy MZCF
+    let mp = mpackEncodeMap2Hex("region", region, "max_conns", maxConns)
+    assertEq(mpackGetI64Hex(mp, "max_conns", 0), 4096)
+    let cb = cborEncodeMap2Hex("tier", "edge-npu", "replicas", 3)
+    assert(strEq(cborGetStrHex(cb, "tier"), "edge-npu"))
+    let pb = pbEncodeMsg3Hex(region, -50, "READY")
+    assert(strEq(pbReadStrHex(pb, 1), "us-west"))
+    assertEq(pbReadI64Hex(pb, 2, 0), -50)
+    let csvTelemetry = "weight,signal\n0.5,10.0\n1.5,20.0\n2.0,30.0\n"
+    assert(strEq(csvCellByCol(csvTelemetry, 1, "signal", ","), "20.0"))
+    let totalSignal = csvSumColF64(csvTelemetry, "signal", ",")
+    assert(totalSignal > 59.9)
+    let zc = zcPackHex(maxConns, 200, totalSignal, region, "ok")
+    assert(zcReadF64Hex(zc) > 59.9)
+    // 3. Score Safetensors F32 layer & export Arrow IPC columnar batch
+    let wLayer = stPackF32Weights4Hex("head.w", 0.25, 0.5, 0.75, 1.0, 1, 4)
+    let xLayer = stPackF32Weights4Hex("head.x", 4.0, 2.0, 4.0, 3.0, 1, 4)
+    assert(strContains(stReadHeaderJsonHex(wLayer), "head.w"))
+    // 0.25*4 + 0.5*2 + 0.75*4 + 1.0*3 = 8.0
+    assert(stDotF32Hex(wLayer, xLayer, 4) > 7.9)
+    let batch = colOpen("telemetry", 2)
+    assertEq(colAppendCsv(batch, csvTelemetry, 1), 3)
+    // Dot: 0.5*10 + 1.5*20 + 2.0*30 = 95.0
+    assert(colDotF64(batch, 0, 1) > 94.9)
+    let arrowHex = colExportArrowIpcHex(batch)
+    assertEq(colVerifyArrowIpcHex(arrowHex), 3)
+    assertEq(colClose(batch), 0)
+    send "formats_polyglot_pipeline ok" to console
+}

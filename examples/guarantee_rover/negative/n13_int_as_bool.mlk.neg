@@ -1,0 +1,11 @@
+// expect-reject: E0308
+// GAP (Round 2): `if 5 { ... }` is accepted.
+module neg.n13
+import hal.{console}
+task main
+    allow: [console]
+{
+    if 5 {
+        send "int used as bool" to console
+    }
+}

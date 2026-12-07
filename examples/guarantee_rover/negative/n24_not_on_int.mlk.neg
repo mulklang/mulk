@@ -1,0 +1,10 @@
+// expect-reject: E0308
+// GAP (Round 3): `!5` is accepted and prints 0.
+module neg.n24
+import hal.{console}
+task main
+    allow: [console]
+{
+    let b = !5
+    send b to console
+}

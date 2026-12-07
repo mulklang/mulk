@@ -1,0 +1,14 @@
+// expect-reject: E0501
+module neg.n02
+import c "std/core/str_rt.h"
+import hal.{console}
+func pure(x: i64) -> i64
+    allow: []
+{
+    return mulk_str_len("abc") + x
+}
+task main
+    allow: [console]
+{
+    send pure(1) to console
+}

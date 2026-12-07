@@ -1,0 +1,18 @@
+// expect-build-ok
+// GAP (Round 3): RFC 0001 says expression arms may be separated by newlines; this fails with E0209.
+module neg.n28
+import hal.{console}
+enum E {
+    a(x: i64)
+    b
+}
+task main
+    allow: [console]
+{
+    let e = E.b
+    let v = match e {
+        .a(x) => x
+        .b => 9
+    }
+    send v to console
+}

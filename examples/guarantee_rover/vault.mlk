@@ -1,0 +1,39 @@
+// examples/guarantee_rover/vault.mlk
+// Round 3: real AEAD `encrypt`/`decrypt` (Sealed<T>), explicit overflow-intent arithmetic, narrowing safety.
+module examples.guarantee_rover.vault
+
+import hal.{radio}
+
+// `encrypt` lowers to ChaCha20-Poly1305 and returns an opaque sealed value (P0-10).
+func uplinkOdometer(secret key: str, meters: f64)
+    memory: noHeap
+    allow: [radio]
+{
+    let sealed = encrypt(meters, using: key)
+    send sealed to radio
+}
+
+// Round-trip through the AEAD; the recovered value stays `secret` until audited.
+func roundTripMeters(secret key: str, meters: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    let sealed = encrypt(meters, using: key)
+    let back = decrypt(sealed, using: key)
+    return declassify(back, "round-trip self-test of non-secret odometer value")
+}
+
+// Intentional wraparound must be spelled out (spec/05 §3).
+func ringIndex(cursor: i64, step: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return wrappingAdd(cursor, step)
+}
+
+func clampedBoost(level: i64, boost: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return saturatingAdd(level, boost)
+}

@@ -1,0 +1,40 @@
+// lab: L2-04
+// expect-starter-errors: E0290 E0306 E0510
+// require: import fleet.geo.{manhattan}, import fleet.link.{reportDistance}
+// forbid: module std., module mulk., declassify
+// allow-max: console, radio
+// require-tests: 1
+// expect-output: [console] 7
+// expect-output: [radio] tx public=7
+//
+// ANSWER KEY: Lab L2-04: Modules, imports and transitive capabilities (Mulk Engineer)
+// Copy this lab's `support/fleet/` folder next to your solution file before you start:
+//     cp -R course/labs/L2-04-modules-and-imports/support/fleet ./fleet
+// Imports resolve relative to the importing file: `fleet.geo` -> ./fleet/geo.mlk.
+// This program has 4 seeded errors. Three show at once (E0510, E0290, E0306); the fourth (E0501) only
+// appears once the import resolves, because the compiler cannot see what an unknown function needs.
+// Requirements:
+//   - Use your own module namespace; `std.*` and `mulk.*` are reserved for the toolchain.
+//   - Import `manhattan` from `fleet.geo` and `reportDistance` from `fleet.link`. Imports fail closed.
+//   - `reportDistance` needs `radio`; declare it on the task that (transitively) calls it.
+//   - Do not edit the support modules.
+module fleet.dispatch
+
+import fleet.geo.{manhattan}
+import fleet.link.{reportDistance}
+import hal.{console, radio}
+
+task main
+    allow: [console, radio]
+{
+    let d = manhattan(3, -4)
+    send d to console
+    reportDistance(d)
+}
+
+test "manhattan distance from the geo module"
+    allow: []
+{
+    assertEq(manhattan(3, -4), 7)
+    assertEq(manhattan(0, 0), 0)
+}

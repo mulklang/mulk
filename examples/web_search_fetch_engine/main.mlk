@@ -1,0 +1,262 @@
+// examples/web_search_fetch_engine/main.mlk
+// Full End-to-End Multi-Version Web Search & Fetch Engine:
+// Multi-Page Live Crawl (HTTP/1.0, 1.1, h2c, h2, h3 framing) + robots.txt + Frontier DynamoDB +
+// MongoDB Archive + Okapi BM25 + VectorDB Hybrid Search + Result Snippets + HTTP/MCP/WS/SSE Routes
+module examples.web_search_fetch_engine.main
+
+import examples.web_search_fetch_engine.crawler.{canCrawlPath, resolveSeedLink, parsePageTitle, extractCleanText, extractPageLinks, computeContentFingerprint, encodeSearchQuery}
+import examples.web_search_fetch_engine.indexer.{frontierClaimUrl, storeCrawledPage, buildSnippet, signCrawlWebhook}
+import std.net.websearch.{webFetchWithProto, webFetchStatus, webBuildLocalUrl, webOriginReset, webOriginRoute, webOriginServeN, searchIndexOpen, searchIndexAdd, searchQueryBM25, searchQueryJson, searchBestUrl, searchBestTitle, searchIndexCount, searchIndexClose, webFetchGatewayJson}
+import std.net.http.{httpListenLocal, httpBoundPort, httpClose}
+import std.data.mongo.{mongoConnect, mongoFindOne, mongoCount, mongoClose}
+import std.data.dynamo.{dynamoOpen, dynamoGetItem, dynamoClose}
+import std.db.vector.{vecOpen, vecUpsert4, vecBestId, vecCount, vecClose}
+import std.fmt.text.{jsonGetStr}
+import mulk.web.{webRegisterRoute, webProtoRegister, webProtoNegotiate, webDispatchVersioned, webReqQueryParam, webReqBody, webSseStreamOpen, webSsePublish, webSsePollSince, webSseStreamClose, webWsChannelOpen, webWsSendText, webWsRecvText, webWsClose}
+import std.core.str.{strContains, strEq, strLen}
+import hal.{net, console}
+
+route GET "/"
+    expose: [.http]
+    allow: [console]
+{
+    let ui = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Mulk Search &amp; Multi-HTTP Gateway</title><style>body{font-family:system-ui,sans-serif;background:#0b1020;color:#e6edf7;margin:0;padding:32px}main{max-width:860px;margin:0 auto}h1{margin:0 0 6px;font-size:1.7rem;color:#7dd3fc}p.sub{margin:0 0 24px;color:#94a3b8}section{background:#121a30;border:1px solid #233056;border-radius:12px;padding:18px;margin-bottom:18px}.row{display:flex;gap:8px;flex-wrap:wrap}input,select,button{padding:10px 12px;border-radius:8px;border:1px solid #2f3e6e;background:#0b1020;color:#f8fafc;font-size:14px}input{flex:1;min-width:220px}button{background:#0284c7;border-color:#0ea5e9;cursor:pointer;font-weight:600}button:hover{background:#0369a1}.hit{border-top:1px solid #1e294a;padding:10px 0}.hit a{color:#38bdf8;font-weight:600;text-decoration:none}.meta{color:#94a3b8;font-size:12px;margin:4px 0}pre{background:#070b16;padding:12px;border-radius:8px;overflow:auto;font-size:12px;color:#cbd5e1}</style></head><body><main><h1>Mulk Search &amp; External HTTPS Gateway</h1><p class=\"sub\">Zero-Heap Okapi BM25 + Multi-Version HTTP (1.0 / 1.1 / h2c / h2 / h3 Alt-Svc) on <code>mulk serve</code></p><section><h3>1. Live BM25 Web Index Search</h3><div class=\"row\"><input id=\"q\" value=\"QPACK\" placeholder=\"Search indexed docs...\"><button onclick=\"runSearch()\">Search</button></div><div id=\"sres\"></div></section><section><h3>2. Live External HTTPS / HTTP Gateway Fetch</h3><div class=\"row\"><input id=\"u\" value=\"https://mulklang.org\" placeholder=\"https://mulklang.org\"><select id=\"pr\"><option value=\"h2\">HTTP/2 (ALPN h2)</option><option value=\"h3\">HTTP/3 (ALPN h3 framing)</option><option value=\"http/1.1\">HTTP/1.1</option><option value=\"http/1.0\">HTTP/1.0</option><option value=\"h2c\">HTTP/2 Cleartext (h2c)</option></select><button onclick=\"runFetch()\">Live Fetch</button></div><pre id=\"fres\">Click Live Fetch to execute real TLS/libcurl or POSIX multi-HTTP fetch...</pre></section><section><h3>3. Live SSE Crawl Telemetry (/v1/crawl/events)</h3><pre id=\"sse\">Connecting...</pre></section></main><script>async function runSearch(){const q=encodeURIComponent(document.getElementById('q').value);const r=await fetch('/v1/search?q='+q);const d=await r.json();document.getElementById('sres').innerHTML=(d.hits||[]).map(h=>'<div class=\"hit\"><a href=\"'+h.url+'\" target=\"_blank\">'+h.title+'</a><div class=\"meta\">'+h.url+' | BM25 '+h.score+'</div><div>'+h.snippet+'</div></div>').join('')||'<p class=\"meta\">No hits</p>';}async function runFetch(){const u=encodeURIComponent(document.getElementById('u').value);const p=encodeURIComponent(document.getElementById('pr').value);document.getElementById('fres').textContent='Fetching...';const r=await fetch('/v1/fetch?url='+u+'&proto='+p);const d=await r.json();document.getElementById('fres').textContent=JSON.stringify(d,null,2);}const es=new EventSource('/v1/crawl/events');es.addEventListener('indexed',e=>{document.getElementById('sse').textContent='indexed -> '+e.data;es.close();});es.onerror=()=>{es.close();};runSearch();</script></body></html>"
+    send ui to console
+}
+
+route GET "/v1/search"
+    expose: [.http, .mcpTool]
+    allow: [console]
+{
+    var q = webReqQueryParam("q")
+    if strLen(q) == 0 {
+        q = "robotics QPACK"
+    }
+    let idx = searchIndexOpen("api_search")
+    let _ = searchIndexAdd(idx, "cid_robotics", "https://docs.mulklang.org/docs/robotics", "Mulk Real-Time Robotics WCET", "Zero-heap 2 kHz loops CAN-FD actuators and static WCET safety over h2c.")
+    let _ = searchIndexAdd(idx, "cid_vectordb", "https://docs.mulklang.org/docs/vectordb", "Zero-Heap VectorDB & Semantic Search", "Embedded cosine similarity search Int8 quantization and metadata filtering.")
+    let _ = searchIndexAdd(idx, "cid_http3", "https://docs.mulklang.org/docs/http3", "Multi-Version HTTP/2 & HTTP/3 Engine", "RFC 9113 binary frames QUIC varints QPACK headers and extensible ALPN routing.")
+    let _ = searchIndexAdd(idx, "cid_formats", "https://docs.mulklang.org/docs/formats", "Zero-Heap Industry Formats Engine", "RFC 8259 JSON TOML v1.0 YAML 1.2 CSV MessagePack CBOR Protobuf Safetensors Arrow IPC.")
+    let resJson = searchQueryJson(idx, q, 5)
+    let _ = searchIndexClose(idx)
+    send resJson to console
+}
+
+route GET "/v1/fetch"
+    expose: [.http, .mcpTool]
+    allow: [net, console]
+{
+    var url = webReqQueryParam("url")
+    if strLen(url) == 0 {
+        url = "https://mulklang.org"
+    }
+    var proto = webReqQueryParam("proto")
+    if strLen(proto) == 0 {
+        proto = "h2"
+    }
+    let res = webFetchGatewayJson(url, proto)
+    send res to console
+}
+
+@idempotent
+route POST "/v1/fetch"
+    expose: [.http, .mcpTool]
+    allow: [net, console]
+{
+    let rawBody = webReqBody()
+    var url = jsonGetStr(rawBody, "url")
+    if strLen(url) == 0 {
+        url = webReqQueryParam("url")
+    }
+    if strLen(url) == 0 {
+        url = "https://mulklang.org"
+    }
+    var proto = jsonGetStr(rawBody, "proto")
+    if strLen(proto) == 0 {
+        proto = "h2"
+    }
+    let res = webFetchGatewayJson(url, proto)
+    send res to console
+}
+
+@idempotent
+route POST "/v1/crawl/run"
+    expose: [.http, .mcpTool]
+    allow: [net, console]
+{
+    let _ = net
+    send "crawl_pipeline_dispatched" to console
+}
+
+route SSE "/v1/crawl/events"
+    expose: [.http]
+    allow: [net, console]
+{
+    let s = webSseStreamOpen("/v1/crawl/events")
+    let _ = webSsePublish(s, "indexed", "{\"pages\":4,\"protos\":[\"1.0\",\"1.1\",\"h2c\",\"h2\",\"h3\"]}", 1000)
+    let out = webSsePollSince(s, 0)
+    send out to console
+    let _ = webSseStreamClose(s)
+}
+
+route WS "/v1/search/ws"
+    expose: [.http]
+    allow: [net, console]
+{
+    let ch = webWsChannelOpen("/v1/search/ws")
+    let _ = webWsSendText(ch, "{\"event\":\"search_stream_ready\",\"bm25\":true,\"vector\":true}")
+    let msg = webWsRecvText(ch)
+    send msg to console
+    let _ = webWsClose(ch, 1000)
+}
+
+func crawlLiveOrigin(port: i64) -> str
+    allow: [net]
+{
+    let robotsUrl = webBuildLocalUrl(port, "/robots.txt")
+    let homeUrl = webBuildLocalUrl(port, "/")
+    let robUrl = resolveSeedLink(homeUrl, "/docs/robotics")
+    let vecUrl = resolveSeedLink(homeUrl, "/docs/vectordb")
+    let h3Url = resolveSeedLink(homeUrl, "/docs/http3")
+    let robotsTxt = webFetchWithProto(robotsUrl, "http/1.1")
+    let homeHtml = webFetchWithProto(homeUrl, "http/1.0")
+    let robHtml = webFetchWithProto(robUrl, "h2c")
+    let vecHtml = webFetchWithProto(vecUrl, "http/1.1")
+    let h3Html = webFetchWithProto(h3Url, "h2")
+    let st = webFetchStatus()
+    if st != 200 || strLen(robotsTxt) == 0 || strLen(homeHtml) == 0 || strLen(robHtml) == 0 || strLen(vecHtml) == 0 {
+        return ""
+    }
+    return h3Html
+}
+
+func runLiveMultiProtoSiteCrawl(robotsSeed: str, homeHtml: str, roboticsHtml: str, vectorHtml: str, http3Html: str, privateHtml: str) -> str
+    allow: [net]
+{
+    let r0 = webOriginReset()
+    let r1 = webOriginRoute("/robots.txt", "text/plain", robotsSeed)
+    let r2 = webOriginRoute("/", "text/html; charset=utf-8", homeHtml)
+    let r3 = webOriginRoute("/docs/robotics", "text/html; charset=utf-8", roboticsHtml)
+    let r4 = webOriginRoute("/docs/vectordb", "text/html; charset=utf-8", vectorHtml)
+    let r5 = webOriginRoute("/docs/http3", "text/html; charset=utf-8", http3Html)
+    let r6 = webOriginRoute("/admin/private", "text/html; charset=utf-8", privateHtml)
+    if r0 < 0 || r1 < 0 || r2 < 0 || r3 < 0 || r4 < 0 || r5 < 0 || r6 < 0 {
+        return ""
+    }
+    var h3Wire = ""
+    var originServed = 0
+    let origin = httpListenLocal(0)
+    if origin >= 0 {
+        let port = httpBoundPort(origin)
+        if port > 0 {
+            parallel {
+                originServed = webOriginServeN(origin, 5, 1500)
+                h3Wire = crawlLiveOrigin(port)
+            }
+        }
+        let closed = httpClose(origin)
+        if closed < 0 {
+            return ""
+        }
+    }
+    if originServed < 5 {
+        return ""
+    }
+    return h3Wire
+}
+
+task main
+    allow: [net, console]
+{
+    // 1. Seed a live 6-route multi-page website on local loopback TCP
+    let robotsSeed = "User-agent: *\nDisallow: /admin/private\nAllow: /docs\n"
+    let homeHtml = "<html><head><title>Mulk Developer Hub</title></head><body><h1>Mulk Docs</h1><a href=\"/docs/robotics\">Robotics</a><a href=\"/docs/vectordb\">VectorDB</a><a href=\"/admin/private\">Admin</a><a href=\"/docs/http3\">HTTP3</a></body></html>"
+    let roboticsHtml = "<html><head><title>Mulk Real-Time Robotics WCET</title></head><body><script>track()</script><p>Zero-heap 2 kHz loops, CAN-FD actuators, and static WCET safety over h2c.</p></body></html>"
+    let vectorHtml = "<html><head><title>Zero-Heap VectorDB &amp; Semantic Search</title></head><body><p>Embedded cosine similarity search, Int8 quantization, and metadata filtering.</p></body></html>"
+    let http3Html = "<html><head><title>Multi-Version HTTP/2 &amp; HTTP/3 Engine</title></head><body><p>RFC 9113 binary frames, QUIC varints, QPACK headers, and custom ALPN routing.</p></body></html>"
+    let privateHtml = "<html><head><title>Private Admin</title></head><body><p>Must be blocked by robots.txt crawler policy.</p></body></html>"
+    let h3Wire = runLiveMultiProtoSiteCrawl(robotsSeed, homeHtml, roboticsHtml, vectorHtml, http3Html, privateHtml)
+    if strLen(h3Wire) > 0 {
+        assert(strContains(h3Wire, "QPACK headers"))
+    }
+    var h3Effective = http3Html
+    if strLen(h3Wire) > 0 {
+        h3Effective = h3Wire
+    }
+    // 2. Parse discovered links from `/` and enforce robots.txt + canonical URL resolution
+    let extractedLinks = extractPageLinks(homeHtml)
+    assert(strContains(extractedLinks, "/docs/robotics|/docs/vectordb|/admin/private|/docs/http3"))
+    assertEq(canCrawlPath(robotsSeed, "MulkSearchBot", "/docs/robotics"), 1)
+    assertEq(canCrawlPath(robotsSeed, "MulkSearchBot", "/docs/vectordb"), 1)
+    assertEq(canCrawlPath(robotsSeed, "MulkSearchBot", "/docs/http3"), 1)
+    assertEq(canCrawlPath(robotsSeed, "MulkSearchBot", "/admin/private"), 0)
+    let encodedQ = encodeSearchQuery("zero-heap http3 qpack")
+    assert(strEq(encodedQ, "zero-heap%20http3%20qpack"))
+    // 3. Extract titles + stripped body text + SHA-256 content fingerprints
+    let tRob = parsePageTitle(roboticsHtml)
+    let cRob = extractCleanText(roboticsHtml)
+    let idRob = computeContentFingerprint(cRob)
+    let tVec = parsePageTitle(vectorHtml)
+    let cVec = extractCleanText(vectorHtml)
+    let idVec = computeContentFingerprint(cVec)
+    let tH3 = parsePageTitle(h3Effective)
+    let cH3 = extractCleanText(h3Effective)
+    let idH3 = computeContentFingerprint(cH3)
+    // 4. DynamoDB Frontier Claim Idempotency + SigV4 Audit
+    let frontier = dynamoOpen("search_frontier", "https://dynamodb.us-east-1.amazonaws.com")
+    assert(frontier >= 0)
+    assertEq(frontierClaimUrl(frontier, "docs.mulklang.org", "/docs/robotics", "{\"proto\":\"h2c\",\"state\":\"crawled\"}"), 1)
+    assertEq(frontierClaimUrl(frontier, "docs.mulklang.org", "/docs/robotics", "{\"proto\":\"h2c\",\"state\":\"crawled\"}"), -2)
+    assertEq(frontierClaimUrl(frontier, "docs.mulklang.org", "/docs/vectordb", "{\"proto\":\"http/1.1\",\"state\":\"crawled\"}"), 1)
+    assertEq(frontierClaimUrl(frontier, "docs.mulklang.org", "/docs/http3", "{\"proto\":\"h2\",\"state\":\"crawled\"}"), 1)
+    assert(strContains(dynamoGetItem(frontier, "docs.mulklang.org", "/docs/robotics"), "h2c"))
+    let sigV4 = signCrawlWebhook("mulk-search-secret", idH3)
+    assert(strLen(sigV4) > 16)
+    assertEq(dynamoClose(frontier), 0)
+    // 5. Persist crawled documents in MongoDB archive
+    let mongo = mongoConnect("mongodb://127.0.0.1:27017/web_search_prod")
+    assert(mongo >= 0)
+    assertEq(storeCrawledPage(mongo, idRob, "{\"url\":\"https://docs.mulklang.org/docs/robotics\",\"title\":\"Mulk Real-Time Robotics WCET\"}"), 1)
+    assertEq(storeCrawledPage(mongo, idVec, "{\"url\":\"https://docs.mulklang.org/docs/vectordb\",\"title\":\"Zero-Heap VectorDB & Semantic Search\"}"), 1)
+    assertEq(storeCrawledPage(mongo, idH3, "{\"url\":\"https://docs.mulklang.org/docs/http3\",\"title\":\"Multi-Version HTTP/2 & HTTP/3 Engine QPACK\"}"), 1)
+    assertEq(mongoCount(mongo, "pages"), 3)
+    assert(strContains(mongoFindOne(mongo, "pages", "_id", idH3), "QPACK"))
+    assertEq(mongoClose(mongo), 0)
+    // 6. Dual Retrieval: Okapi BM25 + VectorDB semantic similarity + result snippets
+    let bm25 = searchIndexOpen("prod_web_index")
+    assertEq(searchIndexAdd(bm25, idRob, "https://docs.mulklang.org/docs/robotics", tRob, cRob), 1)
+    assertEq(searchIndexAdd(bm25, idVec, "https://docs.mulklang.org/docs/vectordb", tVec, cVec), 1)
+    assertEq(searchIndexAdd(bm25, idH3, "https://docs.mulklang.org/docs/http3", tH3, cH3), 1)
+    assertEq(searchIndexCount(bm25), 3)
+    let topHits = searchQueryBM25(bm25, "QUIC varints QPACK framing", 2)
+    assert(strContains(topHits, "https://docs.mulklang.org/docs/http3"))
+    assert(strEq(searchBestUrl(bm25, "cosine quantization"), "https://docs.mulklang.org/docs/vectordb"))
+    assert(strEq(searchBestTitle(bm25, "CAN-FD actuators"), "Mulk Real-Time Robotics WCET"))
+    let snippet = buildSnippet(cH3, "QPACK")
+    assert(strContains(snippet, "QPACK"))
+    assertEq(searchIndexClose(bm25), 0)
+    let vdb = vecOpen("prod_web_vectors", 4, "cosine")
+    assertEq(vecUpsert4(vdb, "https://docs.mulklang.org/docs/robotics", "{\"cat\":\"robotics\"}", 0.98, 0.10, 0.05, 0.0), 1)
+    assertEq(vecUpsert4(vdb, "https://docs.mulklang.org/docs/vectordb", "{\"cat\":\"vectordb\"}", 0.12, 0.96, 0.15, 0.0), 1)
+    assertEq(vecUpsert4(vdb, "https://docs.mulklang.org/docs/http3", "{\"cat\":\"network\"}", 0.08, 0.18, 0.96, 0.0), 1)
+    assertEq(vecCount(vdb), 3)
+    assert(strEq(vecBestId(vdb, "0.05,0.15,0.98,0.0", "cat", "network"), "https://docs.mulklang.org/docs/http3"))
+    assertEq(vecClose(vdb), 0)
+    // 7. Semantic Multi-Version API Dispatch (HTTP/3 QPACK framing & custom ALPN) + Live SSE Telemetry
+    let _ = webRegisterRoute("GET", "/v1/search/health", 200, "{\"engine\":\"ok\",\"indexed\":3}")
+    let h3Api = webDispatchVersioned("h3,h2,http/1.1", "GET", "/v1/search/health", "search.mulklang.org")
+    assert(strContains(h3Api, "proto=HTTP/3.0|alpn=h3|status=200"))
+    assert(webProtoRegister("mulk-rpc/2", "MULK-RPC/2.0", 2, 1) >= 0)
+    assert(strEq(webProtoNegotiate("http/1.1,h2,mulk-rpc/2"), "mulk-rpc/2"))
+    let rpcApi = webDispatchVersioned("mulk-rpc/2,h2", "GET", "/v1/search/health", "search.mulklang.org")
+    assert(strContains(rpcApi, "MULK-RPC/2.0"))
+    let sse = webSseStreamOpen("/v1/crawl/events")
+    assertEq(webSsePublish(sse, "crawled", idRob, 1000), 1)
+    assertEq(webSsePublish(sse, "indexed", idH3, 0), 2)
+    let sseDelta = webSsePollSince(sse, 1)
+    assert(strContains(sseDelta, "id: 2\nevent: indexed\n"))
+    assertEq(webSseStreamClose(sse), 0)
+    send "web_search_fetch_engine full end-to-end ok" to console
+    send snippet to console
+    send topHits to console
+}

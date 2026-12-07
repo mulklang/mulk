@@ -1,0 +1,12 @@
+// expect-runtime-fail
+module neg.n35
+import hal.{console}
+task main
+    allow: [console]
+{
+    var acc: i64 = 1
+    for i in 0..<70 {
+        acc = acc * 2
+    }
+    send acc to console
+}

@@ -1,0 +1,78 @@
+// examples/web_search_fetch_engine/crawler.mlk
+// Zero-Heap Web Crawler: RFC 9309 robots.txt, URL Canonicalization, HTML Parsing & SHA-256 Deduplication
+module examples.web_search_fetch_engine.crawler
+
+import std.net.websearch.{webExtractTitle, webHtmlToText, webExtractLinks, webUrlEncode, webRobotsAllowed, webResolveUrl}
+import std.id.{muidFrom, muidIsValid}
+import std.core.str.{strContains, strEq}
+
+func canCrawlPath(robotsTxt: str, userAgent: str, path: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return webRobotsAllowed(robotsTxt, userAgent, path)
+}
+
+func resolveSeedLink(baseUrl: str, href: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return webResolveUrl(baseUrl, href)
+}
+
+func parsePageTitle(rawHtml: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return webExtractTitle(rawHtml)
+}
+
+func extractCleanText(rawHtml: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return webHtmlToText(rawHtml)
+}
+
+func extractPageLinks(rawHtml: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return webExtractLinks(rawHtml)
+}
+
+func computeContentFingerprint(cleanText: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return muidFrom("web.crawl", cleanText)
+}
+
+func encodeSearchQuery(query: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return webUrlEncode(query)
+}
+
+test "Crawler robots.txt, URL resolution, HTML stripping, links & content CID"
+    allow: []
+{
+    let robots = "User-agent: *\nDisallow: /admin\nAllow: /admin/public\nAllow: /docs\n"
+    assertEq(canCrawlPath(robots, "MulkSearchBot", "/docs/robotics"), 1)
+    assertEq(canCrawlPath(robots, "MulkSearchBot", "/admin/private"), 0)
+    assertEq(canCrawlPath(robots, "MulkSearchBot", "/admin/public/status"), 1)
+    assert(strEq(resolveSeedLink("http://127.0.0.1:8085/guide/intro", "/docs/http3"), "http://127.0.0.1:8085/docs/http3"))
+    assert(strEq(resolveSeedLink("https://docs.mulklang.org/guide/intro", "bm25.html#top"), "https://docs.mulklang.org/guide/bm25.html"))
+    let sampleHtml = "<html><head><title>Mulk &amp; Robotics WCET</title><style>.h{display:none}</style></head><body><h1>Zero-Heap Control</h1><script>alert('ignore')</script><p>Deterministic 2 kHz loops with &lt;50ns jitter.</p><a href=\"/docs/vectordb\">VectorDB</a><a href=\"/docs/canfd\">CAN-FD</a></body></html>"
+    assert(strEq(parsePageTitle(sampleHtml), "Mulk &amp; Robotics WCET"))
+    let clean = extractCleanText(sampleHtml)
+    assert(strContains(clean, "Deterministic 2 kHz loops with <50ns jitter."))
+    assert(!strContains(clean, "alert("))
+    assert(!strContains(clean, "display:none"))
+    let links = extractPageLinks(sampleHtml)
+    assert(strEq(links, "/docs/vectordb|/docs/canfd"))
+    let cid = computeContentFingerprint(clean)
+    assert(strContains(cid, "cid_") && muidIsValid(cid))
+    assert(strEq(encodeSearchQuery("mulk zero-heap web search"), "mulk%20zero-heap%20web%20search"))
+}

@@ -1,0 +1,58 @@
+// examples/02_intermediate/01_ownership_read_edit_take.mlk
+// Lesson 2.1: Static ownership without lifetime sigils (`read`, `edit`, `take`)
+// Run:  mulk run examples/02_intermediate/01_ownership_read_edit_take.mlk
+// Test: mulk test examples/02_intermediate/01_ownership_read_edit_take.mlk
+module examples.intermediate.ownership_read_edit_take
+
+import hal.{console}
+
+record Packet {
+    seq: i64
+    payloadBytes: i64
+}
+
+// `read` grants shared, non-mutating access.
+func inspectSize(read p: Packet) -> i64
+    memory: noHeap
+    allow: []
+{
+    return p.payloadBytes
+}
+
+// `edit` grants exclusive mutable access so changes persist in the caller.
+func bumpSeq(edit p: Packet, delta: i64)
+    memory: noHeap
+    allow: []
+{
+    p.seq = p.seq + delta
+}
+
+// `take` moves ownership into this function; the caller cannot read `p` afterward (`[E0301]`).
+func finalizePacket(take p: Packet) -> i64
+    memory: noHeap
+    allow: []
+{
+    return p.seq * 1000 + p.payloadBytes
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    var pkt = Packet { seq: 1, payloadBytes: 64 }
+    let size = inspectSize(pkt)
+    bumpSeq(edit pkt, 2)
+    let checksum = finalizePacket(take pkt)
+    send size to console
+    send checksum to console
+}
+
+test "read borrows, edit mutates in place, and take transfers ownership"
+    allow: []
+{
+    var frame = Packet { seq: 4, payloadBytes: 128 }
+    assertEq(inspectSize(frame), 128)
+    bumpSeq(edit frame, 6)
+    assertEq(frame.seq, 10)
+    assertEq(finalizePacket(take frame), 10128)
+}

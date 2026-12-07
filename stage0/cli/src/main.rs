@@ -21,10 +21,10 @@ use mulk_codegen::{
 use mulk_lexer::tokenize;
 use mulk_parser::parse_tokens;
 use mulk_sema::imports::{
-    collect_c_header_symbols_for_modules, collect_search_roots as sema_collect_search_roots,
-    find_module_import_candidates, find_workspace_root,
+    collect_c_header_symbols_and_wcets_for_modules,
+    collect_search_roots as sema_collect_search_roots, find_workspace_root,
 };
-use mulk_sema::{analyze_program_for_target};
+use mulk_sema::{analyze_program_for_target_with_wcets};
 use mulk_sema::ed25519;
 use mulk_sema::manifest::{
     check_dependency_policy, check_vex_advisory, emit_cyclonedx_vex, parse_manifest,
@@ -32,7 +32,7 @@ use mulk_sema::manifest::{
     verify_release_provenance_with_key,
 };
 
-pub(crate) const VERSION: &str = "0.1.0-stage0";
+pub(crate) const VERSION: &str = mulk_ast::MULK_VERSION;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -105,22 +105,22 @@ USAGE:
 
 COMMANDS:
     init [name]                 Initialize a new Mulk project (`Mulk.toml` + `src/main.mlk`)
-    new <name> [--edition=2026] Create an Edition LTS project (`Mulk.toml`, `Mulk.lock`, `.env`, `src/main.mlk`)
+    new <name> [--edition=2027] Create an Edition LTS project (`Mulk.toml`, `Mulk.lock`, `.env`, `src/main.mlk`)
     add <org/pkg> [options]     Add a verified MulkHub package & check CycloneDX VEX advisories
     check <file.mlk> [options]  Lex, parse, and verify capabilities, secrets, units & RT
     fmt <file.mlk...> [options] Format `.mlk` source files canonically
     build <file.mlk> [options]  Verify and compile `.mlk` to a standalone native binary
     run <file.mlk>              Verify, compile, and execute a `.mlk` program
     test [path...] [--diag=json] Verify, compile, and execute `.mlk` test targets
-    bench [--diag=json]         Build and run the 2 kHz latency/jitter benchmark harness
+    bench [--diag=json]         Run synthetic C loop harness or benchmark <file.mlk>
     profile <file.mlk> [opt]    Profile WCET contracts and measure execution latency
-    debug <file.mlk> [opt]      Start `MulkDbg` DAP server (`--check`, `--allow-secrets`)
-    sim <file.mlk> [options]    Run deterministic hardware/fieldbus simulation (`--ticks=N`, `--fault=`)
+    debug <file.mlk> [opt]      [preview] Start `MulkDbg` DAP server (`--check`, `--allow-secrets`)
+    sim <file.mlk> [options]    [preview] Run tick simulation harness (`--ticks=N`, `--fault=`)
     db <subcmd> [options]       Relational migrations & schema CLI (`diff`, `migrate`, `rollback`, `verify`, `pull`, `seed`)
     web <subcmd> <file.mlk>     Emit static OpenAPI 3.1, MCP tool schemas, and A2A Agent Cards
     ota <file.mlk> [options]    Build signed atomic A/B OTA firmware bundle (`--slot=A|B`, `--canary=`)
     otel <file.mlk> [options]   Emit OpenTelemetry OTLP trace spans & WCET metrics
-    selfhost [--diag=json]      Verify Stage-2 == Stage-3 byte-for-byte self-hosting bootstrap
+    selfhost [--diag=json]      Verify Stage-2 == Stage-3 template bootstrap driver (not full self-hosting)
     bindgen <file.mlk> [-o dir] Export C (.h), Python (.py), and TypeScript (.d.ts) FFI bindings
     audit [file.mlk] [--diag=json] Audit manifest lockfile, capabilities, and Multi-BOM (SBOM/CBOM/ML-BOM/HBOM)
     doc <file.mlk...> [-o out]  Generate Markdown API & contract docs from `.mlk` modules
@@ -131,9 +131,9 @@ COMMANDS:
     kernel <file.mlk> [--diag=json] Emit & verify GPU/NPU compute kernels (MLIR/PTX/SPIR-V)
     serve <file.mlk> [--port=8080] Compile and serve declared HTTP/web routes
     probe [--diag=json]         Probe host GPU/NPU, SocketCAN-FD, JTAG/SWD (`probe-rs`) & RTT
-    flash <file.mlk> [options]  Verify WCET & flash bare-metal image (`--target=`, `--dry-run`)
+    flash <file.mlk> [options]  [preview] Verify WCET & flash/dry-run bare-metal image (`--target=`, `--dry-run`)
     monitor <file.mlk> [opt]    Monitor real-time fieldbus/RTT frames (`--ticks=N`, `--diag=json`)
-    play <file.mlk> [--diag=json] Compile & run in `wasm32-wasip3` sandbox (`MulkPlay`)
+    play <file.mlk> [--diag=json] [preview] Run host program & emit `wasm32-wasip3` build (`MulkPlay`)
     clean                       Remove build artifacts (`target/`, `.mulk-cache/`)
     uninstall [options]         Remove installed `~/.mulk`, binaries, cache & shell PATH entries
     doctor                      Check host OS/CPU, C/LLVM, GPU/NPU, and CAN/JTAG tools
@@ -197,7 +197,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
         r#"[package]
 name = "{}"
 version = "0.1.0"
-edition = "2026"
+edition = "2027"
 
 [security]
 allowBuildScripts = false
@@ -624,10 +624,43 @@ fn cmd_doctor() -> ExitCode {
     report_tool_optional("JTAG / SWD (probe-rs)", "probe-rs", &["--version"]);
     report_tool_optional("JTAG / SWD (openocd)", "openocd", &["--version"]);
 
-    if let Some(sysroot) = find_std_sysroot(Path::new(".")) {
+    if let Some(active_std) = mulk_sema::imports::find_toolchain_std_root() {
+        println!("[ok] Mulk trusted std   : {}", active_std.display());
+        let mut alt_roots: Vec<PathBuf> = Vec::new();
+        if let Ok(mh) = env::var("MULK_HOME") {
+            let p1 = PathBuf::from(&mh).join("share/mulk/std");
+            let p2 = PathBuf::from(&mh).join("std");
+            for p in [p1, p2] {
+                if p.is_dir() {
+                    if let Ok(cp) = fs::canonicalize(&p) {
+                        if cp != active_std && !alt_roots.contains(&cp) {
+                            alt_roots.push(cp);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(home) = env::var("HOME") {
+            let dp = PathBuf::from(home).join(".mulk/share/mulk/std");
+            if dp.is_dir() {
+                if let Ok(cp) = fs::canonicalize(&dp) {
+                    if cp != active_std && !alt_roots.contains(&cp) {
+                        alt_roots.push(cp);
+                    }
+                }
+            }
+        }
+        for alt in alt_roots {
+            println!(
+                "[warn] Alternate std    : {} (inactive; active std root is {})",
+                alt.display(),
+                active_std.display()
+            );
+        }
+    } else if let Some(sysroot) = find_std_sysroot(Path::new(".")) {
         println!("[ok] Mulk sysroot (std) : {}", sysroot.display());
     } else {
-        println!("[info] Mulk sysroot     : no bundled `std/` found (set MULK_HOME or install full archive)");
+        println!("[info] Mulk sysroot     : no bundled `std/` found (set MULK_STD or install full archive)");
     }
 
     ExitCode::SUCCESS
@@ -721,9 +754,21 @@ fn cmd_approve(args: &[String]) -> ExitCode {
             }
         };
         if let Err(msg) = verify_lockfile(&content, &mf, &lock_src) {
+            if let Some((code, rest)) = msg.split_once(": ") {
+                if code.starts_with('E') {
+                    eprintln!("error[{}]: {}", code, rest);
+                    return ExitCode::FAILURE;
+                }
+            }
             eprintln!("error[{}]", msg);
             return ExitCode::FAILURE;
         }
+    }
+
+    if !mf.require_signed_packages {
+        eprintln!(
+            "warning: `requireSignedPackages = false` disables signature verification; release builds require `requireSignedPackages = true`"
+        );
     }
 
     println!(
@@ -814,12 +859,13 @@ fn cmd_check(args: &[String]) -> ExitCode {
         print!("{}", dump_module_ast(&parsed.module));
     }
 
-    let (sema, wcet_ns, target_name, _imported) =
+    let (sema, wcet_ns, target_name, _imported, import_diags) =
         analyze_module_with_context(&path, &parsed.module, target.as_deref());
 
     let mut all_diags: Vec<Diagnostic> = Vec::new();
     all_diags.extend(lex.diagnostics);
     all_diags.extend(parsed.diagnostics);
+    all_diags.extend(import_diags);
     all_diags.extend(sema.diagnostics);
 
     if let Some(dep_key) = dep_name {
@@ -866,6 +912,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 parsed.module.items.len()
             );
         }
+        for (fn_name, origin) in &sema.trusted_declassifiers {
+            println!("  trusted declassifier: {} <- {}", fn_name, origin);
+        }
     }
 
     if has_errors {
@@ -886,12 +935,13 @@ pub(crate) fn check_pipeline(path: &str) -> Result<(SourceFile, Module, Vec<Diag
     let source = SourceFile::new(0, path, src);
     let lex = tokenize(&source);
     let parsed = parse_tokens(&lex.tokens);
-    let (sema, _wcet, _target, _imported) =
+    let (sema, _wcet, _target, _imported, import_diags) =
         analyze_module_with_context(path, &parsed.module, None);
 
     let mut all_diags = Vec::new();
     all_diags.extend(lex.diagnostics);
     all_diags.extend(parsed.diagnostics);
+    all_diags.extend(import_diags);
     all_diags.extend(sema.diagnostics);
 
     Ok((source, parsed.module, all_diags))
@@ -901,14 +951,29 @@ pub(crate) fn analyze_module_with_context(
     entry_path: &str,
     module: &Module,
     target: Option<&str>,
-) -> (mulk_sema::SemaResult, Option<u64>, &'static str, Vec<Module>) {
+) -> (mulk_sema::SemaResult, Option<u64>, &'static str, Vec<Module>, Vec<Diagnostic>) {
+    let entry_owned: Option<Module>;
+    let entry_mod = if module.source_file.is_some() {
+        module
+    } else {
+        let mut cloned = module.clone();
+        cloned.source_file = Some(entry_path.to_string());
+        entry_owned = Some(cloned);
+        entry_owned.as_ref().unwrap()
+    };
     let workspace_root = find_workspace_root(entry_path);
     let search_roots = sema_collect_search_roots(&workspace_root);
-    let imported = resolve_module_imports(entry_path, &search_roots, module);
-    let c_symbols =
-        collect_c_header_symbols_for_modules(entry_path, &search_roots, module, &imported);
-    let (sema, wcet_ns, tname) = analyze_program_for_target(module, &imported, target, &c_symbols);
-    (sema, wcet_ns, tname, imported)
+    let (imported, import_diags) = resolve_module_imports_checked(entry_path, &search_roots, entry_mod);
+    let (c_symbols, c_wcets) =
+        collect_c_header_symbols_and_wcets_for_modules(entry_path, &search_roots, entry_mod, &imported);
+    let (sema, wcet_ns, tname) = analyze_program_for_target_with_wcets(
+        entry_mod,
+        &imported,
+        target,
+        &c_symbols,
+        &c_wcets,
+    );
+    (sema, wcet_ns, tname, imported, import_diags)
 }
 
 fn cmd_fmt(args: &[String]) -> ExitCode {
@@ -1146,6 +1211,18 @@ fn build_native_inner(
 
     let status = if is_cross {
         let triple = requested_triple.unwrap();
+        let wants_obj_only = emit_llvm
+            || bin_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "o" || e == "obj");
+        if !wants_obj_only {
+            eprintln!(
+                "error: cross-target executable linking for `{}` requires a target linker/sysroot; host `{}` can only emit relocatable objects (`-o <name>.o`) or `--emit-standalone-elf`",
+                triple, host_triple
+            );
+            return Err(ExitCode::FAILURE);
+        }
         let ll_path = cache_dir.join(format!("{}.ll", stem));
         let ll_code = emit_llvm_ir(&module, &imported_modules, target);
         if let Err(e) = fs::write(&ll_path, ll_code) {
@@ -1164,16 +1241,24 @@ fn build_native_inner(
             .status()
     } else {
         let mut cc_cmd = Command::new(cc);
-        cc_cmd.arg("-std=c17").arg(opt_flag).arg("-I.");
+        cc_cmd.arg("-std=c17").arg("-fwrapv").arg(opt_flag);
         if debug_info {
             cc_cmd.arg("-g");
+        }
+        if let Some(std_parent) = mulk_sema::imports::find_toolchain_std_root()
+            .and_then(|r| r.parent().map(|p| p.to_path_buf()))
+        {
+            cc_cmd.arg(format!("-I{}", std_parent.display()));
         }
         for root in &search_roots {
             cc_cmd.arg(format!("-I{}", root.display()));
         }
+        cc_cmd.arg("-I.");
+        cc_cmd.arg("-Wall").arg("-Wextra");
+        if std::env::var_os("MULK_C_NO_WERROR").is_none() {
+            cc_cmd.arg("-Werror");
+        }
         cc_cmd
-            .arg("-Wall")
-            .arg("-Wextra")
             .arg(&c_path)
             .arg("-lm")
             .arg("-lpthread")
@@ -1224,7 +1309,12 @@ fn build_native_inner(
             Ok(bin_path)
         }
         Ok(st) => {
-            eprintln!("error: C compiler `{}` exited with status {}", cc, st);
+            eprintln!(
+                "error[E9000]: internal compiler error: C backend failed to compile `{}` (`{}` exited with status {}) — please file a compiler bug report",
+                c_path.display(),
+                cc,
+                st
+            );
             Err(ExitCode::FAILURE)
         }
         Err(e) => {
@@ -1600,11 +1690,29 @@ fn cmd_run(args: &[String]) -> ExitCode {
         eprintln!("error: missing `<file.mlk>` argument for `mulk run`");
         return ExitCode::FAILURE;
     };
-    let bin = match build_native(path, None, false, false, false, false, false, false, false, false, None, None) {
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mulk_run".to_string());
+    let run_out = format!(".mulk-cache/{}_run_{}", stem, std::process::id());
+    let bin = match build_native(
+        path,
+        Some(&run_out),
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+    ) {
         Ok(b) => b,
         Err(code) => return code,
     };
-    match Command::new(&bin).status() {
+    let run_res = match Command::new(&bin).status() {
         Ok(st) if st.success() => ExitCode::SUCCESS,
         Ok(st) => {
             eprintln!("program `{}` exited with {}", bin.display(), st);
@@ -1614,7 +1722,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
             eprintln!("error: failed to run `{}`: {}", bin.display(), e);
             ExitCode::FAILURE
         }
-    }
+    };
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(format!("{}.c", bin.display()));
+    run_res
 }
 
 pub(crate) fn collect_mlk_recursive(path: &Path, out: &mut Vec<PathBuf>) {
@@ -1692,7 +1803,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
 
     for (idx, file) in files.iter().enumerate() {
         let file_str = file.to_string_lossy().into_owned();
-        let cache_bin = format!(".mulk-cache/mulk_test_{}", idx);
+        let cache_bin = format!(".mulk-cache/mulk_test_{}_{}", std::process::id(), idx);
         match check_pipeline(&file_str) {
             Ok((source, _module, diags)) => {
                 let err_diags: Vec<&Diagnostic> = diags
@@ -1830,7 +1941,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         if let Ok(src) = fs::read_to_string(&file_path) {
             let sf = SourceFile::new(0, &file_path, src);
             let parsed = parse_tokens(&tokenize(&sf).tokens);
-            let (_, wcet_ns, tname, _) =
+            let (_, wcet_ns, tname, _, _) =
                 analyze_module_with_context(&file_path, &parsed.module, target.as_deref());
             if let Some(ns) = wcet_ns {
                 target_wcet_info = format!(",\"wcet_target\":\"{}\",\"wcet_ns\":{}", json_escape_str(tname), ns);
@@ -1932,6 +2043,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         .args([
             "-O3",
             "-std=c17",
+            "-fwrapv",
             "-pthread",
             bench_c.to_str().unwrap(),
             "-lm",
@@ -2282,39 +2394,149 @@ fn resolve_module_imports_rec(
     search_roots: &[PathBuf],
     module: &Module,
     visited: &mut std::collections::HashSet<String>,
+    exports_by_path: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
     loaded: &mut Vec<Module>,
+    diags: &mut Vec<Diagnostic>,
 ) {
-    let candidates = find_module_import_candidates(search_roots, module);
     let entry_abs = fs::canonicalize(entry_path).ok();
+    let std_root_str = mulk_sema::imports::find_toolchain_std_root()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<unset>".to_string());
 
-    for p in candidates {
-        if let (Some(eabs), Ok(pabs)) = (&entry_abs, fs::canonicalize(&p)) {
-            if &pabs == eabs {
-                continue;
-            }
-        }
-        let key = fs::canonicalize(&p)
-            .unwrap_or_else(|_| p.clone())
-            .to_string_lossy()
-            .into_owned();
-        if !visited.insert(key.clone()) {
+    for imp in &module.imports {
+        let Some(candidates) = mulk_sema::imports::find_single_import_candidates(search_roots, imp) else {
+            continue;
+        };
+        if candidates.is_empty() {
+            let is_std = imp
+                .path
+                .first()
+                .is_some_and(|r| r == "std" || r == "mulk");
+            let msg = if is_std {
+                format!(
+                    "imported std module `{}` not found in toolchain std root `{}`",
+                    imp.path.join("."),
+                    std_root_str
+                )
+            } else {
+                format!("imported module `{}` not found", imp.path.join("."))
+            };
+            diags.push(
+                Diagnostic::error("E0290", msg, imp.span).with_file(entry_path.to_string()),
+            );
             continue;
         }
-        if let Ok(src) = fs::read_to_string(&key) {
-            let sf = SourceFile::new(0, &key, src);
-            let lex = tokenize(&sf);
-            let parsed = parse_tokens(&lex.tokens);
-            let has_syntax_err = lex.diagnostics.iter().any(|d| d.severity == Severity::Error)
-                || parsed
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.severity == Severity::Error);
-            if !has_syntax_err {
-                resolve_module_imports_rec(&key, search_roots, &parsed.module, visited, loaded);
-                loaded.push(parsed.module);
+
+        let mut imp_exports: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut loaded_any = false;
+
+        for p in &candidates {
+            if let (Some(eabs), Ok(pabs)) = (&entry_abs, fs::canonicalize(p)) {
+                if &pabs == eabs {
+                    continue;
+                }
+            }
+            let key = fs::canonicalize(p)
+                .unwrap_or_else(|_| p.clone())
+                .to_string_lossy()
+                .into_owned();
+            if let Some(cached) = exports_by_path.get(&key) {
+                imp_exports.extend(cached.iter().cloned());
+                loaded_any = true;
+            }
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            match fs::read_to_string(&key) {
+                Err(e) => {
+                    diags.push(
+                        Diagnostic::error(
+                            "E0290",
+                            format!("failed to read imported module `{}`: {}", key, e),
+                            imp.span,
+                        )
+                        .with_file(key.clone()),
+                    );
+                }
+                Ok(src) => {
+                    let sf = SourceFile::new(0, &key, src);
+                    let lex = tokenize(&sf);
+                    let parsed = parse_tokens(&lex.tokens);
+                    let has_syntax_err = lex.diagnostics.iter().any(|d| d.severity == Severity::Error)
+                        || parsed.diagnostics.iter().any(|d| d.severity == Severity::Error);
+                    for d in lex.diagnostics.into_iter().chain(parsed.diagnostics.into_iter()) {
+                        let d_with_file = if d.file.is_some() { d } else { d.with_file(key.clone()) };
+                        diags.push(d_with_file);
+                    }
+                    let mut loaded_mod = parsed.module;
+                    loaded_mod.source_file = Some(key.clone());
+                    let syms = mulk_sema::imports::collect_declared_module_symbols(&loaded_mod);
+                    imp_exports.extend(syms.iter().cloned());
+                    exports_by_path.insert(key.clone(), syms);
+                    loaded_any = true;
+                    if !has_syntax_err {
+                        resolve_module_imports_rec(
+                            &key,
+                            search_roots,
+                            &loaded_mod,
+                            visited,
+                            exports_by_path,
+                            loaded,
+                            diags,
+                        );
+                        loaded.push(loaded_mod);
+                    }
+                }
+            }
+        }
+
+        if loaded_any && !imp.symbols.is_empty() {
+            for sym in &imp.symbols {
+                if !imp_exports.contains(sym)
+                    && !mulk_sema::imports::is_virtual_std_symbol(&imp.path, sym)
+                {
+                    diags.push(
+                        Diagnostic::error(
+                            "E0306",
+                            format!(
+                                "imported symbol `{}` is not exported by `{}`",
+                                sym,
+                                imp.path.join(".")
+                            ),
+                            imp.span,
+                        )
+                        .with_file(entry_path.to_string())
+                        .with_hint(format!(
+                            "check exported declarations in `{}` or remove `{}` from brace import",
+                            imp.path.join("."),
+                            sym
+                        )),
+                    );
+                }
             }
         }
     }
+}
+
+pub(crate) fn resolve_module_imports_checked(
+    entry_path: &str,
+    search_roots: &[PathBuf],
+    module: &Module,
+) -> (Vec<Module>, Vec<Diagnostic>) {
+    let mut loaded = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut exports_by_path = std::collections::HashMap::new();
+    let mut diags = Vec::new();
+    resolve_module_imports_rec(
+        entry_path,
+        search_roots,
+        module,
+        &mut visited,
+        &mut exports_by_path,
+        &mut loaded,
+        &mut diags,
+    );
+    (loaded, diags)
 }
 
 pub(crate) fn resolve_module_imports(
@@ -2322,8 +2544,5 @@ pub(crate) fn resolve_module_imports(
     search_roots: &[PathBuf],
     module: &Module,
 ) -> Vec<Module> {
-    let mut loaded = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-    resolve_module_imports_rec(entry_path, search_roots, module, &mut visited, &mut loaded);
-    loaded
+    resolve_module_imports_checked(entry_path, search_roots, module).0
 }

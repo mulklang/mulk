@@ -1,0 +1,24 @@
+// expect-build-ok
+// GAP (Round 4a, P0-16): an unused match payload binding passes sema but the emitted C has an
+// unused variable, which -Werror turns into E9000. Bindings that are never used, including `_`, must build.
+module neg.n40
+import hal.{console}
+enum Battery {
+    Empty
+    Charging(i64)
+}
+func label(b: Battery) -> i64
+    allow: []
+{
+    return match b { Empty => 0, Charging(p) => 1 }
+}
+func ignore(b: Battery) -> i64
+    allow: []
+{
+    return match b { Empty => 0, Charging(_) => 2 }
+}
+task main
+    allow: [console]
+{
+    send label(Battery.Charging(5)) + ignore(Battery.Empty) to console
+}

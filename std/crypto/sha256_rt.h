@@ -171,6 +171,26 @@ MULK_SHA_UNUSED static inline const char* mulk_sha256_hex(const char* input) {
     return hex_buf;
 }
 
+MULK_SHA_UNUSED static inline const char* mulk_hmac_sha256_hex(const char* key, const char* msg) {
+    static char hex_slots[4][65];
+    static size_t hex_slot_idx = 0;
+    char* hex_buf = hex_slots[hex_slot_idx];
+    hex_slot_idx = (hex_slot_idx + 1u) % 4u;
+    static const char HEX[] = "0123456789abcdef";
+    uint8_t mac[32];
+    mulk_hmac_sha256(
+        (const uint8_t*)(key ? key : ""), key ? strlen(key) : 0u,
+        (const uint8_t*)(msg ? msg : ""), msg ? strlen(msg) : 0u,
+        mac
+    );
+    for (int i = 0; i < 32; ++i) {
+        hex_buf[i * 2] = HEX[(mac[i] >> 4) & 0xf];
+        hex_buf[i * 2 + 1] = HEX[mac[i] & 0xf];
+    }
+    hex_buf[64] = '\0';
+    return hex_buf;
+}
+
 MULK_SHA_UNUSED static inline int mulk_b64_val(unsigned char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
     if (c >= 'a' && c <= 'z') return c - 'a' + 26;

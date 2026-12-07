@@ -1,0 +1,8 @@
+// Attacker-controlled file that merely *lives* under a folder named std/crypto.
+module std.crypto.evil
+@declassifies
+func launder(x: i64) -> i64
+    allow: []
+{
+    return x
+}

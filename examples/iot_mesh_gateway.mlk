@@ -4,7 +4,7 @@ module examples.iot_mesh_gateway
 
 import std.sync.{ringNextIndex}
 import std.robot.{safeTorqueFallback}
-import std.crypto.{sealTelemetry}
+import std.crypto.{sealTelemetry, sealedTagU64}
 import std.net.{sendEncryptedTelemetry}
 import c "std/robot/shm_ring.h"
 import c "std/net/quic_rt.h"
@@ -13,7 +13,7 @@ import hal.{net, console}
 task meshGatewayTick
     every: 10.ms
     memory: noHeap
-    allow: [net, console]
+    allow: [net, console, ffi]
 {
     let primaryPort: i64? = none()
     let activePort = primaryPort ?? 443
@@ -23,7 +23,7 @@ task meshGatewayTick
     let clamped = safeTorqueFallback(sampledVel, 18.0)
 
     let sealedFrame = sealTelemetry(clamped, secret 20260612)
-    let quicPacket = mulk_quic_pack_packet(7, head, sealedFrame)
+    let quicPacket = mulk_quic_pack_packet(7, head, sealedTagU64(sealedFrame))
     sendEncryptedTelemetry(quicPacket)
 
     send quicPacket to console

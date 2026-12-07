@@ -1,0 +1,10 @@
+// expect-reject: E0308
+// GAP (Round 2): `let x: i8 = 300` compiles and prints 44.
+module neg.n12
+import hal.{console}
+task main
+    allow: [console]
+{
+    let x: i8 = 300
+    send x to console
+}

@@ -8,7 +8,7 @@ import hal.{canBus, console}
 task superviseServo
     every: 500.us
     memory: noHeap
-    allow: [canBus, console]
+    allow: [canBus, console, ffi]
 {
     let action = decideSupervisorAction(2, 3)
     let echoed = mulk_shm_ring_self_test(0.35)

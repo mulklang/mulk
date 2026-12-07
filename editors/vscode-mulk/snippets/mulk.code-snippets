@@ -131,6 +131,48 @@
     ],
     "description": "BullMQ job queue enqueue + process backed by Redis/Valkey"
   },
+  "MongoDB Document Store": {
+    "prefix": "mongo",
+    "body": [
+      "let m = mongoConnect(\"${1:mongodb://127.0.0.1:27017/app}\")",
+      "let _ = mongoInsertOne(m, \"${2:catalog}\", ${3:docId}, ${4:\"{\\\"sku\\\":\\\"x1\\\"}\"})",
+      "let found = mongoFindOne(m, \"${2:catalog}\", \"_id\", ${3:docId})",
+      "let _ = mongoClose(m)"
+    ],
+    "description": "Zero-heap MongoDB BSON/OP_MSG collection CRUD"
+  },
+  "DynamoDB Partition Table": {
+    "prefix": "dynamo",
+    "body": [
+      "let tbl = dynamoOpen(\"${1:CartItems}\", \"${2:local://dynamodb}\")",
+      "let _ = dynamoPutIfAbsent(tbl, \"${3:USER#u1}\", \"${4:ITEM#sku1}\", \"{\\\"qty\\\":1}\")",
+      "let items = dynamoQueryPkPrefix(tbl, \"${3:USER#u1}\", \"${4:ITEM#}\")",
+      "let _ = dynamoClose(tbl)"
+    ],
+    "description": "Zero-heap DynamoDB PK/SK partition table with conditional put"
+  },
+  "Native VectorDB Collection": {
+    "prefix": "vectordb",
+    "body": [
+      "let vcol = vecOpen(\"${1:embeddings}\", ${2:4}, \"${3:cosine}\")",
+      "let _ = vecUpsert(vcol, ${4:docId}, \"${5:0.9,0.1,0.0,0.0}\", \"{\\\"tenant\\\":\\\"org1\\\"}\")",
+      "let hits = vecSearch(vcol, \"${5:0.9,0.1,0.0,0.0}\", ${6:3}, \"tenant\", \"org1\")",
+      "let _ = vecClose(vcol)"
+    ],
+    "description": "Zero-heap VectorDB embedding search with metadata filtering"
+  },
+  "Web Search & Fetch Pipeline": {
+    "prefix": "websearch",
+    "body": [
+      "let html = webFetch(\"${1:https://docs.mulklang.org}\")",
+      "let title = webExtractTitle(html)",
+      "let text = webHtmlToText(html)",
+      "let idx = searchIndexOpen(\"${2:web}\")",
+      "let _ = searchIndexAdd(idx, \"doc1\", \"${1:https://docs.mulklang.org}\", title, text)",
+      "let hits = searchQueryBM25(idx, \"${3:zero-heap}\", 3)"
+    ],
+    "description": "Fetch web page, parse HTML, and run Okapi BM25 search"
+  },
   "mulk.web Route Endpoint": {
     "prefix": "route",
     "body": [
@@ -179,5 +221,74 @@
       "}"
     ],
     "description": "Embedded Mulk unit test block"
+  },
+  "Enum & Match Block": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:State} {",
+      "    ${2:Idle}",
+      "    ${3:Active(val: i64)}",
+      "}",
+      "",
+      "let ${4:score} = match ${5:state} {",
+      "    .${2:Idle} => ${6:0},",
+      "    .${3:Active}(v) => ${7:v}",
+      "}"
+    ],
+    "description": "Algebraic enum with exhaustive pattern match"
+  },
+  "AEAD Secret Seal & Verify": {
+    "prefix": "aead",
+    "body": [
+      "let secret ${1:deviceKey} = \"${2:mulk-2027-chacha20-key}\"",
+      "let ${3:sealed} = encrypt(${4:payload}, using: ${1:deviceKey})",
+      "let ${5:plain} = decrypt(${3:sealed}, using: ${1:deviceKey})",
+      "let ${6:summary} = declassify(${7:plain > 0}, \"${8:public health threshold}\")"
+    ],
+    "description": "XChaCha20-Poly1305 AEAD encrypt/decrypt and audited declassification"
+  },
+  "IoT Sensor Schema & UDP/MQTT5": {
+    "prefix": "iot",
+    "body": [
+      "record ${1:TelemetryFrame} {",
+      "    nodeSlug: Slug",
+      "    tempC: i64 limit -40..125",
+      "}",
+      "let _ = mulk_mqtt5_publish(\"${2:sensors/telemetry}\", ${3:1})",
+      "let rx = udpBindLocal(${4:0})",
+      "let tx = udpBindLocal(0)"
+    ],
+    "description": "Zero-heap IoT schema validation + MQTT5 + UDP loopback scaffold"
+  },
+  "AI Tensor Layer & NPU Fallback": {
+    "prefix": "tensor",
+    "body": [
+      "func ${1:inferLayer}(read w: Tensor<[2, 4], f16>, read x: Tensor<[4, 1], f16>) -> Tensor<[2, 1], f16>",
+      "    memory: noHeap",
+      "    allow: []",
+      "{",
+      "    return matmul(w, x)",
+      "}",
+      "let ${2:target} = latest aiPolicy.predict(on: npu0) or ${3:0.0.rad}"
+    ],
+    "description": "Shape-checked Tensor matmul with safe NPU deadline fallback"
+  },
+  "OS Reactor & Fault Supervisor": {
+    "prefix": "infra",
+    "body": [
+      "let rx = reactorOpen()",
+      "let backend = reactorBackendName(rx)",
+      "let _ = reactorPollTimerMs(rx, ${1:5})",
+      "let restarts = superviseIsolatedWorker(${2:1}, ${3:3})",
+      "let _ = reactorClose(rx)"
+    ],
+    "description": "OS-adaptive kqueue/epoll reactor + isolated worker supervisor"
+  },
+  "Cloud AWS SigV4 Sign": {
+    "prefix": "sigv4",
+    "body": [
+      "let sig = dynamoSignSigV4(secret \"${1:aws-secret-key}\", \"${2:20270115}\", \"${3:us-east-1}\", \"${4:DynamoDB_20120810.PutItem}\", ${5:payloadJson})"
+    ],
+    "description": "Deterministic AWS SigV4 HMAC-SHA256 request signing"
   }
 }

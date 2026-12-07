@@ -24,14 +24,29 @@ func ctDiffU64(secret a: u64, secret b: u64) -> u64
     memory: noHeap
     allow: []
 {
-    return a - b
+    return wrappingSub(a, b)
 }
 
-func sealTelemetry(payload: f64, secret key: u64) -> u64
+@declassifies
+func sealTelemetry(payload: f64, secret key: u64) -> Sealed
     memory: noHeap
     allow: []
 {
-    return encrypt(payload, using: key)
+    return mulk_encrypt_f64_u64(payload, key)
+}
+
+func sealedTagU64(s: Sealed) -> u64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sealed_tag_u64(s)
+}
+
+func sealedHex(s: Sealed) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_sealed_hex(s)
 }
 
 func sha256Hex(input: str) -> str
@@ -41,6 +56,15 @@ func sha256Hex(input: str) -> str
     return mulk_sha256_hex(input)
 }
 
+@declassifies
+func hmacSha256Hex(secret key: str, msg: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_hmac_sha256_hex(key, msg)
+}
+
+@declassifies
 func chachaSealStr(key: str, nonce: str, plaintext: str) -> str
     memory: noHeap
     allow: []
@@ -55,6 +79,7 @@ func chachaOpenVerifyStr(key: str, nonce: str, sealedHex: str, expectedPt: str) 
     return mulk_chacha20_open_verify_str(key, nonce, sealedHex, expectedPt)
 }
 
+@declassifies
 func x25519PublicHex(secretKeyHex: str) -> str
     memory: noHeap
     allow: []

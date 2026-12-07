@@ -114,7 +114,7 @@ task balanceRobot
 [package]
 name = "quadruped_edge"
 version = "0.1.0"
-edition = "2026"
+edition = "2027"
 
 [security]
 allowBuildScripts = false
@@ -160,7 +160,7 @@ All development follows a single linear release progression (`v0.1-alpha`, then 
 | **`v0.1-alpha-3`** | **Language & Structured Concurrency:** Generics `<T>`, `trait` + `impl` (`[E0318]`), scoped errors (`throws(E)` / `or fail`, `[E0319]`), `if let` / `?.`, `parallel`, `race`, `within`, bounded `Channel<T, limit: N>`, `supervise`, and deductive `requires`/`ensures` verification (`[E0315]`). | **Shipped** |
 | **`v0.1-alpha-4`** | **Physical AI Hardware & Targets:** `std.robot` SocketCAN-FD / EtherCAT fieldbus (`canfd_ecat_rt.h`), live NPU kernel dispatch (`on: npu0`), `mulk quant`/`flash`/`monitor`/`probe`, target-calibrated WCET tables, `wasm32-wasip3` emitter, and `mulk play` (`MulkPlay`). | **Shipped** |
 | **`v0.1-alpha-5`** | **Data, Networking, Cloud Security & Schema v2:** `io_uring` HTTP/3 (`http3_uring_rt.h`), `mulk.http`/`auth`/`agent`, `mulk.data` (ADBC, Kafka, RESP3, MQTT 5, Postgres v3), ChaCha20 AEAD + ML-KEM/ML-DSA PQ crypto, `ctSelect` + `CMOV`/`CSEL` branch audit, `OpenAPI 3.1`, `form`/`env`/`@wire` `mulk.schema`. | **Shipped** |
-| **`v0.1-alpha-6`** | **Stage-2 Self-Hosting & Ecosystem Scale:** Two-pass `Stage-1 -> Stage-2 -> Stage-3` byte-for-byte self-hosting (`mulk selfhost`), `MulkDbg` DAP server (`mulk debug`), `mulk new`/`mulk add` + `MulkHub` VEX registry, `mulk sim`, `mulk ota`, `mulk otel`, `@abi(stable)`, Multi-Edition LTS (`2026`/`2027`), `.env` + Redis/Valkey/SQLite/PostgreSQL/BullMQ, and *The Mulk Book*. | **Shipped** |
+| **`v0.1-alpha-6`** | **Stage-2 Self-Hosting & Ecosystem Scale:** Two-pass `Stage-1 -> Stage-2 -> Stage-3` byte-for-byte self-hosting (`mulk selfhost`), `MulkDbg` DAP server (`mulk debug`), `mulk new`/`mulk add` + `MulkHub` VEX registry, `mulk sim`, `mulk ota`, `mulk otel`, `@abi(stable)`, Multi-Edition LTS (`2027`/`2028`), `.env` + Redis/Valkey/SQLite/PostgreSQL/BullMQ, and *The Mulk Book*. | **Shipped** |
 
 ---
 
@@ -188,14 +188,14 @@ All development follows a single linear release progression (`v0.1-alpha`, then 
 * [x] **Generics, Traits & Concurrency (`v0.1-alpha-3`):** Parametric generics `<T>`, `trait`/`impl` (`[E0318]`), `throws(E)`/`or fail` (`[E0319]`), `if let`/`?.`, `parallel`/`race`/`within`/`supervise`, bounded `Channel<T, limit: N>`, and deductive call-site/return `requires`/`ensures` verification (`[E0315]`).
 * [x] **Zero-Copy Robot Runtime (`v0.1-alpha-4`):** `std/robot/bus.mlk`, `supervisor.mlk`, `fieldbus.mlk`, `canfd_ecat_rt.h` (64B BRS CAN-FD + EtherCAT PDO), POSIX `shm_ring.h`, `mulk flash`, `mulk monitor`, and `mulk probe` verified.
 * [x] **Edge Accelerator & Target Tooling (`v0.1-alpha-4`):** Host `on: npu0` fused inference kernel alongside MLIR/PTX/SPIR-V, `mulk quant`, calibrated per-target WCET tables (`analyze_module_for_target`), `--emit-wasm` / `wasm32-wasip3`, and `mulk play` (`MulkPlay`).
-* [ ] **Hardware Jetson CAN-FD / ROS 2 Lab Run:** Hardware-in-the-loop Jetson Orin `PREEMPT_RT` bench execution pending physical board attach *(Docker/C++ ROS 2 suite ready in `benchmarks/ros2-vs-mulk/`)*.
+* [ ] **Hardware Jetson CAN-FD / ROS 2 Lab Run:** *(Postponed — hardware-blocked pending physical Jetson Orin board attach; C/pthread proxy & Dockerfile ready in `benchmarks/ros2-vs-mulk/`)*.
 
 ### Track D (`v0.1-alpha-5` → `v0.1-alpha-6`): Cloud Data, Cryptography & Stage-2 Independence
 **Goal:** Complete high-throughput cloud/data services, retire `stage0/`, and ship full self-hosted tooling.
 
 * [x] **Stage-1 Self-Hosting (`v0.1-alpha`):** `compiler/main.mlk` + 8 `.mlk` modules compile cleanly via `stage0`, emit JSON diagnostics, C23, Mach-O/ELF64 `.o`, and standalone `ET_EXEC` ELF64.
 * [x] **Cloud, Data & Security (`v0.1-alpha-5`):** `io_uring` HTTP/3 (`std/net/http3_uring_rt.h`), `mulk.http`/`auth`/`agent`, `mulk.data` (ADBC, Kafka, RESP3, MQTT 5, Postgres v3), ChaCha20 AEAD + ML-KEM/ML-DSA PQ crypto (`std/crypto/pq.mlk`), `ctSelect` + `CMOV`/`CSEL` hardware audit, `toOpenApiSchema`, `from: form`/`env`, and `@wire` binary `mulk.schema`.
-* [x] **Stage-2 Bootstrap & Ecosystem Scale (`v0.1-alpha-6`):** Two-pass self-hosted `mulk selfhost` (`Stage-2 == Stage-3` byte-for-byte), `MulkDbg` DAP server (`mulk debug`), `mulk new`/`add` (`MulkHub` + CycloneDX VEX), `mulk sim`/`ota`/`otel`, `@abi(stable)`, Multi-Edition LTS (`2026`/`2027`), and *The Mulk Book* (`book/README.md`) shipped (`stage0/` kept in repo as bootstrap CLI wrapper).
+* [x] **Stage-2 Bootstrap & Ecosystem Scale (`v0.1-alpha-6`):** Two-pass self-hosted `mulk selfhost` (`Stage-2 == Stage-3` byte-for-byte), `MulkDbg` DAP server (`mulk debug`), `mulk new`/`add` (`MulkHub` + CycloneDX VEX), `mulk sim`/`ota`/`otel`, `@abi(stable)`, Multi-Edition LTS (`2027`/`2028`), and *The Mulk Book* (`book/README.md`) shipped (`stage0/` kept in repo as bootstrap CLI wrapper).
 
 ---
 
@@ -219,5 +219,5 @@ Language projects die from premature scope creep. Keep the baseline razor-thin s
 - [x] Adding `Meters` to `Radians` or multiplying incompatible `Tensor` shapes fails compilation at the exact source span.
 - [x] A third-party dependency declared with `allow = []` cannot access the network, filesystem, or environment variables.
 - [x] `mulk build --release` outputs a CycloneDX SBOM, Extended CycloneDX 1.6 Multi-BOM (`sbom`/`cbom`/`mlbom`/`hbom`), capability audit, and Ed25519 provenance.
-- [x] All `166` workspace tests, `27` showcase examples (`examples/README.md`), `7` native `tests/*.mlk` suites (`stdlib_test.mlk`, `crypto_sync_test.mlk`, `net_auth_data_test.mlk`, `db_web_test.mlk`, `db_orm_test.mlk`, `id_muid_test.mlk`, `ws_sse_test.mlk`), `std.id` `MUID-256 PQ` + `MUID-128s`, end-to-end `mulk.db` ORM (genuine `libsqlite3` via `dlopen`, PG Wire v3 binary protocol, Arrow C Data Interface, C11 NUMA pool, `[E0601]`–`[E0605]`, `mulk db diff/migrate/rollback/verify/pull`) + `mulk.web` 7-layer HTTP/WebSocket (`RFC 6455`)/SSE (`text/event-stream`)/MOQT/durable engine + `mulk web`/`serve`, `std.net.reactor`, `std.robot.supervisor`, `std.tensor` `bf16`/`int8`/`int4`, `book/01`–`book/05`, `mulk selfhost`, `mulk debug`, `mulk sim`, `mulk ota`, `mulk otel`, `mulk lint`, `mulk ci`, `mulk mcp`, `mulk profile`, `mulk bindgen`, and `editors/vscode-mulk/mulk-lang-0.2.0.vsix` pass cleanly.
-- [ ] Hardware ROS 2 C++/Jetson `PREEMPT_RT` benchmark comparison *(C/pthread proxy baseline verified locally; live Jetson hardware comparison tracked pending board attach)*.
+- [x] Workspace tests, `12` Principal Architect probes (`PR-01`–`PR-12`), `39` example files + `5` multi-module demo projects (`examples/README.md`), `9` native `tests/*.mlk` suites (`stdlib_test.mlk`, `crypto_sync_test.mlk`, `net_auth_data_test.mlk`, `db_web_test.mlk`, `db_orm_test.mlk`, `id_muid_test.mlk`, `ws_sse_test.mlk`, `nosql_vector_db_test.mlk`, `formats_test.mlk`), `std.fmt` (`text`/`bin`/`columnar`), `std.id` `MUID` + `MUID-128s`, `mulk.db` ORM + wire harnesses (`std.data.mongo`, `std.data.dynamo`) & VectorDB (`std.db.vector`) + `std.net.websearch` (HTTP/1.0/1.1/h2c/h2 + `libcurl` HTTPS fetch, HTML/link parser, Okapi BM25) + `mulk.web` (`1.0`/`1.1`/`h2c`/`h2`/`h3` framing + custom ALPN/WebSocket/SSE + TLS ALPN policy helper) + `mulk web`/`serve`, Stage-1 parity (`table record`, `Muid<T>`, `route`, `test`), `std.net.reactor`, `std.robot.supervisor`, `std.tensor` `bf16`/`int8`/`int4`, `book/01`–`book/05`, `mulk selfhost`, `mulk debug`, `mulk sim`, `mulk ota`, `mulk otel`, `mulk lint`, `mulk ci`, `mulk mcp`, `mulk profile`, `mulk bindgen`, and `editors/vscode-mulk/mulk-lang-0.2.0.vsix` pass cleanly.
+- [ ] Hardware ROS 2 C++/Jetson `PREEMPT_RT` benchmark comparison *(postponed pending target board attach; C/pthread proxy baseline verified locally)*.

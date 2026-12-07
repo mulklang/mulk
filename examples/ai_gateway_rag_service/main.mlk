@@ -1,0 +1,85 @@
+// examples/ai_gateway_rag_service/main.mlk
+// AI Gateway & Vector RAG Service:
+// Semantic Cosine Search + Apache Arrow Rerank -> RFC 9421 / SCITT -> SSE Token Stream -> MCP/A2A Serve
+module examples.ai_gateway_rag_service.main
+
+import examples.ai_gateway_rag_service.embeddings.{KnowledgeChunk, semanticSimilarityRank, rerankWeightedArrowScore}
+import std.id.{muidNewFor, muidIsValid, muidFrom}
+import mulk.db.{dbOpenSqlite, dbSql, dbInsertRow, dbFindValue, dbClose}
+import std.data.redis.{redisConnect, redisSet, redisGet, redisClose}
+import std.data.bullmq.{queueOpen, queueAdd, queueTakeNext, queueComplete}
+import mulk.web.{webRegisterRoute, webTestRequest, webScittReceipt, webVerifyAgentRfc9421, webSseStreamOpen, webSsePublish, webSsePollSince, webSseStreamClose}
+import std.core.str.{strContains, strEq, strLen}
+import hal.{fs, net, console}
+
+@idempotent
+@receipt(.scitt)
+route POST "/v1/rag/query"
+    expose: [.http, .mcpTool, .a2a]
+    crypto: .pqcHybrid
+    allow: [net, console]
+    within: 2.s
+{
+    send "rag_query_ok" to console
+}
+
+route SSE "/v1/rag/stream"
+    expose: [.http]
+    allow: [net, console]
+{
+    let stream = webSseStreamOpen("/v1/rag/stream")
+    let _ = webSsePublish(stream, "token", "{\"delta\":\"Mulk\"}", 1000)
+    let _ = webSsePublish(stream, "done", "{\"tokens\":42}", 0)
+    let out = webSsePollSince(stream, 0)
+    send out to console
+    let _ = webSseStreamClose(stream)
+}
+
+task main
+    memory: noHeap
+    allow: [fs, net, console]
+{
+    // 1. Ingest semantic knowledge chunk keyed by phantom Muid<KnowledgeChunk>
+    let chunkId = muidNewFor(KnowledgeChunk)
+    assert(muidIsValid(chunkId))
+    let docHash = muidFrom("mulk.rag", "zero-heap-wcet-2khz")
+    assert(strContains(docHash, "cid_"))
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assert(dbSql(db, "CREATE TABLE IF NOT EXISTS kb_chunks (id TEXT, status TEXT, rev INT, key TEXT, value TEXT, amount INT)") >= 0)
+    assert(dbInsertRow(db, "kb_chunks", chunkId, "mulk-wcet-handbook", 100) >= 0)
+    assert(strEq(dbFindValue(db, "kb_chunks", chunkId), "mulk-wcet-handbook"))
+    assertEq(dbClose(db), 0)
+    // 2. Compute semantic cosine match & Arrow rerank score
+    let simHigh = semanticSimilarityRank(0.95, 0.31, 0.96, 0.28)
+    let simLow = semanticSimilarityRank(0.95, 0.31, 0.0, 1.0)
+    assert(simHigh > simLow)
+    let finalScore = rerankWeightedArrowScore(0.8, 0.2, simHigh, 0.9)
+    assert(finalScore > 0.8)
+    // 3. Cache prompt signature in Redis/Valkey & queue background embedding job in BullMQ
+    let rConn = redisConnect("valkey://127.0.0.1:6379")
+    let _ = redisSet(rConn, "rag:cache:wcet", chunkId)
+    assert(strEq(redisGet(rConn, "rag:cache:wcet"), chunkId))
+    let q = queueOpen("rag-reindex", rConn)
+    let jId = queueAdd(q, "embed-chunk", docHash, 1)
+    assert(queueTakeNext(q) == jId)
+    assert(queueComplete(q, jId) >= 0)
+    let _ = redisClose(rConn)
+    // 4. Verify SCITT audit receipt & stream LLM tokens via SSE with Last-Event-ID resume
+    let receipt = webScittReceipt("post_v1_rag_query", chunkId)
+    assertEq(strLen(receipt), 64)
+    assertEq(webVerifyAgentRfc9421("POST", "/v1/rag/query", "invalid_sig", "agent_secret"), 0)
+    let _ = webRegisterRoute("POST", "/v1/rag/query", 200, "{\"answer\":\"Zero-heap WCET\"}")
+    let httpResp = webTestRequest("POST /v1/rag/query HTTP/1.1\r\nHost: ai.mulklang.org\r\n\r\n")
+    assert(strContains(httpResp, "200 OK"))
+    let stream = webSseStreamOpen("/v1/rag/stream")
+    assertEq(webSsePublish(stream, "token", "Zero-heap", 1000), 1)
+    assertEq(webSsePublish(stream, "token", "deterministic", 0), 2)
+    assertEq(webSsePublish(stream, "done", "[DONE]", 0), 3)
+    let resumed = webSsePollSince(stream, 1)
+    assert(!strContains(resumed, "id: 1\n"))
+    assert(strContains(resumed, "id: 2\nevent: token\ndata: deterministic\n\n"))
+    assert(strContains(resumed, "id: 3\nevent: done\ndata: [DONE]\n\n"))
+    assertEq(webSseStreamClose(stream), 0)
+    send "ai_gateway_rag_service ok" to console
+}

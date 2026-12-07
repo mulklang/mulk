@@ -1,0 +1,97 @@
+// examples/04_enterprise/02_multi_tenant_orm_service.mlk
+// Lesson 4.2 (Enterprise): Multi-tenant `mulk.db` ORM, `db.only(tables: [...])`, FK, `SAVEPOINT`, `@outbox` & AEAD
+// Run:  mulk run examples/04_enterprise/02_multi_tenant_orm_service.mlk
+// Test: mulk test examples/04_enterprise/02_multi_tenant_orm_service.mlk
+module examples.enterprise.multi_tenant_orm_service
+
+import mulk.db.{dbOpenSqlite, dbClose, dbSavepoint, dbRollbackTo, dbReleaseSavepoint, dbOutboxPush, dbSealEncryptedCol, dbVerifyEncryptedCol}
+import hal.{fs, console}
+
+@tenantScoped("orgId")
+table record TenantOrg {
+    @key id: Uuid
+    orgId: Uuid
+    @unique code: Text
+    @encrypted(.aead) secretKey: Text
+}
+
+@tenantScoped("orgId")
+@outbox
+table record LedgerInvoice {
+    @key id: Uuid
+    orgId: Uuid
+    @foreign(TenantOrg.id, onDelete: .restrict) tenantId: Uuid
+    cents: i64 limit 1..10000000
+    status: Text = "Posted"
+    @version rev: u64 = 1
+}
+
+record InvoiceSummary {
+    id: Uuid
+    cents: i64
+    status: Text
+}
+
+// Least-privilege function: compiler verifies this query only reads `ledger_invoice` within the tenant scope.
+func countTenantPosted(conn: i64, org: Uuid) -> i64
+    memory: noHeap
+    allow: [db.only(tables:["ledger_invoice","tenant_org"]), fs, console]
+{
+    if let top = conn.scoped(to: org).from(LedgerInvoice).select(InvoiceSummary).whereIf("Posted" != "", "status", "Posted").orderBy("cents DESC").limit(1).first() {
+        send top.cents to console
+    }
+    return conn.scoped(to: org).from(LedgerInvoice).count()
+}
+
+@systemAdmin
+func globalAuditCount(conn: i64) -> i64
+    memory: noHeap
+    allow: [db, fs]
+{
+    return conn.from(LedgerInvoice).count()
+}
+
+task main
+    memory: noHeap
+    allow: [db, fs, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, TenantOrg), 0)
+    assertEq(dbAutoMigrate(db, LedgerInvoice), 0)
+    let keyHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let nonceHex = "000102030405060708090a0b"
+    let sealedKey = dbSealEncryptedCol(keyHex, nonceHex, "org_alpha_master")
+    assert(dbVerifyEncryptedCol(keyHex, nonceHex, sealedKey, "org_alpha_master"))
+    let org = TenantOrg { id: "org_a", orgId: "tenant_alpha", code: "ALPHA", secretKey: sealedKey }
+    assertEq(dbInsertRecord(db, org), 0)
+    let inv1 = LedgerInvoice { id: "inv_100", orgId: "tenant_alpha", tenantId: "org_a", cents: 24500, status: "Posted", rev: 1 }
+    assertEq(dbInsertRecord(db, inv1), 0)
+    // Protect multi-step mutations with SQLite SAVEPOINT rollback
+    assert(dbSavepoint(db, "sp_trial") >= 0)
+    let trialInv = LedgerInvoice { id: "inv_tmp", orgId: "tenant_alpha", tenantId: "org_a", cents: 9900, status: "Draft", rev: 1 }
+    assertEq(dbInsertRecord(db, trialInv), 0)
+    assert(dbRollbackTo(db, "sp_trial") >= 0)
+    assert(dbReleaseSavepoint(db, "sp_trial") >= 0)
+    assertEq(countTenantPosted(db, "tenant_alpha"), 1)
+    assertEq(globalAuditCount(db), 1)
+    assert(dbOutboxPush(db, "billing.invoice.posted", "inv_100") >= 0)
+    assertEq(dbClose(db), 0)
+}
+
+test "Tenant isolation, CHECK constraint enforcement, and SAVEPOINT rollback"
+    allow: [db, fs, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, TenantOrg), 0)
+    assertEq(dbAutoMigrate(db, LedgerInvoice), 0)
+    assertEq(dbInsertRecord(db, TenantOrg { id: "o1", orgId: "t1", code: "T1", secretKey: "sealed" }), 0)
+    assertEq(dbInsertRecord(db, LedgerInvoice { id: "i1", orgId: "t1", tenantId: "o1", cents: 500, status: "Posted", rev: 1 }), 0)
+    assertEq(dbInsertRecord(db, TenantOrg { id: "o2", orgId: "t2", code: "T2", secretKey: "sealed" }), 0)
+    assertEq(dbInsertRecord(db, LedgerInvoice { id: "i2", orgId: "t2", tenantId: "o2", cents: 800, status: "Posted", rev: 1 }), 0)
+    // Tenant t1 sees only its own 1 row; global @systemAdmin sees 2
+    assertEq(countTenantPosted(db, "t1"), 1)
+    assertEq(globalAuditCount(db), 2)
+    assertEq(dbClose(db), 0)
+}

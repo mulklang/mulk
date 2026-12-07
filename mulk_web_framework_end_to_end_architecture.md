@@ -339,7 +339,7 @@ task main
         web.requestId(),
         web.otelTrace(),
         web.securityHeaders(.strict),
-        web.cors(origins: ["https://console.example.com"])
+        web.cors(origins: ["https://console.mulklang.org"])
     ])
     .mount(Router.discover())
 

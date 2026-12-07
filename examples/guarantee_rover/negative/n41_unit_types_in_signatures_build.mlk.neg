@@ -1,0 +1,21 @@
+// expect-build-ok
+// GAP (Round 4a, P0-17): sema accepts SI unit types in signatures, but codegen only lowers
+// Meters/Radians/NewtonMeters; `Seconds`, `Kilograms`, `Volts`, ... reach clang as unknown types (E9000).
+module neg.n41
+import hal.{console}
+func settle(t: Seconds) -> Seconds
+    allow: []
+{
+    return t + 250.0.ms
+}
+func load(m: Kilograms) -> Kilograms
+    allow: []
+{
+    return m
+}
+task main
+    allow: [console]
+{
+    send settle(1.0.s) to console
+    send load(2.0.kg) to console
+}

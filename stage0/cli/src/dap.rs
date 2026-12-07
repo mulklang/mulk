@@ -63,9 +63,9 @@ fn inspect_program_frames(file_path: &str) -> Result<(usize, Vec<DebugFrame>), S
     let sf = SourceFile::new(0, file_path, &src_text);
     let lex = tokenize(&sf);
     let parsed = parse_tokens(&lex.tokens);
-    let (sema, _wcet, _tname, _imp) =
+    let (sema, _wcet, _tname, _imp, imp_diags) =
         crate::analyze_module_with_context(file_path, &parsed.module, None);
-    let err_count = lex.diagnostics.len() + parsed.diagnostics.len() + sema.diagnostics.len();
+    let err_count = lex.diagnostics.len() + parsed.diagnostics.len() + imp_diags.len() + sema.diagnostics.len();
 
     let mut frames = Vec::new();
     for item in &parsed.module.items {

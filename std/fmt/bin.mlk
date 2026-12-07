@@ -1,0 +1,96 @@
+// std/fmt/bin.mlk
+// Zero-Heap Binary Wire & Zero-Copy Formats: MessagePack, RFC 8949 CBOR, Protobuf Wire & MZCF Zero-Copy Frames
+module std.fmt.bin
+
+import c "std/fmt/bin_rt.h"
+
+func mpackEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_mpack_encode_map2_hex(k1, v1, k2, v2)
+}
+
+func mpackGetStrHex(hex: str, key: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_mpack_get_str_hex(hex, key)
+}
+
+func mpackGetI64Hex(hex: str, key: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_mpack_get_i64_hex(hex, key, defVal)
+}
+
+func cborEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_cbor_encode_map2_hex(k1, v1, k2, v2)
+}
+
+func cborGetStrHex(hex: str, key: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_cbor_get_str_hex(hex, key)
+}
+
+func cborGetI64Hex(hex: str, key: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_cbor_get_i64_hex(hex, key, defVal)
+}
+
+func pbEncodeMsg3Hex(f1Str: str, f2Int: i64, f3Str: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_pb_encode_msg3_hex(f1Str, f2Int, f3Str)
+}
+
+func pbReadStrHex(hex: str, fieldNum: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_pb_read_str_hex(hex, fieldNum)
+}
+
+func pbReadI64Hex(hex: str, fieldNum: i64, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_pb_read_i64_hex(hex, fieldNum, defVal)
+}
+
+func zcPackHex(slot0: i64, slot1: i64, valF64: f64, str0: str, str1: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_zc_pack_hex(slot0, slot1, valF64, str0, str1)
+}
+
+func zcReadI64Hex(hex: str, slot: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_zc_read_i64_hex(hex, slot)
+}
+
+func zcReadF64Hex(hex: str) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_zc_read_f64_hex(hex)
+}
+
+func zcReadStrHex(hex: str, slot: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_zc_read_str_hex(hex, slot)
+}

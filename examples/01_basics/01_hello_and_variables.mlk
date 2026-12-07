@@ -1,0 +1,38 @@
+// examples/01_basics/01_hello_and_variables.mlk
+// Lesson 1.1: Modules, immutable `let` vs mutable `var`, primitives, and `hal.console`
+// Run:  mulk run examples/01_basics/01_hello_and_variables.mlk
+// Test: mulk test examples/01_basics/01_hello_and_variables.mlk
+module examples.basics.hello_and_variables
+
+import hal.{console}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    // `let` creates an immutable binding (preferred by default).
+    let language: Text = "Mulk"
+    let edition: i64 = 2027
+    let strictMode: bool = true
+    // `var` creates a mutable variable when state legitimately changes.
+    var stepCount: i64 = 1
+    stepCount = stepCount + 1
+    let gain: f64 = 2.5
+    send language to console
+    send edition to console
+    send strictMode to console
+    send stepCount to console
+    send gain to console
+}
+
+test "Immutable let and mutable var primitives"
+    allow: []
+{
+    let year = 2027
+    var counter = 10
+    counter = counter + 5
+    let active = counter > year / 200
+    assertEq(year, 2027)
+    assertEq(counter, 15)
+    assert(active)
+}

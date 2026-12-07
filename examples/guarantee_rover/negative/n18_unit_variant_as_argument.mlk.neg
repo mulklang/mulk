@@ -1,0 +1,23 @@
+// expect-build-ok
+// GAP (Round 2): a no-payload variant passed directly as an argument (`f(Cmd.stop)`)
+// passes sema but emits invalid C (`Cmd_stop` instead of `Cmd_stop()`).
+module neg.n18
+import hal.{console}
+enum Cmd {
+    go(n: i64),
+    stop
+}
+func cost(c: Cmd) -> i64
+    allow: []
+{
+    let v = match c {
+        .go(n) => n,
+        .stop => 0
+    }
+    return v
+}
+task main
+    allow: [console]
+{
+    send cost(Cmd.stop) to console
+}

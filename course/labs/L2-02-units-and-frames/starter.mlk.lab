@@ -1,0 +1,70 @@
+// lab: L2-02
+// expect-starter-errors: E0310 E0311 E0313
+// forbid: declassify
+// require: transform(, mPerS
+// allow-max: console
+// require-tests: 2
+// expect-output: [console] 3.500
+//
+// Lab L2-02: Physical units and coordinate frames (Mulk Engineer)
+// A delivery robot computes how far it travels before braking starts, adds a safety
+// margin, and converts a lidar obstacle range into the robot body frame.
+// This program has 4 seeded errors (E0311, E0313, E0310 x2). One E0310 only appears after you fix the
+// unknown unit suffix, because the compiler cannot check dimensions of an unknown unit. Re-run `mulk check`
+// after each fix. Make the PHYSICS correct; do not delete units (bare f64 everywhere is a fail).
+//   - speed is given in metres per second as a plain number; give it a unit with `1.0.mPerS`
+//   - reaction time is 250 milliseconds
+//   - the safety buffer is 50 centimetres
+//   - lidar readings must be transformed from LidarFrame to BodyFrame before adding the mount offset
+module course.labs.units_and_frames
+
+import std.units.{Meters}
+import hal.{console}
+
+func reactionDistance(speed: f64) -> Meters
+    memory: noHeap
+    allow: []
+{
+    let reaction = 250.0.msec
+    return speed * reaction
+}
+
+func safetyMargin(stopping: Meters, buffer: Meters) -> Meters
+    memory: noHeap
+    allow: []
+{
+    return stopping + buffer
+}
+
+func obstacleInBody(read lidarRange: LidarFrame, read mountOffset: BodyFrame) -> BodyFrame
+    memory: noHeap
+    allow: []
+{
+    return lidarRange + mountOffset
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let d = reactionDistance(12.0)
+    let m = safetyMargin(d, 0.5)
+    send m to console
+    send obstacleInBody(8.0, 0.4) to console
+}
+
+test "reaction distance is speed times 250 ms"
+    allow: []
+{
+    let d = reactionDistance(10.0)
+    assert(d > 2.49.m)
+    assert(d < 2.51.m)
+}
+
+test "margin adds the buffer in metres"
+    allow: []
+{
+    let m = safetyMargin(2.0.m, 50.0.cm)
+    assert(m > 2.49.m)
+    assert(m < 2.51.m)
+}

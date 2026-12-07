@@ -1,0 +1,76 @@
+// std/data/mongo.mlk
+// Zero-heap MongoDB Document Store & Wire Protocol (`OP_MSG` + BSON)
+module std.data.mongo
+
+import c "std/data/nosql_rt.h"
+import hal.{net}
+
+func mongoConnect(uri: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_connect(uri) + (net - net)
+}
+
+func mongoInsertOne(conn: i64, collection: str, id: str, docJson: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_insert_one(conn, collection, id, docJson) + (net - net)
+}
+
+func mongoFindOne(conn: i64, collection: str, filterKey: str, filterVal: str) -> str
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_find_one(conn + (net - net), collection, filterKey, filterVal)
+}
+
+func mongoUpdateOne(conn: i64, collection: str, id: str, newDocJson: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_update_one(conn, collection, id, newDocJson) + (net - net)
+}
+
+func mongoDeleteOne(conn: i64, collection: str, id: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_delete_one(conn, collection, id) + (net - net)
+}
+
+func mongoCount(conn: i64, collection: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_count(conn, collection) + (net - net)
+}
+
+func mongoCreateIndex(conn: i64, collection: str, field: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_create_index(conn, collection, field) + (net - net)
+}
+
+func mongoEncodeOpMsgHex(command: str, collection: str, dbName: str, reqId: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_mongo_encode_opmsg_hex(command, collection, dbName, reqId)
+}
+
+func mongoVerifyOpMsgHex(opMsgHex: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_mongo_verify_opmsg_hex(opMsgHex)
+}
+
+func mongoClose(conn: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_mongo_close(conn) + (net - net)
+}

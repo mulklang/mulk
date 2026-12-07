@@ -1,0 +1,41 @@
+// examples/01_basics/02_functions_and_purity.mlk
+// Lesson 1.2: Pure-by-default functions (`allow: []`) vs capability-bearing tasks
+// Run:  mulk run examples/01_basics/02_functions_and_purity.mlk
+// Test: mulk test examples/01_basics/02_functions_and_purity.mlk
+module examples.basics.functions_and_purity
+
+import hal.{console}
+
+// Functions in Mulk are pure by default (`allow: []`):
+// they cannot touch hardware, network, disk, or even console output.
+func celsiusToKelvin(tempC: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return tempC + 273.15
+}
+
+func weightedScore(base: i64, bonus: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return (base * 2) + bonus
+}
+
+// Only `task` (or a `func` explicitly declaring `allow: [console]`) can emit output.
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let kelvin = celsiusToKelvin(25.0)
+    let score = weightedScore(40, 15)
+    send kelvin to console
+    send score to console
+}
+
+test "Pure helper functions compute deterministically"
+    allow: []
+{
+    assert(celsiusToKelvin(0.0) > 273.1)
+    assertEq(weightedScore(10, 5), 25)
+}

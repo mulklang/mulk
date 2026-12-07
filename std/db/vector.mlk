@@ -1,0 +1,105 @@
+// std/db/vector.mlk
+// Zero-heap Native VectorDB Runtime (`std.db.vector`):
+// Multi-Dim Embeddings (Cosine / L2 / Dot), Pre-Filtered Metadata Search, Int8 Quantization & MVEC1 Snapshots
+module std.db.vector
+
+import c "std/db/vector_rt.h"
+import hal.{fs}
+
+func vecOpen(collection: str, dims: i64, metric: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_open(collection, dims, metric)
+}
+
+func vecUpsert(col: i64, id: str, vectorCsv: str, metadataJson: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_upsert_csv(col, id, vectorCsv, metadataJson)
+}
+
+func vecUpsert4(col: i64, id: str, metadataJson: str, v0: f64, v1: f64, v2: f64, v3: f64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_upsert4(col, id, metadataJson, v0, v1, v2, v3)
+}
+
+func vecSearch(col: i64, queryCsv: str, topK: i64, filterKey: str, filterVal: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_search_csv(col, queryCsv, topK, filterKey, filterVal)
+}
+
+func vecBestId(col: i64, queryCsv: str, filterKey: str, filterVal: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_best_id(col, queryCsv, filterKey, filterVal)
+}
+
+func vecBestScore(col: i64, queryCsv: str, filterKey: str, filterVal: str) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_best_score(col, queryCsv, filterKey, filterVal)
+}
+
+func vecDelete(col: i64, id: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_delete(col, id)
+}
+
+func vecCount(col: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_count(col)
+}
+
+func vecGetMeta(col: i64, id: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_get_meta(col, id)
+}
+
+func vecQuantizeI8(vectorCsv: str, dims: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_quantize_i8_checksum(vectorCsv, dims)
+}
+
+func vecSaveSnapshot(col: i64, path: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_vec_save_snapshot(col, path) + (fs - fs)
+}
+
+func vecLoadSnapshot(col: i64, path: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_vec_load_snapshot(col, path) + (fs - fs)
+}
+
+func vecHttpSearchJson(col: i64, queryCsv: str, topK: i64, filterKey: str, filterVal: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_http_search_json(col, queryCsv, topK, filterKey, filterVal)
+}
+
+func vecClose(col: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_close(col)
+}

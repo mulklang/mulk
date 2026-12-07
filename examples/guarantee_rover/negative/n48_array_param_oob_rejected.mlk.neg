@@ -1,0 +1,18 @@
+// expect-reject: E0316
+// Regression (P1-16): fixed array parameter [i64; 4] catches compile-time out-of-bounds index.
+module neg.n48
+
+import hal.{console}
+
+func oobRead(read xs: [i64; 4]) -> i64
+    allow: []
+{
+    return xs[4]
+}
+
+task main
+    allow: [console]
+{
+    let a: [i64; 4] = [1, 2, 3, 4]
+    send oobRead(read a) to console
+}

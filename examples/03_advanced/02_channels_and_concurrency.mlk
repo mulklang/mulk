@@ -1,0 +1,60 @@
+// examples/03_advanced/02_channels_and_concurrency.mlk
+// Lesson 3.2: Lock-free `Channel`, SPSC atomic ring (`std.sync`), `parallel`/`race`, and `within:`
+// Run:  mulk run examples/03_advanced/02_channels_and_concurrency.mlk
+// Test: mulk test examples/03_advanced/02_channels_and_concurrency.mlk
+module examples.advanced.channels_and_concurrency
+
+import std.sync.{ringOpen, ringPush, ringPop, ringClose}
+import hal.{console}
+
+task main
+    allow: [console]
+{
+    // 1. Bounded zero-GC Channel with non-blocking `latest ... or` fallback
+    let ch = channel(4)
+    let emptyVal = latest ch.tryRecv() or -1
+    send 42 to ch
+    let received = latest ch.tryRecv() or -1
+    send emptyVal to console
+    send received to console
+    // 2. Lock-free C11 atomic SPSC ring buffer
+    let ring = ringOpen()
+    let pushed = ringPush(ring, 900)
+    let popped = ringPop(ring, 0)
+    ringClose(ring)
+    if pushed {
+        send popped to console
+    }
+    // 3. Structured concurrency bounded by a strict `within:` deadline
+    within: 50.ms {
+        parallel {
+            {
+                send "branch_a_done" to console
+            }
+            {
+                send "branch_b_done" to console
+            }
+        }
+        race {
+            {
+                send "fast_path" to console
+            }
+            {
+                send "backup_path" to console
+            }
+        }
+    }
+}
+
+test "Channel tryRecv fallback and SPSC ring round-trip"
+    allow: []
+{
+    let ch = channel(4)
+    assertEq(latest ch.tryRecv() or -99, -99)
+    send 77 to ch
+    assertEq(latest ch.tryRecv() or -99, 77)
+    let r = ringOpen()
+    assert(ringPush(r, 1234))
+    assertEq(ringPop(r, -1), 1234)
+    ringClose(r)
+}

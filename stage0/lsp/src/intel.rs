@@ -1,7 +1,8 @@
 use mulk_ast::{
-    Block, Diagnostic, EnumDecl, FuncDecl, Item, Module, RecordDecl, Severity, SourceFile, Span,
-    Stmt, TaskDecl, TraitDecl, TypeExpr, format_module,
+    Block, Diagnostic, EnumDecl, Expr, ExprKind, FuncDecl, Item, Module, RecordDecl, Severity,
+    SourceFile, Span, Stmt, TaskDecl, TraitDecl, TypeExpr, format_module,
 };
+use mulk_lexer::{TokenKind, tokenize};
 
 #[derive(Debug, Clone)]
 pub struct DocState {
@@ -173,30 +174,42 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
     // 1. `import ...` completion
     if trimmed.starts_with("import ") && !trimmed.contains("import c") {
         let std_mods = [
-            ("std.id", "Post-Quantum MUID-256 PQ & MUID-128s UUIDv7 (`muidNew`, `muidNewFor`, `muidFrom`, `muidMask`)"),
-            ("mulk.db", "Compile-time ORM (`dbAutoMigrate`, `dbInsertRecord`, `sql`, `libsqlite3`, PG Wire v3, Arrow, C11 pool)"),
-            ("mulk.web", "7-layer zero-heap HTTP engine (`route`, durable steps, virtual actors, OpenAPI 3.1, MOQT)"),
-            ("std.net.reactor", "OS-adaptive non-blocking kqueue / io_uring / epoll event reactor"),
+            ("std.core.str", "Zero-heap UTF-8 string utilities (`strEq`, `strLen`, `strContains`, `strStartsWith`, `parseI64`)"),
             ("std.core.env", "Zero-heap .env loader & env getters (`loadDotEnv`, `envString`, `envInt`)"),
+            ("std.crypto", "Constant-time `ctSelectU64`, RFC 8439 ChaCha20-Poly1305 AEAD, SHA-256, HMAC-SHA256 & X25519 ECDH"),
+            ("std.crypto.aead", "Authenticated encryption telemetry sealers"),
+            ("std.crypto.pq", "Constant-time ChaCha20 AEAD & FIPS 203/204 ML-KEM/ML-DSA PQ crypto"),
+            ("std.id", "Post-Quantum MUID-256 PQ & MUID-128s UUIDv7 (`muidNew`, `muidNewFor`, `muidFrom`, `muidMask`)"),
+            ("std.math", "Deterministic scalar math & trigonometry (`abs`, `min`, `max`, `clamp`, `sqrt`, `pow`, `sin`, `cos`)"),
+            ("std.time.clock", "Monotonic nanosecond & Unix millisecond clocks (`monotonicNs`, `unixMs`)"),
+            ("std.fs.file", "Zero-heap scoped file I/O (`readFile`, `writeFile`, `deleteFile`, `fileExists`)"),
+            ("std.fmt.text", "Zero-heap JSON/JSONC/NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI parsers"),
+            ("std.fmt.bin", "Zero-heap MessagePack, CBOR, Protobuf wire & MZCF zero-copy frames"),
+            ("std.fmt.columnar", "HuggingFace Safetensors F32 weights & Apache Arrow IPC columnar streams"),
+            ("mulk.db", "Compile-time ORM (`dbAutoMigrate`, `dbInsertRecord`, `sql`, `libsqlite3`, PG Wire v3, Arrow, C11 pool)"),
+            ("std.db.vector", "Zero-heap VectorDB (`vecOpen`, `vecUpsert`, `vecSearch`, `vecBestId`, Cosine/L2/Dot, MVEC1 snapshots)"),
+            ("std.data.mongo", "Zero-heap MongoDB wire `OP_MSG`/BSON driver (`mongoConnect`, `mongoInsertOne`, `mongoFindOne`)"),
+            ("std.data.dynamo", "Zero-heap DynamoDB PK/SK partition store, conditional puts, Streams & AWS SigV4 (`dynamoOpen`, `dynamoPutIfAbsent`)"),
+            ("mulk.web", "7-layer zero-heap HTTP engine (`route`, RFC 6455 WS, SSE, durable steps, virtual actors, OpenAPI 3.1, MOQT)"),
+            ("std.net.reactor", "OS-adaptive non-blocking kqueue / io_uring / epoll event reactor"),
+            ("std.net.websearch", "Zero-heap HTTP/1.1 + libcurl HTTPS web fetch, HTML/link parser & Okapi BM25 search index"),
             ("std.data.redis", "Redis / Valkey RESP3 client (`redisConnect`, `redisSet`, `redisGet`, `redisIncr`)"),
             ("std.data.sqlite", "Embedded persistent SQLite3 engine (`sqliteOpen`, `sqliteExec`, `sqliteInsert`)"),
             ("std.data.postgres", "PostgreSQL Wire v3 transactional client (`pgConnect`, `pgInsertLedger`)"),
             ("std.data.bullmq", "BullMQ distributed queue backed by Redis/Valkey (`queueOpen`, `queueAdd`)"),
             ("std.data.drivers", "Enterprise Arrow ADBC, Kafka, RESP3, MQTT5 & PG3 wire framing"),
-            ("std.net.http", "io_uring HTTP/3 zero-heap client/server primitives"),
-            ("std.net.auth", "Zero-trust OIDC/JWT HS256 bearer verification"),
-            ("std.net.agent", "AI Agent structured tool-loop dispatch"),
-            ("std.net.quic", "Encrypted QUIC telemetry packet framing"),
-            ("std.crypto.pq", "Constant-time ChaCha20 AEAD & FIPS 203/204 ML-KEM/ML-DSA PQ crypto"),
-            ("std.crypto.aead", "Authenticated encryption telemetry sealers"),
+            ("std.net.http", "io_uring HTTP/3 & POSIX TCP loopback HTTP client/server primitives"),
+            ("std.net.auth", "Zero-trust OIDC/JWT HS256 bearer signing & verification (`signJwtHs256`, `verifyBearerToken`)"),
+            ("std.net.agent", "AI Agent structured tool-loop dispatch (`dispatchAgentTool`)"),
+            ("std.net.quic", "Encrypted telemetry & non-blocking POSIX UDP/QUIC loopback transport"),
             ("std.robot.bus", "Zero-heap CAN actuator bus dispatch"),
             ("std.robot.fieldbus", "SocketCAN-FD 64-byte BRS + EtherCAT PDO cyclic frames"),
-            ("std.robot.supervisor", "Shared-memory robotics supervision loop"),
-            ("std.sync.ring", "Lock-free SPSC wait-free ring buffer"),
-            ("std.tensor.tensor", "Compile-time shape-verified Tensor<[R, C], f16> kernels"),
-            ("std.units.units", "6D SI dimensional physics types (`Meters`, `Radians`, `NewtonMeters`)"),
+            ("std.robot.supervisor", "Fault-isolated POSIX worker supervision (`superviseIsolatedWorker`, `decideSupervisorAction`)"),
+            ("std.sync", "Lock-free C11 atomic SPSC wait-free ring buffer (`ringOpen`, `ringPush`, `ringPop`, `ringClose`)"),
+            ("std.tensor", "Compile-time shape-verified Tensor<[R, C], f16> & BF16/INT8/INT4 quantized kernels"),
+            ("std.units", "6D SI dimensional physics types (`Meters`, `Radians`, `NewtonMeters`, `NmPerRad`)"),
             ("mulk.schema", "Zero-GC JSON/Form/Env/@wire boundary validator & OpenAPI 3.1 generator"),
-            ("hal", "Hardware & OS capabilities (`console`, `fs`, `env`, `net`, `canBus`, `npu0`, `radio`)"),
+            ("hal", "Hardware & OS capabilities (`console`, `db`, `clock`, `fs`, `env`, `net`, `canBus`, `npu0`, `radio`)"),
         ];
         for (m, d) in std_mods {
             push_comp_json(&mut items, m, 9, "Mulk stdlib module", d, Some(m), false);
@@ -304,6 +317,8 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("reset", "reset() -> void", "Reset `StaticArena<N>` cursor"),
             ("send", "send(val: T) -> bool", "Push message onto bounded `Channel<T, limit: N>`"),
             ("recv", "recv() -> T?", "Pop optional message from `Channel<T, limit: N>`"),
+            ("tryRecv", "tryRecv() -> T?", "Non-blocking atomic pop returning `T?` (pair with `latest ch.tryRecv() or fallback`)"),
+            ("limit", "limit(between: lo, and: hi)", "Clamp numeric or SI value inclusively between physical bounds"),
         ] {
             push_comp_json(&mut items, meth, 2, sig, doc_s, None, false);
         }
@@ -439,6 +454,47 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "dbArrowSumI64", kind: 3, detail: "dbArrowSumI64(a0..a3: i64) -> i64", doc: "Zero-copy Apache Arrow C Data Interface i64 columnar reduction.", insert: None, is_snippet: false },
         CompItem { label: "dbArrowDotF64", kind: 3, detail: "dbArrowDotF64(a0, a1, b0, b1: f64) -> f64", doc: "Zero-copy Apache Arrow columnar vector dot product.", insert: None, is_snippet: false },
         CompItem { label: "dbVectorCosineDist", kind: 3, detail: "dbVectorCosineDist(a0..a3, b0..b3) -> f64", doc: "pgvector `<=>` native cosine distance operator.", insert: None, is_snippet: false },
+        CompItem { label: "vecOpen", kind: 3, detail: "vecOpen(collection: str, dims: i64, metric: str) -> i64", doc: "Open zero-heap VectorDB collection (`cosine`, `l2`, or `dot`, up to 64D).", insert: Some("vecOpen(\"${1:embeddings}\", ${2:8}, \"${3:cosine}\")"), is_snippet: true },
+        CompItem { label: "vecUpsert", kind: 3, detail: "vecUpsert(col: i64, id: str, vectorCsv: str, metaJson: str) -> i64", doc: "Insert or update vector embedding + JSON metadata in VectorDB.", insert: None, is_snippet: false },
+        CompItem { label: "vecSearch", kind: 3, detail: "vecSearch(col: i64, queryCsv: str, topK: i64, filterKey: str, filterVal: str) -> str", doc: "Search top-K nearest vectors with optional pre-filtered metadata predicate.", insert: None, is_snippet: false },
+        CompItem { label: "vecBestId", kind: 3, detail: "vecBestId(col: i64, queryCsv: str, filterKey: str, filterVal: str) -> str", doc: "Return ID of top-1 matching nearest embedding in VectorDB.", insert: None, is_snippet: false },
+        CompItem { label: "vecSaveSnapshot", kind: 3, detail: "vecSaveSnapshot(col: i64, path: str) -> i64", doc: "Persist VectorDB collection to crash-safe binary `MVEC1` snapshot.", insert: None, is_snippet: false },
+        CompItem { label: "mongoConnect", kind: 3, detail: "mongoConnect(uri: str) -> i64", doc: "Connect zero-heap MongoDB document store (`OP_MSG`/BSON wire + collection CRUD).", insert: Some("mongoConnect(\"${1:mongodb://127.0.0.1:27017/app}\")"), is_snippet: true },
+        CompItem { label: "mongoInsertOne", kind: 3, detail: "mongoInsertOne(conn: i64, col: str, id: str, docJson: str) -> i64", doc: "Insert BSON/JSON document into MongoDB collection (`-2` on duplicate `_id`).", insert: None, is_snippet: false },
+        CompItem { label: "mongoFindOne", kind: 3, detail: "mongoFindOne(conn: i64, col: str, filterKey: str, filterVal: str) -> str", doc: "Query MongoDB collection by `_id` or JSON attribute filter.", insert: None, is_snippet: false },
+        CompItem { label: "dynamoOpen", kind: 3, detail: "dynamoOpen(tableName: str, endpoint: str) -> i64", doc: "Open zero-heap DynamoDB PK/SK partition table + Change Streams.", insert: Some("dynamoOpen(\"${1:Orders}\", \"${2:local://dynamodb}\")"), is_snippet: true },
+        CompItem { label: "dynamoPutIfAbsent", kind: 3, detail: "dynamoPutIfAbsent(tbl: i64, pk: str, sk: str, attrsJson: str) -> i64", doc: "DynamoDB conditional put (`attribute_not_exists(pk)`, `-2` on conflict).", insert: None, is_snippet: false },
+        CompItem { label: "dynamoQueryPkPrefix", kind: 3, detail: "dynamoQueryPkPrefix(tbl: i64, pk: str, skPrefix: str) -> str", doc: "Query DynamoDB items matching partition key + `begins_with(sk, prefix)`.", insert: None, is_snippet: false },
+        CompItem { label: "dynamoSignSigV4", kind: 3, detail: "dynamoSignSigV4(secret key: str, date: str, region: str, target: str, payload: str) -> str", doc: "Compute cryptographic AWS SigV4 HMAC-SHA256 request signature.", insert: None, is_snippet: false },
+        CompItem { label: "webFetch", kind: 3, detail: "webFetch(url: str) -> str", doc: "Fetch HTTP/1.1 (POSIX TCP) or HTTPS (`libcurl` via `dlopen`) web page.", insert: Some("webFetch(\"${1:https://docs.mulklang.org}\")"), is_snippet: true },
+        CompItem { label: "webFetchWithProto", kind: 3, detail: "webFetchWithProto(url: str, proto: str) -> str", doc: "Fetch web URL targeting HTTP/1.0, 1.1, 1.2, 1.3, h2c, h2, or h3 (libcurl ALPN).", insert: Some("webFetchWithProto(\"${1:https://docs.mulklang.org}\", \"${2:h3}\")"), is_snippet: true },
+        CompItem { label: "webRobotsAllowed", kind: 3, detail: "webRobotsAllowed(robotsTxt: str, userAgent: str, path: str) -> i64", doc: "Evaluate RFC 9309 `robots.txt` Allow/Disallow prefix rules.", insert: None, is_snippet: false },
+        CompItem { label: "webResolveUrl", kind: 3, detail: "webResolveUrl(baseUrl: str, href: str) -> str", doc: "Resolve relative/root-relative hrefs against canonical base URL.", insert: None, is_snippet: false },
+        CompItem { label: "webSearchSnippet", kind: 3, detail: "webSearchSnippet(cleanText: str, query: str, maxLen: i64) -> str", doc: "Extract query-centered context snippet for search results.", insert: None, is_snippet: false },
+        CompItem { label: "webOriginReset", kind: 3, detail: "webOriginReset() -> i64", doc: "Reset multi-route local HTML/robots origin table.", insert: None, is_snippet: false },
+        CompItem { label: "webOriginRoute", kind: 3, detail: "webOriginRoute(path: str, contentType: str, body: str) -> i64", doc: "Register local origin page route for multi-version crawler tests.", insert: None, is_snippet: false },
+        CompItem { label: "webOriginServeN", kind: 3, detail: "webOriginServeN(listenFd: i64, maxReqs: i64, timeoutMs: i64) -> i64", doc: "Serve multi-route local site supporting HTTP/1.0..1.3, Upgrade: h2c, and binary h2.", insert: None, is_snippet: false },
+        CompItem { label: "webHtmlToText", kind: 3, detail: "webHtmlToText(html: str) -> str", doc: "Zero-heap HTML tag/script/style stripper with entity decoding.", insert: None, is_snippet: false },
+        CompItem { label: "searchIndexOpen", kind: 3, detail: "searchIndexOpen(name: str) -> i64", doc: "Open zero-heap Okapi BM25 full-text web search index.", insert: Some("searchIndexOpen(\"${1:web}\")"), is_snippet: true },
+        CompItem { label: "searchQueryBM25", kind: 3, detail: "searchQueryBM25(idx: i64, query: str, topK: i64) -> str", doc: "Run Okapi BM25 relevance ranking over crawled web pages.", insert: None, is_snippet: false },
+        CompItem { label: "searchQueryJson", kind: 3, detail: "searchQueryJson(idx: i64, query: str, topK: i64) -> str", doc: "Run Okapi BM25 ranking and emit structured JSON hits + snippets.", insert: None, is_snippet: false },
+        CompItem { label: "webFetchGatewayJson", kind: 3, detail: "webFetchGatewayJson(url: str, proto: str) -> str", doc: "Live multi-version HTTP/HTTPS fetch returning status, title, and snippet JSON.", insert: Some("webFetchGatewayJson(\"${1:https://mulklang.org}\", \"${2:h2}\")"), is_snippet: true },
+        CompItem { label: "webReqQueryParam", kind: 3, detail: "webReqQueryParam(key: str) -> str", doc: "Read URL-decoded query string parameter (`?key=val`) inside `mulk.web` route.", insert: Some("webReqQueryParam(\"${1:q}\")"), is_snippet: true },
+        CompItem { label: "webReqBody", kind: 3, detail: "webReqBody() -> str", doc: "Read raw HTTP request payload inside `mulk.web` route.", insert: None, is_snippet: false },
+        CompItem { label: "webReqPath", kind: 3, detail: "webReqPath() -> str", doc: "Read normalized request path inside `mulk.web` route.", insert: None, is_snippet: false },
+        CompItem { label: "jsonGetStr", kind: 3, detail: "jsonGetStr(json: str, path: str) -> str", doc: "Extract string or literal at nested JSON dot/array path (`user.roles[0].id`) zero-heap.", insert: Some("jsonGetStr(${1:json}, \"${2:service.name}\")"), is_snippet: true },
+        CompItem { label: "jsonStripComments", kind: 3, detail: "jsonStripComments(jsonc: str) -> str", doc: "Strip `//`/`/* */` comments and trailing commas from JSONC/JSON5 into strict RFC 8259 JSON.", insert: None, is_snippet: false },
+        CompItem { label: "tomlGetStr", kind: 3, detail: "tomlGetStr(toml: str, keyPath: str) -> str", doc: "Zero-heap TOML v1.0 `[section.key]` lookup with comment stripping.", insert: Some("tomlGetStr(${1:toml}, \"${2:server.host}\")"), is_snippet: true },
+        CompItem { label: "tomlToJson", kind: 3, detail: "tomlToJson(toml: str) -> str", doc: "Convert TOML v1.0 document cleanly to structured RFC 8259 JSON.", insert: None, is_snippet: false },
+        CompItem { label: "yamlGetStr", kind: 3, detail: "yamlGetStr(yaml: str, keyPath: str) -> str", doc: "Zero-heap YAML 1.2 indentation-aware key path reader.", insert: Some("yamlGetStr(${1:yaml}, \"${2:service.name}\")"), is_snippet: true },
+        CompItem { label: "yamlToJson", kind: 3, detail: "yamlToJson(yaml: str) -> str", doc: "Convert indented YAML 1.2 map hierarchy into nested JSON.", insert: None, is_snippet: false },
+        CompItem { label: "csvCellByCol", kind: 3, detail: "csvCellByCol(csv: str, dataRowIdx: i64, colName: str, delim: str) -> str", doc: "RFC 4180 CSV/TSV column-named cell lookup handling quoted escapes.", insert: None, is_snippet: false },
+        CompItem { label: "mpackEncodeMap2Hex", kind: 3, detail: "mpackEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str", doc: "Pack binary MessagePack map frame zero-heap.", insert: None, is_snippet: false },
+        CompItem { label: "cborEncodeMap2Hex", kind: 3, detail: "cborEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str", doc: "Pack RFC 8949 deterministic CBOR binary map frame.", insert: None, is_snippet: false },
+        CompItem { label: "pbEncodeMsg3Hex", kind: 3, detail: "pbEncodeMsg3Hex(f1Str: str, f2Int: i64, f3Str: str) -> str", doc: "Encode Protocol Buffers varint/ZigZag + length-delimited wire frame.", insert: None, is_snippet: false },
+        CompItem { label: "zcPackHex", kind: 3, detail: "zcPackHex(slot0: i64, slot1: i64, valF64: f64, str0: str, str1: str) -> str", doc: "Pack FlatBuffers-style zero-copy little-endian `MZCF` frame.", insert: None, is_snippet: false },
+        CompItem { label: "stPackF32Weights4Hex", kind: 3, detail: "stPackF32Weights4Hex(name: str, w0: f64, w1: f64, w2: f64, w3: f64, rows: i64, cols: i64) -> str", doc: "Pack HuggingFace `safetensors` binary F32 weights + JSON header.", insert: None, is_snippet: false },
+        CompItem { label: "colExportArrowIpcHex", kind: 3, detail: "colExportArrowIpcHex(tbl: i64) -> str", doc: "Export zero-heap columnar table batch into Arrow IPC `ARROW1` stream.", insert: None, is_snippet: false },
         CompItem { label: "webRegisterRoute", kind: 3, detail: "webRegisterRoute(method: str, path: str, status: i64, body: str) -> i64", doc: "Register `mulk.web` dual-tier HTTP route.", insert: Some("webRegisterRoute(\"${1:GET}\", \"${2:/v1/health}\", 200, \"${3:{\\\"ok\\\":true}}\")"), is_snippet: true },
         CompItem { label: "webTestRequest", kind: 3, detail: "webTestRequest(rawHttp: str) -> str", doc: "Dispatch in-process request through `mulk.web` anti-smuggling + 7 security headers.", insert: None, is_snippet: false },
         CompItem { label: "webDurableStep", kind: 3, detail: "webDurableStep(stepName: str, val: str) -> i64", doc: "Execute idempotent durable workflow WAL step.", insert: None, is_snippet: false },
@@ -462,14 +518,65 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "webSsePollSince", kind: 3, detail: "webSsePollSince(streamId: i64, lastEventId: i64) -> str", doc: "Render buffered SSE wire events after `lastEventId` for `Last-Event-ID` reconnects.", insert: None, is_snippet: false },
         CompItem { label: "webSseServeOnce", kind: 3, detail: "webSseServeOnce(listenFd: i64, streamId: i64, timeoutMs: i64) -> i64", doc: "Serve live HTTP `text/event-stream` response honoring client `Last-Event-ID` header.", insert: None, is_snippet: false },
         CompItem { label: "webSseFetchLocal", kind: 3, detail: "webSseFetchLocal(port: i64, path: str, lastEventId: i64) -> str", doc: "Fetch live SSE frames over TCP (`Accept: text/event-stream` + `Last-Event-ID`).", insert: None, is_snippet: false },
+        CompItem { label: "webAlpnSelect", kind: 3, detail: "webAlpnSelect(offers: str) -> str", doc: "Negotiate TLS 1.3 / multi-version ALPN protocol (`h3`, `h2`, `h2c`, `http/1.3..1.0`, or registered `h4+`).", insert: None, is_snippet: false },
+        CompItem { label: "webTlsHandshake", kind: 3, detail: "webTlsHandshake(sni: str, offers: str, zeroRtt: i64, idempotent: i64) -> str", doc: "Validate TLS 1.3 SNI, ALPN, and 0-RTT anti-replay posture.", insert: None, is_snippet: false },
+        CompItem { label: "webReactorOpen", kind: 3, detail: "webReactorOpen() -> i64", doc: "Open OS-adaptive kernel event reactor (`kqueue`, `io_uring`, or `epoll`).", insert: None, is_snippet: false },
+        CompItem { label: "webReactorPoll", kind: 3, detail: "webReactorPoll(timeoutMs: i64) -> i64", doc: "Poll OS kernel reactor timer/IO readiness.", insert: None, is_snippet: false },
+        CompItem { label: "webReactorBackend", kind: 3, detail: "webReactorBackend() -> str", doc: "Inspect active kernel reactor backend (`kqueue` / `io_uring` / `epoll`).", insert: None, is_snippet: false },
+        CompItem { label: "webServeLive", kind: 3, detail: "webServeLive(port: i64, maxConns: i64) -> i64", doc: "Start live multi-version HTTP/1.0..1.3 + HTTP/2 (`PRI *`/h2c) + HTTP/3 Alt-Svc + WS + SSE TCP listener.", insert: None, is_snippet: false },
+        CompItem { label: "webProtoRegister", kind: 3, detail: "webProtoRegister(alpn: str, label: str, major: i64, minor: i64) -> i64", doc: "Register future HTTP protocol version (`HTTP/4.0`, `h4`, etc.) into live ALPN/dispatch registry.", insert: Some("webProtoRegister(\"${1:h4}\", \"${2:HTTP/4.0}\", ${3:4}, ${4:0})"), is_snippet: true },
+        CompItem { label: "webProtoNegotiate", kind: 3, detail: "webProtoNegotiate(offers: str) -> str", doc: "Negotiate highest-priority HTTP protocol from client offers (`h3`, `h2`, `http/1.2`, `h4`, etc.).", insert: None, is_snippet: false },
+        CompItem { label: "webHttpDetectVersion", kind: 3, detail: "webHttpDetectVersion(rawPacket: str) -> str", doc: "Detect HTTP version (`HTTP/1.0`, `1.1`, `1.2`, `1.3`, `HTTP/2.0`, `HTTP/3.0`, `HTTP/4.0`) from wire bytes.", insert: None, is_snippet: false },
+        CompItem { label: "webH2EncodeFrameHex", kind: 3, detail: "webH2EncodeFrameHex(frameType: i64, flags: i64, streamId: i64, payload: str) -> str", doc: "Encode RFC 9113 HTTP/2 binary 9-byte frame header + payload as hex.", insert: None, is_snippet: false },
+        CompItem { label: "webH2DecodeFrameHex", kind: 3, detail: "webH2DecodeFrameHex(frameHex: str) -> str", doc: "Decode RFC 9113 HTTP/2 binary frame hex into `ok|type|flags|stream|len|payload`.", insert: None, is_snippet: false },
+        CompItem { label: "webH3EncodeHeadersHex", kind: 3, detail: "webH3EncodeHeadersHex(method: str, path: str, authority: str) -> str", doc: "Encode RFC 9114/9204 HTTP/3 QUIC varint HEADERS frame + QPACK fields as hex.", insert: None, is_snippet: false },
+        CompItem { label: "webH3DecodeFrameHex", kind: 3, detail: "webH3DecodeFrameHex(frameHex: str) -> str", doc: "Decode RFC 9114 HTTP/3 QUIC varint frame hex.", insert: None, is_snippet: false },
+        CompItem { label: "webDispatchVersioned", kind: 3, detail: "webDispatchVersioned(protoOffers: str, method: str, path: str, authority: str) -> str", doc: "Semantic protocol-agnostic dispatch across HTTP/1.0..1.3, HTTP/2 binary frames, HTTP/3 QPACK, and future registered versions.", insert: None, is_snippet: false },
         CompItem { label: "route (mulk.web)", kind: 15, detail: "mulk.web HTTP/MCP endpoint template", doc: "Declare capability-checked HTTP/MCP endpoint (`[E0701]`–`[E0702]`).", insert: Some("route ${1:POST} \"${2:/v1/orders}\"\n    expose: [.http, .mcpTool]\n    crypto: .pqcHybrid\n    allow: [${3:db, net, console}]\n    within: ${4:2.s}\n{\n    $0\n}"), is_snippet: true },
         CompItem { label: "route WS (WebSocket)", kind: 15, detail: "mulk.web RFC 6455 WebSocket route template", doc: "Declare capability-checked RFC 6455 WebSocket stream endpoint.", insert: Some("route WS \"${1:/v1/ws}\"\n    expose: [.http]\n    allow: [${2:net, console}]\n{\n    $0\n}"), is_snippet: true },
         CompItem { label: "route SSE (Server-Sent Events)", kind: 15, detail: "mulk.web SSE text/event-stream route template", doc: "Declare capability-checked Server-Sent Events stream endpoint.", insert: Some("route SSE \"${1:/v1/events}\"\n    expose: [.http]\n    allow: [${2:net, console}]\n{\n    $0\n}"), is_snippet: true },
         CompItem { label: "sql", kind: 3, detail: "sql(conn: i64, \"... \\(var) ...\") -> i64", doc: "Compile-time verified parameterized SQL lowered to zero-injection `?1, ?2` binds.", insert: Some("sql(${1:db}, \"SELECT id FROM ${2:orders} WHERE org_id = \\(${3:org})\")"), is_snippet: true },
         CompItem { label: "pgConnect", kind: 3, detail: "pgConnect(url: str) -> i64", doc: "Connect PostgreSQL Wire v3 client (`postgres://...`).", insert: Some("pgConnect(\"${1:postgres://127.0.0.1:5432/db}\")"), is_snippet: true },
         CompItem { label: "queueOpen", kind: 3, detail: "queueOpen(name: str, redisConn: i64) -> i64", doc: "Open BullMQ queue backed by Redis/Valkey.", insert: Some("queueOpen(\"${1:jobs}\", ${2:rConn})"), is_snippet: true },
+        CompItem { label: "queueAdd", kind: 3, detail: "queueAdd(queue: i64, jobName: str, payloadJson: str, priority: i64) -> i64", doc: "Enqueue a BullMQ job with priority.", insert: Some("queueAdd(${1:q}, \"${2:job}\", ${3:payload}, ${4:1})"), is_snippet: true },
+        CompItem { label: "queueTakeNext", kind: 3, detail: "queueTakeNext(queue: i64) -> i64", doc: "Pop highest-priority waiting job ID from BullMQ queue.", insert: None, is_snippet: false },
+        CompItem { label: "queueComplete", kind: 3, detail: "queueComplete(queue: i64, jobId: i64) -> i64", doc: "Mark BullMQ job completed (`1` on success).", insert: None, is_snippet: false },
+        CompItem { label: "queueFail", kind: 3, detail: "queueFail(queue: i64, jobId: i64, maxAttempts: i64) -> i64", doc: "Retry BullMQ job or move to failed state (`0` retry, `1` failed).", insert: None, is_snippet: false },
+        CompItem { label: "emitDataPipeline", kind: 3, detail: "emitDataPipeline(topic: str, sql: str, qos: i64) -> i64", doc: "Emit zero-heap Arrow ADBC, Kafka, RESP3, MQTT5 & PG3 stream event (`std.data.drivers`).", insert: None, is_snippet: false },
+        CompItem { label: "reactorOpen", kind: 3, detail: "reactorOpen() -> i64", doc: "Open OS-adaptive `kqueue`/`io_uring`/`epoll` reactor (`std.net.reactor`).", insert: None, is_snippet: false },
+        CompItem { label: "reactorBackendName", kind: 3, detail: "reactorBackendName(handle: i64) -> str", doc: "Query active OS kernel event backend name.", insert: None, is_snippet: false },
+        CompItem { label: "reactorPollTimerMs", kind: 3, detail: "reactorPollTimerMs(handle: i64, timeoutMs: i64) -> i64", doc: "Poll OS kernel reactor timer event.", insert: None, is_snippet: false },
+        CompItem { label: "superviseIsolatedWorker", kind: 3, detail: "superviseIsolatedWorker(failFirstN: i64, maxRestarts: i64) -> i64", doc: "Run isolated POSIX child worker with automatic fault restart (`std.robot.supervisor`).", insert: None, is_snippet: false },
+        CompItem { label: "ringOpen", kind: 3, detail: "ringOpen() -> i64", doc: "Open lock-free C11 atomic SPSC wait-free ring buffer (`std.sync`).", insert: None, is_snippet: false },
+        CompItem { label: "ringPush", kind: 3, detail: "ringPush(ring: i64, val: i64) -> bool", doc: "Push scalar into atomic SPSC ring without blocking.", insert: None, is_snippet: false },
+        CompItem { label: "ringPop", kind: 3, detail: "ringPop(ring: i64, fallback: i64) -> i64", doc: "Pop scalar from atomic SPSC ring or return fallback.", insert: None, is_snippet: false },
+        CompItem { label: "ringClose", kind: 3, detail: "ringClose(ring: i64) -> i64", doc: "Release atomic SPSC ring handle.", insert: None, is_snippet: false },
+        CompItem { label: "monotonicNs", kind: 3, detail: "monotonicNs() -> i64", doc: "Read monotonic nanosecond hardware clock (`allow: [clock]`).", insert: None, is_snippet: false },
+        CompItem { label: "unixMs", kind: 3, detail: "unixMs() -> i64", doc: "Read Unix epoch milliseconds (`allow: [clock]`).", insert: None, is_snippet: false },
+        CompItem { label: "udpBindLocal", kind: 3, detail: "udpBindLocal(port: i64) -> i64", doc: "Bind local non-blocking POSIX UDP socket (`0` for ephemeral port).", insert: Some("udpBindLocal(${1:0})"), is_snippet: true },
+        CompItem { label: "udpSendLocal", kind: 3, detail: "udpSendLocal(fd: i64, port: i64, msg: str) -> i64", doc: "Send UDP loopback datagram.", insert: None, is_snippet: false },
+        CompItem { label: "udpRecvLocal", kind: 3, detail: "udpRecvLocal(fd: i64, timeoutMs: i64) -> str", doc: "Receive non-blocking UDP loopback datagram with timeout.", insert: None, is_snippet: false },
+        CompItem { label: "quantizeBf16Bits", kind: 3, detail: "quantizeBf16Bits(val: f64) -> u64", doc: "Convert IEEE-754 float to 16-bit BF16 representation (`std.tensor`).", insert: None, is_snippet: false },
+        CompItem { label: "dotInt8Quad", kind: 3, detail: "dotInt8Quad(a0..a3, b0..b3) -> i64", doc: "4-way quantized INT8 dot product (`std.tensor`).", insert: None, is_snippet: false },
+        CompItem { label: "dotInt4Packed", kind: 3, detail: "dotInt4Packed(aPacked: u64, bPacked: u64) -> i64", doc: "Packed INT4 nibble dot product (`std.tensor`).", insert: None, is_snippet: false },
+        CompItem { label: "launchAcceleratorMatmul", kind: 3, detail: "launchAcceleratorMatmul(deviceId: i64, m: i64, k: i64, n: i64) -> i64", doc: "Dispatch `[M, K] x [K, N]` matmul to NPU/GPU accelerator (`std.tensor`).", insert: None, is_snippet: false },
+        CompItem { label: "dispatchAgentTool", kind: 3, detail: "dispatchAgentTool(toolName: str, argCount: i64) -> i64", doc: "Invoke zero-trust AI Agent structured tool dispatch (`allow: [npu0]`).", insert: Some("dispatchAgentTool(\"${1:check_file}\", ${2:1})"), is_snippet: true },
+        CompItem { label: "wrappingAdd", kind: 3, detail: "wrappingAdd(a, b)", doc: "Explicit two's-complement wraparound addition (standard `+` traps on overflow).", insert: None, is_snippet: false },
+        CompItem { label: "saturatingAdd", kind: 3, detail: "saturatingAdd(a, b)", doc: "Explicit clamping addition at integer min/max bound (no trap).", insert: None, is_snippet: false },
+        CompItem { label: "checkedAdd", kind: 3, detail: "checkedAdd(a, b) -> T?", doc: "Overflow-safe addition returning `none()` on overflow instead of trapping.", insert: None, is_snippet: false },
+        CompItem { label: "ctSelectU64", kind: 3, detail: "ctSelectU64(cond: u64, a: u64, b: u64) -> u64", doc: "Branchless constant-time selection (`std.crypto`), safe for `secret` flags.", insert: None, is_snippet: false },
+        CompItem { label: "hmacSha256Hex", kind: 3, detail: "hmacSha256Hex(key: str, data: str) -> str", doc: "RFC 2104 HMAC-SHA256 hex authenticator (`std.crypto`).", insert: None, is_snippet: false },
+        CompItem { label: "chachaOpenVerifyStr", kind: 3, detail: "chachaOpenVerifyStr(key: str, nonce: str, frame: str, aad: str) -> bool", doc: "Constant-time RFC 8439 ChaCha20-Poly1305 AEAD verification (`std.crypto`).", insert: None, is_snippet: false },
+        CompItem { label: "x25519PublicHex", kind: 3, detail: "x25519PublicHex(skHex: str) -> str", doc: "Derive Curve25519 public key from 32-byte scalar hex (`std.crypto`).", insert: None, is_snippet: false },
+        CompItem { label: "encrypt", kind: 3, detail: "encrypt(value, using: secret key) -> Sealed<T>", doc: "Seal scalar/string via 24-byte-nonce XChaCha20-Poly1305 AEAD.", insert: Some("encrypt(${1:val}, using: ${2:deviceKey})"), is_snippet: true },
+        CompItem { label: "decrypt", kind: 3, detail: "decrypt(sealed: Sealed<T>, using: secret key) -> T", doc: "Verify Poly1305 tag & decrypt `Sealed<T>` in constant time.", insert: Some("decrypt(${1:sealed}, using: ${2:deviceKey})"), is_snippet: true },
+        CompItem { label: "declassify", kind: 3, detail: "declassify(secretExpr, \"audit reason\") -> T", doc: "Audited taint declassification boundary for non-secret public summaries.", insert: Some("declassify(${1:expr}, \"${2:audit justification}\")"), is_snippet: true },
+        CompItem { label: "channel", kind: 3, detail: "channel(capacity: i64) -> Channel", doc: "Allocate wait-free C11 atomic SPSC `Channel`.", insert: Some("channel(${1:4})"), is_snippet: true },
+        CompItem { label: "staticArena", kind: 3, detail: "staticArena(bytes: i64) -> StaticArena", doc: "Initialize deterministic stack scratchpad arena (`memory: noHeap`).", insert: Some("staticArena(${1:256})"), is_snippet: true },
+        CompItem { label: "latest ... or", kind: 15, detail: "Optional / Channel / NPU fallback", doc: "Unwrap `T?`, `ch.tryRecv()`, or `aiPolicy.predict(on: npu0)` with a safe deterministic fallback.", insert: Some("latest ${1:expr} or ${2:fallback}"), is_snippet: true },
         CompItem { label: "check", kind: 3, detail: "check(Record, json|form|env|wire: src) -> bool", doc: "Zero-heap boundary validation via `mulk.schema`.", insert: Some("check(${1:Record}, ${2:json}: ${3:payload})"), is_snippet: true },
-        CompItem { label: "parse", kind: 3, detail: "parse(Record, json|form|env: src) -> Record", doc: "Zero-heap boundary decode into typed Mulk `record`.", insert: Some("parse(${1:Record}, ${2:json}: ${3:payload})"), is_snippet: true },
+        CompItem { label: "parse", kind: 3, detail: "parse(Record, json|form|env: src) -> Record", doc: "Zero-heap boundary decode into typed Mulk `record` (traps if validation fails).", insert: Some("parse(${1:Record}, ${2:json}: ${3:payload})"), is_snippet: true },
+        CompItem { label: "tryParse", kind: 3, detail: "tryParse(Record, json|form|env: src) -> Record?", doc: "Zero-heap fallible boundary decode returning `Some(Record)` or `None`.", insert: Some("tryParse(${1:Record}, ${2:json}: ${3:payload})"), is_snippet: true },
         CompItem { label: "toOpenApiSchema", kind: 3, detail: "toOpenApiSchema(Record) -> str", doc: "Compile-time OpenAPI 3.1 schema document generation.", insert: None, is_snippet: false },
         CompItem { label: "toJsonSchema", kind: 3, detail: "toJsonSchema(Record) -> str", doc: "Compile-time JSON Schema Draft 2020-12 string.", insert: None, is_snippet: false },
         CompItem { label: "sealPostQuantum", kind: 3, detail: "sealPostQuantum(secret key: u64, msg: u64, nonce: u64) -> u64", doc: "Constant-time ChaCha20 AEAD + ML-KEM sealing.", insert: None, is_snippet: false },
@@ -641,7 +748,7 @@ fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
                     return Some(d);
                 }
             }
-            Stmt::Structured { body, .. } | Stmt::Block(body) => {
+            Stmt::While { body, .. } | Stmt::Structured { body, .. } | Stmt::Block(body) => {
                 if let Some(d) = find_local_var_doc_in_block(body, name) {
                     return Some(d);
                 }
@@ -680,6 +787,16 @@ fn lookup_ast_hover(module: &Module, word: &str) -> Option<String> {
             Item::Record(r) if r.name == word => return Some(format_record_doc(r)),
             Item::Enum(e) if e.name == word => return Some(format_enum_doc(e)),
             Item::Trait(tr) if tr.name == word => return Some(format_trait_doc(tr)),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    if m.name == word {
+                        return Some(format_func_doc(m));
+                    }
+                    if let Some(d) = find_local_var_doc_in_block(&m.body, word) {
+                        return Some(d);
+                    }
+                }
+            }
             Item::Test(t) => {
                 if t.name == word {
                     return Some(format!("Native test `{}`", t.name));
@@ -708,7 +825,8 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "ctSelect" => Some("**Hardware Constant-Time Selection**\n\nLowers to branchless ARM64 `CSEL` / x86_64 `CMOVNE`; safe for `secret` conditions."),
         "loadDotEnv" => Some("**`std.core.env.loadDotEnv(path: str) -> i64`**\n\nLoads `KEY=VALUE` pairs from `.env` into process environment (existing OS vars take precedence; requires `allow: [fs, env]`)."),
         "check" => Some("**`mulk.schema.check(Record, json|form|env|wire: src) -> bool`**\n\nZero-heap compile-time boundary validator supporting JSON, URL Form, `.env`, and `MWIR:` wire frames."),
-        "parse" => Some("**`mulk.schema.parse(Record, json|form|env: src) -> Record`**\n\nZero-allocation boundary parser returning a validated `record` instance."),
+        "parse" => Some("**`mulk.schema.parse(Record, json|form|env: src) -> Record`**\n\nZero-allocation boundary parser returning a validated `record` instance (traps on validation failure)."),
+        "tryParse" => Some("**`mulk.schema.tryParse(Record, json|form|env: src) -> Record?`**\n\nZero-allocation fallible boundary parser returning `Some(record)` on success or `None` on validation failure."),
         "toOpenApiSchema" => Some("**`mulk.schema.toOpenApiSchema(Record) -> str`**\n\nGenerates a static OpenAPI 3.1 schema document at compile time."),
         "matmul" => Some("**`matmul(A: Tensor<[M,K], T>, B: Tensor<[K,N], T>)`**\n\nZero-heap tensor matrix multiplication verified statically (`[E0312]`)."),
         "StaticArena" => Some("**`StaticArena<N>`**\n\nFixed-byte stack scratchpad allocator with `.alloc(bytes)`, `.remaining()`, and `.reset()`."),
@@ -735,10 +853,31 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "@version" => Some("**`@version rev: u64 = 1`**\n\nOptimistic concurrency revision column (returns `-2` on conflict)."),
         "@outbox" => Some("**`@outbox`**\n\nGenerates local edge WAL `_mulk_outbox` sync table automatically alongside the `table record`."),
         "@idempotent" => Some("**`@idempotent`**\n\nAuthorizes safe mutating requests over QUIC 0-RTT (`[E0702]`) and durable step replay."),
+        "vecOpen" | "vecUpsert" | "vecUpsert4" | "vecSearch" | "vecBestId" | "vecBestScore" | "vecDelete" | "vecCount" | "vecGetMeta" | "vecQuantizeI8" | "vecSaveSnapshot" | "vecLoadSnapshot" | "vecHttpSearchJson" | "vecClose" => Some("**`std.db.vector` Native VectorDB Engine**\n\nZero-heap multi-dimensional embeddings (Cosine, L2, Dot), pre-filtered metadata search, Scalar Int8 quantization, Qdrant JSON dispatch & `MVEC1` binary snapshots."),
+        "mongoConnect" | "mongoInsertOne" | "mongoFindOne" | "mongoUpdateOne" | "mongoDeleteOne" | "mongoCount" | "mongoCreateIndex" | "mongoEncodeOpMsgHex" | "mongoVerifyOpMsgHex" | "mongoClose" => Some("**`std.data.mongo` Zero-Heap MongoDB Client**\n\nBSON encoder + `OP_MSG` (`2013`) wire protocol + collection CRUD (`_id` deduplication, JSON attribute filters & `_v` versioning)."),
+        "dynamoOpen" | "dynamoPutItem" | "dynamoPutIfAbsent" | "dynamoUpdateConditional" | "dynamoGetItem" | "dynamoQueryPkPrefix" | "dynamoDeleteItem" | "dynamoStreamPoll" | "dynamoSignSigV4" | "dynamoClose" => Some("**`std.data.dynamo` Zero-Heap DynamoDB Client**\n\nPK/SK composite partition table, `attribute_not_exists` conditional puts, optimistic revision locking, Change Streams & AWS SigV4 HMAC-SHA256 signing."),
+        "webFetch" | "webFetchWithProto" | "webFetchGatewayJson" | "webFetchStatus" | "webServeHtmlOnce" | "webBuildLocalUrl" | "webUrlEncode" | "webExtractTitle" | "webHtmlToText" | "webExtractLinks" | "webRobotsAllowed" | "webResolveUrl" | "webSearchSnippet" | "webOriginReset" | "webOriginRoute" | "webOriginServeN" | "searchIndexOpen" | "searchIndexAdd" | "searchQueryBM25" | "searchQueryJson" | "searchBestUrl" | "searchBestTitle" | "searchIndexCount" | "searchIndexClose" => Some("**`std.net.websearch` Real Web Fetch & BM25 Engine**\n\nMulti-version HTTP/1.0..1.3 / h2 / h3 (`libcurl` ALPN + POSIX TCP) web fetching, RFC 9309 `robots.txt` & URL resolver, zero-heap HTML/link/snippet extraction, and Okapi BM25 full-text relevance search."),
         "muidNew" | "muidNewTyped" | "muidNewUuidV7" | "muidFrom" | "muidMask" | "muidUnmask" | "muidIsValid" | "muidTimestampMs" => Some("**`std.id` Post-Quantum `MUID-256 PQ` / `MUID-128s`**\n\nZero-heap 256-bit ChaCha20 + atomic nanosecond monotonic Crockford Base32 IDs with CRC-16 check, SHA-256 content addressing & keyed blinding."),
-        "webRegisterRoute" | "webTestRequest" | "webDurableStep" | "webActorSend" | "webScittReceipt" | "webMoqPublish" => Some("**`mulk.web` 7-Layer Continuum Runtime**\n\nZero-heap 64 KiB arena HTTP parser, H2 bomb shield, 7 strict security headers, durable WAL steps, virtual actors, SCITT receipts & MOQT framing."),
+        "webRegisterRoute" | "webTestRequest" | "webDurableStep" | "webActorSend" | "webScittReceipt" | "webMoqPublish" | "webAlpnSelect" | "webTlsHandshake" | "webReactorOpen" | "webReactorPoll" | "webReactorBackend" | "webReactorClose" | "webServeLive" | "webProtoRegister" | "webProtoNegotiate" | "webHttpDetectVersion" | "webH2EncodeFrameHex" | "webH2DecodeFrameHex" | "webH3EncodeHeadersHex" | "webH3DecodeFrameHex" | "webDispatchVersioned" | "webReqPath" | "webReqQueryParam" | "webReqBody" => Some("**`mulk.web` Multi-Version HTTP & 7-Layer Continuum Runtime**\n\nZero-heap HTTP/1.0, 1.1, 1.2, 1.3, RFC 9113 HTTP/2 (`PRI *`/h2c/HPACK), RFC 9114 HTTP/3 (QUIC varints/QPACK/`Alt-Svc`), dynamic `HTTP/4+` protocol registry, HTML UI + query string routing, `kqueue`/`io_uring` reactor, 7 strict security headers, durable WAL steps, virtual actors, SCITT receipts & MOQT framing."),
+        "jsonValidate" | "jsonStripComments" | "jsonGetStr" | "jsonGetI64" | "jsonGetF64" | "jsonGetBool" | "jsonMinify" | "ndjsonCount" | "ndjsonAt" | "tomlGetStr" | "tomlGetI64" | "tomlGetBool" | "tomlToJson" | "yamlGetStr" | "yamlGetI64" | "yamlGetBool" | "yamlToJson" | "csvRowCount" | "csvColCount" | "csvCell" | "csvCellByCol" | "csvSumColF64" | "xmlGetText" | "xmlGetAttr" | "iniGetStr" | "iniGetI64" => Some("**`std.fmt.text` Industry Text & Config Formats**\n\nZero-heap RFC 8259 JSON, JSONC/JSON5, NDJSON, TOML v1.0, YAML 1.2, RFC 4180 CSV/TSV, XML & INI parser and converters."),
+        "mpackEncodeMap2Hex" | "mpackGetStrHex" | "mpackGetI64Hex" | "cborEncodeMap2Hex" | "cborGetStrHex" | "cborGetI64Hex" | "pbEncodeMsg3Hex" | "pbReadStrHex" | "pbReadI64Hex" | "zcPackHex" | "zcReadI64Hex" | "zcReadF64Hex" | "zcReadStrHex" => Some("**`std.fmt.bin` High-Speed Binary Wire & Zero-Copy Formats**\n\nZero-heap MessagePack, RFC 8949 CBOR, Protocol Buffers varint/ZigZag wire encoder & FlatBuffers-style `MZCF` O(1) offset frames."),
+        "stPackF32Weights4Hex" | "stReadHeaderJsonHex" | "stReadF32AtHex" | "stDotF32Hex" | "colOpen" | "colAppendCsv" | "colRowCount" | "colSumF64" | "colDotF64" | "colExportArrowIpcHex" | "colVerifyArrowIpcHex" | "colClose" => Some("**`std.fmt.columnar` ML & Columnar Analytics**\n\nZero-heap HuggingFace `safetensors` IEEE-754 F32 weight packing/dot-product & CSV-to-Arrow IPC (`ARROW1`) columnar streams."),
         "webWsAcceptKey" | "webWsHandshake" | "webWsVerifyHandshake" | "webWsEncodeFrameHex" | "webWsBuildCloseHex" | "webWsDecodeFrameHex" | "webWsChannelOpen" | "webWsSendText" | "webWsRecvText" | "webWsPing" | "webWsPongCount" | "webWsClose" | "webWsListenLocal" | "webWsBoundPort" | "webWsAcceptClient" | "webWsConnectLocal" | "webWsCloseListener" => Some("**`mulk.web` Native RFC 6455 WebSocket**\n\nZero-heap FIPS 180-4 SHA-1 `Sec-WebSocket-Accept` handshake, binary frame XOR masking/unmasking (`0x1`/`0x2`/`0x8`/`0x9`/`0xA`), and live POSIX TCP loopback channels."),
         "webSseHeaders" | "webSseFormatEvent" | "webSseStreamOpen" | "webSsePublish" | "webSseStreamCount" | "webSsePollSince" | "webSseServeOnce" | "webSseFetchLocal" | "webSseStreamClose" => Some("**`mulk.web` Native Server-Sent Events (`SSE`)**\n\nZero-heap `text/event-stream` response headers, multiline `data:` framing, monotonic ring replay buffer (`Last-Event-ID`), and live POSIX TCP streaming."),
+        "wrappingAdd" | "wrappingSub" | "wrappingMul" => Some("**Explicit Wrapping Integer Math**\n\nStandard `+`, `-`, and `*` trap cleanly on signed overflow. Use `wrapping*` when modular two's-complement wraparound is intentionally required."),
+        "saturatingAdd" | "saturatingSub" => Some("**Explicit Saturating Integer Math**\n\nClamps at `min`/`max` integer bounds instead of trapping or wrapping."),
+        "checkedAdd" | "checkedSub" | "checkedMul" | "checkedDiv" => Some("**Checked Arithmetic (`-> T?`)**\n\nReturns `some(result)` when exact, or `none()` on overflow/divide-by-zero; combine with `latest ... or` or `if let`."),
+        "encrypt" | "decrypt" | "declassify" => Some("**`Sealed<T>` XChaCha20-Poly1305 AEAD & Taint Audit**\n\nSeals data with 24-byte-nonce XChaCha20-Poly1305 (`using: secret key`) and verifies Poly1305 tags in constant time. Use `declassify(expr, \"reason\")` only for explicitly audited public booleans/summaries."),
+        "ctSelectU64" | "sha256Hex" | "hmacSha256Hex" | "chachaSealStr" | "chachaOpenVerifyStr" | "x25519PublicHex" | "x25519SharedHex" => Some("**`std.crypto` Constant-Time Cryptography**\n\nRFC 8439 ChaCha20-Poly1305, RFC 7748 X25519 ECDH, RFC 2104 HMAC-SHA256, FIPS 180-4 SHA-256, and branchless `ctSelectU64`."),
+        "latest" | "tryRecv" | "channel" | "staticArena" => Some("**Deterministic Edge Primitives**\n\nLock-free `Channel` (`send`, `tryRecv`), stack `StaticArena<N>`, and `latest <expr> or <fallback>` ensure zero-GC predictability under deadlines."),
+        "queueOpen" | "queueAdd" | "queueTakeNext" | "queueComplete" | "queueFail" => Some("**`std.data.bullmq` Priority Job Queue**\n\nZero-heap BullMQ queue backed by Redis/Valkey (`redisConnect`) with priority ordering, active tracking, retries, and failed DLQ transitions."),
+        "redisConnect" | "redisSet" | "redisGet" | "redisIncr" | "redisClose" => Some("**`std.data.redis` RESP3 Client**\n\nZero-heap Redis & Valkey RESP3 key-value and atomic counter client (`allow: [net]`)."),
+        "reactorOpen" | "reactorBackendName" | "reactorPollTimerMs" | "reactorClose" => Some("**`std.net.reactor` OS Event Loop**\n\nNon-blocking OS-adaptive event loop (`kqueue` on macOS, `io_uring`/`epoll` on Linux)."),
+        "superviseIsolatedWorker" | "decideSupervisorAction" => Some("**`std.robot.supervisor` Fault Isolation**\n\nRuns isolated child workers across transient failures within bounded `maxRestarts` policy."),
+        "ringOpen" | "ringPush" | "ringPop" | "ringClose" => Some("**`std.sync` Atomic SPSC Ring**\n\nLock-free C11 `_Atomic` single-producer/single-consumer ring buffer for low-jitter telemetry handoff."),
+        "monotonicNs" | "unixMs" => Some("**`std.time.clock` Precision Timing (`allow: [clock]`)**\n\nNanosecond monotonic clock (`monotonicNs`) and Unix epoch milliseconds (`unixMs`)."),
+        "quantizeBf16Bits" | "dequantizeBf16" | "dotInt8Quad" | "dotInt4Packed" | "launchAcceleratorMatmul" => Some("**`std.tensor` Mixed-Precision Edge AI Kernels**\n\nBF16 conversion, INT8/INT4 quantized dot products, and NPU/GPU accelerator matmul dispatch."),
+        "signJwtHs256" | "verifyBearerToken" => Some("**`std.net.auth` RFC 7519 HS256 JWT**\n\nSign and verify JSON Web Tokens using constant-time HMAC-SHA256 verification."),
         _ => None,
     }
 }
@@ -781,7 +920,7 @@ fn find_var_span_in_block(block: &Block, word: &str) -> Option<Span> {
                     }
                 }
             }
-            Stmt::For { body, .. } | Stmt::Structured { body, .. } | Stmt::Block(body) => {
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Structured { body, .. } | Stmt::Block(body) => {
                 if let Some(s) = find_var_span_in_block(body, word) {
                     return Some(s);
                 }
@@ -819,6 +958,21 @@ fn find_definition_span(module: &Module, word: &str) -> Option<Span> {
             Item::Record(r) if r.name == word => return Some(r.span),
             Item::Enum(e) if e.name == word => return Some(e.span),
             Item::Trait(tr) if tr.name == word => return Some(tr.span),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    if m.name == word {
+                        return Some(m.span);
+                    }
+                    for p in &m.params {
+                        if p.name == word {
+                            return Some(p.span);
+                        }
+                    }
+                    if let Some(s) = find_var_span_in_block(&m.body, word) {
+                        return Some(s);
+                    }
+                }
+            }
             Item::Test(t) => {
                 if let Some(s) = find_var_span_in_block(&t.body, word) {
                     return Some(s);
@@ -921,11 +1075,25 @@ pub fn handle_document_symbols(doc: &DocState) -> String {
                     .as_ref()
                     .map(|tn| format!("{} for {}", tn, format_type(&im.target)))
                     .unwrap_or_else(|| format_type(&im.target));
+                let children: Vec<String> = im
+                    .methods
+                    .iter()
+                    .map(|m| {
+                        let mr = span_to_range_json(m.span);
+                        format!(
+                            "{{\"name\":\"{}\",\"detail\":\"method\",\"kind\":6,\"range\":{},\"selectionRange\":{}}}",
+                            json_escape(&m.name),
+                            mr,
+                            mr
+                        )
+                    })
+                    .collect();
                 syms.push(format!(
-                    "{{\"name\":\"{}\",\"detail\":\"impl\",\"kind\":5,\"range\":{},\"selectionRange\":{}}}",
+                    "{{\"name\":\"{}\",\"detail\":\"impl\",\"kind\":5,\"range\":{},\"selectionRange\":{},\"children\":[{}]}}",
                     json_escape(&name),
                     r,
-                    r
+                    r,
+                    children.join(",")
                 ));
             }
             Item::Test(t) => {
@@ -971,13 +1139,17 @@ pub fn handle_formatting(doc: &DocState) -> String {
 
 pub fn handle_code_actions(doc: &DocState) -> String {
     let mut actions = Vec::new();
+    let lines: Vec<&str> = doc.text.lines().collect();
     for d in &doc.diags {
         if d.severity == Severity::Error && d.code == "E0501" {
             if let Some(cap_start) = d.message.rfind("undeclared capability `") {
                 let rest = &d.message[cap_start + "undeclared capability `".len()..];
                 if let Some(cap) = rest.split('`').next() {
-                    // Find an `allow: [...]` line in the source to extend cleanly
-                    for (line_idx, line) in doc.text.lines().enumerate() {
+                    let diag_line0 = d.span.line.saturating_sub(1).min(lines.len().saturating_sub(1));
+                    // Search upward from the error line for the enclosing declaration's `allow: [...]`
+                    let mut target_allow: Option<(usize, usize, String)> = None;
+                    for line_idx in (0..=diag_line0).rev() {
+                        let line = lines[line_idx];
                         if let Some(bracket_pos) = line.find("allow: [") {
                             let after = &line[bracket_pos + "allow: [".len()..];
                             if let Some(close_rel) = after.find(']') {
@@ -988,23 +1160,603 @@ pub fn handle_code_actions(doc: &DocState) -> String {
                                 } else {
                                     format!(", {}", cap)
                                 };
-                                actions.push(format!(
-                                    "{{\"title\":\"Quick Fix: Add `{}` to `allow: [...]`\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}]}}}}}}",
-                                    json_escape(cap),
-                                    json_escape(&doc.uri),
-                                    line_idx,
-                                    insert_col,
-                                    line_idx,
-                                    insert_col,
-                                    json_escape(&new_txt)
-                                ));
+                                target_allow = Some((line_idx, insert_col, new_txt));
                                 break;
                             }
                         }
                     }
+                    if target_allow.is_none() {
+                        for (line_idx, line) in lines.iter().enumerate() {
+                            if let Some(bracket_pos) = line.find("allow: [") {
+                                let after = &line[bracket_pos + "allow: [".len()..];
+                                if let Some(close_rel) = after.find(']') {
+                                    let insert_col = bracket_pos + "allow: [".len() + close_rel;
+                                    let existing = after[..close_rel].trim();
+                                    let new_txt = if existing.is_empty() {
+                                        cap.to_string()
+                                    } else {
+                                        format!(", {}", cap)
+                                    };
+                                    target_allow = Some((line_idx, insert_col, new_txt));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((line_idx, insert_col, new_txt)) = target_allow {
+                        actions.push(format!(
+                            "{{\"title\":\"Quick Fix: Add `{}` to `allow: [...]`\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}]}}}}}}",
+                            json_escape(cap),
+                            json_escape(&doc.uri),
+                            line_idx,
+                            insert_col,
+                            line_idx,
+                            insert_col,
+                            json_escape(&new_txt)
+                        ));
+                    }
+                }
+            }
+        } else if d.severity == Severity::Error && d.code == "E0602" {
+            let diag_line0 = d.span.line.saturating_sub(1);
+            for line_idx in (0..=diag_line0.min(lines.len().saturating_sub(1))).rev() {
+                let t = lines[line_idx].trim_start();
+                if t.starts_with("func ") || t.starts_with("task ") {
+                    let indent: String = lines[line_idx].chars().take_while(|c| c.is_whitespace()).collect();
+                    actions.push(format!(
+                        "{{\"title\":\"Quick Fix: Mark enclosing function `@systemAdmin` (cross-tenant exempt)\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":\"{}@systemAdmin\\n\"}}]}}}}}}",
+                        json_escape(&doc.uri),
+                        line_idx,
+                        line_idx,
+                        json_escape(&indent)
+                    ));
+                    break;
                 }
             }
         }
     }
     format!("[{}]", actions.join(","))
+}
+
+
+fn find_call_context(prefix: &str) -> Option<(String, usize)> {
+    let chars: Vec<char> = prefix.chars().collect();
+    let mut depth = 0isize;
+    let mut commas = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut paren_idx = None;
+    for (i, &c) in chars.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '(' => depth += 1,
+            ')' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            ',' if depth == 1 => commas += 1,
+            _ => {}
+        }
+        let _ = i;
+    }
+    // Walk backwards to locate the innermost unmatched `(`
+    let mut back_depth = 0isize;
+    let mut i = chars.len();
+    let mut active_commas = 0usize;
+    let _ = commas;
+    while i > 0 {
+        i -= 1;
+        let c = chars[i];
+        match c {
+            ')' | ']' => back_depth += 1,
+            '(' | '[' => {
+                if back_depth == 0 {
+                    if c == '(' {
+                        paren_idx = Some(i);
+                        break;
+                    }
+                } else {
+                    back_depth -= 1;
+                }
+            }
+            ',' if back_depth == 0 => active_commas += 1,
+            _ => {}
+        }
+    }
+    let open_pos = paren_idx?;
+    let mut name_start = open_pos;
+    while name_start > 0
+        && (chars[name_start - 1].is_alphanumeric() || chars[name_start - 1] == '_')
+    {
+        name_start -= 1;
+    }
+    let fn_name: String = chars[name_start..open_pos].iter().collect();
+    if fn_name.is_empty() {
+        None
+    } else {
+        Some((fn_name, active_commas))
+    }
+}
+
+fn format_func_signature_parts(f: &FuncDecl) -> (String, Vec<String>, String) {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            format!(
+                "{}{}{}: {}",
+                p.mode
+                    .map(|m| match m {
+                        mulk_ast::OwnershipMode::Read => "read ",
+                        mulk_ast::OwnershipMode::Edit => "edit ",
+                        mulk_ast::OwnershipMode::Take => "take ",
+                    })
+                    .unwrap_or(""),
+                if p.is_secret { "secret " } else { "" },
+                p.name,
+                format_type(&p.ty)
+            )
+        })
+        .collect();
+    let ret = f
+        .return_type
+        .as_ref()
+        .map(format_type)
+        .unwrap_or_else(|| "void".to_string());
+    let label = format!("func {}({}) -> {}", f.name, params.join(", "), ret);
+    let doc = format!(
+        "memory: `{}` · allow: `[{}]`",
+        f.memory.as_deref().unwrap_or("default"),
+        f.allow.as_ref().map(|a| a.join(", ")).unwrap_or_default()
+    );
+    (label, params, doc)
+}
+
+fn find_signature_in_module(module: &Module, fn_name: &str) -> Option<(String, Vec<String>, String)> {
+    for item in &module.items {
+        match item {
+            Item::Func(f) if f.name == fn_name => return Some(format_func_signature_parts(f)),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    if m.name == fn_name {
+                        return Some(format_func_signature_parts(m));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn builtin_signature(fn_name: &str) -> Option<(&'static str, Vec<&'static str>, &'static str)> {
+    match fn_name {
+        "encrypt" => Some(("encrypt(value: T, using: secret key: str) -> Sealed<T>", vec!["value: T", "using: secret key: str"], "Seal value with 24-byte-nonce XChaCha20-Poly1305 AEAD.")),
+        "decrypt" => Some(("decrypt(sealed: Sealed<T>, using: secret key: str) -> T", vec!["sealed: Sealed<T>", "using: secret key: str"], "Verify Poly1305 tag & decrypt Sealed<T> in constant time.")),
+        "declassify" => Some(("declassify(expr: secret T, reason: str) -> T", vec!["expr: secret T", "reason: str"], "Explicitly audit declassification of a non-secret summary.")),
+        "ctSelectU64" => Some(("ctSelectU64(cond: u64, a: u64, b: u64) -> u64", vec!["cond: u64", "a: u64", "b: u64"], "Branchless constant-time selection safe on secret flags.")),
+        "wrappingAdd" | "saturatingAdd" | "checkedAdd" => Some(("math(a: T, b: T) -> T", vec!["a: T", "b: T"], "Explicit overflow arithmetic helper.")),
+        "dbOpenSqlite" => Some(("dbOpenSqlite(path: str) -> i64", vec!["path: str"], "Open embedded libsqlite3 connection (`\":memory:\"` supported).")),
+        "dbAutoMigrate" => Some(("dbAutoMigrate(conn: i64, TableRecord) -> i64", vec!["conn: i64", "TableRecord"], "Create SQLite table, CHECKs, foreign keys & @outbox DDL.")),
+        "dbInsertRecord" => Some(("dbInsertRecord(conn: i64, row: TableRecord) -> i64", vec!["conn: i64", "row: TableRecord"], "Insert record cleanly via sqlite3_prepare_v2 parameter binding.")),
+        "dbSealEncryptedCol" => Some(("dbSealEncryptedCol(keyHex: str, nonceHex: str, plaintext: str) -> str", vec!["keyHex: str", "nonceHex: str", "plaintext: str"], "AEAD-encrypt @encrypted(.aead) column value.")),
+        "dbVerifyEncryptedCol" => Some(("dbVerifyEncryptedCol(keyHex: str, nonceHex: str, sealedHex: str, expected: str) -> bool", vec!["keyHex: str", "nonceHex: str", "sealedHex: str", "expected: str"], "Verify authenticated @encrypted(.aead) column value.")),
+        "sql" => Some(("sql(conn: i64, queryTemplate: str) -> i64", vec!["conn: i64", "queryTemplate: str"], "Compile-time verified SQL template lowered to ?1, ?2 prepared binds.")),
+        "queueOpen" => Some(("queueOpen(name: str, redisConn: i64) -> i64", vec!["name: str", "redisConn: i64"], "Open BullMQ priority queue backed by Redis/Valkey.")),
+        "queueAdd" => Some(("queueAdd(queue: i64, jobName: str, payloadJson: str, priority: i64) -> i64", vec!["queue: i64", "jobName: str", "payloadJson: str", "priority: i64"], "Enqueue a BullMQ job (lower priority number runs first).")),
+        "queueComplete" => Some(("queueComplete(queue: i64, jobId: i64) -> i64", vec!["queue: i64", "jobId: i64"], "Mark active BullMQ job completed (returns 1).")),
+        "queueFail" => Some(("queueFail(queue: i64, jobId: i64, maxAttempts: i64) -> i64", vec!["queue: i64", "jobId: i64", "maxAttempts: i64"], "Retry job or transition to failed DLQ once maxAttempts is reached.")),
+        "redisConnect" => Some(("redisConnect(url: str) -> i64", vec!["url: str"], "Connect to Redis or Valkey RESP3 endpoint.")),
+        "redisSet" => Some(("redisSet(conn: i64, key: str, value: str) -> i64", vec!["conn: i64", "key: str", "value: str"], "Set key in Redis/Valkey (returns 1).")),
+        "vecOpen" => Some(("vecOpen(collection: str, dims: i64, metric: str) -> i64", vec!["collection: str", "dims: i64", "metric: str"], "Open VectorDB collection (cosine, l2, or dot).")),
+        "vecUpsert4" => Some(("vecUpsert4(col: i64, id: str, metadataJson: str, v0: f64, v1: f64, v2: f64, v3: f64) -> i64", vec!["col: i64", "id: str", "metadataJson: str", "v0: f64", "v1: f64", "v2: f64", "v3: f64"], "Insert/update 4D vector embedding + metadata.")),
+        "vecSearch" => Some(("vecSearch(col: i64, queryCsv: str, topK: i64, filterKey: str, filterVal: str) -> str", vec!["col: i64", "queryCsv: str", "topK: i64", "filterKey: str", "filterVal: str"], "Pre-filtered top-K vector search.")),
+        "dynamoPutIfAbsent" => Some(("dynamoPutIfAbsent(table: i64, pk: str, sk: str, attrsJson: str) -> i64", vec!["table: i64", "pk: str", "sk: str", "attrsJson: str"], "Conditional DynamoDB insert rejecting duplicates (-2).")),
+        "dynamoSignSigV4" => Some(("dynamoSignSigV4(secret secretKey: str, dateYyyymmdd: str, region: str, targetOp: str, payloadJson: str) -> str", vec!["secret secretKey: str", "dateYyyymmdd: str", "region: str", "targetOp: str", "payloadJson: str"], "Compute AWS SigV4 HMAC-SHA256 signature.")),
+        "webRegisterRoute" => Some(("webRegisterRoute(method: str, pattern: str, status: i64, body: str) -> i64", vec!["method: str", "pattern: str", "status: i64", "body: str"], "Register mulk.web HTTP route.")),
+        "webSsePublish" => Some(("webSsePublish(streamId: i64, eventName: str, data: str, retryMs: i64) -> i64", vec!["streamId: i64", "eventName: str", "data: str", "retryMs: i64"], "Publish SSE event into replay ring buffer.")),
+        "signJwtHs256" => Some(("signJwtHs256(hdrJson: str, payloadJson: str, secret key: str) -> str", vec!["hdrJson: str", "payloadJson: str", "secret key: str"], "Sign RFC 7519 HS256 JWT token.")),
+        "verifyBearerToken" => Some(("verifyBearerToken(token: str, secret key: str) -> i64", vec!["token: str", "secret key: str"], "Verify HS256 JWT bearer token (returns 1 if valid).")),
+        "muidMask" => Some(("muidMask(id: Muid, secret key: str) -> Muid", vec!["id: Muid", "secret key: str"], "Blind internal MUID timestamp & node bits before external exposure.")),
+        "muidUnmask" => Some(("muidUnmask(masked: Muid, secret key: str, expectedPrefix: str) -> Muid", vec!["masked: Muid", "secret key: str", "expectedPrefix: str"], "Unmask blinded public MUID back to canonical MUID.")),
+        "stPackF32Weights4Hex" => Some(("stPackF32Weights4Hex(name: str, w0: f64, w1: f64, w2: f64, w3: f64, rows: i64, cols: i64) -> str", vec!["name: str", "w0: f64", "w1: f64", "w2: f64", "w3: f64", "rows: i64", "cols: i64"], "Pack F32 Safetensors weights.")),
+        "colOpen" => Some(("colOpen(name: str, ncols: i64) -> i64", vec!["name: str", "ncols: i64"], "Open zero-heap Apache Arrow columnar table.")),
+        "udpSendLocal" => Some(("udpSendLocal(fd: i64, port: i64, msg: str) -> i64", vec!["fd: i64", "port: i64", "msg: str"], "Send non-blocking UDP datagram to loopback port.")),
+        _ => None,
+    }
+}
+
+pub fn handle_signature_help(doc: &DocState, line0: usize, char0: usize) -> String {
+    let prefix = line_prefix(&doc.text, line0, char0);
+    let Some((fn_name, active_param)) = find_call_context(&prefix) else {
+        return "null".to_string();
+    };
+    let resolved = find_signature_in_module(&doc.module, &fn_name)
+        .or_else(|| {
+            doc.imported
+                .iter()
+                .find_map(|(_, m)| find_signature_in_module(m, &fn_name))
+        })
+        .or_else(|| {
+            builtin_signature(&fn_name).map(|(lbl, ps, d)| {
+                (lbl.to_string(), ps.into_iter().map(str::to_string).collect(), d.to_string())
+            })
+        });
+    let Some((label, params, doc_str)) = resolved else {
+        return "null".to_string();
+    };
+    let param_json: Vec<String> = params
+        .iter()
+        .map(|p| format!("{{\"label\":\"{}\"}}", json_escape(p)))
+        .collect();
+    let clamped_param = if params.is_empty() {
+        0
+    } else {
+        active_param.min(params.len() - 1)
+    };
+    format!(
+        "{{\"signatures\":[{{\"label\":\"{}\",\"documentation\":{{\"kind\":\"markdown\",\"value\":\"{}\"}},\"parameters\":[{}]}}],\"activeSignature\":0,\"activeParameter\":{}}}",
+        json_escape(&label),
+        json_escape(&doc_str),
+        param_json.join(","),
+        clamped_param
+    )
+}
+
+fn is_mulk_keyword_for_rename(w: &str) -> bool {
+    matches!(
+        w,
+        "module"
+            | "import"
+            | "task"
+            | "func"
+            | "record"
+            | "table"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "test"
+            | "route"
+            | "endpoint"
+            | "durable"
+            | "let"
+            | "var"
+            | "read"
+            | "edit"
+            | "take"
+            | "secret"
+            | "every"
+            | "within"
+            | "memory"
+            | "allow"
+            | "requires"
+            | "ensures"
+            | "throws"
+            | "or"
+            | "fail"
+            | "if"
+            | "else"
+            | "match"
+            | "for"
+            | "in"
+            | "while"
+            | "break"
+            | "continue"
+            | "return"
+            | "send"
+            | "to"
+            | "true"
+            | "false"
+            | "nil"
+            | "parallel"
+            | "race"
+            | "supervise"
+            | "encrypt"
+            | "with"
+            | "on"
+            | "latest"
+    )
+}
+
+fn ident_spans_in_doc(doc: &DocState, word: &str) -> Vec<Span> {
+    let sf = SourceFile::new(0, &doc.uri, &doc.text);
+    let lex = tokenize(&sf);
+    lex.tokens
+        .into_iter()
+        .filter_map(|t| match t.kind {
+            TokenKind::Ident(name) if name == word => Some(t.span),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn handle_references(doc: &DocState, line0: usize, char0: usize) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty() || word.starts_with('@') || is_mulk_keyword_for_rename(&word) {
+        return "[]".to_string();
+    }
+    let spans = ident_spans_in_doc(doc, &word);
+    let locs: Vec<String> = spans
+        .into_iter()
+        .map(|sp| {
+            format!(
+                "{{\"uri\":\"{}\",\"range\":{}}}",
+                json_escape(&doc.uri),
+                span_to_range_json(sp)
+            )
+        })
+        .collect();
+    format!("[{}]", locs.join(","))
+}
+
+pub fn handle_prepare_rename(doc: &DocState, line0: usize, char0: usize) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty() || word.starts_with('@') || is_mulk_keyword_for_rename(&word) {
+        return "null".to_string();
+    }
+    let sf = SourceFile::new(0, &doc.uri, &doc.text);
+    let lex = tokenize(&sf);
+    let target_line = line0 + 1;
+    let target_col = char0 + 1;
+    for t in lex.tokens {
+        if let TokenKind::Ident(name) = t.kind {
+            if name == word && t.span.line == target_line {
+                let start_c = t.span.col;
+                let end_c = t.span.col + t.span.len;
+                if target_col >= start_c && target_col <= end_c {
+                    return format!(
+                        "{{\"range\":{},\"placeholder\":\"{}\"}}",
+                        span_to_range_json(t.span),
+                        json_escape(&word)
+                    );
+                }
+            }
+        }
+    }
+    "null".to_string()
+}
+
+pub fn handle_rename(doc: &DocState, line0: usize, char0: usize, new_name: &str) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty()
+        || new_name.is_empty()
+        || word.starts_with('@')
+        || is_mulk_keyword_for_rename(&word)
+        || is_mulk_keyword_for_rename(new_name)
+    {
+        return "null".to_string();
+    }
+    let spans = ident_spans_in_doc(doc, &word);
+    if spans.is_empty() {
+        return "null".to_string();
+    }
+    let edits: Vec<String> = spans
+        .into_iter()
+        .map(|sp| {
+            format!(
+                "{{\"range\":{},\"newText\":\"{}\"}}",
+                span_to_range_json(sp),
+                json_escape(new_name)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"changes\":{{\"{}\":[{}]}}}}",
+        json_escape(&doc.uri),
+        edits.join(",")
+    )
+}
+
+pub fn handle_code_lens(doc: &DocState) -> String {
+    let mut lenses = Vec::new();
+    for item in &doc.module.items {
+        match item {
+            Item::Task(t) => {
+                let r = span_to_range_json(t.span);
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"Run Task\",\"command\":\"mulk.runFile\"}}}}",
+                    r
+                ));
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"Check\",\"command\":\"mulk.checkFile\"}}}}",
+                    r
+                ));
+            }
+            Item::Test(t) => {
+                let r = span_to_range_json(t.span);
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"Run Test\",\"command\":\"mulk.testFile\"}}}}",
+                    r
+                ));
+            }
+            Item::Route(rt) => {
+                let r = span_to_range_json(rt.span);
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"OpenAPI 3.1\",\"command\":\"mulk.webOpenApi\"}}}}",
+                    r
+                ));
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"Serve\",\"command\":\"mulk.webServe\"}}}}",
+                    r
+                ));
+            }
+            Item::Record(rec) if rec.is_table => {
+                let r = span_to_range_json(rec.span);
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"Verify Schema\",\"command\":\"mulk.dbVerify\"}}}}",
+                    r
+                ));
+            }
+            _ => {}
+        }
+    }
+    format!("[{}]", lenses.join(","))
+}
+
+fn infer_unit_type(unit: &str) -> &'static str {
+    match unit {
+        "rad" => "Radians",
+        "Nm" => "NewtonMeters",
+        "NmPerRad" => "NmPerRad",
+        "m" => "Meters",
+        "us" | "ms" | "s" => "Duration",
+        "mps" => "MetersPerSec",
+        "kg" => "Kilograms",
+        "Hz" => "Hertz",
+        _ => "Unit",
+    }
+}
+
+fn lookup_func_return_type(module: &Module, fn_name: &str) -> Option<String> {
+    for item in &module.items {
+        match item {
+            Item::Func(f) if f.name == fn_name => {
+                return f.return_type.as_ref().map(format_type);
+            }
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    if m.name == fn_name {
+                        return m.return_type.as_ref().map(format_type);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Int { unit: Some(u), .. } | ExprKind::Float { unit: Some(u), .. } => {
+            Some(infer_unit_type(u).to_string())
+        }
+        ExprKind::Int { unit: None, .. } => Some("i64".to_string()),
+        ExprKind::Float { unit: None, .. } => Some("f64".to_string()),
+        ExprKind::Bool(_) => Some("bool".to_string()),
+        ExprKind::String(_) => Some("Text".to_string()),
+        ExprKind::RecordLit { name, .. } => Some(name.clone()),
+        ExprKind::List(items) => {
+            let elem = items
+                .first()
+                .and_then(|e| infer_expr_inlay(doc, e))
+                .unwrap_or_else(|| "T".to_string());
+            Some(format!("[{}; {}]", elem, items.len()))
+        }
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(fn_name) = &callee.kind {
+                match fn_name.as_str() {
+                    "staticArena" => Some("StaticArena".to_string()),
+                    "channel" => Some("Channel".to_string()),
+                    "muidNew" | "muidFrom" | "muidMask" | "muidUnmask" | "muidNewUuidV7" => {
+                        Some("Muid".to_string())
+                    }
+                    "muidNewFor" => {
+                        if let Some(arg0) = args.first() {
+                            if let ExprKind::Ident(rec) = &arg0.value.kind {
+                                return Some(format!("Muid<{}>", rec));
+                            }
+                        }
+                        Some("Muid".to_string())
+                    }
+                    "encrypt" => Some("Sealed".to_string()),
+                    "tensorOnes" | "tensorZeros" => Some("Tensor".to_string()),
+                    "dbOpenSqlite" | "redisConnect" | "queueOpen" | "vecOpen" | "mongoConnect"
+                    | "dynamoOpen" | "pgConnect" | "reactorOpen" | "ringOpen" => {
+                        Some("i64".to_string())
+                    }
+                    other => lookup_func_return_type(&doc.module, other).or_else(|| {
+                        doc.imported
+                            .iter()
+                            .find_map(|(_, m)| lookup_func_return_type(m, other))
+                    }),
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_block_inlay_hints(doc: &DocState, block: &Block, out: &mut Vec<String>) {
+    let lines: Vec<&str> = doc.text.lines().collect();
+    for st in &block.stmts {
+        match st {
+            Stmt::Let {
+                name,
+                ty: None,
+                value,
+                span,
+                ..
+            } => {
+                if let Some(inferred) = infer_expr_inlay(doc, value) {
+                    let line0 = span.line.saturating_sub(1);
+                    if let Some(line_str) = lines.get(line0) {
+                        let start_col0 = span.col.saturating_sub(1);
+                        let rest: String = line_str.chars().skip(start_col0).collect();
+                        if let Some(rel_idx) = rest.find(name) {
+                            let hint_col = start_col0 + rel_idx + name.chars().count();
+                            out.push(format!(
+                                "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":\": {}\",\"kind\":1,\"paddingRight\":true}}",
+                                line0,
+                                hint_col,
+                                json_escape(&inferred)
+                            ));
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            }
+            | Stmt::IfLet {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_block_inlay_hints(doc, then_block, out);
+                if let Some(eb) = else_block {
+                    collect_block_inlay_hints(doc, eb, out);
+                }
+            }
+            Stmt::For { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Block(body) => collect_block_inlay_hints(doc, body, out),
+            _ => {}
+        }
+    }
+}
+
+pub fn handle_inlay_hints(doc: &DocState) -> String {
+    let mut hints = Vec::new();
+    for item in &doc.module.items {
+        match item {
+            Item::Func(f) => collect_block_inlay_hints(doc, &f.body, &mut hints),
+            Item::Task(t) => collect_block_inlay_hints(doc, &t.body, &mut hints),
+            Item::Test(t) => collect_block_inlay_hints(doc, &t.body, &mut hints),
+            Item::Route(rt) => collect_block_inlay_hints(doc, &rt.body, &mut hints),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    collect_block_inlay_hints(doc, &m.body, &mut hints);
+                }
+            }
+            _ => {}
+        }
+    }
+    format!("[{}]", hints.join(","))
 }

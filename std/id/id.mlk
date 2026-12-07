@@ -33,6 +33,7 @@ func muidFrom(ns: str, payload: str) -> str
     return mulk_muid_from_content(ns, payload)
 }
 
+@declassifies
 func muidMask(id: str, secret key: str) -> str
     memory: noHeap
     allow: []

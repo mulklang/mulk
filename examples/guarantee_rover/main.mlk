@@ -1,0 +1,83 @@
+// examples/guarantee_rover/main.mlk
+// Guarantee Rover: an end-to-end program that exercises every Round-2 compiler guarantee in one build.
+// Two periodic tasks (P1-1), cross-module capabilities (P0-1), units (P0-4), edit (P0-5),
+// payload enums (P1-2), secrets + real AEAD (P0-3), defined arithmetic (P0-7), native tests.
+module examples.guarantee_rover.main
+
+import examples.guarantee_rover.nav.{Odometer, Command, legLengthMeters, recordTrip, commandCost, safeRatio}
+import examples.guarantee_rover.link.{uplinkSealed, publishBatteryLevel}
+import examples.guarantee_rover.vault.{uplinkOdometer, roundTripMeters, ringIndex, clampedBoost}
+import hal.{console, radio}
+
+task control
+    every: 10.ms
+    memory: noHeap
+    allow: [console]
+{
+    var odo = Odometer { trips: 0, meters: 0.0 }
+    recordTrip(odo, legLengthMeters())
+    recordTrip(odo, legLengthMeters())
+    send odo.trips to console
+    send odo.meters to console
+    let plan = commandCost(Command.drive(1500)) + commandCost(Command.turn(9000)) + commandCost(Command.stop())
+    send plan to console
+    send safeRatio(10, 0) to console
+}
+
+task telemetry
+    every: 20.ms
+    memory: noHeap
+    allow: [radio, console]
+{
+    let secret key = "rover-demo-key-not-for-production"
+    let ok = uplinkSealed(key, "nonce-0001", "pose=ok")
+    send declassify(ok, "AEAD round-trip verdict is not key material") to console
+    let secret battery = 87
+    publishBatteryLevel(battery)
+    uplinkOdometer(key, 2000.5)
+}
+
+test "units normalise km + mm to metres"
+    allow: []
+{
+    assertEq(legLengthMeters(), 1000.25)
+}
+
+test "edit parameters write through"
+    allow: []
+{
+    var odo = Odometer { trips: 0, meters: 0.0 }
+    recordTrip(odo, 2.5)
+    recordTrip(odo, 2.5)
+    assertEq(odo.trips, 2)
+    assertEq(odo.meters, 5.0)
+}
+
+test "payload enum match binds payloads"
+    allow: []
+{
+    assertEq(commandCost(Command.drive(1500)), 150)
+    assertEq(commandCost(Command.turn(9000)), 90)
+    assertEq(commandCost(Command.stop()), 0)
+}
+
+test "guarded division is defined"
+    allow: []
+{
+    assertEq(safeRatio(10, 0), 0)
+    assertEq(safeRatio(10, 3), 3)
+}
+
+test "AEAD encrypt/decrypt round-trips (Round 3)"
+    allow: []
+{
+    let secret k = "rover-test-key"
+    assertEq(roundTripMeters(k, 2000.5), 2000.5)
+}
+
+test "explicit wrapping and saturating arithmetic (Round 3)"
+    allow: []
+{
+    assertEq(ringIndex(9223372036854775807, 1), -9223372036854775807 - 1)
+    assertEq(clampedBoost(9223372036854775807, 5), 9223372036854775807)
+}

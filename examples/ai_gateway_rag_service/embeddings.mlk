@@ -1,0 +1,41 @@
+// examples/ai_gateway_rag_service/embeddings.mlk
+// Zero-Heap Vector Similarity Search (`<=>`) + Apache Arrow Scoring for AI RAG Gateway
+module examples.ai_gateway_rag_service.embeddings
+
+import std.id.{muidNewFor, muidIsValid}
+import mulk.db.{dbVectorCosineDist, dbArrowDotF64, dbArrowSumI64}
+
+table record KnowledgeChunk {
+    @key id: Muid<KnowledgeChunk>
+    @index docSlug: Text limit 2..64
+    summary: Text limit 1..256
+    @version rev: u64 = 1
+}
+
+func semanticSimilarityRank(q0: f64, q1: f64, d0: f64, d1: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    let dist = dbVectorCosineDist(q0, q1, 0.0, 0.0, d0, d1, 0.0, 0.0)
+    return 1.0 - dist
+}
+
+func rerankWeightedArrowScore(w0: f64, w1: f64, s0: f64, s1: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return dbArrowDotF64(w0, w1, s0, s1)
+}
+
+test "AI RAG vector cosine similarity, Arrow reranking, and Muid<KnowledgeChunk>"
+    allow: []
+{
+    let cid: Muid<KnowledgeChunk> = muidNewFor(KnowledgeChunk)
+    assert(muidIsValid(cid))
+    let exactSim = semanticSimilarityRank(1.0, 0.0, 1.0, 0.0)
+    let orthoSim = semanticSimilarityRank(1.0, 0.0, 0.0, 1.0)
+    assert(exactSim > 0.99 && orthoSim < 0.01)
+    let score = rerankWeightedArrowScore(0.7, 0.3, exactSim, 0.8)
+    assert(score > 0.93 && score < 0.95)
+    assertEq(dbArrowSumI64(12, 18, 24, 6), 60)
+}

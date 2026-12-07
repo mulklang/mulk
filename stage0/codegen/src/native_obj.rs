@@ -1565,6 +1565,7 @@ fn encode_module_machine_code(
                 let synth = FuncDecl {
                     abi_stable: false,
                     system_admin: t.system_admin,
+                    declassifies: false,
                     name: tname,
                     type_params: Vec::new(),
                     params: Vec::new(),

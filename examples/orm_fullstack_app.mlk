@@ -73,7 +73,7 @@ task main
     assert(dbPoolRegister(db, 0) >= 0)
     let leased = dbPoolAcquire(0)
     assert(leased >= 0)
-    let c1 = Customer { id: "cust_1", orgId: "org_alpha", email: "alice@mulk.dev" }
+    let c1 = Customer { id: "cust_1", orgId: "org_alpha", email: "tayyab@mulklang.org" }
     assertEq(dbInsertRecord(leased, c1), 0)
     let inv1 = Invoice { id: "inv_1", orgId: "org_alpha", customerId: "cust_1", status: "Paid", cents: 4200, rev: 1 }
     let inv2 = Invoice { id: "inv_2", orgId: "org_alpha", customerId: "cust_1", status: "Pending", cents: 9500, rev: 1 }

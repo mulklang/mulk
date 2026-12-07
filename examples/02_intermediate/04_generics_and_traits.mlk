@@ -1,0 +1,59 @@
+// examples/02_intermediate/04_generics_and_traits.mlk
+// Lesson 2.4: Polymorphic Generics `<T>` (zero turbofish) and `trait` / `impl Trait for Record`
+// Run:  mulk run examples/02_intermediate/04_generics_and_traits.mlk
+// Test: mulk test examples/02_intermediate/04_generics_and_traits.mlk
+module examples.intermediate.generics_and_traits
+
+import hal.{console}
+
+trait HealthCheck {
+    func maxErrorBudget() -> i64
+}
+
+record MotorDriver {
+    nodeId: i64
+}
+
+impl HealthCheck for MotorDriver {
+    func maxErrorBudget() -> i64
+        memory: noHeap
+        allow: []
+    {
+        return 3
+    }
+}
+
+// Polymorphic generic helper statically monomorphized for every concrete call type (`i64`, `f64`, ...).
+func clampValue<T>(val: T, minVal: T, maxVal: T) -> T
+    memory: noHeap
+    allow: []
+{
+    if val < minVal {
+        return minVal
+    }
+    if val > maxVal {
+        return maxVal
+    }
+    return val
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let budget = MotorDriver.maxErrorBudget()
+    let clampedInt = clampValue(120, 0, 100)
+    let clampedFloat = clampValue(3.75, 0.0, 2.5)
+    send budget to console
+    send clampedInt to console
+    send clampedFloat to console
+}
+
+test "Generic monomorphization across i64/f64 and trait impl"
+    allow: []
+{
+    assertEq(MotorDriver.maxErrorBudget(), 3)
+    assertEq(clampValue(42, 0, 100), 42)
+    assertEq(clampValue(150, 0, 100), 100)
+    assert(clampValue(4.5, 0.0, 2.5) == 2.5)
+}

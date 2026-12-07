@@ -96,7 +96,7 @@ task fullstackMain
     webRegisterRoute("GET", "/v1/fleet/{fleetId}/live", 200, "{\"fleet\":\"online\"}")
     let smuggleStatus = webValidateHttp1("POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n")
     let h2BombStatus = webCheckHttp2Headers(150, 1024)
-    let corsDefault = webCorsCheckOrigin("https://evil.example.com")
+    let corsDefault = webCorsCheckOrigin("https://untrusted.invalid")
     let resp = webTestRequest("GET /v1/fleet/bot7/live HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let dStep0 = webDurableStep("dispatch_step", "done")
     let dStep1 = webDurableStep("dispatch_step", "done")

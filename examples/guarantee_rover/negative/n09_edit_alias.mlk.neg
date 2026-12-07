@@ -1,0 +1,16 @@
+// expect-reject: E0303
+module neg.n09
+import hal.{console}
+func two(edit a: i64, edit b: i64)
+    allow: []
+{
+    a = a + 1
+    b = b + 1
+}
+task main
+    allow: [console]
+{
+    var v: i64 = 1
+    two(v, v)
+    send v to console
+}

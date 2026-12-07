@@ -10,6 +10,8 @@ let reqId = 1;
 const pendingReqs = new Map();
 const docDiagnostics = vscode.languages.createDiagnosticCollection('mulk');
 let statusBar = null;
+const codeLensEmitter = vscode.EventEmitter ? new vscode.EventEmitter() : null;
+const inlayHintEmitter = vscode.EventEmitter ? new vscode.EventEmitter() : null;
 
 function resolveWorkspaceOrHomeBinary(configKey, binBase) {
   const cfg = vscode.workspace.getConfiguration('mulk').get(configKey);
@@ -155,17 +157,28 @@ function runMulkTerminalCommand(subArgs) {
   term.sendText(`${cli} ${subArgs.join(' ')}`);
 }
 
-function activate(context) {
+function syncDocToLsp(doc) {
+  if (!doc || doc.languageId !== 'mulk') return;
+  sendLsp({
+    jsonrpc: '2.0',
+    method: 'textDocument/didOpen',
+    params: { textDocument: { uri: doc.uri.toString(), languageId: 'mulk', version: doc.version, text: doc.getText() } },
+  });
+}
+
+function startLspProcess() {
+  if (lspProc) {
+    try {
+      sendLsp({ jsonrpc: '2.0', id: reqId++, method: 'shutdown', params: null });
+      sendLsp({ jsonrpc: '2.0', method: 'exit' });
+      lspProc.kill();
+    } catch (_) {}
+    lspProc = null;
+  }
+  outBuf = Buffer.alloc(0);
   const bin = resolveLspPath();
   const proc = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
   lspProc = proc;
-
-  if (vscode.window.createStatusBarItem) {
-    statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
-    statusBar.command = 'mulk.checkFile';
-    updateStatusBar();
-    context.subscriptions.push(statusBar);
-  }
 
   proc.on('error', (err) => {
     vscode.window.showWarningMessage(`Mulk LSP failed to start (${bin}): ${err.message}`);
@@ -194,17 +207,26 @@ function activate(context) {
     rootUri: null,
     capabilities: {},
   });
+  vscode.workspace.textDocuments.forEach(syncDocToLsp);
+}
+
+function activate(context) {
+  if (vscode.window.createStatusBarItem) {
+    statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
+    statusBar.command = 'mulk.checkFile';
+    updateStatusBar();
+    context.subscriptions.push(statusBar);
+  }
+  if (codeLensEmitter) context.subscriptions.push(codeLensEmitter);
+  if (inlayHintEmitter) context.subscriptions.push(inlayHintEmitter);
+
+  startLspProcess();
 
   const syncDoc = (doc) => {
-    if (!doc || doc.languageId !== 'mulk') return;
-    sendLsp({
-      jsonrpc: '2.0',
-      method: 'textDocument/didOpen',
-      params: { textDocument: { uri: doc.uri.toString(), languageId: 'mulk', version: doc.version, text: doc.getText() } },
-    });
+    syncDocToLsp(doc);
+    if (codeLensEmitter) codeLensEmitter.fire();
+    if (inlayHintEmitter) inlayHintEmitter.fire();
   };
-
-  vscode.workspace.textDocuments.forEach(syncDoc);
 
   context.subscriptions.push(
     docDiagnostics,
@@ -312,7 +334,7 @@ function activate(context) {
     );
   }
 
-  // 6. Security & Capability Quick-Fix CodeAction Provider (`[E0501]`)
+  // 6. Security & Capability Quick-Fix CodeAction Provider (`[E0501]`, `[E0602]`)
   if (vscode.languages.registerCodeActionsProvider) {
     context.subscriptions.push(
       vscode.languages.registerCodeActionsProvider('mulk', {
@@ -340,7 +362,129 @@ function activate(context) {
     );
   }
 
-  // 7. MulkDbg DAP Adapter & Command Palette Actions
+  // 7. Signature Help Provider (live parameter hints on `(` and `,`)
+  if (vscode.languages.registerSignatureHelpProvider) {
+    context.subscriptions.push(
+      vscode.languages.registerSignatureHelpProvider(
+        'mulk',
+        {
+          async provideSignatureHelp(doc, pos) {
+            const res = await sendRequest('textDocument/signatureHelp', {
+              textDocument: { uri: doc.uri.toString() },
+              position: { line: pos.line, character: pos.character },
+            });
+            if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) return null;
+            const sh = new vscode.SignatureHelp();
+            sh.activeSignature = res.activeSignature || 0;
+            sh.activeParameter = res.activeParameter || 0;
+            sh.signatures = res.signatures.map((s) => {
+              const docMd = s.documentation && s.documentation.value
+                ? new vscode.MarkdownString(s.documentation.value)
+                : undefined;
+              const sigInfo = new vscode.SignatureInformation(s.label, docMd);
+              sigInfo.parameters = (s.parameters || []).map((p) => new vscode.ParameterInformation(p.label));
+              return sigInfo;
+            });
+            return sh;
+          },
+        },
+        '(', ',',
+      ),
+    );
+  }
+
+  // 8. Find All References Provider
+  if (vscode.languages.registerReferenceProvider) {
+    context.subscriptions.push(
+      vscode.languages.registerReferenceProvider('mulk', {
+        async provideReferences(doc, pos) {
+          const res = await sendRequest('textDocument/references', {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: pos.line, character: pos.character },
+          });
+          if (!Array.isArray(res)) return [];
+          return res
+            .filter((loc) => loc && loc.uri && loc.range)
+            .map((loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range)));
+        },
+      }),
+    );
+  }
+
+  // 9. Safe Symbol Rename Provider
+  if (vscode.languages.registerRenameProvider) {
+    context.subscriptions.push(
+      vscode.languages.registerRenameProvider('mulk', {
+        async prepareRename(doc, pos) {
+          const res = await sendRequest('textDocument/prepareRename', {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: pos.line, character: pos.character },
+          });
+          if (!res || !res.range) return null;
+          return { range: toVscodeRange(res.range), placeholder: res.placeholder || '' };
+        },
+        async provideRenameEdits(doc, pos, newName) {
+          const res = await sendRequest('textDocument/rename', {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: pos.line, character: pos.character },
+            newName,
+          });
+          if (!res || !res.changes) return null;
+          const we = new vscode.WorkspaceEdit();
+          for (const [u, edits] of Object.entries(res.changes)) {
+            const targetUri = vscode.Uri.parse(u);
+            for (const ed of edits) {
+              we.replace(targetUri, toVscodeRange(ed.range), ed.newText);
+            }
+          }
+          return we;
+        },
+      }),
+    );
+  }
+
+  // 10. Inline CodeLens Actions (Run Task / Run Test / OpenAPI / Serve / Verify DB)
+  if (vscode.languages.registerCodeLensProvider) {
+    context.subscriptions.push(
+      vscode.languages.registerCodeLensProvider('mulk', {
+        onDidChangeCodeLenses: codeLensEmitter ? codeLensEmitter.event : undefined,
+        async provideCodeLenses(doc) {
+          const enabled = vscode.workspace.getConfiguration('mulk').get('lsp.codeLens', true);
+          if (!enabled) return [];
+          const res = await sendRequest('textDocument/codeLens', {
+            textDocument: { uri: doc.uri.toString() },
+          });
+          if (!Array.isArray(res)) return [];
+          return res.map((lens) => new vscode.CodeLens(toVscodeRange(lens.range), lens.command));
+        },
+      }),
+    );
+  }
+
+  // 11. Inferred Type & SI Unit Inlay Hints
+  if (vscode.languages.registerInlayHintsProvider && vscode.InlayHint) {
+    context.subscriptions.push(
+      vscode.languages.registerInlayHintsProvider('mulk', {
+        onDidChangeInlayHints: inlayHintEmitter ? inlayHintEmitter.event : undefined,
+        async provideInlayHints(doc) {
+          const enabled = vscode.workspace.getConfiguration('mulk').get('lsp.inlayHints', true);
+          if (!enabled) return [];
+          const res = await sendRequest('textDocument/inlayHint', {
+            textDocument: { uri: doc.uri.toString() },
+          });
+          if (!Array.isArray(res)) return [];
+          return res.map((h) => {
+            const pos = new vscode.Position(h.position.line, h.position.character);
+            const hint = new vscode.InlayHint(pos, h.label, vscode.InlayHintKind ? vscode.InlayHintKind.Type : 1);
+            hint.paddingRight = !!h.paddingRight;
+            return hint;
+          });
+        },
+      }),
+    );
+  }
+
+  // 12. MulkDbg DAP Adapter & Command Palette Actions
   if (vscode.debug && vscode.debug.registerDebugAdapterDescriptorFactory) {
     context.subscriptions.push(
       vscode.debug.registerDebugAdapterDescriptorFactory('mulkdbg', {
@@ -409,6 +553,28 @@ function activate(context) {
         if (ed && ed.document.languageId === 'mulk') {
           runMulkTerminalCommand(['serve', JSON.stringify(ed.document.uri.fsPath)]);
         }
+      }),
+      vscode.commands.registerCommand('mulk.fmtCheckFile', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['fmt', '--check', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.auditFile', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['audit', '--diag=json', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.doctor', () => {
+        runMulkTerminalCommand(['doctor']);
+      }),
+      vscode.commands.registerCommand('mulk.ciExamples', () => {
+        runMulkTerminalCommand(['ci', 'examples']);
+      }),
+      vscode.commands.registerCommand('mulk.restartLsp', () => {
+        startLspProcess();
+        vscode.window.showInformationMessage('Mulk Language Server (mulk-lsp) restarted.');
       }),
     );
   }

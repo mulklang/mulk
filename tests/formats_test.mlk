@@ -1,0 +1,112 @@
+// tests/formats_test.mlk
+// Comprehensive Verification Suite for `std.fmt` Groups A (Text/Config), B (Binary Wire) & C (Columnar/ML)
+module tests.formats_test
+
+import std.fmt.text.{jsonValidate, jsonStripComments, jsonGetStr, jsonGetI64, jsonGetF64, jsonGetBool, jsonMinify, ndjsonCount, ndjsonAt, tomlGetStr, tomlGetI64, tomlGetBool, tomlToJson, yamlGetStr, yamlGetI64, yamlGetBool, yamlToJson, csvRowCount, csvColCount, csvCell, csvCellByCol, csvSumColF64, xmlGetText, xmlGetAttr, iniGetStr, iniGetI64}
+import std.fmt.bin.{mpackEncodeMap2Hex, mpackGetStrHex, mpackGetI64Hex, cborEncodeMap2Hex, cborGetStrHex, cborGetI64Hex, pbEncodeMsg3Hex, pbReadStrHex, pbReadI64Hex, zcPackHex, zcReadI64Hex, zcReadF64Hex, zcReadStrHex}
+import std.fmt.columnar.{stPackF32Weights4Hex, stReadHeaderJsonHex, stReadF32AtHex, stDotF32Hex, colOpen, colAppendCsv, colRowCount, colSumF64, colDotF64, colExportArrowIpcHex, colVerifyArrowIpcHex, colClose}
+import std.fs.file.{fileExists, writeFileStr, readFileStr}
+import std.core.str.{strContains, strEq}
+import hal.{fs}
+
+test "Group A: JSON, JSONC, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI with file I/O"
+    allow: [fs]
+{
+    let _ = fs
+    let jsoncSrc = "{\n  // Service config\n  \"service\": {\n    \"name\": \"edge-search\",\n    \"ports\": [8080, 8443],\n    \"tls\": true,\n    \"rate\": 12.5,\n  },\n}"
+    let cleanJson = jsonStripComments(jsoncSrc)
+    assertEq(jsonValidate(cleanJson), 1)
+    assert(writeFileStr("/tmp/mulk_fmt_test.json", cleanJson) > 0)
+    assert(fileExists("/tmp/mulk_fmt_test.json"))
+    let loadedJson = readFileStr("/tmp/mulk_fmt_test.json")
+    assert(strEq(jsonGetStr(loadedJson, "service.name"), "edge-search"))
+    assertEq(jsonGetI64(loadedJson, "service.ports[1]", 0), 8443)
+    assertEq(jsonGetBool(loadedJson, "service.tls", 0), 1)
+    assert(jsonGetF64(loadedJson, "service.rate", 0.0) > 12.4)
+    assert(strContains(jsonMinify(loadedJson), "\"service\":{\"name\":\"edge-search\""))
+    let nd = "{\"id\":1,\"ok\":true}\n{\"id\":2,\"msg\":\"live\"}\n"
+    assertEq(ndjsonCount(nd), 2)
+    assertEq(jsonGetI64(ndjsonAt(nd, 1), "id", 0), 2)
+    assert(strEq(jsonGetStr(ndjsonAt(nd, 1), "msg"), "live"))
+    let tomlSrc = "# App manifest\nname = \"mulk-node\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 9_000 # pooled port\nhttp3 = true\n"
+    assert(writeFileStr("/tmp/mulk_fmt_test.toml", tomlSrc) > 0)
+    let loadedToml = readFileStr("/tmp/mulk_fmt_test.toml")
+    assert(strEq(tomlGetStr(loadedToml, "name"), "mulk-node"))
+    assert(strEq(tomlGetStr(loadedToml, "server.host"), "127.0.0.1"))
+    assertEq(tomlGetI64(loadedToml, "server.port", 0), 9000)
+    assertEq(tomlGetBool(loadedToml, "server.http3", 0), 1)
+    let tj = tomlToJson(loadedToml)
+    assertEq(jsonValidate(tj), 1)
+    assert(strEq(jsonGetStr(tj, "server.host"), "127.0.0.1"))
+    let yamlSrc = "---\nservice:\n  name: vector-api\n  http:\n    port: 8085\n    enabled: true\n"
+    assert(writeFileStr("/tmp/mulk_fmt_test.yaml", yamlSrc) > 0)
+    let loadedYaml = readFileStr("/tmp/mulk_fmt_test.yaml")
+    assert(strEq(yamlGetStr(loadedYaml, "service.name"), "vector-api"))
+    assertEq(yamlGetI64(loadedYaml, "service.http.port", 0), 8085)
+    assertEq(yamlGetBool(loadedYaml, "service.http.enabled", 0), 1)
+    let yj = yamlToJson(loadedYaml)
+    assertEq(jsonValidate(yj), 1)
+    assertEq(jsonGetI64(yj, "service.http.port", 0), 8085)
+    let csvSrc = "id,item,qty,price\n1,\"Edge, ARM64 \"\"Pro\"\"\",2,150.5\n2,IMU,4,25.0\n"
+    assertEq(csvRowCount(csvSrc, 1), 2)
+    assertEq(csvColCount(csvSrc, ","), 4)
+    assert(strEq(csvCell(csvSrc, 1, 1, ","), "Edge, ARM64 \"Pro\""))
+    assert(strEq(csvCellByCol(csvSrc, 1, "item", ","), "IMU"))
+    assert(csvSumColF64(csvSrc, "price", ",") > 175.4)
+    let tsvSrc = "node\tlatency\nedge0\t12\nedge1\t18\n"
+    assertEq(csvRowCount(tsvSrc, 1), 2)
+    assert(strEq(csvCellByCol(tsvSrc, 1, "latency", "\t"), "18"))
+    let xmlSrc = "<config env=\"prod\"><database port=\"5432\"><host>db.mulklang.org</host></database></config>"
+    assert(strEq(xmlGetText(xmlSrc, "config.database.host"), "db.mulklang.org"))
+    assert(strEq(xmlGetAttr(xmlSrc, "database", "port"), "5432"))
+    let iniSrc = "; runtime config\nGLOBAL=ok\n[net]\nhost = 10.0.0.2\nport = 7070\n"
+    assert(strEq(iniGetStr(iniSrc, "", "GLOBAL"), "ok"))
+    assert(strEq(iniGetStr(iniSrc, "net", "host"), "10.0.0.2"))
+    assertEq(iniGetI64(iniSrc, "net", "port", 0), 7070)
+}
+
+test "Group B: MessagePack, RFC 8949 CBOR, Protobuf Wire & MZCF Zero-Copy Frames"
+    allow: []
+{
+    let mp = mpackEncodeMap2Hex("topic", "imu/pose", "hz", 2000)
+    assert(strEq(mpackGetStrHex(mp, "topic"), "imu/pose"))
+    assertEq(mpackGetI64Hex(mp, "hz", 0), 2000)
+    let cb = cborEncodeMap2Hex("alg", "ED25519", "exp", 3600)
+    assert(strEq(cborGetStrHex(cb, "alg"), "ED25519"))
+    assertEq(cborGetI64Hex(cb, "exp", 0), 3600)
+    let pb = pbEncodeMsg3Hex("atlas-node-7", -420, "STATUS_OK")
+    assert(strEq(pbReadStrHex(pb, 1), "atlas-node-7"))
+    assertEq(pbReadI64Hex(pb, 2, 0), -420)
+    assert(strEq(pbReadStrHex(pb, 3), "STATUS_OK"))
+    let zc = zcPackHex(101, 200, 99.75, "frame/v1", "ok")
+    assertEq(zcReadI64Hex(zc, 0), 101)
+    assertEq(zcReadI64Hex(zc, 1), 200)
+    assert(zcReadF64Hex(zc) > 99.7)
+    assert(strEq(zcReadStrHex(zc, 0), "frame/v1"))
+    assert(strEq(zcReadStrHex(zc, 1), "ok"))
+}
+
+test "Group C: HuggingFace Safetensors F32 & Columnar Arrow IPC Analytics"
+    allow: []
+{
+    let stW = stPackF32Weights4Hex("attn_proj", 1.0, 2.0, 3.0, 4.0, 1, 4)
+    let stX = stPackF32Weights4Hex("input_vec", 0.5, 1.0, 1.5, 2.0, 1, 4)
+    let hdr = stReadHeaderJsonHex(stW)
+    assertEq(jsonValidate(hdr), 1)
+    assert(strEq(jsonGetStr(hdr, "attn_proj.dtype"), "F32"))
+    assertEq(jsonGetI64(hdr, "attn_proj.shape[1]", 0), 4)
+    assert(stReadF32AtHex(stW, 2) > 2.9)
+    // Dot product: 1*0.5 + 2*1 + 3*1.5 + 4*2 = 15.0
+    assert(stDotF32Hex(stW, stX, 4) > 14.9)
+    let col = colOpen("metrics", 2)
+    assert(col >= 0)
+    let batchCsv = "qty,unit_price\n2,10.5\n3,20.0\n5,4.0\n"
+    assertEq(colAppendCsv(col, batchCsv, 1), 3)
+    assertEq(colRowCount(col), 3)
+    assert(colSumF64(col, 0) > 9.9)
+    // Dot: 2*10.5 + 3*20.0 + 5*4.0 = 101.0
+    assert(colDotF64(col, 0, 1) > 100.9)
+    let ipc = colExportArrowIpcHex(col)
+    assertEq(colVerifyArrowIpcHex(ipc), 3)
+    assertEq(colClose(col), 0)
+}

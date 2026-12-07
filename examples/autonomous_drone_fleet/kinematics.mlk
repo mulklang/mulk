@@ -1,0 +1,54 @@
+// examples/autonomous_drone_fleet/kinematics.mlk
+// SI Dimensional Flight Control, Spatial Coordinate Frame Transforms & Edge NPU Obstacle Matrix
+module examples.autonomous_drone_fleet.kinematics
+
+import std.units.{Meters, Radians, NmPerRad, NewtonMeters}
+import std.tensor.{quantizeBf16Bits, dequantizeBf16, dotInt8Quad}
+
+record LidarFrameVec {
+    x: Meters
+    y: Meters
+}
+
+record BodyFrameVec {
+    forward: Meters
+    lateral: Meters
+}
+
+func transformLidarToBody(p: LidarFrameVec, mountOffsetX: Meters) -> BodyFrameVec
+    memory: noHeap
+    allow: []
+{
+    let bx: Meters = p.x + mountOffsetX
+    let by: Meters = p.y
+    return BodyFrameVec { forward: bx, lateral: by }
+}
+
+func computePitchTorque(errAngle: Radians, gain: NmPerRad) -> NewtonMeters
+    memory: noHeap
+    allow: []
+{
+    return errAngle * gain
+}
+
+func scoreObstacleCostInt8() -> i64
+    memory: noHeap
+    allow: []
+{
+    // 4-axis obstacle risk dot product on quantized int8 NPU vector
+    return dotInt8Quad(4, 3, 2, 1, 5, 4, 3, 2)
+}
+
+test "UAV spatial transforms, SI torque calculus, and quantized NPU scoring"
+    allow: []
+{
+    let rawLidar = LidarFrameVec { x: 2.5.m, y: 0.4.m }
+    let bodyPt = transformLidarToBody(rawLidar, 0.25.m)
+    assert(bodyPt.forward > 2.7.m && bodyPt.forward < 2.8.m)
+    let tau = computePitchTorque(0.25.rad, 40.0.NmPerRad)
+    assert(tau > 9.9.Nm && tau < 10.1.Nm)
+    let q = quantizeBf16Bits(1.75)
+    let dq = dequantizeBf16(q)
+    assert(dq > 1.7 && dq < 1.8)
+    assertEq(scoreObstacleCostInt8(), 40)
+}

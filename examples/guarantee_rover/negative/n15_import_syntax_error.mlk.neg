@@ -1,0 +1,9 @@
+// expect-reject: E0202
+module neg.n15
+import examples.guarantee_rover.negative.fixtures.broken
+import hal.{console}
+task main
+    allow: [console]
+{
+    send "ok" to console
+}

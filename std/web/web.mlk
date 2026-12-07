@@ -4,6 +4,7 @@ module mulk.web
 
 import c "std/web/web_rt.h"
 import c "std/web/ws_sse_rt.h"
+import c "std/web/http_multi_rt.h"
 import hal.{net}
 
 func webArenaReset() -> i64
@@ -288,4 +289,136 @@ func webSseStreamClose(streamId: i64) -> i64
     allow: []
 {
     return mulk_sse_stream_close(streamId)
+}
+
+/* TLS 1.3 ALPN Policy Helper (simulation), Reactor & Live Server APIs */
+func webAlpnSelect(offers: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_alpn_select(offers)
+}
+
+func webTlsHandshake(sni: str, offers: str, zeroRtt: i64, routeIdempotent: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_tls13_handshake(sni, offers, zeroRtt, routeIdempotent)
+}
+
+func webReactorOpen() -> i64
+    memory: noHeap
+    allow: [net]
+{
+    let _ = net
+    return mulk_web_reactor_open()
+}
+
+func webReactorPoll(timeoutMs: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    let _ = net
+    return mulk_web_reactor_poll(timeoutMs)
+}
+
+func webReactorBackend() -> str
+    memory: noHeap
+    allow: [net]
+{
+    let _ = net
+    return mulk_web_reactor_backend()
+}
+
+func webReactorClose() -> i64
+    memory: noHeap
+    allow: [net]
+{
+    let _ = net
+    return mulk_web_reactor_close()
+}
+
+func webServeLive(port: i64, maxConns: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_web_serve_live(port + (net - net), maxConns)
+}
+
+/* Multi-Version HTTP (1.0/1.1/h2c/h2/h3 framing & extensible custom ALPN registry) */
+func webProtoRegister(alpn: str, label: str, major: i64, minor: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_hm_register_proto(alpn, label, major, minor)
+}
+
+func webProtoNegotiate(offers: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_hm_negotiate_proto(offers)
+}
+
+func webHttpDetectVersion(rawPacket: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_hm_detect_version(rawPacket)
+}
+
+func webH2EncodeFrameHex(frameType: i64, flags: i64, streamId: i64, payload: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_hm_h2_encode_frame_hex(frameType, flags, streamId, payload)
+}
+
+func webH2DecodeFrameHex(frameHex: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_hm_h2_decode_frame_hex(frameHex)
+}
+
+func webH3EncodeHeadersHex(method: str, path: str, authority: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_hm_h3_encode_headers_hex(method, path, authority)
+}
+
+func webH3DecodeFrameHex(frameHex: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_hm_h3_decode_frame_hex(frameHex)
+}
+
+func webDispatchVersioned(protoOffers: str, method: str, path: str, authority: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_dispatch_versioned(protoOffers, method, path, authority)
+}
+
+func webReqPath() -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_req_path()
+}
+
+func webReqQueryParam(key: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_req_query_param(key)
+}
+
+func webReqBody() -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_req_body()
 }

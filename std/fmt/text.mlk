@@ -1,0 +1,187 @@
+// std/fmt/text.mlk
+// Zero-Heap Industry Text Formats: JSON (RFC 8259), JSONC/JSON5, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI
+module std.fmt.text
+
+import c "std/fmt/text_rt.h"
+
+func jsonValidate(json: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_validate(json)
+}
+
+func jsonStripComments(jsonc: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_strip_comments(jsonc)
+}
+
+func jsonGetStr(json: str, path: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_get_str(json, path)
+}
+
+func jsonGetI64(json: str, path: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_get_i64(json, path, defVal)
+}
+
+func jsonGetF64(json: str, path: str, defVal: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_get_f64(json, path, defVal)
+}
+
+func jsonGetBool(json: str, path: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_get_bool(json, path, defVal)
+}
+
+func jsonMinify(json: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_minify(json)
+}
+
+func ndjsonCount(ndjson: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ndjson_count(ndjson)
+}
+
+func ndjsonAt(ndjson: str, idx: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ndjson_at(ndjson, idx)
+}
+
+func tomlGetStr(toml: str, keyPath: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_toml_get_str(toml, keyPath)
+}
+
+func tomlGetI64(toml: str, keyPath: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_toml_get_i64(toml, keyPath, defVal)
+}
+
+func tomlGetBool(toml: str, keyPath: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_toml_get_bool(toml, keyPath, defVal)
+}
+
+func tomlToJson(toml: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_toml_to_json(toml)
+}
+
+func yamlGetStr(yaml: str, keyPath: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_yaml_get_str(yaml, keyPath)
+}
+
+func yamlGetI64(yaml: str, keyPath: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_yaml_get_i64(yaml, keyPath, defVal)
+}
+
+func yamlGetBool(yaml: str, keyPath: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_yaml_get_bool(yaml, keyPath, defVal)
+}
+
+func yamlToJson(yaml: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_yaml_to_json(yaml)
+}
+
+func csvRowCount(csv: str, hasHeader: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_csv_row_count(csv, hasHeader)
+}
+
+func csvColCount(csv: str, delim: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_csv_col_count(csv, delim)
+}
+
+func csvCell(csv: str, rowIdx: i64, colIdx: i64, delim: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_csv_cell(csv, rowIdx, colIdx, delim)
+}
+
+func csvCellByCol(csv: str, dataRowIdx: i64, colName: str, delim: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_csv_cell_by_col(csv, dataRowIdx, colName, delim)
+}
+
+func csvSumColF64(csv: str, colName: str, delim: str) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_csv_sum_col_f64(csv, colName, delim)
+}
+
+func xmlGetText(xml: str, tagPath: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_xml_get_text(xml, tagPath)
+}
+
+func xmlGetAttr(xml: str, tagName: str, attrName: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_xml_get_attr(xml, tagName, attrName)
+}
+
+func iniGetStr(ini: str, section: str, key: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ini_get_str(ini, section, key)
+}
+
+func iniGetI64(ini: str, section: str, key: str, defVal: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ini_get_i64(ini, section, key, defVal)
+}

@@ -1,0 +1,48 @@
+// examples/nosql_vector_hybrid_app/catalog.mlk
+// Catalog & Recommendation Helpers combining MongoDB Docs, DynamoDB PK/SK & VectorDB
+module examples.nosql_vector_hybrid_app.catalog
+
+import std.id.{muidNewTyped, muidIsValid}
+import std.db.vector.{vecOpen, vecUpsert4, vecBestId, vecClose}
+import std.core.str.{strEq}
+
+record ProductDocHint {
+    sku: str
+    category: str
+}
+
+func mintProductId() -> str
+    memory: noHeap
+    allow: [clock]
+{
+    return muidNewTyped("sku")
+}
+
+func rankTopSimilarProduct(queryVec: str, categoryFilter: str) -> str
+    memory: noHeap
+    allow: [clock]
+{
+    let col = vecOpen("catalog_preview", 4, "cosine")
+    let p1 = muidNewTyped("sku")
+    let p2 = muidNewTyped("sku")
+    let _ = vecUpsert4(col, p1, "{\"category\":\"robotics\"}", 0.95, 0.25, 0.1, 0.0)
+    let _ = vecUpsert4(col, p2, "{\"category\":\"sensors\"}", 0.10, 0.90, 0.2, 0.0)
+    let hit = vecBestId(col, queryVec, "category", categoryFilter)
+    let _ = vecClose(col)
+    if strEq(hit, p1) {
+        return "robotics_actuator"
+    }
+    if strEq(hit, p2) {
+        return "lidar_sensor"
+    }
+    return "none"
+}
+
+test "NoSQL/Vector catalog helpers rank pre-filtered embeddings cleanly"
+    allow: [clock]
+{
+    let id = mintProductId()
+    assert(muidIsValid(id))
+    assert(strEq(rankTopSimilarProduct("0.99,0.20,0.05,0.0", "robotics"), "robotics_actuator"))
+    assert(strEq(rankTopSimilarProduct("0.15,0.95,0.20,0.0", "sensors"), "lidar_sensor"))
+}

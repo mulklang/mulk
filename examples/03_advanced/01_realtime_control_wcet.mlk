@@ -1,0 +1,48 @@
+// examples/03_advanced/01_realtime_control_wcet.mlk
+// Lesson 3.1: Hard Real-Time WCET loops (`every: 500.us`, `memory: noHeap`, `StaticArena<N>`, bounded loops)
+// Run:  mulk run examples/03_advanced/01_realtime_control_wcet.mlk
+// Test: mulk test examples/03_advanced/01_realtime_control_wcet.mlk
+module examples.advanced.realtime_control_wcet
+
+import std.units.{Radians, NewtonMeters, NmPerRad}
+import hal.{canBus, console}
+
+func pdTorque(target: Radians, measured: Radians) -> NewtonMeters
+    memory: noHeap
+    allow: []
+{
+    let raw = (target - measured) * 40.0.NmPerRad
+    return raw.limit(between: -35.0.Nm, and: 35.0.Nm)
+}
+
+task actuatorLoop
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, console]
+{
+    // Pre-allocated scratchpad memory with zero heap `malloc`.
+    let scratch: StaticArena<256> = staticArena(256)
+    let telemetryOffset = scratch.alloc(64)
+    // Fixed-size sample filter: only statically bounded `for` loops are permitted inside `every:` tasks.
+    let window = [0.10, 0.12, 0.11, 0.13]
+    var avgRad = 0.0
+    for i in 0..<4 {
+        avgRad = avgRad + window[i]
+    }
+    let filtered = (avgRad / 4.0) * 1.0.rad
+    let cmdTorque = pdTorque(0.25.rad, filtered)
+    send cmdTorque to canBus
+    send telemetryOffset + scratch.remaining() to console
+}
+
+test "PD control clamping and StaticArena headroom remain deterministic"
+    allow: []
+{
+    let t = pdTorque(0.5.rad, 0.25.rad)
+    assert(t > 9.9.Nm)
+    assert(t < 10.1.Nm)
+    let arena: StaticArena<128> = staticArena(128)
+    let slot = arena.alloc(32)
+    assertEq(slot, 0)
+    assertEq(arena.remaining(), 96)
+}

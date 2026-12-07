@@ -1,12 +1,20 @@
 // std/crypto/pq_aead_rt.h
+// @mulk-wcet-ns: 2500
 // Zero-heap RFC 8439 ChaCha20-Poly1305 AEAD, RFC 7748 X25519 Curve25519 & Lattice NTT primitives
 #ifndef MULK_PQ_AEAD_RT_H
 #define MULK_PQ_AEAD_RT_H
 
 #include "std/crypto/sha256_rt.h"
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_PQ_UNUSED __attribute__((unused))
@@ -60,6 +68,27 @@ MULK_PQ_UNUSED static inline void mulk_chacha20_block(
         MULK_QR(s[3], s[4], s[9], s[14]);
     }
     for (int i = 0; i < 16; ++i) mulk_store_le32(out + i * 4, s[i] + x[i]);
+}
+
+MULK_PQ_UNUSED static inline void mulk_hchacha20(
+    const uint8_t key[32], const uint8_t nonce16[16], uint8_t out_subkey[32]
+) {
+    uint32_t s[16];
+    s[0] = 0x61707865u; s[1] = 0x3320646eu; s[2] = 0x79622d32u; s[3] = 0x6b206574u;
+    for (int i = 0; i < 8; ++i) s[4 + i] = mulk_load_le32(key + i * 4);
+    for (int i = 0; i < 4; ++i) s[12 + i] = mulk_load_le32(nonce16 + i * 4);
+    for (int r = 0; r < 10; ++r) {
+        MULK_QR(s[0], s[4], s[8], s[12]);
+        MULK_QR(s[1], s[5], s[9], s[13]);
+        MULK_QR(s[2], s[6], s[10], s[14]);
+        MULK_QR(s[3], s[7], s[11], s[15]);
+        MULK_QR(s[0], s[5], s[10], s[15]);
+        MULK_QR(s[1], s[6], s[11], s[12]);
+        MULK_QR(s[2], s[7], s[8], s[13]);
+        MULK_QR(s[3], s[4], s[9], s[14]);
+    }
+    for (int i = 0; i < 4; ++i) mulk_store_le32(out_subkey + i * 4, s[i]);
+    for (int i = 0; i < 4; ++i) mulk_store_le32(out_subkey + 16 + i * 4, s[12 + i]);
 }
 
 MULK_PQ_UNUSED static inline void mulk_chacha20_xor(
@@ -254,17 +283,19 @@ MULK_PQ_UNUSED static inline void mulk_hex_encode(const uint8_t* in, size_t nbyt
 MULK_PQ_UNUSED static inline const char* mulk_chacha20_seal_str(
     const char* key_str, const char* nonce_str, const char* plaintext
 ) {
-    static char out_slots[4][1024];
-    static size_t out_slot_idx = 0;
-    char* out_hex = out_slots[out_slot_idx];
-    out_slot_idx = (out_slot_idx + 1u) % 4u;
-    uint8_t key[32], nonce[12], pt[400], ct[400], tag[16];
+    static char out_slots[4][4192];
+    static _Atomic uint32_t out_slot_idx = 0;
+    char* out_hex = out_slots[atomic_fetch_add_explicit(&out_slot_idx, 1u, memory_order_relaxed) & 3u];
+    uint8_t key[32], nonce[12], pt[2048], ct[2048], tag[16];
     mulk_sha256((const uint8_t*)(key_str ? key_str : ""), key_str ? strlen(key_str) : 0u, key);
     uint8_t nhash[32];
     mulk_sha256((const uint8_t*)(nonce_str ? nonce_str : ""), nonce_str ? strlen(nonce_str) : 0u, nhash);
     memcpy(nonce, nhash, 12u);
     size_t plen = plaintext ? strlen(plaintext) : 0u;
-    if (plen > sizeof(pt)) plen = sizeof(pt);
+    if (plen > sizeof(pt)) {
+        fprintf(stderr, "panic: AEAD plaintext length %zu exceeds max %zu bytes\n", plen, sizeof(pt));
+        exit(1);
+    }
     if (plen > 0) memcpy(pt, plaintext, plen);
     mulk_chacha20_poly1305_seal(key, nonce, (const uint8_t*)"mulk", 4u, pt, plen, ct, tag);
     mulk_hex_encode(ct, plen, out_hex);
@@ -279,8 +310,8 @@ MULK_PQ_UNUSED static inline bool mulk_chacha20_open_verify_str(
     size_t hex_len = strlen(sealed_hex);
     if (hex_len < 32u || (hex_len % 2u) != 0) return false;
     size_t ct_len = (hex_len - 32u) / 2u;
-    if (ct_len > 400u) return false;
-    uint8_t key[32], nonce[12], nhash[32], ct[400], tag[16], pt[400];
+    if (ct_len > 2048u) return false;
+    uint8_t key[32], nonce[12], nhash[32], ct[2048], tag[16], pt[2048];
     mulk_sha256((const uint8_t*)(key_str ? key_str : ""), key_str ? strlen(key_str) : 0u, key);
     mulk_sha256((const uint8_t*)(nonce_str ? nonce_str : ""), nonce_str ? strlen(nonce_str) : 0u, nhash);
     memcpy(nonce, nhash, 12u);
@@ -421,25 +452,305 @@ MULK_PQ_UNUSED static inline const char* mulk_x25519_shared_hex(const char* sk_h
     return hex_out;
 }
 
-/* Scalar AEAD wrapper backed by full RFC 8439 ChaCha20-Poly1305 */
+/* Language `Sealed<T>` RFC 8439 XChaCha20-Poly1305 authenticated ciphertext+tag value */
+#ifndef MULK_SEALED_DEFINED
+#define MULK_SEALED_DEFINED 1
+typedef struct MulkSealed {
+    uint8_t nonce[24];
+    uint8_t ct[512];
+    uint8_t tag[16];
+    uint16_t len;
+    uint8_t kind; /* 0 = f64, 1 = i64, 2 = u64, 3 = bool, 4 = str */
+    char hex[1120];
+} MulkSealed;
+
+MULK_PQ_UNUSED static _Atomic uint64_t mulk_aead_nonce_seq = 0;
+
+MULK_PQ_UNUSED static inline void mulk_aead_os_entropy(uint8_t* out, size_t n) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(out, n);
+#elif defined(__linux__)
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = getrandom(out + off, n - off, 0);
+        if (r > 0) {
+            off += (size_t)r;
+            continue;
+        }
+        break;
+    }
+    if (off == n) return;
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f || fread(out, 1u, n, f) != n) {
+        if (f) fclose(f);
+        fprintf(stderr, "panic: AEAD OS entropy source unavailable\n");
+        exit(1);
+    }
+    fclose(f);
+#elif defined(_POSIX_VERSION)
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f || fread(out, 1u, n, f) != n) {
+        if (f) fclose(f);
+        fprintf(stderr, "panic: AEAD /dev/urandom unavailable\n");
+        exit(1);
+    }
+    fclose(f);
+#elif defined(MULK_HAL_BOOT_NONCE_HOOK)
+    MULK_HAL_BOOT_NONCE_HOOK(out, n);
+#else
+#error "mulk AEAD requires OS CSPRNG (arc4random_buf/getrandom//dev/urandom) or MULK_HAL_BOOT_NONCE_HOOK"
+#endif
+}
+
+MULK_PQ_UNUSED static inline void mulk_aead_next_nonce(uint8_t nonce[24]) {
+    uint64_t seq = atomic_fetch_add_explicit(&mulk_aead_nonce_seq, 1ULL, memory_order_relaxed);
+    mulk_aead_os_entropy(nonce, 16u);
+    mulk_store_le64(nonce + 16, seq);
+}
+
+/* RFC 5869 HKDF-SHA256 Extract + Expand for string keys */
+MULK_PQ_UNUSED static inline void mulk_aead_derive_key_str(const char* key_str, uint8_t k32[32]) {
+    const char* s = key_str ? key_str : "";
+    size_t slen = strlen(s);
+    uint8_t prk[32];
+    const uint8_t salt[] = "mulk-aead-hkdf-salt-v2";
+    const uint8_t info[] = "mulk-xchacha20-poly1305-v2";
+    mulk_hmac_sha256(salt, sizeof(salt) - 1u, (const uint8_t*)s, slen, prk);
+    uint8_t expand_in[sizeof(info)];
+    memcpy(expand_in, info, sizeof(info) - 1u);
+    expand_in[sizeof(info) - 1u] = 0x01u;
+    mulk_hmac_sha256(prk, sizeof(prk), expand_in, sizeof(expand_in), k32);
+    memset(prk, 0, sizeof(prk));
+}
+
+MULK_PQ_UNUSED static inline void mulk_aead_derive_key_u64(uint64_t key_u64, uint8_t k32[32]) {
+    uint8_t in[24];
+    memcpy(in, "mulk-key-u64-v1:", 16u);
+    mulk_store_le64(in + 16, key_u64);
+    mulk_sha256(in, sizeof(in), k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_aead_seal_bytes(
+    const uint8_t* pt, uint16_t len, uint8_t kind, const uint8_t k32[32]
+) {
+    MulkSealed out;
+    memset(&out, 0, sizeof(out));
+    if (len > 512u) {
+        fprintf(stderr, "panic: AEAD payload length %u exceeds maximum 512 bytes\n", (unsigned)len);
+        exit(1);
+    }
+    out.len = len;
+    out.kind = kind;
+    mulk_aead_next_nonce(out.nonce);
+    uint8_t subkey[32], subnonce[12];
+    mulk_hchacha20(k32, out.nonce, subkey);
+    memset(subnonce, 0, 4u);
+    memcpy(subnonce + 4u, out.nonce + 16u, 8u);
+    mulk_chacha20_poly1305_seal(subkey, subnonce, (const uint8_t*)"mulk-aead-v2", 12u, pt, len, out.ct, out.tag);
+    memset(subkey, 0, sizeof(subkey));
+    mulk_hex_encode(out.nonce, 24u, out.hex);
+    mulk_hex_encode(out.ct, len, out.hex + 48u);
+    mulk_hex_encode(out.tag, 16u, out.hex + 48u + (size_t)len * 2u);
+    return out;
+}
+
+MULK_PQ_UNUSED static inline void mulk_aead_open_bytes(
+    MulkSealed s, const uint8_t k32[32], uint8_t* pt_out, size_t max_len
+) {
+    if (s.len > max_len || s.len > 512u) {
+        fprintf(stderr, "panic: AEAD payload length mismatch\n");
+        exit(1);
+    }
+    uint8_t subkey[32], subnonce[12];
+    mulk_hchacha20(k32, s.nonce, subkey);
+    memset(subnonce, 0, 4u);
+    memcpy(subnonce + 4u, s.nonce + 16u, 8u);
+    bool ok = mulk_chacha20_poly1305_open(subkey, subnonce, (const uint8_t*)"mulk-aead-v2", 12u, s.ct, s.len, s.tag, pt_out);
+    memset(subkey, 0, sizeof(subkey));
+    if (!ok) {
+        fprintf(stderr, "panic: AEAD authentication failed\n");
+        exit(1);
+    }
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_f64_str(double val, const char* key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_str(key, k32);
+    uint64_t bits = 0;
+    memcpy(&bits, &val, sizeof(bits));
+    mulk_store_le64(pt, bits);
+    return mulk_aead_seal_bytes(pt, 8u, 0u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_f64_u64(double val, uint64_t key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_u64(key, k32);
+    uint64_t bits = 0;
+    memcpy(&bits, &val, sizeof(bits));
+    mulk_store_le64(pt, bits);
+    return mulk_aead_seal_bytes(pt, 8u, 0u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_i64_str(int64_t val, const char* key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_str(key, k32);
+    mulk_store_le64(pt, (uint64_t)val);
+    return mulk_aead_seal_bytes(pt, 8u, 1u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_i64_u64(int64_t val, uint64_t key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_u64(key, k32);
+    mulk_store_le64(pt, (uint64_t)val);
+    return mulk_aead_seal_bytes(pt, 8u, 1u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_bool_str(bool val, const char* key) {
+    uint8_t k32[32], pt[1];
+    mulk_aead_derive_key_str(key, k32);
+    pt[0] = val ? 1u : 0u;
+    return mulk_aead_seal_bytes(pt, 1u, 3u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_bool_u64(bool val, uint64_t key) {
+    uint8_t k32[32], pt[1];
+    mulk_aead_derive_key_u64(key, k32);
+    pt[0] = val ? 1u : 0u;
+    return mulk_aead_seal_bytes(pt, 1u, 3u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_str_str(const char* val, const char* key) {
+    uint8_t k32[32];
+    mulk_aead_derive_key_str(key, k32);
+    const char* s = val ? val : "";
+    size_t slen = strlen(s);
+    if (slen > 511u) {
+        fprintf(stderr, "panic: AEAD string plaintext length %zu exceeds max 511 bytes\n", slen);
+        exit(1);
+    }
+    return mulk_aead_seal_bytes((const uint8_t*)s, (uint16_t)slen, 4u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_str_u64(const char* val, uint64_t key) {
+    uint8_t k32[32];
+    mulk_aead_derive_key_u64(key, k32);
+    const char* s = val ? val : "";
+    size_t slen = strlen(s);
+    if (slen > 511u) {
+        fprintf(stderr, "panic: AEAD string plaintext length %zu exceeds max 511 bytes\n", slen);
+        exit(1);
+    }
+    return mulk_aead_seal_bytes((const uint8_t*)s, (uint16_t)slen, 4u, k32);
+}
+
+MULK_PQ_UNUSED static inline double mulk_decrypt_f64_str(MulkSealed s, const char* key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_str(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    uint64_t bits = 0;
+    for (int i = 0; i < 8; ++i) bits |= ((uint64_t)pt[i]) << (i * 8);
+    double out = 0.0;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+MULK_PQ_UNUSED static inline double mulk_decrypt_f64_u64(MulkSealed s, uint64_t key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_u64(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    uint64_t bits = 0;
+    for (int i = 0; i < 8; ++i) bits |= ((uint64_t)pt[i]) << (i * 8);
+    double out = 0.0;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+MULK_PQ_UNUSED static inline int64_t mulk_decrypt_i64_str(MulkSealed s, const char* key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_str(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= ((uint64_t)pt[i]) << (i * 8);
+    return (int64_t)v;
+}
+
+MULK_PQ_UNUSED static inline int64_t mulk_decrypt_i64_u64(MulkSealed s, uint64_t key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_u64(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= ((uint64_t)pt[i]) << (i * 8);
+    return (int64_t)v;
+}
+
+MULK_PQ_UNUSED static inline bool mulk_decrypt_bool_str(MulkSealed s, const char* key) {
+    uint8_t k32[32], pt[1];
+    mulk_aead_derive_key_str(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    return pt[0] != 0u;
+}
+
+MULK_PQ_UNUSED static inline bool mulk_decrypt_bool_u64(MulkSealed s, uint64_t key) {
+    uint8_t k32[32], pt[1];
+    mulk_aead_derive_key_u64(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    return pt[0] != 0u;
+}
+
+MULK_PQ_UNUSED static inline const char* mulk_decrypt_str_str(MulkSealed s, const char* key) {
+    static char out_slots[8][513];
+    static _Atomic uint32_t out_idx = 0;
+    char* out = out_slots[atomic_fetch_add_explicit(&out_idx, 1u, memory_order_relaxed) & 7u];
+    uint8_t k32[32], pt[512];
+    mulk_aead_derive_key_str(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    memcpy(out, pt, s.len);
+    out[s.len] = '\0';
+    return out;
+}
+
+MULK_PQ_UNUSED static inline const char* mulk_decrypt_str_u64(MulkSealed s, uint64_t key) {
+    static char out_slots[8][513];
+    static _Atomic uint32_t out_idx = 0;
+    char* out = out_slots[atomic_fetch_add_explicit(&out_idx, 1u, memory_order_relaxed) & 7u];
+    uint8_t k32[32], pt[512];
+    mulk_aead_derive_key_u64(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    memcpy(out, pt, s.len);
+    out[s.len] = '\0';
+    return out;
+}
+
+MULK_PQ_UNUSED static inline uint64_t mulk_sealed_tag_u64(MulkSealed s) {
+    uint64_t t = 0;
+    for (int i = 0; i < 8; ++i) t |= ((uint64_t)s.tag[i]) << (i * 8);
+    return t;
+}
+
+MULK_PQ_UNUSED static inline const char* mulk_sealed_hex(MulkSealed s) {
+    static char out_slots[8][1120];
+    static _Atomic uint32_t out_idx = 0;
+    char* out = out_slots[atomic_fetch_add_explicit(&out_idx, 1u, memory_order_relaxed) & 7u];
+    snprintf(out, 1120u, "%s", s.hex);
+    return out;
+}
+#endif
+
+/* Scalar AEAD wrapper backed by full RFC 8439 ChaCha20-Poly1305 (prototype helper) */
 MULK_PQ_UNUSED static inline uint64_t mulk_aead_chacha_seal(
     uint64_t plaintext, uint64_t key, uint64_t nonce
 ) {
-    uint8_t k[32] = {0}, n[12] = {0}, pt[8], ct[8], tag[16];
-    mulk_store_le64(k, key);
-    mulk_store_le64(k + 8, key ^ 0x9e3779b97f4a7c15ULL);
+    uint8_t k[32], n[12] = {0}, pt[8], ct[8], tag[16];
+    mulk_aead_derive_key_u64(key, k);
     mulk_store_le64(n, nonce);
     mulk_store_le64(pt, plaintext);
-    mulk_chacha20_poly1305_seal(k, n, NULL, 0u, pt, 8u, ct, tag);
-    uint64_t c = 0, t = 0;
-    for (int i = 0; i < 8; ++i) {
-        c |= ((uint64_t)ct[i]) << (i * 8);
-        t |= ((uint64_t)tag[i]) << (i * 8);
-    }
-    return c ^ t;
+    mulk_chacha20_poly1305_seal(k, n, (const uint8_t*)"mulk-pq-v1", 10u, pt, 8u, ct, tag);
+    uint64_t t = 0;
+    for (int i = 0; i < 8; ++i) t |= ((uint64_t)tag[i]) << (i * 8);
+    return t;
 }
 
-/* Kyber / ML-KEM Z_3329 NTT 16-lane butterfly checksum */
+/* Lightweight Z_3329 NTT 16-lane prototype checksum (non-cryptographic PQ demo helper) */
 MULK_PQ_UNUSED static inline uint64_t mulk_mlkem_ntt_checksum(uint64_t seed_coeff) {
     uint32_t poly[16];
     for (int i = 0; i < 16; ++i) {
@@ -459,7 +770,8 @@ MULK_PQ_UNUSED static inline uint64_t mulk_mlkem_ntt_checksum(uint64_t seed_coef
     return acc;
 }
 
-MULK_PQ_UNUSED static inline bool mulk_mldsa_verify_sig(uint64_t pk_hash, uint64_t sig_hash) {
+/* Lightweight hash-equality signature verification prototype (NOT FIPS 204 ML-DSA) */
+MULK_PQ_UNUSED static inline bool mulk_mldsa_verify_sig_prototype(uint64_t pk_hash, uint64_t sig_hash) {
     uint64_t diff = pk_hash ^ sig_hash;
     return (diff == 0ULL) && (pk_hash != 0ULL);
 }

@@ -1,0 +1,13 @@
+// expect-reject: E0308
+// GAP (Round 3): `R { small: 999 }` with `small: u8` compiles and prints 231.
+module neg.n25
+import hal.{console}
+record R {
+    small: u8
+}
+task main
+    allow: [console]
+{
+    let r = R { small: 999 }
+    send r.small to console
+}

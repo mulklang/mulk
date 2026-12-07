@@ -1,0 +1,64 @@
+// examples/05_domains/07_cloud_sigv4_http3_pq.mlk
+// Domain Guide 7: Cloud Native (DynamoDB PK/SK + AWS SigV4, HTTP/3 io_uring, MUID-256 PQ, JWT, OpenAPI 3.1)
+// Run:  mulk run examples/05_domains/07_cloud_sigv4_http3_pq.mlk
+// Test: mulk test examples/05_domains/07_cloud_sigv4_http3_pq.mlk
+module examples.domains.cloud_sigv4_http3_pq
+
+import std.data.dynamo.{dynamoOpen, dynamoPutIfAbsent, dynamoUpdateConditional, dynamoQueryPkPrefix, dynamoStreamPoll, dynamoSignSigV4, dynamoClose}
+import std.net.http.{submitHttp3Get}
+import std.net.auth.{signJwtHs256, verifyBearerToken}
+import std.id.{muidNewTyped, muidMask, muidUnmask, muidIsValid}
+import std.crypto.pq.{sealPostQuantum}
+import mulk.schema.{Slug, Port, toOpenApiSchema}
+import std.core.str.{strContains, strEq, strLen}
+import hal.{net, clock, console}
+
+record CloudEndpoint {
+    slug: Slug
+    port: Port
+}
+
+task main
+    memory: noHeap
+    allow: [net, clock, console]
+{
+    // 1. Deterministic AWS SigV4 request authentication + DynamoDB PK/SK conditional state + streams
+    let sig = dynamoSignSigV4(secret "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20261207", "us-east-1", "DynamoDB_20120810.PutItem", "{\"TableName\":\"CloudOrders\"}")
+    assertEq(strLen(sig), 64)
+    let tbl = dynamoOpen("CloudOrders", "local://dynamodb")
+    assert(tbl >= 0)
+    assertEq(dynamoPutIfAbsent(tbl, "TENANT#acme", "ORD#1001", "{\"status\":\"NEW\"}"), 1)
+    assertEq(dynamoPutIfAbsent(tbl, "TENANT#acme", "ORD#1001", "{\"status\":\"DUP\"}"), -2)
+    assertEq(dynamoUpdateConditional(tbl, "TENANT#acme", "ORD#1001", 1, "{\"status\":\"DISPATCHED\"}"), 2)
+    let rows = dynamoQueryPkPrefix(tbl, "TENANT#acme", "ORD#")
+    assert(strContains(rows, "DISPATCHED"))
+    assert(strContains(dynamoStreamPoll(tbl, 0), "MODIFY|TENANT#acme|ORD#1001"))
+    assertEq(dynamoClose(tbl), 0)
+    // 2. io_uring HTTP/3 submission + OpenAPI 3.1 schema export
+    let h3Rc = submitHttp3Get("/v1/cloud/health", 100)
+    assert(h3Rc >= 0)
+    let oapi = toOpenApiSchema(CloudEndpoint)
+    assert(strContains(oapi, "openapi"))
+    // 3. MUID-256 PQ blinded external IDs + HS256 JWT + PQ AEAD frame sealing
+    let internalId = muidNewTyped("cloud_tx")
+    assert(muidIsValid(internalId))
+    let publicId = muidMask(internalId, secret "cloud-blind-secret")
+    assert(strEq(internalId, muidUnmask(publicId, secret "cloud-blind-secret", "cloud_tx")))
+    let jwt = signJwtHs256("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"svc-cloud\"}", "cloud-hmac-2027")
+    assertEq(verifyBearerToken(jwt, "cloud-hmac-2027"), 1)
+    let secret pqKey: u64 = 0x123456789ABCDEF0
+    let sealedVal = declassify(sealPostQuantum(pqKey, 4242, 7), "authenticated cloud packet tag")
+    send publicId to console
+    send sealedVal to console
+}
+
+test "Cloud SigV4 determinism, DynamoDB optimistic locking & MUID masking"
+    allow: [net, clock]
+{
+    let s1 = dynamoSignSigV4(secret "test-aws-key", "20270115", "eu-west-1", "DynamoDB_20120810.GetItem", "{}")
+    let s2 = dynamoSignSigV4(secret "test-aws-key", "20270115", "eu-west-1", "DynamoDB_20120810.GetItem", "{}")
+    assert(strEq(s1, s2))
+    let mid = muidNewTyped("job")
+    let masked = muidMask(mid, secret "k1")
+    assert(strEq(mid, muidUnmask(masked, secret "k1", "job")))
+}

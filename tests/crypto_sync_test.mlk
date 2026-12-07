@@ -59,3 +59,22 @@ test "Lock-free C11 atomic SPSC ring push/pop and rotating FS slots"
     assertEq(fileSize(p), 10)
     assert(deleteFile(p))
 }
+
+test "Language encrypt/decrypt ChaCha20-Poly1305 Sealed<T> round-trip"
+    allow: []
+{
+    let secret kStr = "mulk-aead-roundtrip-key"
+    let sF = encrypt(42.5, using: kStr)
+    assertEq(decrypt(sF, using: kStr), 42.5)
+    let sI = encrypt(1337, using: kStr)
+    assertEq(decrypt(sI, using: kStr), 1337)
+    let longMsg = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefgh"
+    let sLong = encrypt(longMsg, using: kStr)
+    assert(strEq(decrypt(sLong, using: kStr), longMsg))
+    let sB = encrypt(true, using: kStr)
+    assert(decrypt(sB, using: kStr))
+    let sS = encrypt("hello-aead", using: kStr)
+    assert(strEq(decrypt(sS, using: kStr), "hello-aead"))
+    let mac = hmacSha256Hex("key", "msg")
+    assert(strEq(mac, hmacSha256Hex("key", "msg")))
+}

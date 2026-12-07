@@ -1,0 +1,14 @@
+// expect-build-ok
+// GAP (Round 4a, P0-18): `ch.close()` passes sema but reaches clang as `ch.close` (no such member) -> E9000.
+// RFC 0003 specifies `mulk_channel_close`; the surface method must lower to it.
+module neg.n45
+import hal.{console}
+task main
+    allow: [console]
+{
+    let ch = channel(2)
+    send 7 to ch
+    let v = latest ch.tryRecv() or -1
+    ch.close()
+    send v to console
+}

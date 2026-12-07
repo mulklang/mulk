@@ -1,0 +1,10 @@
+// expect-reject: E0290
+// GAP (Round 3): importing a std module that does not exist builds silently.
+module neg.n21
+import std.crypto.doesnotexist
+import hal.{console}
+task main
+    allow: [console]
+{
+    send "built anyway" to console
+}

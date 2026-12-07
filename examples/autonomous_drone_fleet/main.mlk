@@ -1,0 +1,109 @@
+// examples/autonomous_drone_fleet/main.mlk
+// Autonomous Drone Fleet Controller:
+// 2 kHz Zero-Heap Stabilizer -> CAN-FD / EtherCAT -> SPSC Ring -> Edge SQLite @outbox -> WS/SSE Telemetry
+module examples.autonomous_drone_fleet.main
+
+import examples.autonomous_drone_fleet.kinematics.{LidarFrameVec, transformLidarToBody, computePitchTorque, scoreObstacleCostInt8}
+import std.units.{Meters, Radians, NmPerRad}
+import std.robot.fieldbus.{openCanFd, sendCanFdOn, closeCanFd, exchangeEcatPdo}
+import std.robot.supervisor.{superviseIsolatedWorker}
+import std.sync.{ringOpen, ringPush, ringPop, ringClose}
+import std.id.{muidNewTyped, muidIsValid}
+import mulk.db.{dbOpenSqlite, dbSql, dbInsertRow, dbOutboxPush, dbClose}
+import mulk.web.{webSseStreamOpen, webSsePublish, webSsePollSince, webSseStreamClose, webWsChannelOpen, webWsSendText, webWsRecvText, webWsClose}
+import std.core.str.{strContains, strEq}
+import hal.{canBus, npu0, clock, fs, net, console}
+
+route GET "/v1/uav/health"
+    expose: [.http]
+    allow: [console]
+{
+    send "uav_healthy" to console
+}
+
+route WS "/v1/uav/rc"
+    expose: [.http]
+    allow: [net, console]
+{
+    let ch = webWsChannelOpen("/v1/uav/rc")
+    let _ = webWsSendText(ch, "{\"mode\":\"AUTO_HOLD\",\"armed\":true}")
+    let cmd = webWsRecvText(ch)
+    send cmd to console
+    let _ = webWsClose(ch, 1000)
+}
+
+route SSE "/v1/uav/telemetry"
+    expose: [.http]
+    allow: [net, console]
+{
+    let s = webSseStreamOpen("/v1/uav/telemetry")
+    let _ = webSsePublish(s, "attitude", "{\"pitch\":0.02,\"alt\":18.4}", 500)
+    let wire = webSsePollSince(s, 0)
+    send wire to console
+    let _ = webSseStreamClose(s)
+}
+
+func stabilizeStep() -> i64
+    memory: noHeap
+    allow: [canBus, npu0, console]
+{
+    let _ = npu0
+    let bodyPt = transformLidarToBody(LidarFrameVec { x: 4.0.m, y: -0.2.m }, 0.25.m)
+    let torque = computePitchTorque(0.20.rad, 45.0.NmPerRad)
+    let cost = scoreObstacleCostInt8()
+    let bus = openCanFd("vcan0")
+    let sentTorque = sendCanFdOn(bus, 288, 9000)
+    let _ = exchangeEcatPdo(1, sentTorque)
+    let _ = closeCanFd(bus)
+    assert(bodyPt.forward > 4.2.m)
+    assert(torque > 8.9.Nm)
+    assertEq(cost, 40)
+    send torque to console
+    return sentTorque
+}
+
+task stabilize2kHz
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, npu0, console]
+{
+    let _ = stabilizeStep()
+}
+
+task main
+    memory: noHeap
+    allow: [canBus, npu0, clock, fs, console]
+{
+    // 1. Run 2 kHz zero-heap stabilizer & isolated worker recovery check
+    assertEq(stabilizeStep(), 9000)
+    let restarts = superviseIsolatedWorker(1, 3)
+    assertEq(restarts, 1)
+    // 2. Push high-rate telemetry across SPSC lock-free ring buffer
+    let ring = ringOpen()
+    assert(ring >= 0)
+    assert(ringPush(ring, 184))
+    let sample = ringPop(ring, -1)
+    assertEq(sample, 184)
+    assertEq(ringClose(ring), 0)
+    // 3. Persist blackbox frame & queue offline cloud @outbox sync
+    let flightId = muidNewTyped("uav")
+    assert(muidIsValid(flightId))
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assert(dbSql(db, "CREATE TABLE IF NOT EXISTS flight_log (id TEXT, status TEXT, rev INT, key TEXT, value TEXT, amount INT)") >= 0)
+    assert(dbInsertRow(db, "flight_log", flightId, "NOMINAL", 184) >= 0)
+    assert(dbOutboxPush(db, "fleet.blackbox", flightId) >= 0)
+    assertEq(dbClose(db), 0)
+    // 4. Stream live ground-control telemetry via SSE + WebSocket
+    let sse = webSseStreamOpen("/v1/uav/telemetry")
+    assertEq(webSsePublish(sse, "takeoff", flightId, 1000), 1)
+    assertEq(webSsePublish(sse, "cruise", "{\"spd\":12.5}", 0), 2)
+    let sseOut = webSsePollSince(sse, 1)
+    assert(strContains(sseOut, "id: 2\nevent: cruise\n"))
+    assertEq(webSseStreamClose(sse), 0)
+    let ws = webWsChannelOpen("/v1/uav/rc")
+    assertEq(webWsSendText(ws, "RTH_ARMED"), 9)
+    assert(strEq(webWsRecvText(ws), "RTH_ARMED"))
+    assertEq(webWsClose(ws, 1000), 1000)
+    send "autonomous_drone_fleet ok" to console
+}

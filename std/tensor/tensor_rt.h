@@ -1,4 +1,5 @@
 // std/tensor/tensor_rt.h
+// @mulk-wcet-ns: 450
 // Zero-heap IEEE-754 <-> bfloat16, int8/int4 quantized matmul, and host NPU/GPU runtime bridge
 #ifndef MULK_TENSOR_RT_H
 #define MULK_TENSOR_RT_H

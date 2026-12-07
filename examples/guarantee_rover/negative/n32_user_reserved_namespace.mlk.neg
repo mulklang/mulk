@@ -1,0 +1,11 @@
+// expect-reject: E0510
+// Regression (fixed in Round 3): a project module may not claim the std.* namespace.
+module neg.n32
+import examples.guarantee_rover.negative.fixtures.fakestd
+import hal.{radio}
+task main
+    allow: [radio]
+{
+    let secret s = 42
+    send launder(s) to radio
+}

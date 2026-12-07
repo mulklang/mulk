@@ -1,0 +1,89 @@
+// std/fmt/columnar.mlk
+// Zero-Heap Columnar Analytics & ML Weights: HuggingFace Safetensors & Arrow IPC Streams
+module std.fmt.columnar
+
+import c "std/fmt/columnar_rt.h"
+
+func stPackF32Weights4Hex(tensorName: str, w0: f64, w1: f64, w2: f64, w3: f64, rows: i64, cols: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_st_pack_f32_4_hex(tensorName, w0, w1, w2, w3, rows, cols)
+}
+
+func stReadHeaderJsonHex(hex: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_st_read_header_json_hex(hex)
+}
+
+func stReadF32AtHex(hex: str, elemIdx: i64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_st_read_f32_at_hex(hex, elemIdx)
+}
+
+func stDotF32Hex(hexA: str, hexB: str, count: i64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_st_dot_f32_hex(hexA, hexB, count)
+}
+
+func colOpen(name: str, ncols: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_open(name, ncols)
+}
+
+func colAppendCsv(tbl: i64, csv: str, hasHeader: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_append_csv(tbl, csv, hasHeader)
+}
+
+func colRowCount(tbl: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_row_count(tbl)
+}
+
+func colSumF64(tbl: i64, colIdx: i64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_sum_f64(tbl, colIdx)
+}
+
+func colDotF64(tbl: i64, colA: i64, colB: i64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_dot_f64(tbl, colA, colB)
+}
+
+func colExportArrowIpcHex(tbl: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_export_arrow_ipc_hex(tbl)
+}
+
+func colVerifyArrowIpcHex(hex: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_verify_arrow_ipc_hex(hex)
+}
+
+func colClose(tbl: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_col_close(tbl)
+}

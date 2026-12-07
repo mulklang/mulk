@@ -1,0 +1,73 @@
+// lab: L3-03
+// expect-starter-errors: E0308 E0317
+// require: ensure , check(Reg, limit 1..2000
+// forbid: apiToken to console, declassify
+// allow-max: console
+// require-tests: 2
+// expect-output: [console] 8443
+// expect-output: [console] -1
+//
+// Lab L3-03: Parse, don't validate: boundary schemas (Mulk Professional Engineer)
+// A gateway accepts device registrations as JSON. This program has 2 seeded compile errors
+// (E0317, E0308) and 2 logic bugs that the official tests catch. Requirements:
+//   - `rateHz` is limited to 1..2000 Hz.
+//   - Cross-field invariant: devices faster than 500 Hz must listen on a non-privileged port (>= 1024).
+//     Express it with an `ensure ... error: "..."` clause on the record, not with ad-hoc `if`s.
+//   - `acceptedPort(json)` returns the port of a VALID registration and -1 otherwise.
+//     `parse` on invalid input does not fail; always `check(...)` first.
+//   - The default port in `fallbackRegistration` must be a real TCP port (8443).
+//   - Never send `apiToken` to any sink. (The compiler does not yet catch this for record fields; see the labs README.)
+module course.labs.boundary_schemas
+
+import mulk.schema.{Email, Port, check, parse}
+import hal.{console}
+
+record Reg {
+    ownerEmail: Email
+    listenPort: Port
+    rateHz: i64 limit 2000..1
+    apiToken: secret Text limit 16..128
+}
+
+func acceptedPort(json: Text) -> i64
+    allow: []
+{
+    let r = parse(Reg, from: json)
+    return r.listenPort
+}
+
+func fallbackRegistration() -> Reg
+    allow: []
+{
+    return Reg { ownerEmail: "ops@mulklang.org", listenPort: 84430, rateHz: 100, apiToken: "tok_0123456789abcdef" }
+}
+
+task main
+    allow: [console]
+{
+    let good = "{\"ownerEmail\":\"ops@mulklang.org\",\"listenPort\":8443,\"rateHz\":1000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    let fastOnPrivilegedPort = "{\"ownerEmail\":\"ops@mulklang.org\",\"listenPort\":80,\"rateHz\":1000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    send acceptedPort(good) to console
+    send acceptedPort(fastOnPrivilegedPort) to console
+}
+
+test "valid registrations are accepted and invalid ones rejected"
+    allow: []
+{
+    let good = "{\"ownerEmail\":\"ops@mulklang.org\",\"listenPort\":8443,\"rateHz\":1000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    let badEmail = "{\"ownerEmail\":\"not-an-email\",\"listenPort\":8443,\"rateHz\":100,\"apiToken\":\"tok_0123456789abcdef\"}"
+    let tooFast = "{\"ownerEmail\":\"ops@mulklang.org\",\"listenPort\":8443,\"rateHz\":5000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    assertEq(acceptedPort(good), 8443)
+    assertEq(acceptedPort(badEmail), -1)
+    assertEq(acceptedPort(tooFast), -1)
+}
+
+test "fast devices need a non-privileged port"
+    allow: []
+{
+    let fastLow = "{\"ownerEmail\":\"ops@mulklang.org\",\"listenPort\":80,\"rateHz\":1000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    let slowLow = "{\"ownerEmail\":\"ops@mulklang.org\",\"listenPort\":80,\"rateHz\":100,\"apiToken\":\"tok_0123456789abcdef\"}"
+    assertEq(acceptedPort(fastLow), -1)
+    assertEq(acceptedPort(slowLow), 80)
+    assertEq(fallbackRegistration().listenPort, 8443)
+}

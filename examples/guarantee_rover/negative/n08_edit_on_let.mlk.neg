@@ -1,0 +1,15 @@
+// expect-reject: E0304
+module neg.n08
+import hal.{console}
+func bump(edit x: i64)
+    allow: []
+{
+    x = x + 1
+}
+task main
+    allow: [console]
+{
+    let v: i64 = 1
+    bump(v)
+    send v to console
+}

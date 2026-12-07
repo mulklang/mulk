@@ -1,0 +1,15 @@
+// expect-runtime-fail
+module neg.n36
+import hal.{console}
+func z() -> u64
+    allow: []
+{
+    return 0
+}
+task main
+    allow: [console]
+{
+    let one: u64 = 1
+    let x: u64 = z() - one
+    send x to console
+}
