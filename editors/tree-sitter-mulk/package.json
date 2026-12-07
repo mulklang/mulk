@@ -1,0 +1,15 @@
+{
+  "name": "tree-sitter-mulk",
+  "version": "0.1.0",
+  "description": "Mulk programming language grammar for Tree-sitter",
+  "main": "bindings/node",
+  "license": "Apache-2.0 OR MIT",
+  "keywords": ["tree-sitter", "mulk", "robotics", "zero-trust"],
+  "tree-sitter": [
+    {
+      "scope": "source.mulk",
+      "file-types": ["mlk"],
+      "highlights": "queries/highlights.scm"
+    }
+  ]
+}

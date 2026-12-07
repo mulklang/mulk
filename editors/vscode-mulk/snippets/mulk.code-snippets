@@ -1,0 +1,183 @@
+{
+  "Zero-Heap Task": {
+    "prefix": "task",
+    "body": [
+      "task ${1:main}",
+      "    memory: noHeap",
+      "    allow: [${2:console}]",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Zero-heap Mulk task declaration"
+  },
+  "Hard Real-Time 2kHz Task": {
+    "prefix": "rt",
+    "body": [
+      "task ${1:controlLoop}",
+      "    every: ${2:500.us}",
+      "    memory: noHeap",
+      "    allow: [${3:canBus, console}]",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Hard real-time periodic task with static WCET check"
+  },
+  "Pure Function": {
+    "prefix": "func",
+    "body": [
+      "func ${1:compute}(${2:x: i64}) -> ${3:i64}",
+      "    memory: noHeap",
+      "    allow: []",
+      "{",
+      "    return ${4:x}",
+      "}"
+    ],
+    "description": "Pure zero-heap function"
+  },
+  "@abi(stable) Function": {
+    "prefix": "abi",
+    "body": [
+      "@abi(stable)",
+      "func ${1:exportedApi}(${2:a: i64}) -> ${3:i64}",
+      "    memory: noHeap",
+      "    allow: []",
+      "{",
+      "    return ${4:a}",
+      "}"
+    ],
+    "description": "Stable C ABI exported Mulk function"
+  },
+  "Schema Record": {
+    "prefix": "record",
+    "body": [
+      "record ${1:Request} {",
+      "    ${2:id}: ${3:Muid}",
+      "    ${4:port}: Port",
+      "    ${5:token}: secret str limit 16..64",
+      "}"
+    ],
+    "description": "Record with mulk.schema validators (Muid/Port) and secret field"
+  },
+  "MUID-256 PQ Entity Pair": {
+    "prefix": "muid",
+    "body": [
+      "table record ${1:Customer} {",
+      "    @key id: Muid<${1:Customer}>",
+      "    email: Email",
+      "}",
+      "",
+      "let ${2:custId} = muidNewFor(${1:Customer})",
+      "let ${3:pubToken} = muidMask(${2:custId}, secret \"${4:api_blind_key}\")"
+    ],
+    "description": "Post-Quantum 256-bit Muid<T> phantom-typed table & blinded token"
+  },
+  "mulk.db Table Record": {
+    "prefix": "table",
+    "body": [
+      "@tenantScoped(\"${1:orgId}\")",
+      "@outbox",
+      "table record ${2:Orders} {",
+      "    @key     id: Muid<${2:Orders}>",
+      "    @index   ${1:orgId}: Uuid",
+      "    status: Text = \"Pending\"",
+      "    @version rev: u64 = 1",
+      "}"
+    ],
+    "description": "Compile-time verified tenant-scoped database table record"
+  },
+  "mulk.db Fluent Scoped Query": {
+    "prefix": "orm",
+    "body": [
+      "if let ${1:row} = ${2:db}.scoped(to: ${3:orgId}).from(${4:Orders}).select(${5:OrderSummary}).whereIf(${6:statusFilter != \"\"}, \"${7:status}\", ${8:statusFilter}).orderBy(\"${9:rev DESC}\").limit(${10:1}).first() {",
+      "    $0",
+      "}"
+    ],
+    "description": "Zero-heap tenant-scoped ORM query builder chain with projection"
+  },
+  "Zero-Injection Parameterized SQL": {
+    "prefix": "sql",
+    "body": [
+      "assert(sql(${1:db}, \"SELECT id FROM ${2:orders} WHERE org_id = \\(${3:orgId}) AND status = \\(${4:status})\") >= 0)"
+    ],
+    "description": "Compile-time checked parameterized SQL lowered to ?1, ?2 prepared binds"
+  },
+  "Load .env Config": {
+    "prefix": "dotenv",
+    "body": [
+      "let loaded = loadDotEnv(\"${1:.env}\")",
+      "let cfg = parse(${2:AppEnvConfig}, env: \"\")"
+    ],
+    "description": "Load .env file and parse validated config via mulk.schema"
+  },
+  "Redis / Valkey Client": {
+    "prefix": "redis",
+    "body": [
+      "let rConn = redisConnect(\"${1:valkey://127.0.0.1:6379}\")",
+      "redisSet(rConn, \"${2:key}\", \"${3:value}\")",
+      "let ${4:val} = redisGet(rConn, \"${2:key}\")",
+      "redisClose(rConn)"
+    ],
+    "description": "Zero-heap Redis/Valkey RESP3 cache flow"
+  },
+  "BullMQ Worker Queue": {
+    "prefix": "bullmq",
+    "body": [
+      "let q = queueOpen(\"${1:jobs}\", ${2:rConn})",
+      "let jobId = queueAdd(q, \"${3:process-item}\", ${4:payload}, 1)",
+      "let nextId = queueTakeNext(q)",
+      "queueComplete(q, nextId)"
+    ],
+    "description": "BullMQ job queue enqueue + process backed by Redis/Valkey"
+  },
+  "mulk.web Route Endpoint": {
+    "prefix": "route",
+    "body": [
+      "route ${1:POST} \"${2:/v1/orders}\"",
+      "    expose: [.http, .mcpTool]",
+      "    crypto: .pqcHybrid",
+      "    allow: [${3:db, net, console}]",
+      "    within: ${4:2.s}",
+      "{",
+      "    $0",
+      "}"
+    ],
+    "description": "Zero-GC capability-scoped mulk.web endpoint"
+  },
+  "mulk.web WebSocket Route & Channel": {
+    "prefix": "ws",
+    "body": [
+      "route WS \"${1:/v1/ws}\"",
+      "    expose: [.http]",
+      "    allow: [${2:net, console}]",
+      "{",
+      "    let ch = webWsChannelOpen(\"${1:/v1/ws}\")",
+      "    webWsSendText(ch, \"${3:ready}\")",
+      "    let msg = webWsRecvText(ch)",
+      "    $0",
+      "}"
+    ],
+    "description": "Native RFC 6455 WebSocket route and zero-heap frame channel"
+  },
+  "mulk.web Server-Sent Events Stream": {
+    "prefix": "sse",
+    "body": [
+      "let ${1:sseStream} = webSseStreamOpen(\"${2:/v1/events}\")",
+      "let _ = webSsePublish(${1:sseStream}, \"${3:tick}\", ${4:payload}, 3000)",
+      "let wireBatch = webSsePollSince(${1:sseStream}, ${5:0})"
+    ],
+    "description": "Native Server-Sent Events (text/event-stream) stream with Last-Event-ID replay"
+  },
+  "Native Unit Test": {
+    "prefix": "test",
+    "body": [
+      "test \"${1:behavior holds}\"",
+      "    allow: [${2:console}]",
+      "{",
+      "    assertEq(${3:1 + 1}, ${4:2})",
+      "}"
+    ],
+    "description": "Embedded Mulk unit test block"
+  }
+}

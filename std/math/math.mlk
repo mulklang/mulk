@@ -1,0 +1,110 @@
+// std/math/math.mlk
+// Pure zero-heap math functions for Mulk programs
+module std.math
+
+import c "std/math/math_rt.h"
+
+func abs(x: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_abs(x)
+}
+
+func absI64(x: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_abs_i64(x)
+}
+
+func min(a: f64, b: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_min(a, b)
+}
+
+func max(a: f64, b: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_max(a, b)
+}
+
+func minI64(a: i64, b: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_min_i64(a, b)
+}
+
+func maxI64(a: i64, b: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_max_i64(a, b)
+}
+
+func clamp(x: f64, lo: f64, hi: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_clamp(x, lo, hi)
+}
+
+func clampI64(x: i64, lo: i64, hi: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_clamp_i64(x, lo, hi)
+}
+
+func sqrt(x: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_sqrt(x)
+}
+
+func sin(x: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_sin(x)
+}
+
+func cos(x: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_cos(x)
+}
+
+func atan2(y: f64, x: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_atan2(y, x)
+}
+
+func pow(base: f64, ex: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_pow(base, ex)
+}
+
+func exp(x: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_exp(x)
+}
+
+func log(x: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_math_log(x)
+}

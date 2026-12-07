@@ -1,0 +1,95 @@
+// examples/alpha3_concurrency_traits.mlk
+// v0.1-alpha-3: Generics, Traits, Scoped Typed Errors (`throws`/`or fail`),
+// `if let` / `?.`, Bounded Zero-GC `Channel`, `within:`, `parallel`, `supervise` & Deductive Contracts
+module examples.alpha3_concurrency_traits
+
+import hal.console
+
+trait SensorReader {
+    func calibrationBias() -> i64
+}
+
+record NodeConfig {
+    nodeId: i64
+    port: i64
+}
+
+record ImuNode {
+    gain: i64
+}
+
+impl SensorReader for ImuNode {
+    func calibrationBias() -> i64
+        memory: noHeap
+        allow: []
+    {
+        return 7
+    }
+}
+
+func clampGeneric<T>(x: T, lo: T, hi: T) -> T
+    memory: noHeap
+    allow: []
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func validatePort(p: i64) -> i64 throws(Text)
+    memory: noHeap
+    allow: []
+    requires: p > 0
+    ensures: result >= 1
+{
+    if p > 65535 {
+        return 8080
+    }
+    return p
+}
+
+func relayPort(p: i64) -> i64 throws(Text)
+    memory: noHeap
+    allow: []
+    requires: p > 0
+{
+    let checked = validatePort(p) or fail "invalid_port"
+    return checked
+}
+
+task orchestrate
+    allow: [console]
+{
+    // 1. Generic monomorphized clamp + Trait implementation + Deductive contract check
+    let scaled = clampGeneric(42, 0, 100)
+    let bias = ImuNode.calibrationBias()
+    send scaled to console
+    // 2. Scoped typed error unwrap + Optional chaining `?.` on record
+    let portVal = relayPort(8443) ?? 8080
+    send portVal to console
+    let maybeCfg: NodeConfig? = some(NodeConfig(1, 777))
+    let optPort = maybeCfg?.port ?? 0
+    send optPort to console
+    // 3. Bounded zero-GC Channel + `if let` + structured concurrency (`within`, `parallel`, `supervise`)
+    let ch: Channel<i64, 8> = channel(8)
+    ch.send(bias)
+    if let recvBias = ch.recv() {
+        within: 50.ms {
+            parallel {
+                {
+                    send recvBias to console
+                }
+                {
+                    send "parallel_ok" to console
+                }
+            }
+        }
+    }
+    supervise {
+        send "supervise_ok" to console
+    }
+}

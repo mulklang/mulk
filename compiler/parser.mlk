@@ -1,0 +1,116 @@
+// compiler/parser.mlk
+module compiler.parser
+
+enum PrecedenceOp {
+    OrOp
+    AndOp
+    CmpOp
+    AddOp
+    MulOp
+}
+
+record ParseState {
+    tokenIndex: u32
+    errorCount: u32
+    panicMode: bool
+}
+
+func infixLeftBp(opTag: u8) -> u8
+    memory: noHeap
+    allow: []
+{
+    if opTag == 1 {
+        return 1
+    }
+    if opTag == 2 {
+        return 2
+    }
+    if opTag >= 3 && opTag <= 8 {
+        return 3
+    }
+    if opTag == 9 || opTag == 10 {
+        return 4
+    }
+    if opTag >= 11 && opTag <= 13 {
+        return 5
+    }
+    return 0
+}
+
+func infixRightBp(opTag: u8) -> u8
+    memory: noHeap
+    allow: []
+{
+    let lbp = infixLeftBp(opTag)
+    if lbp == 0 {
+        return 0
+    }
+    return lbp + 1
+}
+
+func isStmtSyncBoundary(tokTag: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    // RBrace(8), Let(20), Var(21), Send(22), Return(23), For(24), If(25)
+    if tokTag == 8 {
+        return true
+    }
+    if tokTag >= 20 && tokTag <= 25 {
+        return true
+    }
+    return false
+}
+
+// Classifies top-level declaration kind from ASCII keyword prefix bytes:
+// 1=module, 2=import, 3=task, 4=func, 5=let, 6=send, 0=other
+func classifyKeywordPrefix(b0: u8, b1: u8, b2: u8, b3: u8) -> u8
+    memory: noHeap
+    allow: []
+{
+    // "modu" -> 1
+    if b0 == 109 && b1 == 111 && b2 == 100 && b3 == 117 {
+        return 1
+    }
+    // "impo" -> 2
+    if b0 == 105 && b1 == 109 && b2 == 112 && b3 == 111 {
+        return 2
+    }
+    // "task" -> 3
+    if b0 == 116 && b1 == 97 && b2 == 115 && b3 == 107 {
+        return 3
+    }
+    // "func" -> 4
+    if b0 == 102 && b1 == 117 && b2 == 110 && b3 == 99 {
+        return 4
+    }
+    // "let" (starts with 'l','e','t') -> 5
+    if b0 == 108 && b1 == 101 && b2 == 116 {
+        return 5
+    }
+    // "send" -> 6
+    if b0 == 115 && b1 == 101 && b2 == 110 && b3 == 100 {
+        return 6
+    }
+    // "reco" / "tabl" -> 7
+    if (b0 == 114 && b1 == 101 && b2 == 99 && b3 == 111) || (b0 == 116 && b1 == 97 && b2 == 98 && b3 == 108) {
+        return 7
+    }
+    // "enum" -> 8
+    if b0 == 101 && b1 == 110 && b2 == 117 && b3 == 109 {
+        return 8
+    }
+    // "whil" -> 9
+    if b0 == 119 && b1 == 104 && b2 == 105 && b3 == 108 {
+        return 9
+    }
+    // "test" -> 10
+    if b0 == 116 && b1 == 101 && b2 == 115 && b3 == 116 {
+        return 10
+    }
+    // "rout" / "endp" -> 11
+    if (b0 == 114 && b1 == 111 && b2 == 117 && b3 == 116) || (b0 == 101 && b1 == 110 && b2 == 100 && b3 == 112) {
+        return 11
+    }
+    return 0
+}

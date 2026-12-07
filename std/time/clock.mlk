@@ -1,0 +1,27 @@
+// std/time/clock.mlk
+// Deterministic monotonic and wall-clock utilities (`allow: [clock]`)
+module std.time.clock
+
+import c "std/time/clock_rt.h"
+import hal.{clock}
+
+func monotonicNs() -> i64
+    memory: noHeap
+    allow: [clock]
+{
+    return mulk_clock_monotonic_ns()
+}
+
+func unixMs() -> i64
+    memory: noHeap
+    allow: [clock]
+{
+    return mulk_clock_unix_ms()
+}
+
+func sleepMs(ms: i64) -> i64
+    memory: noHeap
+    allow: [clock]
+{
+    return mulk_clock_sleep_ms(ms)
+}

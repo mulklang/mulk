@@ -1,0 +1,30 @@
+// compiler/codegen.mlk
+module compiler.codegen
+
+enum TargetArch {
+    X86_64,
+    Arm64,
+    RiscV64,
+    ThumbV8M
+}
+
+record CodegenUnit {
+    arch: TargetArch,
+    noHeapVerified: bool,
+    wcetBudgetNs: u64,
+    emittedBytes: u64
+}
+
+func isEmbeddedTarget(archTag: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    return archTag == 3
+}
+
+func estimateCodeBytes(instrCount: u32) -> u64
+    memory: noHeap
+    allow: []
+{
+    return instrCount * 4
+}

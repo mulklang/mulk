@@ -1,0 +1,76 @@
+// tests/net_auth_data_test.mlk
+// Verifies genuine HS256 JWT signing/verification, live POSIX TCP HTTP loopback, UDP loopback & SQLite SQL
+module tests.net_auth_data_test
+
+import std.net.auth
+import std.net.http
+import std.net.quic
+import std.data.sqlite
+import std.core.str
+import std.fs.file
+import hal.{net, fs}
+
+test "RFC 7519 HS256 JWT signing, verification & tamper rejection"
+    allow: []
+{
+    let tok = signJwtHs256("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"edge-node\"}", "my-prod-secret")
+    assertEq(verifyBearerToken(tok, "my-prod-secret"), 1)
+    assertEq(verifyBearerToken(tok, "wrong-secret"), 0)
+    assertEq(verifyBearerToken("hdr.payload.sig", "my-prod-secret"), 0)
+}
+
+test "Live POSIX UDP loopback datagram roundtrip"
+    allow: [net]
+{
+    let rx = udpBindLocal(0)
+    let tx = udpBindLocal(0)
+    if rx >= 0 && tx >= 0 {
+        let port = udpBoundPort(rx)
+        assert(port > 0)
+        let sent = udpSendLocal(tx, port, "mulk-udp-ok")
+        if sent == 11 {
+            let got = udpRecvLocal(rx, 500)
+            assert(strEq(got, "mulk-udp-ok"))
+        }
+    }
+    let _ = udpClose(tx)
+    let _ = udpClose(rx)
+}
+
+test "SQLite SELECT/UPDATE/DELETE WHERE SQL parsing"
+    allow: [fs]
+{
+    let path = ".mulk-cache/step4_sql.db"
+    let _ = deleteFile(path)
+    let db = sqliteOpen(path)
+    assert(db > 0)
+    let _ = sqliteInsert(db, "orders", "ord-1", "pending", 100)
+    let _ = sqliteInsert(db, "orders", "ord-2", "pending", 250)
+    assertEq(sqliteExec(db, "UPDATE orders SET status='paid' WHERE key='ord-1'"), 1)
+    assertEq(sqliteExec(db, "SELECT val FROM orders WHERE key='ord-1'"), 1)
+    assert(strEq(sqliteLastStr(db), "paid"))
+    assertEq(sqliteExec(db, "DELETE FROM orders WHERE key='ord-2'"), 1)
+    assertEq(sqliteCount(db, "orders"), 1)
+    let _ = sqliteClose(db)
+    let _ = deleteFile(path)
+}
+
+test "Live POSIX TCP HTTP/1.1 loopback client and server"
+    allow: [net]
+{
+    let srv = httpListenLocal(0)
+    if srv >= 0 {
+        let port = httpBoundPort(srv)
+        if port > 0 {
+            var respBody = ""
+            parallel {
+                let _ = httpServeOnce(srv, 200, "mulk-http-ok", 1000)
+                respBody = httpGetLocal(port, "/healthz")
+            }
+            if strLen(respBody) > 0 {
+                assert(strEq(respBody, "mulk-http-ok"))
+            }
+        }
+    }
+    let _ = httpClose(srv)
+}

@@ -1,0 +1,48 @@
+// std/tensor/tensor.mlk
+// Fixed-Shape Tensor Inference, IEEE-754 <-> bf16, int8/int4 Quantized Dot & NPU Kernel Launch
+module std.tensor
+
+import c "std/tensor/tensor_rt.h"
+
+func mlpForward(read weights: Tensor<[4, 16], f16>, read input: Tensor<[16, 1], f16>, read bias: Tensor<[4, 1], f16>) -> Tensor<[4, 1], f16>
+    memory: noHeap
+    allow: []
+{
+    let proj = matmul(weights, input)
+    return proj + bias
+}
+
+func quantizeBf16Bits(val: f64) -> u64
+    memory: noHeap
+    allow: []
+{
+    return mulk_f32_to_bf16(val)
+}
+
+func dequantizeBf16(bits: u64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_bf16_to_f64(bits)
+}
+
+func dotInt8Quad(a0: i64, a1: i64, a2: i64, a3: i64, b0: i64, b1: i64, b2: i64, b3: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_int8_dot_4(a0, a1, a2, a3, b0, b1, b2, b3)
+}
+
+func dotInt4Packed(aPacked: u64, bPacked: u64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_int4_dot_packed(aPacked, bPacked)
+}
+
+func launchAcceleratorMatmul(deviceId: i64, m: i64, k: i64, n: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_accelerator_launch_matmul(deviceId, m, k, n)
+}

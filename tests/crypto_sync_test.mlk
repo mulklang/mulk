@@ -1,0 +1,61 @@
+// tests/crypto_sync_test.mlk
+// Verifies NIST SHA-256 vector, RFC 8439 ChaCha20-Poly1305 AEAD, RFC 7748 X25519 & C11 SPSC Ring
+module tests.crypto_sync_test
+
+import std.crypto
+import std.sync
+import std.core.str
+import std.fs.file
+import hal.{fs}
+
+test "FIPS 180-4 SHA-256 NIST vector"
+    allow: []
+{
+    let d = sha256Hex("abc")
+    assert(strEq(d, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+}
+
+test "RFC 8439 ChaCha20-Poly1305 AEAD seal & tamper rejection"
+    allow: []
+{
+    let sealed = chachaSealStr("mulk-root-key", "nonce-1", "telemetry-ok")
+    assert(chachaOpenVerifyStr("mulk-root-key", "nonce-1", sealed, "telemetry-ok"))
+    assert(!chachaOpenVerifyStr("wrong-key", "nonce-1", sealed, "telemetry-ok"))
+    assert(!chachaOpenVerifyStr("mulk-root-key", "nonce-1", sealed, "tampered"))
+}
+
+test "RFC 7748 X25519 Diffie-Hellman shared secret"
+    allow: []
+{
+    let aliceSk = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+    let bobSk = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+    let alicePk = x25519PublicHex(aliceSk)
+    let bobPk = x25519PublicHex(bobSk)
+    assert(strEq(alicePk, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+    assert(strEq(bobPk, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"))
+    let sAlice = x25519SharedHex(aliceSk, bobPk)
+    let sBob = x25519SharedHex(bobSk, alicePk)
+    assert(strEq(sAlice, sBob))
+    assert(strEq(sAlice, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"))
+}
+
+test "Lock-free C11 atomic SPSC ring push/pop and rotating FS slots"
+    allow: [fs]
+{
+    let r = ringOpen()
+    assert(r > 0)
+    assert(ringPush(r, 111))
+    assert(ringPush(r, 222))
+    assertEq(ringLen(r), 2)
+    assertEq(ringPop(r, -1), 111)
+    assertEq(ringPop(r, -1), 222)
+    assertEq(ringPop(r, -1), -1)
+    ringClose(r)
+    let p = ".mulk-cache/fs_slot_test.txt"
+    let _ = writeFileStr(p, "alpha")
+    let _ = appendFileStr(p, "-beta")
+    let s = readFileStr(p)
+    assert(strEq(s, "alpha-beta"))
+    assertEq(fileSize(p), 10)
+    assert(deleteFile(p))
+}

@@ -1,0 +1,74 @@
+// examples/muid_pq_identity.mlk
+// Post-Quantum `MUID-256 PQ` Showcase (`std.id` + `Muid<T>` Phantom Typing + `mulk.schema` + `mulk.db`):
+// Demonstrates zero-heap 256-bit sortable PQ IDs, compile-time entity ID isolation (`Muid<RobotNode>`),
+// CRC-16 typo detection, deterministic SHA-256 content MUIDs, public API blinding, and SQLite FK storage.
+module examples.muid_pq_identity
+
+import std.id.{muidNew, muidNewUuidV7, muidFrom, muidMask, muidUnmask, muidIsValid, muidTimestampMs}
+import mulk.db.{dbOpenSqlite, dbClose}
+import std.core.str.{strEq, strLen}
+import hal.{clock, db, fs, console}
+
+table record RobotNode {
+    @key id: Muid<RobotNode>
+    callsign: Text
+}
+
+table record SwarmJob {
+    @key id: Muid<SwarmJob>
+    @foreign(RobotNode.id, onDelete: .restrict) robotId: Muid<RobotNode>
+    objective: Text
+}
+
+record ApiEnvelope {
+    id: Muid
+}
+
+func assignRobotJob(robotId: Muid<RobotNode>, jobId: Muid<SwarmJob>, label: Text) -> SwarmJob
+    memory: noHeap
+    allow: []
+{
+    return SwarmJob { id: jobId, robotId: robotId, objective: label }
+}
+
+task main
+    memory: noHeap
+    allow: [clock, db, fs, console]
+{
+    // 1. Generate 256-bit PQ monotonic MUIDs with phantom entity types
+    let rid = muidNewFor(RobotNode)
+    let jid = muidNewFor(SwarmJob)
+    assert(muidIsValid(rid))
+    assert(muidIsValid(jid))
+    assert(muidTimestampMs(rid) > 1700000000000)
+    send rid to console
+    send jid to console
+    // 2. Content-addressed SHA-256 v8 MUID for firmware / SCITT receipt deduplication
+    let fwCid = muidFrom("mulk.ota", "v0.1-alpha-6-arm64")
+    send fwCid to console
+    assert(muidIsValid(fwCid))
+    // 3. Zero-leakage public API blinding (`pub_...`) & internal recovery
+    let publicToken = muidMask(rid, secret "fleet_gateway_secret_k1")
+    send publicToken to console
+    let recovered = muidUnmask(publicToken, secret "fleet_gateway_secret_k1", "robot_node")
+    assert(strEq(recovered, rid))
+    // 4. Legacy 128-bit RFC 9562 UUIDv7 interop (`MUID-128s`)
+    let legacyU7 = muidNewUuidV7()
+    assertEq(strLen(legacyU7), 36)
+    // 5. Persist phantom-typed Muid<T> foreign keys in real SQLite3
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, RobotNode), 0)
+    assertEq(dbAutoMigrate(db, SwarmJob), 0)
+    let bot = RobotNode { id: rid, callsign: "Unitree-G1-09" }
+    let job = assignRobotJob(rid, jid, "Inspect Reactor Valve")
+    assertEq(dbInsertRecord(db, bot), 0)
+    assertEq(dbInsertRecord(db, job), 0)
+    assertEq(db.from(SwarmJob).count(), 1)
+    assertEq(dbClose(db), 0)
+    // 6. Validate Muid schema formatting + CRC-16 check
+    assert(!check(ApiEnvelope, "{\"id\":\"muid_CORRUPTED\"}", maxBytes: 512, maxDepth: 4))
+    let schemaJson = toJsonSchema(ApiEnvelope)
+    assert(strLen(schemaJson) > 20)
+    send "muid_pq_identity_ok" to console
+}

@@ -1,0 +1,41 @@
+name: Release Mulk Toolchain
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify full workspace tests before packaging
+        run: cargo test --manifest-path stage0/Cargo.toml --workspace
+
+      - name: Build release archive and SHA-256 checksum
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x scripts/build-release-archive.sh
+          ./scripts/build-release-archive.sh "$TAG_VERSION" "${{ matrix.target }}" dist
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256

@@ -1,0 +1,68 @@
+// examples/edge_robot_sqlite_sync.mlk
+// Physical AI Edge-to-Cloud Persistence Showcase:
+// Combines hard real-time robot telemetry schemas, genuine libsqlite3 persistence,
+// @outbox offline-first event buffering, SAVEPOINT rollback recovery, pgvector cosine similarity,
+// and Apache Arrow columnar reduction in zero-GC C23.
+module examples.edge_robot_sqlite_sync
+
+import mulk.db.{dbOpenSqlite, dbClose, dbSavepoint, dbRollbackTo, dbReleaseSavepoint, dbOutboxPush, dbVectorCosineDist, dbArrowSumI64, dbArrowDotF64}
+import hal.{fs, console}
+
+@tenantScoped("fleetId")
+@outbox
+table record RobotTelemetry {
+    @key id: Uuid
+    fleetId: Uuid
+    jointTempC: i64 limit 15..95
+    torqueNm: f64
+}
+
+record TelemetryView {
+    id: Uuid
+    jointTempC: i64
+    torqueNm: f64
+}
+
+func queryFleetPeak(conn: i64, fleet: Uuid) -> i64
+    memory: noHeap
+    allow: [db.only(tables:["robot_telemetry"]), fs, console]
+{
+    if let peak = conn.scoped(to: fleet).from(RobotTelemetry).select(TelemetryView).orderBy("joint_temp_c DESC").limit(1).first() {
+        send peak.jointTempC to console
+    }
+    return conn.scoped(to: fleet).from(RobotTelemetry).count()
+}
+
+task main
+    memory: noHeap
+    allow: [db, fs, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, RobotTelemetry), 0)
+    let fleet = "fleet_quad_01"
+    let t1 = RobotTelemetry { id: "tf_001", fleetId: fleet, jointTempC: 42, torqueNm: 18.5 }
+    let t2 = RobotTelemetry { id: "tf_002", fleetId: fleet, jointTempC: 67, torqueNm: 24.0 }
+    assertEq(dbInsertRecord(db, t1), 0)
+    assertEq(dbInsertRecord(db, t2), 0)
+    // Physical safety bound CHECK (jointTempC 15..95) enforced natively inside SQLite
+    let overheat = RobotTelemetry { id: "tf_bad", fleetId: fleet, jointTempC: 140, torqueNm: 99.0 }
+    assert(dbInsertRecord(db, overheat) < 0)
+    // Savepoint rollback protects local edge WAL if mid-batch sync aborts
+    assert(dbSavepoint(db, "sp_sync") >= 0)
+    let tentative = RobotTelemetry { id: "tf_tentative", fleetId: fleet, jointTempC: 55, torqueNm: 12.0 }
+    assertEq(dbInsertRecord(db, tentative), 0)
+    assert(dbRollbackTo(db, "sp_sync") >= 0)
+    assert(dbReleaseSavepoint(db, "sp_sync") >= 0)
+    let savedRows = queryFleetPeak(db, fleet)
+    assertEq(savedRows, 2)
+    send savedRows to console
+    // Edge @outbox queue + Arrow columnar sensor reduction + obstacle embedding cosine distance
+    assert(dbOutboxPush(db, "robot.telemetry.sync", "tf_002") >= 0)
+    let arrowBatchEnergy = dbArrowSumI64(42, 67, 18, 24)
+    send arrowBatchEnergy to console
+    assert(dbArrowDotF64(0.6, 0.8, 0.6, 0.8) > 0.99)
+    assert(dbVectorCosineDist(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0) < 0.001)
+    assertEq(dbClose(db), 0)
+    send "edge_robot_sqlite_sync_ok" to console
+}

@@ -1,0 +1,185 @@
+{
+  "name": "mulk-lang",
+  "displayName": "Mulk Programming Language",
+  "description": "Official intelligent Mulk (.mlk) IDE support: mulk-lsp diagnostics/completions/hovers/outline, mulk.db ORM, MUID-256 PQ, mulk.web routes, native test suites, canonical formatter, and MulkDbg DAP",
+  "version": "0.2.0",
+  "publisher": "mulklang",
+  "license": "Apache-2.0 OR MIT",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#0B1020",
+    "theme": "dark"
+  },
+  "keywords": [
+    "mulk",
+    "mlk",
+    "robotics",
+    "real-time",
+    "zero-trust",
+    "ai",
+    "embedded",
+    "wcet",
+    "schema",
+    "orm",
+    "sqlite",
+    "postgres",
+    "muid",
+    "post-quantum",
+    "http3"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Formatters",
+    "Snippets",
+    "Testing"
+  ],
+  "activationEvents": [
+    "onLanguage:mulk",
+    "onCommand:mulk.runFile",
+    "onCommand:mulk.checkFile",
+    "onCommand:mulk.lintFile",
+    "onCommand:mulk.testFile",
+    "onCommand:mulk.testWorkspace",
+    "onCommand:mulk.selfhostCheck",
+    "onCommand:mulk.dbVerify",
+    "onCommand:mulk.dbDiff",
+    "onCommand:mulk.dbMigrate",
+    "onCommand:mulk.webOpenApi",
+    "onCommand:mulk.webServe"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "mulk",
+        "aliases": ["Mulk", "mulk"],
+        "extensions": [".mlk"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "mulk",
+        "scopeName": "source.mulk",
+        "path": "./syntaxes/mulk.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "mulk",
+        "path": "./snippets/mulk.code-snippets"
+      }
+    ],
+    "commands": [
+      {
+        "command": "mulk.runFile",
+        "title": "Mulk: Run Current File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "mulk.checkFile",
+        "title": "Mulk: Check Current File",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "mulk.lintFile",
+        "title": "Mulk: Lint Current File"
+      },
+      {
+        "command": "mulk.testFile",
+        "title": "Mulk: Test Current File (mulk test)",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "mulk.testWorkspace",
+        "title": "Mulk: Run Examples Suite"
+      },
+      {
+        "command": "mulk.selfhostCheck",
+        "title": "Mulk: Verify Stage-2 Self-Hosting"
+      },
+      {
+        "command": "mulk.dbVerify",
+        "title": "Mulk: Verify Relational Schemas (mulk db verify)"
+      },
+      {
+        "command": "mulk.dbDiff",
+        "title": "Mulk: Diff Schema Migration (mulk db diff)"
+      },
+      {
+        "command": "mulk.dbMigrate",
+        "title": "Mulk: Apply SQLite Migrations (mulk db migrate)"
+      },
+      {
+        "command": "mulk.webOpenApi",
+        "title": "Mulk: Generate OpenAPI 3.1 from Routes"
+      },
+      {
+        "command": "mulk.webServe",
+        "title": "Mulk: Serve Route File (mulk serve)"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "mulk"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "editorLangId == mulk",
+          "command": "mulk.runFile",
+          "group": "navigation"
+        },
+        {
+          "when": "editorLangId == mulk",
+          "command": "mulk.testFile",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Mulk",
+      "properties": {
+        "mulk.lsp.path": {
+          "type": "string",
+          "default": "mulk-lsp",
+          "description": "Path to the mulk-lsp language server binary"
+        },
+        "mulk.cli.path": {
+          "type": "string",
+          "default": "mulk",
+          "description": "Path to the mulk compiler CLI binary"
+        }
+      }
+    },
+    "debuggers": [
+      {
+        "type": "mulkdbg",
+        "label": "MulkDbg (Zero-Trust DAP)",
+        "languages": ["mulk"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["program"],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Absolute path to the .mlk file to debug",
+                "default": "${file}"
+              },
+              "allowSecrets": {
+                "type": "boolean",
+                "description": "Allow inspecting secret-tainted locals in local dev mode (defaults to redacted)",
+                "default": false
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

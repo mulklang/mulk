@@ -1,0 +1,42 @@
+// examples/smart_grid_inverter.mlk
+// 500 us Smart-Grid MPPT & 3-Phase Breaker Interlock (Wait-Free Setpoint + PD Control)
+module examples.smart_grid_inverter
+
+import std.units.{pdControlTorque}
+import hal.{canBus, npu0, console}
+
+enum BreakerState {
+    Synchronized,
+    Islanded,
+    TripFault
+}
+
+func breakerGateGain(b: BreakerState) -> f64
+    memory: noHeap
+    allow: []
+{
+    return match b {
+        BreakerState.Synchronized => 1.0,
+        BreakerState.Islanded => 0.5,
+        BreakerState.TripFault => 0.0
+    }
+}
+
+task inverterControl500us
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, npu0, console]
+{
+    let phaseVolts = [230, 231, 229]
+    var meanVolt = 0
+    for ph in 0..<3 {
+        meanVolt = meanVolt + phaseVolts[ph]
+    }
+    let measured = meanVolt / 3.0
+    let target = latest gridForecast.predict(on: npu0) or 230.0
+    let gate = breakerGateGain(BreakerState.Synchronized)
+    let driveCmd = pdControlTorque(target, measured, 1.5, 40.0) * gate
+
+    send driveCmd to canBus
+    send meanVolt to console
+}

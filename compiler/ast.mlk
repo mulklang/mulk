@@ -1,0 +1,48 @@
+// compiler/ast.mlk
+module compiler.ast
+
+record SourceSpan {
+    fileId: u32,
+    offset: u64,
+    line: u32,
+    col: u32,
+    len: u32
+}
+
+record DiagEntry {
+    code: u32,
+    severity: u8,
+    spanOffset: u64,
+    spanLine: u32,
+    spanCol: u32
+}
+
+enum AstNodeKind {
+    ModuleDecl,
+    ImportDecl,
+    TaskDecl,
+    FuncDecl,
+    RecordDecl,
+    EnumDecl,
+    LetStmt,
+    SendStmt,
+    ForStmt,
+    IfStmt,
+    ReturnStmt
+}
+
+record TaskHeader {
+    everyNs: u64,
+    noHeap: bool,
+    allowMask: u64
+}
+
+func mergeSpanLen(startOffset: u64, endOffset: u64, endLen: u32) -> u64
+    memory: noHeap
+    allow: []
+{
+    if endOffset < startOffset {
+        return 0
+    }
+    return (endOffset - startOffset) + endLen
+}

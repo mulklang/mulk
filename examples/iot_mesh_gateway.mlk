@@ -1,0 +1,31 @@
+// examples/iot_mesh_gateway.mlk
+// Multi-Module IoT Mesh Gateway: Wait-Free SPSC Ring + Shared Memory + Sealed QUIC Telemetry
+module examples.iot_mesh_gateway
+
+import std.sync.{ringNextIndex}
+import std.robot.{safeTorqueFallback}
+import std.crypto.{sealTelemetry}
+import std.net.{sendEncryptedTelemetry}
+import c "std/robot/shm_ring.h"
+import c "std/net/quic_rt.h"
+import hal.{net, console}
+
+task meshGatewayTick
+    every: 10.ms
+    memory: noHeap
+    allow: [net, console]
+{
+    let primaryPort: i64? = none()
+    let activePort = primaryPort ?? 443
+
+    let head = ringNextIndex(3, 8)
+    let sampledVel = mulk_shm_ring_self_test(0.50)
+    let clamped = safeTorqueFallback(sampledVel, 18.0)
+
+    let sealedFrame = sealTelemetry(clamped, secret 20260612)
+    let quicPacket = mulk_quic_pack_packet(7, head, sealedFrame)
+    sendEncryptedTelemetry(quicPacket)
+
+    send quicPacket to console
+    send activePort to console
+}

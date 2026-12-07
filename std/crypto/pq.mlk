@@ -1,0 +1,13 @@
+// std/crypto/pq.mlk
+// Branchless AEAD + FIPS 203/204 Post-Quantum (ML-KEM / ML-DSA) Wrappers
+module std.crypto.pq
+
+import c "std/crypto/pq_aead_rt.h"
+
+func sealPostQuantum(secret key: u64, msg: u64, nonce: u64) -> u64
+    memory: noHeap
+    allow: []
+{
+    let ntt = mulk_mlkem_ntt_checksum(nonce)
+    return mulk_aead_chacha_seal(msg, key, ntt)
+}

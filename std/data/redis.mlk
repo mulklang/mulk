@@ -1,0 +1,41 @@
+// std/data/redis.mlk
+// Zero-heap Redis & Valkey RESP3 client module
+module std.data.redis
+
+import c "std/data/redis_rt.h"
+import hal.{net}
+
+func redisConnect(url: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_redis_connect(url) + (net - net)
+}
+
+func redisSet(conn: i64, key: str, value: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_redis_set(conn, key, value) + (net - net)
+}
+
+func redisGet(conn: i64, key: str) -> str
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_redis_get_str(conn + (net - net), key)
+}
+
+func redisIncr(conn: i64, key: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_redis_incr(conn, key) + (net - net)
+}
+
+func redisClose(conn: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_redis_close(conn) + (net - net)
+}

@@ -1,0 +1,16 @@
+[package]
+name = "mulk_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mulk"
+path = "src/main.rs"
+
+[dependencies]
+mulk_ast = { path = "../ast" }
+mulk_lexer = { path = "../lexer" }
+mulk_parser = { path = "../parser" }
+mulk_sema = { path = "../sema" }
+mulk_codegen = { path = "../codegen" }

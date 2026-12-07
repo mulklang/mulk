@@ -1,0 +1,50 @@
+// std/robot/socketcan_rt.h
+// Zero-heap Linux SocketCAN + PREEMPT_RT periodic timer ABI with portable host fallback.
+#ifndef MULK_SOCKETCAN_RT_H
+#define MULK_SOCKETCAN_RT_H
+
+#include <stdint.h>
+#include <time.h>
+
+#if defined(__linux__)
+#include <linux/can.h>
+#include <linux/can/raw.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+static inline void mulk_rt_sleep_ns(uint64_t ns) {
+    if (ns == 0) return;
+    struct timespec req;
+    req.tv_sec = (time_t)(ns / 1000000000ULL);
+    req.tv_nsec = (long)(ns % 1000000000ULL);
+    nanosleep(&req, NULL);
+}
+
+static inline int mulk_socketcan_open(const char* ifname) {
+#if defined(__linux__)
+    int s = socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    if (s < 0) return -1;
+    struct ifreq ifr;
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    if (ioctl(s, SIOCGIFINDEX, &ifr) < 0) {
+        close(s);
+        return -1;
+    }
+    struct sockaddr_can addr = {0};
+    addr.can_family = AF_CAN;
+    addr.can_ifindex = ifr.can_ifindex;
+    if (bind(s, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        close(s);
+        return -1;
+    }
+    return s;
+#else
+    (void)ifname;
+    return 0; /* Host simulation handle */
+#endif
+}
+
+#endif // MULK_SOCKETCAN_RT_H

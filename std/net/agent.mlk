@@ -1,0 +1,14 @@
+// std/net/agent.mlk
+// Zero-trust AI Agent structured tool-loop framing
+module std.net.agent
+
+import c "std/net/http3_uring_rt.h"
+import hal.{npu0}
+
+func dispatchAgentTool(toolName: str, argCount: i64) -> i64
+    memory: noHeap
+    allow: [npu0]
+{
+    let res = mulk_agent_tool_call(toolName, argCount + npu0)
+    return res
+}

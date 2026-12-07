@@ -1,0 +1,47 @@
+// std/core/str.mlk
+// Pure zero-heap string and scalar parsing helpers (`allow: []`)
+module std.core.str
+
+import c "std/core/str_rt.h"
+
+func strLen(s: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_str_len(s)
+}
+
+func strEq(a: str, b: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_str_eq(a, b)
+}
+
+func strContains(s: str, sub: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_str_contains(s, sub)
+}
+
+func strStartsWith(s: str, prefix: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_str_starts_with(s, prefix)
+}
+
+func parseI64(s: str, fallback: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_parse_i64(s, fallback)
+}
+
+func parseF64(s: str, fallback: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_parse_f64(s, fallback)
+}

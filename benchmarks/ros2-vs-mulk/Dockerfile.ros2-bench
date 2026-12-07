@@ -1,0 +1,21 @@
+FROM ros:jazzy-ros-base
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang cmake make curl ca-certificates ros-jazzy-std-msgs \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /workspace
+COPY . /workspace
+
+RUN cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli && \
+    ./stage0/target/release/mulk build --release benchmarks/ros2-vs-mulk/mulk_2khz_loop.mlk -o /tmp/mulk_2khz_loop && \
+    clang -O3 -std=c17 -pthread benchmarks/ros2-vs-mulk/harness.c -lm -o /tmp/mulk_bench_harness && \
+    bash -c "source /opt/ros/jazzy/setup.bash && g++ -O3 -std=c++17 benchmarks/ros2-vs-mulk/ros2_2khz_node.cpp \
+      -I/opt/ros/jazzy/include/rclcpp -I/opt/ros/jazzy/include/rcl -I/opt/ros/jazzy/include/rcutils \
+      -I/opt/ros/jazzy/include/rmw -I/opt/ros/jazzy/include/std_msgs \
+      -L/opt/ros/jazzy/lib -lrclcpp -lrcl -lrcutils -o /tmp/ros2_2khz_node"
+
+CMD ["/workspace/benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh"]

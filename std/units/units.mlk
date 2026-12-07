@@ -1,0 +1,33 @@
+// std/units/units.mlk
+module std.units
+
+record Radians {
+    value: f64
+}
+
+record NewtonMeters {
+    value: f64
+}
+
+record NmPerRad {
+    value: f64
+}
+
+record Microseconds {
+    value: u64
+}
+
+func pdControlTorque(target: f64, measured: f64, kp: f64, maxTorque: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    let err = target - measured
+    let raw = err * kp
+    if raw > maxTorque {
+        return maxTorque
+    }
+    if raw < -maxTorque {
+        return -maxTorque
+    }
+    return raw
+}

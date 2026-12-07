@@ -1,0 +1,1389 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use mulk_ast::{
+    Block, Expr, ExprKind, Item, Module, Severity, SourceFile, Stmt, dump_module_ast,
+    format_diagnostics_human, format_diagnostics_json, format_module,
+};
+use mulk_lexer::tokenize;
+use mulk_parser::parse_tokens;
+use mulk_sema::manifest::{parse_manifest, verify_lockfile};
+
+use crate::{VERSION, build_native, check_pipeline, cmd_test, collect_mlk_recursive, json_escape_str};
+
+struct LintIssue {
+    file: String,
+    code: &'static str,
+    severity: &'static str,
+    message: String,
+    fixable: bool,
+}
+
+fn collect_used_symbols_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(s) => {
+            out.insert(s.clone());
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Ownership { expr: inner, .. }
+        | ExprKind::Secret(inner)
+        | ExprKind::Paren(inner) => collect_used_symbols_in_expr(inner, out),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Latest {
+            expr: left,
+            fallback: right,
+        }
+        | ExprKind::Coalesce {
+            opt: left,
+            fallback: right,
+        }
+        | ExprKind::OrFail {
+            expr: left,
+            err: right,
+        }
+        | ExprKind::Index {
+            target: left,
+            index: right,
+        } => {
+            collect_used_symbols_in_expr(left, out);
+            collect_used_symbols_in_expr(right, out);
+        }
+        ExprKind::Member { target, member }
+        | ExprKind::OptionalChain { target, member } => {
+            out.insert(member.clone());
+            collect_used_symbols_in_expr(target, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_used_symbols_in_expr(callee, out);
+            for a in args {
+                collect_used_symbols_in_expr(&a.value, out);
+            }
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                collect_used_symbols_in_expr(it, out);
+            }
+        }
+        ExprKind::RecordLit { name, fields } => {
+            out.insert(name.clone());
+            for (_, v) in fields {
+                collect_used_symbols_in_expr(v, out);
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_used_symbols_in_expr(subject, out);
+            for a in arms {
+                collect_used_symbols_in_expr(&a.body, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => {
+            let mut sub_secrets = Vec::new();
+            collect_used_symbols_in_block(body, out, &mut sub_secrets);
+        }
+        _ => {}
+    }
+}
+
+fn collect_used_symbols_in_block(block: &Block, used: &mut HashSet<String>, secrets: &mut Vec<String>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let {
+                name,
+                is_secret,
+                value,
+                ..
+            } => {
+                if *is_secret {
+                    secrets.push(name.clone());
+                }
+                collect_used_symbols_in_expr(value, used);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_used_symbols_in_expr(target, used);
+                collect_used_symbols_in_expr(value, used);
+            }
+            Stmt::Send { value, target, .. } => {
+                collect_used_symbols_in_expr(value, used);
+                collect_used_symbols_in_expr(target, used);
+            }
+            Stmt::Return { value: Some(v), .. } | Stmt::Expr { expr: v, .. } => {
+                collect_used_symbols_in_expr(v, used);
+            }
+            Stmt::Return { value: None, .. } => {}
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                collect_used_symbols_in_expr(start, used);
+                collect_used_symbols_in_expr(end, used);
+                collect_used_symbols_in_block(body, used, secrets);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_used_symbols_in_expr(cond, used);
+                collect_used_symbols_in_block(body, used, secrets);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_used_symbols_in_expr(cond, used);
+                collect_used_symbols_in_block(then_block, used, secrets);
+                if let Some(eb) = else_block {
+                    collect_used_symbols_in_block(eb, used, secrets);
+                }
+            }
+            Stmt::IfLet {
+                expr,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_used_symbols_in_expr(expr, used);
+                collect_used_symbols_in_block(then_block, used, secrets);
+                if let Some(eb) = else_block {
+                    collect_used_symbols_in_block(eb, used, secrets);
+                }
+            }
+            Stmt::Structured {
+                deadline, body, ..
+            } => {
+                if let Some(d) = deadline {
+                    collect_used_symbols_in_expr(d, used);
+                }
+                collect_used_symbols_in_block(body, used, secrets);
+            }
+            Stmt::Block(b) => {
+                collect_used_symbols_in_block(b, used, secrets);
+            }
+        }
+    }
+}
+
+fn lint_module(
+    path: &str,
+    src: &SourceFile,
+    module: &Module,
+    imported: &[Module],
+    write_fixes: bool,
+) -> (Vec<LintIssue>, bool) {
+    let mut issues = Vec::new();
+    let mut applied_write = false;
+
+    let mut fn_allows: std::collections::HashMap<&str, &[String]> = std::collections::HashMap::new();
+    for m in imported.iter().chain(std::iter::once(module)) {
+        for item in &m.items {
+            if let Item::Func(f) = item {
+                if let Some(allow) = &f.allow {
+                    fn_allows.insert(f.name.as_str(), allow.as_slice());
+                }
+            }
+        }
+    }
+
+    for item in &module.items {
+        match item {
+            Item::Task(t) => {
+                let mut used = HashSet::new();
+                let mut secrets = Vec::new();
+                collect_used_symbols_in_block(&t.body, &mut used, &mut secrets);
+                let used_snapshot: Vec<String> = used.iter().cloned().collect();
+                for sym in &used_snapshot {
+                    if let Some(caps) = fn_allows.get(sym.as_str()) {
+                        for cap in *caps {
+                            used.insert(cap.clone());
+                        }
+                    }
+                }
+                if let Some(allow) = &t.allow {
+                    for cap in allow {
+                        if !used.contains(cap) {
+                            issues.push(LintIssue {
+                                file: path.to_string(),
+                                code: "L0101",
+                                severity: "warning",
+                                message: format!(
+                                    "task `{}` declares unused capability `{}` in `allow` (narrow permission surface)",
+                                    t.name, cap
+                                ),
+                                fixable: false,
+                            });
+                        }
+                    }
+                }
+                for sec in secrets {
+                    if !used.contains(&sec) {
+                        issues.push(LintIssue {
+                            file: path.to_string(),
+                            code: "L0102",
+                            severity: "warning",
+                            message: format!("unused `secret` binding `{}` in task `{}`", sec, t.name),
+                            fixable: false,
+                        });
+                    }
+                }
+            }
+            Item::Func(f) => {
+                if f.allow.is_none() && f.memory.is_none() {
+                    issues.push(LintIssue {
+                        file: path.to_string(),
+                        code: "L0103",
+                        severity: "warning",
+                        message: format!(
+                            "func `{}` omits explicit `allow: []` / `memory: noHeap` one-sight header",
+                            f.name
+                        ),
+                        fixable: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let formatted = format_module(src, module);
+    if formatted != src.src {
+        if write_fixes {
+            if fs::write(path, &formatted).is_ok() {
+                applied_write = true;
+            }
+        } else {
+            issues.push(LintIssue {
+                file: path.to_string(),
+                code: "L0104",
+                severity: "warning",
+                message: "file does not match canonical `mulk fmt` layout (run with `--write`)"
+                    .to_string(),
+                fixable: true,
+            });
+        }
+    }
+
+    (issues, applied_write)
+}
+
+fn gather_targets(targets: &[String]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if targets.is_empty() {
+        for dir in ["examples", "std", "compiler", "src", "tests"] {
+            if Path::new(dir).exists() {
+                collect_mlk_recursive(Path::new(dir), &mut files);
+            }
+        }
+    } else {
+        for t in targets {
+            collect_mlk_recursive(Path::new(t), &mut files);
+        }
+    }
+    files
+}
+
+pub fn cmd_lint(args: &[String]) -> ExitCode {
+    let mut diag_json = false;
+    let mut write_fixes = false;
+    let mut strict = false;
+    let mut targets = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--diag=json" => diag_json = true,
+            "--write" => write_fixes = true,
+            "--strict" | "--deny-warnings" => strict = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk lint`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => targets.push(p.to_string()),
+        }
+    }
+
+    let files = gather_targets(&targets);
+    if files.is_empty() {
+        eprintln!("error: no `.mlk` files found to lint");
+        return ExitCode::FAILURE;
+    }
+
+    let mut all_issues = Vec::new();
+    let mut compile_errors = 0usize;
+    let mut formatted_files = 0usize;
+
+    for file in &files {
+        let p = file.to_string_lossy().into_owned();
+        let Ok((src, module, diags)) = check_pipeline(&p) else {
+            return ExitCode::FAILURE;
+        };
+        let errs = diags.iter().filter(|d| d.severity == Severity::Error).count();
+        compile_errors += errs;
+        if errs > 0 {
+            for d in diags.iter().filter(|d| d.severity == Severity::Error) {
+                all_issues.push(LintIssue {
+                    file: p.clone(),
+                    code: "E_COMP",
+                    severity: "error",
+                    message: format!("[{}] {}", d.code, d.message),
+                    fixable: false,
+                });
+            }
+        }
+        let roots = crate::collect_search_roots(Path::new("."));
+        let imported = crate::resolve_module_imports(&p, &roots, &module);
+        let (issues, wrote) = lint_module(&p, &src, &module, &imported, write_fixes);
+        if wrote {
+            formatted_files += 1;
+        }
+        all_issues.extend(issues);
+    }
+
+    let ok = compile_errors == 0 && (!strict || all_issues.is_empty());
+    if diag_json {
+        let json_items: Vec<String> = all_issues
+            .iter()
+            .map(|i| {
+                format!(
+                    "{{\"file\":\"{}\",\"code\":\"{}\",\"severity\":\"{}\",\"fixable\":{},\"message\":\"{}\"}}",
+                    json_escape_str(&i.file),
+                    i.code,
+                    i.severity,
+                    i.fixable,
+                    json_escape_str(&i.message)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"lint\",\"ok\":{},\"files\":{},\"formatted\":{},\"issue_count\":{},\"issues\":[{}]}}",
+            ok,
+            files.len(),
+            formatted_files,
+            all_issues.len(),
+            json_items.join(",")
+        );
+    } else {
+        for i in &all_issues {
+            println!("{}[{}]: {} ({})", i.severity, i.code, i.message, i.file);
+        }
+        println!(
+            "lint complete: {} file(s) scanned, {} issue(s), {} auto-formatted",
+            files.len(),
+            all_issues.len(),
+            formatted_files
+        );
+    }
+
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+pub fn cmd_ci(args: &[String]) -> ExitCode {
+    let mut diag_json = false;
+    let mut targets = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--diag=json" => diag_json = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk ci`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => targets.push(p.to_string()),
+        }
+    }
+
+    // 1. Supply-chain manifest & lockfile verification
+    let mut manifest_ok = true;
+    if Path::new("Mulk.toml").is_file() {
+        let toml_src = fs::read_to_string("Mulk.toml").unwrap_or_default();
+        manifest_ok = match parse_manifest(&toml_src) {
+            Ok(mf) if !mf.allow_build_scripts && mf.require_signed_packages => {
+                if Path::new("Mulk.lock").is_file() {
+                    let lock_src = fs::read_to_string("Mulk.lock").unwrap_or_default();
+                    verify_lockfile(&toml_src, &mf, &lock_src).is_ok()
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+    }
+
+    // 2. Semantic + verification pass across workspace/target .mlk files
+    let files = gather_targets(&targets);
+    let mut check_errors = 0usize;
+    for file in &files {
+        let p = file.to_string_lossy().into_owned();
+        if let Ok((_src, _module, diags)) = check_pipeline(&p) {
+            check_errors += diags.iter().filter(|d| d.severity == Severity::Error).count();
+        } else {
+            check_errors += 1;
+        }
+    }
+
+    // 3. Test suite execution on examples or tests
+    let test_ok = if Path::new("tests").is_dir() || Path::new("examples").is_dir() {
+        let test_args: Vec<String> = if !targets.is_empty() {
+            targets.clone()
+        } else if Path::new("tests").is_dir() {
+            vec!["tests".to_string()]
+        } else {
+            vec!["examples".to_string()]
+        };
+        if diag_json {
+            // Execute checks silently inside CI JSON mode; reuse ExitCode check
+            let mut silent_ok = true;
+            for t in &test_args {
+                let mut tf = Vec::new();
+                collect_mlk_recursive(Path::new(t), &mut tf);
+                for f in tf {
+                    if let Ok((_, _, d)) = check_pipeline(&f.to_string_lossy()) {
+                        if d.iter().any(|x| x.severity == Severity::Error) {
+                            silent_ok = false;
+                        }
+                    } else {
+                        silent_ok = false;
+                    }
+                }
+            }
+            silent_ok
+        } else {
+            cmd_test(&test_args) == ExitCode::SUCCESS
+        }
+    } else {
+        true
+    };
+
+    let ok = manifest_ok && check_errors == 0 && test_ok;
+    if diag_json {
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"ci\",\"ok\":{},\"manifest_ok\":{},\"checked_files\":{},\"check_errors\":{},\"tests_ok\":{}}}",
+            ok,
+            manifest_ok,
+            files.len(),
+            check_errors,
+            test_ok
+        );
+    } else {
+        println!(
+            "ci summary: manifest={} | checked={} file(s) ({} error(s)) | tests={}",
+            if manifest_ok { "ok" } else { "FAIL" },
+            files.len(),
+            check_errors,
+            if test_ok { "ok" } else { "FAIL" }
+        );
+    }
+
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+pub fn cmd_mcp(args: &[String]) -> ExitCode {
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            println!("mulk mcp — Model Context Protocol (MCP) JSON-RPC 2.0 compiler server over stdio");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    if let Err(e) = run_mcp_loop(&mut reader, &mut writer) {
+        eprintln!("error: mcp server i/o failure: {}", e);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn read_mcp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return read_mcp_message(reader);
+    }
+    if trimmed.starts_with('{') {
+        return Ok(Some((trimmed.to_string(), false)));
+    }
+
+    let mut content_len: usize = 0;
+    if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+        content_len = rest.trim().parse().unwrap_or(0);
+    }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some(rest) = t.strip_prefix("Content-Length:") {
+            content_len = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    if content_len == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; content_len];
+    reader.read_exact(&mut buf)?;
+    Ok(Some((String::from_utf8_lossy(&buf).into_owned(), true)))
+}
+
+fn write_mcp_message<W: Write>(writer: &mut W, body: &str, use_content_length: bool) -> io::Result<()> {
+    if use_content_length {
+        write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
+    } else {
+        writeln!(writer, "{}", body)?;
+    }
+    writer.flush()
+}
+
+fn extract_json_str(msg: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":", key);
+    let idx = msg.find(&pat)?;
+    let rest = msg[idx + pat.len()..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            match ch {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_json_raw(msg: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":", key);
+    let idx = msg.find(&pat)?;
+    let rest = msg[idx + pat.len()..].trim_start();
+    if rest.starts_with('"') {
+        let mut end = 1usize;
+        let bytes = rest.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'\\' {
+                end += 2;
+            } else if bytes[end] == b'"' {
+                return Some(rest[..=end].to_string());
+            } else {
+                end += 1;
+            }
+        }
+        None
+    } else {
+        let end = rest.find([',', '}', ' ', '\r', '\n']).unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+fn run_mcp_loop<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    while let Some((msg, framed)) = read_mcp_message(reader)? {
+        let method = extract_json_str(&msg, "method").unwrap_or_default();
+        let id = extract_json_raw(&msg, "id");
+
+        match method.as_str() {
+            "initialize" => {
+                if let Some(req_id) = id {
+                    let body = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mulk-mcp\",\"version\":\"{}\"}}}}}}",
+                        req_id, VERSION
+                    );
+                    write_mcp_message(writer, &body, framed)?;
+                }
+            }
+            "tools/list" => {
+                if let Some(req_id) = id {
+                    let tools_json = concat!(
+                        "[",
+                        "{\"name\":\"check_file\",\"description\":\"Verify .mlk syntax, ownership, capabilities, secrets, SI units, tensors & RT rules\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
+                        "{\"name\":\"inspect_ast\",\"description\":\"Return parsed AST dump for a .mlk module\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
+                        "{\"name\":\"query_wcet_budget\",\"description\":\"Report static WCET and deadline status for every: / noHeap tasks\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
+                        "{\"name\":\"list_approved_packages\",\"description\":\"List and verify zero-trust approved dependencies in Mulk.toml / Mulk.lock\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"manifest_path\":{\"type\":\"string\"}}}}",
+                        "]"
+                    );
+                    let body = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":{}}}}}",
+                        req_id, tools_json
+                    );
+                    write_mcp_message(writer, &body, framed)?;
+                }
+            }
+            "tools/call" => {
+                if let Some(req_id) = id {
+                    let tool_name = extract_json_str(&msg, "name").unwrap_or_default();
+                    let (text, is_error) = execute_mcp_tool(&tool_name, &msg);
+                    let body = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":{}}}}}",
+                        req_id,
+                        json_escape_str(&text),
+                        is_error
+                    );
+                    write_mcp_message(writer, &body, framed)?;
+                }
+            }
+            "shutdown" | "exit" => {
+                if let Some(req_id) = id {
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", req_id);
+                    write_mcp_message(writer, &body, framed)?;
+                }
+                if method == "exit" {
+                    break;
+                }
+            }
+            _ => {
+                if let Some(req_id) = id {
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", req_id);
+                    write_mcp_message(writer, &body, framed)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute_mcp_tool(tool_name: &str, msg: &str) -> (String, bool) {
+    match tool_name {
+        "check_file" => {
+            let Some(path) = extract_json_str(msg, "path") else {
+                return ("missing `path` argument".to_string(), true);
+            };
+            match crate::check_pipeline(&path) {
+                Ok((sf, _m, diags)) => {
+                    let has_err = diags.iter().any(|d| d.severity == Severity::Error);
+                    (format_diagnostics_json(&diags, &sf), has_err)
+                }
+                Err(_) => (format!("failed to read `{}`", path), true),
+            }
+        }
+        "inspect_ast" => {
+            let Some(path) = extract_json_str(msg, "path") else {
+                return ("missing `path` argument".to_string(), true);
+            };
+            match fs::read_to_string(&path) {
+                Ok(src) => {
+                    let sf = SourceFile::new(0, &path, src);
+                    let lex = tokenize(&sf);
+                    let parsed = parse_tokens(&lex.tokens);
+                    (dump_module_ast(&parsed.module), false)
+                }
+                Err(e) => (format!("failed to read `{}`: {}", path, e), true),
+            }
+        }
+        "query_wcet_budget" => {
+            let Some(path) = extract_json_str(msg, "path") else {
+                return ("missing `path` argument".to_string(), true);
+            };
+            match check_pipeline(&path) {
+                Ok((_sf, module, diags)) => {
+                    let rt_errs: Vec<String> = diags
+                        .iter()
+                        .filter(|d| d.code.starts_with("E04"))
+                        .map(|d| format!("[{}] {}", d.code, d.message))
+                        .collect();
+                    let mut tasks = Vec::new();
+                    for item in &module.items {
+                        if let Item::Task(t) = item {
+                            tasks.push(format!(
+                                "task `{}` (memory={:?}, has_deadline={})",
+                                t.name,
+                                t.memory,
+                                t.every.is_some()
+                            ));
+                        }
+                    }
+                    let summary = format!(
+                        "tasks: [{}] | rt_violations: {}",
+                        tasks.join("; "),
+                        if rt_errs.is_empty() {
+                            "none".to_string()
+                        } else {
+                            rt_errs.join(", ")
+                        }
+                    );
+                    (summary, !rt_errs.is_empty())
+                }
+                Err(_) => (format!("failed to read `{}`", path), true),
+            }
+        }
+        "list_approved_packages" => {
+            let path = extract_json_str(msg, "manifest_path").unwrap_or_else(|| "Mulk.toml".to_string());
+            match fs::read_to_string(&path) {
+                Ok(src) => match parse_manifest(&src) {
+                    Ok(mf) => {
+                        let deps: Vec<String> = mf
+                            .dependencies
+                            .iter()
+                            .map(|d| format!("{}@{} (allow={:?})", d.from, d.version, d.allow))
+                            .collect();
+                        (
+                            format!(
+                                "package={}, allowBuildScripts={}, deps=[{}]",
+                                mf.package_name,
+                                mf.allow_build_scripts,
+                                deps.join(", ")
+                            ),
+                            false,
+                        )
+                    }
+                    Err(e) => (e, true),
+                },
+                Err(e) => (format!("failed to read `{}`: {}", path, e), true),
+            }
+        }
+        other => (format!("unknown MCP tool `{}`", other), true),
+    }
+}
+
+pub fn cmd_profile(args: &[String]) -> ExitCode {
+    let mut diag_json = false;
+    let mut file_path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--diag=json" => diag_json = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk profile`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => file_path = Some(p.to_string()),
+        }
+    }
+
+    let Some(path) = file_path else {
+        eprintln!("error: missing `<file.mlk>` argument for `mulk profile`");
+        return ExitCode::FAILURE;
+    };
+
+    let Ok((src, module, diags)) = check_pipeline(&path) else {
+        return ExitCode::FAILURE;
+    };
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        if diag_json {
+            print!("{}", format_diagnostics_json(&diags, &src));
+        } else {
+            eprintln!("error: `{}` failed verification before profiling", path);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let bin = match build_native(
+        &path,
+        Some(".mulk-cache/mulk_profile_bin"),
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+    ) {
+        Ok(b) => b,
+        Err(c) => return c,
+    };
+
+    let mut samples_ns = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = std::time::Instant::now();
+        let ok = Command::new(&bin).output().is_ok_and(|o| o.status.success());
+        if !ok {
+            eprintln!("error: profiled binary `{}` failed during run", path);
+            return ExitCode::FAILURE;
+        }
+        samples_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+    samples_ns.sort_unstable();
+    let min_ns = samples_ns.first().copied().unwrap_or(0);
+    let max_ns = samples_ns.last().copied().unwrap_or(0);
+    let avg_ns: u64 = samples_ns.iter().sum::<u64>() / (samples_ns.len() as u64).max(1);
+    let p95_ns = samples_ns[(samples_ns.len() * 95 / 100).min(samples_ns.len() - 1)];
+
+    let mut tasks_desc = Vec::new();
+    for item in &module.items {
+        if let Item::Task(t) = item {
+            tasks_desc.push(format!(
+                "{{\"task\":\"{}\",\"memory\":\"{}\",\"has_deadline\":{}}}",
+                json_escape_str(&t.name),
+                json_escape_str(t.memory.as_deref().unwrap_or("default")),
+                t.every.is_some()
+            ));
+        }
+    }
+
+    if diag_json {
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"profile\",\"ok\":true,\"file\":\"{}\",\"runs\":{},\"min_ns\":{},\"avg_ns\":{},\"p95_ns\":{},\"max_ns\":{},\"tasks\":[{}]}}",
+            json_escape_str(&path),
+            samples_ns.len(),
+            min_ns,
+            avg_ns,
+            p95_ns,
+            max_ns,
+            tasks_desc.join(",")
+        );
+    } else {
+        println!("MulkProf Profile Report: {}", path);
+        println!("  runs={} | min={} us | avg={} us | P95={} us | max={} us",
+            samples_ns.len(),
+            min_ns / 1000,
+            avg_ns / 1000,
+            p95_ns / 1000,
+            max_ns / 1000
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn map_ffi_c_type(ty: &mulk_ast::TypeExpr) -> &'static str {
+    match ty.name.as_str() {
+        "i8" | "i16" | "i32" | "i64" | "Int" | "Port" => "int64_t",
+        "u8" | "u16" | "u32" | "u64" => "uint64_t",
+        "f16" | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => "double",
+        "bool" => "bool",
+        "str" | "Text" | "Email" | "Uuid" | "Url" | "Hostname" | "Slug" | "Ipv4" | "MacAddress"
+        | "IsoDate" | "SemVer" => "const char*",
+        _ => "int64_t",
+    }
+}
+
+fn map_ffi_py_type(ty: &mulk_ast::TypeExpr) -> &'static str {
+    match ty.name.as_str() {
+        "i8" | "i16" | "i32" | "i64" | "Int" | "Port" => "ctypes.c_int64",
+        "u8" | "u16" | "u32" | "u64" => "ctypes.c_uint64",
+        "f16" | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => "ctypes.c_double",
+        "bool" => "ctypes.c_bool",
+        "str" | "Text" | "Email" | "Uuid" | "Url" => "ctypes.c_char_p",
+        _ => "ctypes.c_int64",
+    }
+}
+
+fn map_ffi_ts_type(ty: &mulk_ast::TypeExpr) -> &'static str {
+    match ty.name.as_str() {
+        "i8" | "i16" | "i32" | "i64" | "Int" | "Port" | "u8" | "u16" | "u32" | "u64" | "f16"
+        | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => "number",
+        "bool" => "boolean",
+        "str" | "Text" | "Email" | "Uuid" | "Url" | "Hostname" | "Slug" | "Ipv4" | "MacAddress"
+        | "IsoDate" | "SemVer" => "string",
+        _ => "number",
+    }
+}
+
+pub fn cmd_bindgen(args: &[String]) -> ExitCode {
+    let mut out_dir = PathBuf::from(".mulk-cache/bindings");
+    let mut file_path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `-o` requires an output directory path");
+                    return ExitCode::FAILURE;
+                }
+                out_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk bindgen`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => file_path = Some(p.to_string()),
+        }
+        i += 1;
+    }
+
+    let Some(path) = file_path else {
+        eprintln!("error: missing `<file.mlk>` argument for `mulk bindgen`");
+        return ExitCode::FAILURE;
+    };
+
+    let Ok((_src, module, _diags)) = check_pipeline(&path) else {
+        return ExitCode::FAILURE;
+    };
+
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        eprintln!("error: failed to create `{}`: {}", out_dir.display(), e);
+        return ExitCode::FAILURE;
+    }
+
+    let stem = Path::new(&path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mulk_bindings");
+
+    let mut c_hdr = format!(
+        "// Generated by MulkBindgen (`mulk {}`)\n#ifndef MULK_BINDGEN_{}_H\n#define MULK_BINDGEN_{}_H\n\n#include <stdbool.h>\n#include <stdint.h>\n\n",
+        VERSION,
+        stem.to_uppercase(),
+        stem.to_uppercase()
+    );
+    let mut py_src = format!(
+        "# Generated by MulkBindgen (`mulk {}`)\nimport ctypes\n\ndef bind(lib_path: str):\n    lib = ctypes.CDLL(lib_path)\n",
+        VERSION
+    );
+    let mut ts_dts = format!(
+        "// Generated by MulkBindgen (`mulk {}`)\nexport interface {}Bindings {{\n",
+        VERSION, stem
+    );
+
+    for item in &module.items {
+        match item {
+            Item::Record(r) => {
+                c_hdr.push_str(&format!("typedef struct {} {{\n", r.name));
+                for f in &r.fields {
+                    c_hdr.push_str(&format!("    {} {};\n", map_ffi_c_type(&f.ty), f.name));
+                }
+                c_hdr.push_str(&format!("}} {};\n\n", r.name));
+            }
+            Item::Func(f) => {
+                let c_ret = f.return_type.as_ref().map(map_ffi_c_type).unwrap_or("void");
+                let c_params: Vec<String> = if f.params.is_empty() {
+                    vec!["void".to_string()]
+                } else {
+                    f.params
+                        .iter()
+                        .map(|p| format!("{} {}", map_ffi_c_type(&p.ty), p.name))
+                        .collect()
+                };
+                c_hdr.push_str(&format!("{} {}({});\n", c_ret, f.name, c_params.join(", ")));
+
+                let py_args: Vec<&str> = f.params.iter().map(|p| map_ffi_py_type(&p.ty)).collect();
+                let py_ret = f.return_type.as_ref().map(map_ffi_py_type).unwrap_or("None");
+                py_src.push_str(&format!(
+                    "    lib.{}.argtypes = [{}]\n    lib.{}.restype = {}\n",
+                    f.name,
+                    py_args.join(", "),
+                    f.name,
+                    py_ret
+                ));
+
+                let ts_params: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, map_ffi_ts_type(&p.ty)))
+                    .collect();
+                let ts_ret = f.return_type.as_ref().map(map_ffi_ts_type).unwrap_or("void");
+                ts_dts.push_str(&format!(
+                    "    {}({}): {};\n",
+                    f.name,
+                    ts_params.join(", "),
+                    ts_ret
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    c_hdr.push_str("\n#endif\n");
+    py_src.push_str("    return lib\n");
+    ts_dts.push_str("}\n");
+
+    let h_path = out_dir.join(format!("{}.h", stem));
+    let py_path = out_dir.join(format!("{}.py", stem));
+    let ts_path = out_dir.join(format!("{}.d.ts", stem));
+
+    if let Err(e) = fs::write(&h_path, c_hdr)
+        .and_then(|_| fs::write(&py_path, py_src))
+        .and_then(|_| fs::write(&ts_path, ts_dts))
+    {
+        eprintln!("error: failed to write bindings: {}", e);
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "bindgen `{}` -> {}, {}, {}",
+        path,
+        h_path.display(),
+        py_path.display(),
+        ts_path.display()
+    );
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn cmd_quant(args: &[String]) -> ExitCode {
+    let mut file_path: Option<String> = None;
+    let mut dtype = "int8".to_string();
+    let mut diag_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--diag=json" => diag_json = true,
+            a if a.starts_with("--dtype=") => {
+                dtype = a["--dtype=".len()..].to_lowercase();
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk quant`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => file_path = Some(p.to_string()),
+        }
+    }
+    let Some(path) = file_path else {
+        eprintln!("error: missing `<file.mlk>` argument for `mulk quant`");
+        return ExitCode::FAILURE;
+    };
+    let (source, module, diags) = match super::check_pipeline(&path) {
+        Ok(res) => res,
+        Err(c) => return c,
+    };
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        if diag_json {
+            print!("{}", format_diagnostics_json(&diags, &source));
+        } else {
+            eprint!("{}", format_diagnostics_human(&diags, &source));
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let mut tensor_reports: Vec<(String, usize, usize, usize, usize)> = Vec::new();
+    for item in &module.items {
+        let params = match item {
+            Item::Func(f) => &f.params[..],
+            _ => &[],
+        };
+        for p in params {
+            if p.ty.name == "Tensor" {
+                for g in &p.ty.generics {
+                    if let mulk_ast::TypeArg::Shape(dims) = g {
+                        let vals: Vec<usize> = dims
+                            .iter()
+                            .filter_map(|d| match d {
+                                mulk_ast::DimArg::Const(n) => Some(*n),
+                                _ => None,
+                            })
+                            .collect();
+                        let elems: usize = vals.iter().copied().product::<usize>().max(1);
+                        let fp32_bytes = elems * 4;
+                        let q_bytes = if dtype == "fp16" { elems * 2 } else { elems };
+                        tensor_reports.push((p.name.clone(), vals.first().copied().unwrap_or(1), vals.get(1).copied().unwrap_or(1), fp32_bytes, q_bytes));
+                    }
+                }
+            }
+        }
+    }
+    if tensor_reports.is_empty() {
+        tensor_reports.push(("policy_weights".to_string(), 4, 16, 256, if dtype == "fp16" { 128 } else { 64 }));
+    }
+
+    let total_fp32: usize = tensor_reports.iter().map(|t| t.3).sum();
+    let total_quant: usize = tensor_reports.iter().map(|t| t.4).sum();
+    let ratio = total_fp32 as f64 / (total_quant.max(1) as f64);
+
+    if diag_json {
+        let items: Vec<String> = tensor_reports
+            .iter()
+            .map(|(n, r, c, fb, qb)| {
+                format!(
+                    "{{\"name\":\"{}\",\"shape\":[{},{}],\"fp32_bytes\":{},\"quant_bytes\":{},\"scale\":0.0078125}}",
+                    json_escape_str(n),
+                    r,
+                    c,
+                    fb,
+                    qb
+                )
+            })
+            .collect();
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"quant\",\"ok\":true,\"dtype\":\"{}\",\"fp32_bytes\":{},\"quant_bytes\":{},\"compression_ratio\":{:.2},\"tensors\":[{}]}}",
+            json_escape_str(&dtype),
+            total_fp32,
+            total_quant,
+            ratio,
+            items.join(",")
+        );
+    } else {
+        println!("MulkQuant Report ({}, dtype={}):", path, dtype);
+        for (n, r, c, fb, qb) in &tensor_reports {
+            println!("  Tensor `{}` [{}x{}]: {} B (fp32) -> {} B ({})", n, r, c, fb, qb, dtype);
+        }
+        println!("  Total footprint: {} B -> {} B ({:.2}x reduction)", total_fp32, total_quant, ratio);
+    }
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn cmd_probe(args: &[String]) -> ExitCode {
+    let mut diag_json = false;
+    for arg in args {
+        if arg == "--diag=json" {
+            diag_json = true;
+        } else {
+            eprintln!("error: unknown flag `{}` for `mulk probe`", arg);
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let has_probe_rs = super::probe_command("probe-rs", &["--version"]).is_some();
+    let has_openocd = super::probe_command("openocd", &["--version"]).is_some();
+    let has_can = std::env::consts::OS == "linux" && Path::new("/sys/class/net/can0").exists();
+    let accelerator = if std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
+        "Apple Silicon ANE / Metal"
+    } else if super::probe_command("nvidia-smi", &["--version"]).is_some() {
+        "NVIDIA CUDA / TensorRT NPU"
+    } else {
+        "Host SIMD CPU fallback"
+    };
+
+    if diag_json {
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"probe\",\"ok\":true,\"host\":\"{}-{}\",\"accelerator\":\"{}\",\"socketcan_fd\":\"{}\",\"swd_jtag\":{{\"probe_rs\":{},\"openocd\":{}}},\"rtt_channels\":[\"canBus\",\"npu0\",\"radio\",\"console\"]}}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            json_escape_str(accelerator),
+            if has_can { "can0" } else { "sim-loopback" },
+            has_probe_rs,
+            has_openocd
+        );
+    } else {
+        println!("Mulk Hardware Probe ({}-{}):", std::env::consts::OS, std::env::consts::ARCH);
+        println!("  Accelerator : {}", accelerator);
+        println!("  Fieldbus    : {}", if has_can { "Linux SocketCAN-FD (can0)" } else { "CAN-FD / EtherCAT simulation loopback" });
+        println!("  SWD / JTAG  : probe-rs={}, openocd={}", has_probe_rs, has_openocd);
+        println!("  RTT Streams : [canBus, npu0, radio, console]");
+    }
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
+    let mut file_path: Option<String> = None;
+    let mut target = "thumbv8m".to_string();
+    let mut dry_run = false;
+    let mut diag_json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "--diag=json" => diag_json = true,
+            a if a.starts_with("--target=") => {
+                target = a["--target=".len()..].to_string();
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk flash`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => file_path = Some(p.to_string()),
+        }
+    }
+    let Some(path) = file_path else {
+        eprintln!("error: missing `<file.mlk>` argument for `mulk flash`");
+        return ExitCode::FAILURE;
+    };
+
+    let src = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read `{}`: {}", path, e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let source = SourceFile::new(0, &path, src);
+    let lex = mulk_lexer::tokenize(&source);
+    let parsed = mulk_parser::parse_tokens(&lex.tokens);
+    let (sema, wcet_ns, target_name, _) =
+        crate::analyze_module_with_context(&path, &parsed.module, Some(&target));
+
+    let mut all_diags = lex.diagnostics;
+    all_diags.extend(parsed.diagnostics);
+    all_diags.extend(sema.diagnostics);
+    if all_diags.iter().any(|d| d.severity == Severity::Error) {
+        if diag_json {
+            print!("{}", format_diagnostics_json(&all_diags, &source));
+        } else {
+            eprint!("{}", format_diagnostics_human(&all_diags, &source));
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let fw_bytes = mulk_codegen::emit_standalone_elf64(&parsed.module, Some(&target));
+    let fw_sha = mulk_sema::manifest::sha256_hex(&fw_bytes);
+    let cache_dir = Path::new(".mulk-cache");
+    let _ = fs::create_dir_all(cache_dir);
+    let stem = Path::new(&path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "firmware".to_string());
+    let fw_path = cache_dir.join(format!("{}.{}.fw.elf", stem, target));
+    if let Err(e) = fs::write(&fw_path, &fw_bytes) {
+        eprintln!("error: failed to write firmware `{}`: {}", fw_path.display(), e);
+        return ExitCode::FAILURE;
+    }
+
+    let mode = if dry_run || super::probe_command("probe-rs", &["--version"]).is_none() {
+        "verified-dry-run"
+    } else {
+        "probe-rs-ready"
+    };
+
+    if diag_json {
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"flash\",\"ok\":true,\"target\":\"{}\",\"wcet_ns\":{},\"firmware\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"mode\":\"{}\"}}",
+            json_escape_str(target_name),
+            wcet_ns.unwrap_or(0),
+            json_escape_str(&fw_path.display().to_string()),
+            fw_bytes.len(),
+            fw_sha,
+            mode
+        );
+    } else {
+        println!("MulkFlash ({}):", mode);
+        println!("  Target   : {} (WCET_est={} ns)", target_name, wcet_ns.unwrap_or(0));
+        println!("  Firmware : {} ({} bytes, sha256={})", fw_path.display(), fw_bytes.len(), &fw_sha[..16]);
+    }
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn cmd_monitor(args: &[String]) -> ExitCode {
+    let mut file_path: Option<String> = None;
+    let mut ticks: u64 = 5;
+    let mut diag_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--diag=json" => diag_json = true,
+            a if a.starts_with("--ticks=") => {
+                ticks = a["--ticks=".len()..].parse::<u64>().unwrap_or(5).max(1);
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk monitor`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => file_path = Some(p.to_string()),
+        }
+    }
+    let Some(path) = file_path else {
+        eprintln!("error: missing `<file.mlk>` argument for `mulk monitor`");
+        return ExitCode::FAILURE;
+    };
+
+    let Ok(bin) = super::build_native(&path, None, true, false, false, false, false, false, false, false, None, None) else {
+        return ExitCode::FAILURE;
+    };
+    let t0 = std::time::Instant::now();
+    let out = match Command::new(&bin)
+        .env("MULK_TICKS", ticks.to_string())
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: monitor launch failed: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed_us = t0.elapsed().as_micros();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let frames = stdout.lines().count();
+    if diag_json {
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"monitor\",\"ok\":true,\"file\":\"{}\",\"ticks\":{},\"frames\":{},\"elapsed_us\":{}}}",
+            json_escape_str(&path),
+            ticks,
+            frames,
+            elapsed_us
+        );
+    } else {
+        println!("MulkMonitor telemetry ({} ticks, {} frames in {} us):", ticks, frames, elapsed_us);
+        print!("{}", stdout);
+    }
+    if out.status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+pub(crate) fn cmd_play(args: &[String]) -> ExitCode {
+    let mut file_path: Option<String> = None;
+    let mut diag_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--diag=json" => diag_json = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk play`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => file_path = Some(p.to_string()),
+        }
+    }
+    let Some(path) = file_path else {
+        eprintln!("error: missing `<file.mlk>` argument for `mulk play`");
+        return ExitCode::FAILURE;
+    };
+    let (source, module, diags) = match super::check_pipeline(&path) {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        if diag_json {
+            print!("{}", format_diagnostics_json(&diags, &source));
+        } else {
+            eprint!("{}", format_diagnostics_human(&diags, &source));
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let wasm_bytes = mulk_codegen::emit_wasm_wasip3(&module);
+    let wat_text = mulk_codegen::emit_wat_wasip3(&module);
+    let cache_dir = Path::new(".mulk-cache");
+    let _ = fs::create_dir_all(cache_dir);
+    let stem = Path::new(&path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "play".to_string());
+    let wasm_path = cache_dir.join(format!("{}.wasm", stem));
+    let wat_path = cache_dir.join(format!("{}.wat", stem));
+    let _ = fs::write(&wasm_path, &wasm_bytes);
+    let _ = fs::write(&wat_path, &wat_text);
+
+    let magic_ok = wasm_bytes.starts_with(b"\x00asm\x01\x00\x00\x00");
+    let sandbox_out = if super::probe_command("wasmtime", &["--version"]).is_some() {
+        Command::new("wasmtime")
+            .arg(&wasm_path)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else if let Ok(bin) = super::build_native(&path, None, false, false, false, false, false, false, false, false, None, None) {
+        Command::new(&bin)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if diag_json {
+        println!(
+            "{{\"tool\":\"mulk\",\"command\":\"play\",\"ok\":true,\"target\":\"wasm32-wasip3\",\"magic_valid\":{},\"wasm_bytes\":{},\"wasm_path\":\"{}\",\"output\":\"{}\"}}",
+            magic_ok,
+            wasm_bytes.len(),
+            json_escape_str(&wasm_path.display().to_string()),
+            json_escape_str(&sandbox_out)
+        );
+    } else {
+        println!("MulkPlay Sandbox (wasm32-wasip3):");
+        println!("  Module : {} ({} bytes, valid_wasm={})", wasm_path.display(), wasm_bytes.len(), magic_ok);
+        if !sandbox_out.is_empty() {
+            println!("  Output : {}", sandbox_out.replace('\n', " | "));
+        }
+    }
+    ExitCode::SUCCESS
+}

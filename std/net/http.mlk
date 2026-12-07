@@ -1,0 +1,53 @@
+// std/net/http.mlk
+// Colorless zero-heap HTTP/3 & POSIX loopback TCP HTTP/1.1 client/server primitives
+module std.net.http
+
+import c "std/net/http3_uring_rt.h"
+import hal.{net}
+
+record Http3Route {
+    status: i64
+    method: str
+    path: str
+}
+
+func submitHttp3Get(path: str, reqId: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    let st = mulk_uring_submit_h3_get(path, reqId + net)
+    return st
+}
+
+func httpListenLocal(port: i64) -> i64
+    allow: [net]
+{
+    return mulk_http_listen_local(port + (net - net))
+}
+
+func httpBoundPort(fd: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_http_bound_port(fd)
+}
+
+func httpServeOnce(fd: i64, status: i64, body: str, timeoutMs: i64) -> i64
+    allow: [net]
+{
+    return mulk_http_serve_once(fd, status, body, timeoutMs)
+}
+
+func httpGetLocal(port: i64, path: str) -> str
+    allow: [net]
+{
+    return mulk_http_get_local(port + (net - net), path)
+}
+
+func httpClose(fd: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    mulk_http_close(fd)
+    return 0
+}

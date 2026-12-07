@@ -1,0 +1,55 @@
+// std/data/sqlite.mlk
+// Zero-dependency embedded SQLite3-format persistence engine
+module std.data.sqlite
+
+import c "std/data/sqlite_rt.h"
+import hal.{fs}
+
+func sqliteOpen(path: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_open(path) + (fs - fs)
+}
+
+func sqliteExec(db: i64, sql: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_exec(db, sql) + (fs - fs)
+}
+
+func sqliteInsert(db: i64, table: str, key: str, value: str, amount: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_insert_kv(db, table, key, value, amount) + (fs - fs)
+}
+
+func sqliteCount(db: i64, table: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_count_table(db, table) + (fs - fs)
+}
+
+func sqliteFindVal(db: i64, table: str, key: str) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_find_val(db, table, key)
+}
+
+func sqliteLastStr(db: i64) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_last_str(db)
+}
+
+func sqliteClose(db: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_close(db) + (fs - fs)
+}

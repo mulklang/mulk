@@ -1,0 +1,21 @@
+// examples/robot_supervisor.mlk
+module examples.robot_supervisor
+
+import std.robot.{safeTorqueFallback, decideSupervisorAction}
+import c "std/robot/shm_ring.h"
+import hal.{canBus, console}
+
+task superviseServo
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, console]
+{
+    let action = decideSupervisorAction(2, 3)
+    let echoed = mulk_shm_ring_self_test(0.35)
+    if action == 1 {
+        let fallbackTorque = safeTorqueFallback(echoed, 20.0)
+        send fallbackTorque to canBus
+    } else {
+        send "supervisor fault escalation" to console
+    }
+}

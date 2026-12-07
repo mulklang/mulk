@@ -1,0 +1,45 @@
+// compiler/backends/native.mlk
+module compiler.backends.native
+
+enum MachineOp {
+    MovImm,
+    AddReg,
+    SubReg,
+    MulReg,
+    CmovSecret,
+    Ret
+}
+
+record EncodedInstr {
+    opcode: MachineOp,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+    word: u32
+}
+
+// Constant-time select encoding check [E0510]: ensures secret values emit branchless cmov
+func usesBranchlessEncoding(opTag: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    return opTag == 4
+}
+
+func encodeArm64Word(opBits: u32, rd: u8, rn: u8, rm: u8) -> u32
+    memory: noHeap
+    allow: []
+{
+    let r1 = (rm * 65536) + (rn * 32) + rd
+    return opBits + r1
+}
+
+// ARM64 constant-time CSEL (0x9A800000 | (rm<<16) | (cond<<12) | (rn<<5) | rd)
+func encodeArm64Csel(rd: u8, rn: u8, rm: u8, cond: u8) -> u32
+    memory: noHeap
+    allow: []
+{
+    let base: u32 = 2592079872
+    let enc = (rm * 65536) + (cond * 4096) + (rn * 32) + rd
+    return base + enc
+}

@@ -1,0 +1,43 @@
+// tests/stdlib_test.mlk
+// Native Mulk unit test suite exercising `std.math`, `std.core.str`, and `std.time.clock`
+module tests.stdlib_test
+
+import std.math
+import std.core.str
+import std.time.clock
+import hal.{clock}
+
+test "std.math scalar and trig functions"
+    allow: []
+{
+    assertEq(abs(-12.5), 12.5)
+    assertEq(min(9.0, 3.0), 3.0)
+    assertEq(max(9.0, 3.0), 9.0)
+    assertEq(clamp(50.0, 0.0, 10.0), 10.0)
+    assertEq(sqrt(25.0), 5.0)
+    assertEq(pow(2.0, 4.0), 16.0)
+    assertEq(sin(0.0), 0.0)
+    assertEq(cos(0.0), 1.0)
+}
+
+test "std.core.str helpers and scalar parsing"
+    allow: []
+{
+    let s = "mulk-v0.1"
+    assertEq(strLen(s), 9)
+    assert(strEq(s, "mulk-v0.1"))
+    assert(strStartsWith(s, "mulk-"))
+    assert(strContains(s, "v0.1"))
+    assertEq(parseI64("2026", 0), 2026)
+    assertEq(parseI64("bad", -1), -1)
+    assertEq(parseF64("3.5", 0.0), 3.5)
+}
+
+test "std.time.clock monotonic timing"
+    allow: [clock]
+{
+    let t0 = monotonicNs()
+    let u0 = unixMs()
+    assert(t0 > 0)
+    assert(u0 > 0)
+}

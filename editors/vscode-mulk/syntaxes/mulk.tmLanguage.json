@@ -1,0 +1,162 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Mulk",
+  "scopeName": "source.mulk",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#tripleStrings" },
+    { "include": "#strings" },
+    { "include": "#attributes" },
+    { "include": "#declarations" },
+    { "include": "#routeDecl" },
+    { "include": "#testDecl" },
+    { "include": "#keywords" },
+    { "include": "#ormMethods" },
+    { "include": "#builtins" },
+    { "include": "#leadingDots" },
+    { "include": "#numbers" },
+    { "include": "#types" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.mulk", "match": "//.*$" },
+        { "name": "comment.block.mulk", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "tripleStrings": {
+      "name": "string.quoted.triple.mulk",
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "patterns": [
+        {
+          "name": "constant.other.placeholder.mulk",
+          "match": "\\\\\\([^)]*\\)"
+        },
+        { "name": "constant.character.escape.mulk", "match": "\\\\." }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.mulk",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.other.placeholder.mulk",
+          "match": "\\\\\\([^)]*\\)"
+        },
+        { "name": "constant.character.escape.mulk", "match": "\\\\." }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "storage.modifier.attribute.mulk",
+          "match": "@(key|unique|index|foreign|tenantScoped|encrypted|version|outbox|wire|aligned|mmio|idempotent|receipt|abi|primaryKey|systemAdmin)\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(func|task)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.mulk" },
+            "2": { "name": "entity.name.function.mulk" }
+          }
+        },
+        {
+          "match": "\\b(?:(table)\\s+)?(record|enum|trait)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.mulk" },
+            "2": { "name": "keyword.declaration.mulk" },
+            "3": { "name": "entity.name.type.mulk" }
+          }
+        }
+      ]
+    },
+    "routeDecl": {
+      "patterns": [
+        {
+          "match": "\\b(?:(durable)\\s+)?(route|endpoint)\\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|WS)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.mulk" },
+            "2": { "name": "keyword.declaration.mulk" },
+            "3": { "name": "constant.language.http-method.mulk" }
+          }
+        }
+      ]
+    },
+    "testDecl": {
+      "patterns": [
+        {
+          "match": "\\b(test)\\s+(\"(?:[^\"\\\\]|\\\\.)*\")",
+          "captures": {
+            "1": { "name": "keyword.declaration.mulk" },
+            "2": { "name": "entity.name.function.test.mulk" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.mulk",
+          "match": "\\b(if|else|match|for|while|break|continue|in|return|latest|or|fail|send|to|parallel|race|within|supervise|encrypt|with)\\b"
+        },
+        {
+          "name": "keyword.declaration.mulk",
+          "match": "\\b(module|import|table|record|enum|trait|impl|task|func|test|route|endpoint|durable|track|actor|let|var)\\b"
+        },
+        {
+          "name": "keyword.other.contract.mulk",
+          "match": "\\b(every|memory|allow|secret|requires|ensures|throws|read|edit|take|limit|ensure|expose|crypto|auth|body|within|on|hal)\\b"
+        },
+        {
+          "name": "constant.language.boolean.mulk",
+          "match": "\\b(true|false|nil)\\b"
+        }
+      ]
+    },
+    "ormMethods": {
+      "patterns": [
+        {
+          "name": "entity.name.function.orm.mulk",
+          "match": "(?<=\\.)(only|readOnly|scoped|from|join|include|select|where|whereEq|whereIf|orderBy|limit|first|all|count|delete|transaction|savepoint|updateVersioned|alloc|remaining|reset|send|recv)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.mulk",
+          "match": "\\b(muidNew|muidNewFor|muidNewTyped|muidNewUuidV7|muidFrom|muidMask|muidUnmask|muidIsValid|muidTimestampMs|muidSeedDeterministic|dbAutoMigrate|dbInsertRecord|dbTransaction|dbOpenSqlite|dbOpenPostgres|dbClose|dbSql|dbInsertRow|dbUpdateVersioned|dbFindValue|dbCountRows|dbBeginTx|dbCommitTx|dbRollbackTx|dbSealEncryptedCol|dbVerifyEncryptedCol|dbSavepoint|dbRollbackTo|dbReleaseSavepoint|dbOutboxPush|dbPgWireCheck|dbArrowSumI64|dbArrowDotF64|dbVectorCosineDist|dbPoolRegister|dbPoolAcquire|dbPoolRelease|sql|webArenaReset|webArenaAlloc|webArenaRemaining|webRegisterRoute|webValidateHttp1|webCheckHttp2Headers|webCorsCheckOrigin|webCorsAllowOrigin|webTestRequest|webDurableStep|webActorSend|webScittReceipt|webVerifyAgentRfc9421|webMoqPublish|webWsAcceptKey|webWsHandshake|webWsVerifyHandshake|webWsEncodeFrameHex|webWsBuildCloseHex|webWsDecodeFrameHex|webWsChannelOpen|webWsSendText|webWsRecvText|webWsPing|webWsPongCount|webWsClose|webWsListenLocal|webWsBoundPort|webWsAcceptClient|webWsConnectLocal|webWsCloseListener|webSseHeaders|webSseFormatEvent|webSseStreamOpen|webSsePublish|webSseStreamCount|webSsePollSince|webSseServeOnce|webSseFetchLocal|webSseStreamClose|check|parse|checkForm|parseForm|checkEnv|parseEnv|checkWire|toJsonSchema|toOpenApiSchema|schemaLastError|schemaAgentHint|ctSelect|aeadSeal|matmul|tensorZeros|tensorOnes|reactorOpen|reactorPollTimerMs|reactorBackendName|reactorClose|superviseIsolatedWorker|assert|assertEq)\\b"
+        }
+      ]
+    },
+    "leadingDots": {
+      "patterns": [
+        {
+          "name": "constant.language.symbol.mulk",
+          "match": "(?<![A-Za-z0-9_])\\.[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.unit.mulk",
+          "match": "\\b(0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?)(\\.[A-Za-z][A-Za-z0-9_]*)?\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.mulk",
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f16|bf16|f32|f64|int8|int4|bool|Bool|str|Int|Text|Decimal|Money|Timestamp|Bytes|Email|Uuid|Muid|Url|Ipv4|Hostname|Slug|MacAddress|IsoDate|SemVer|Port|OwnerScope|DbError|HttpError|WebError|Tensor|StaticArena|Channel|Slice|Radians|NewtonMeters|NmPerRad|Microseconds|Meters|BodyFrame|LidarFrame|WorldFrame|JointSpace)\\b"
+        }
+      ]
+    }
+  }
+}

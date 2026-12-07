@@ -1,0 +1,133 @@
+// examples/orm_web_fullstack.mlk
+// End-to-End `mulk.db` Compile-Time ORM + `mulk.web` 7-Layer Framework + Reactor + Supervisor + Mixed-Precision Tensor
+module examples.orm_web_fullstack
+
+import mulk.db.{dbOpenSqlite, dbSql, dbInsertRow, dbUpdateVersioned, dbFindValue, dbSealEncryptedCol, dbVerifyEncryptedCol, dbBeginTx, dbCommitTx, dbVectorCosineDist, dbOutboxPush, dbClose}
+import mulk.web.{webArenaReset, webArenaAlloc, webRegisterRoute, webValidateHttp1, webCheckHttp2Headers, webCorsCheckOrigin, webTestRequest, webDurableStep, webActorSend, webScittReceipt, webMoqPublish}
+import std.net.reactor.{reactorOpen, reactorPollTimerMs, reactorBackendName, reactorClose}
+import std.robot.supervisor.{superviseIsolatedWorker}
+import std.tensor.{quantizeBf16Bits, dequantizeBf16, dotInt8Quad, dotInt4Packed, launchAcceleratorMatmul}
+import std.core.str.{strContains, strEq}
+import hal.{fs, net, console}
+
+enum OrderStatus {
+    Pending
+    Confirmed
+    Shipped
+}
+
+@aligned(64)
+@wire(endian: .little)
+record WireFrameHeader {
+    seq: u64
+    flags: u64
+}
+
+table record Organizations {
+    @key id: Uuid
+    @unique slug: Text limit 3..64
+    name: Text limit 1..120
+}
+
+@tenantScoped(orgId)
+table record Orders {
+    @key id: Uuid
+    @index @foreign(Organizations.id, onDelete: .restrict) orgId: Uuid
+    status: OrderStatus = .Pending
+    totalCents: Int limit 0..10000000
+    apiSecret: secret Text
+    @version rev: u64 = 1
+}
+
+route GET "/v1/health"
+    expose: [.http, .mcpTool]
+    crypto: .pqcHybrid
+    allow: [net, console]
+    within: 500.ms
+{
+    send "health_ok" to console
+}
+
+@idempotent
+@receipt(.scitt)
+durable endpoint POST "/v2/orders"
+    expose: [.http, .mcpTool, .a2a]
+    crypto: .pqcHybrid
+    allow: [db, fs, net, console]
+    within: 2.s
+{
+    let step1 = webDurableStep("reserve_order", "ord_101")
+    send step1 to console
+}
+
+func checkRowStatus(r: Orders) -> bool
+    allow: []
+{
+    return match r.status { OrderStatus.Pending => true, OrderStatus.Confirmed => true, OrderStatus.Shipped => false }
+}
+
+task fullstackMain
+    allow: [fs, net, console]
+{
+    // 1. Offline-verified relational DB with transactions, @version lock, @encrypted(.aead), vector <=> & @outbox
+    let conn = dbOpenSqlite(":memory:")
+    dbSql(conn, "CREATE TABLE IF NOT EXISTS orders (id TEXT, org_id TEXT, status TEXT, rev INT, key TEXT, value TEXT, amount INT)")
+    dbBeginTx(conn)
+    dbInsertRow(conn, "orders", "ord_101", "org_1:Pending", 1)
+    let newRev = dbUpdateVersioned(conn, "orders", "ord_101", 1, "org_1:Confirmed")
+    let conflictRev = dbUpdateVersioned(conn, "orders", "ord_101", 1, "org_1:Stale")
+    let sealedHook = dbSealEncryptedCol("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "000102030405060708090a0b", "whsec_live")
+    let hookOk = dbVerifyEncryptedCol("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "000102030405060708090a0b", sealedHook, "whsec_live")
+    let vecDist = dbVectorCosineDist(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    dbOutboxPush(conn, "order.confirmed", "ord_101")
+    dbCommitTx(conn)
+    let stored = dbFindValue(conn, "orders", "ord_101")
+    let verifiedSql = dbSql(conn, "SELECT id, status FROM orders WHERE org_id = 'org_1'")
+    dbClose(conn)
+    send newRev to console
+    send conflictRev to console
+    send hookOk to console
+    send vecDist to console
+    send stored to console
+    send verifiedSql to console
+    // 2. Zero-GC 7-layer Web Engine: arena, strict anti-smuggling, security headers, durable steps & MOQT
+    webArenaReset()
+    let arenaOff = webArenaAlloc(256)
+    webRegisterRoute("GET", "/v1/fleet/{fleetId}/live", 200, "{\"fleet\":\"online\"}")
+    let smuggleStatus = webValidateHttp1("POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let h2BombStatus = webCheckHttp2Headers(150, 1024)
+    let corsDefault = webCorsCheckOrigin("https://evil.example.com")
+    let resp = webTestRequest("GET /v1/fleet/bot7/live HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let dStep0 = webDurableStep("dispatch_step", "done")
+    let dStep1 = webDurableStep("dispatch_step", "done")
+    let actorCnt = webActorSend("robot_7", 1, "active")
+    let scitt = webScittReceipt("post_v2_orders", "ord_101")
+    let moq = webMoqPublish("kinematics", 42, "pose_ok")
+    send arenaOff to console
+    send smuggleStatus to console
+    send h2BombStatus to console
+    send corsDefault to console
+    send strContains(resp, "X-Frame-Options: DENY") to console
+    send dStep0 + dStep1 to console
+    send actorCnt to console
+    send strContains(moq, "MOQT|track=kinematics") to console
+    send strEq(scitt, scitt) to console
+    // 3. OS-adaptive non-blocking reactor (`kqueue` / `io_uring` / `epoll`), POSIX supervisor & bf16/int8/int4 tensors
+    let rx = reactorOpen()
+    reactorPollTimerMs(rx, 1)
+    let rxName = reactorBackendName(rx)
+    reactorClose(rx)
+    let restarts = superviseIsolatedWorker(1, 2)
+    let bfBits = quantizeBf16Bits(1.5)
+    let bfBack = dequantizeBf16(bfBits)
+    let i8Dot = dotInt8Quad(2, 3, 4, 5, 1, 1, 1, 1)
+    let i4Dot = dotInt4Packed(0x00000012, 0x00000034)
+    let accelOps = launchAcceleratorMatmul(0, 4, 16, 4)
+    let initHdr = WireFrameHeader { seq: 1, flags: 0 }
+    send initHdr.seq to console
+    send rxName to console
+    send restarts to console
+    send bfBack to console
+    send i8Dot + i4Dot to console
+    send accelOps to console
+}

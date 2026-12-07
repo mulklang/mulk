@@ -1,0 +1,43 @@
+// std/robot/supervisor.mlk
+module std.robot.supervisor
+
+import c "std/robot/supervisor_rt.h"
+
+enum RestartPolicy {
+    HoldSafePose
+    RestartChild
+    EscalateFault
+}
+
+record ChildHealth {
+    missedDeadlines: u32
+    maxMissed: u32
+    lastHeartbeatUs: u64
+}
+
+func decideSupervisorAction(missed: u32, maxAllowed: u32) -> u8
+    memory: noHeap
+    allow: []
+{
+    if missed == 0 {
+        return 0
+    }
+    if missed <= maxAllowed {
+        return 1
+    }
+    return 2
+}
+
+func safeTorqueFallback(currentVel: f64, dampingGain: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    let raw = -currentVel * dampingGain
+    return raw.limit(between: -15.0.Nm, and: 15.0.Nm)
+}
+
+func superviseIsolatedWorker(failFirstN: i64, maxRestarts: i64) -> i64
+    allow: []
+{
+    return mulk_sup_run_isolated(failFirstN, maxRestarts)
+}

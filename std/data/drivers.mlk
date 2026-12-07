@@ -1,0 +1,24 @@
+// std/data/drivers.mlk
+// Zero-heap Mulk.Data drivers (ADBC, Kafka, RESP3, MQTT 5, Postgres wire v3)
+module std.data.drivers
+
+import c "std/data/data_rt.h"
+import hal.{net}
+
+record DataEvent {
+    topic: str
+    partition: i64 limit 0..1024
+    bytes: i64 limit 1..1048576
+}
+
+func emitDataPipeline(topic: str, sql: str, qos: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    let a = mulk_adbc_batch_sum(64, 8)
+    let k = mulk_kafka_produce(topic, net, a)
+    let r = mulk_resp3_ping(topic)
+    let m = mulk_mqtt5_publish(topic, qos)
+    let p = mulk_pg3_query_digest(sql)
+    return k + r + m + p
+}

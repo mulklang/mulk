@@ -1,0 +1,42 @@
+// examples/zero_trust_vault.mlk
+// Constant-Time Branchless Key Vault + FIPS 180-4 SHA-256 + RFC 7748 X25519 + RFC 8439 ChaCha20-Poly1305 AEAD
+module examples.zero_trust_vault
+
+import std.crypto.{ctSelectU64, ctDiffU64, sealTelemetry, sha256Hex, chachaSealStr, chachaOpenVerifyStr, x25519PublicHex, x25519SharedHex}
+import hal.{radio, console}
+
+func rotateKeyTag(secret primaryTag: u64, secret backupTag: u64, usePrimary: u64) -> u64
+    memory: noHeap
+    allow: []
+{
+    let delta = ctDiffU64(primaryTag, backupTag)
+    let chosen = ctSelectU64(usePrimary, primaryTag, backupTag)
+    return sealTelemetry(1.0, chosen + (delta * 0))
+}
+
+task vaultAudit
+    memory: noHeap
+    allow: [radio, console]
+{
+    let secret rootKey = 98765432101
+    let secret standbyKey = 12345678901
+    let primarySlot: i64? = none()
+    let backupSlot: i64? = some(7)
+    let activeSlot = primarySlot ?? (backupSlot ?? 0)
+    let secret chosen = ctSelectU64(1, rootKey, standbyKey)
+    let delta = ctDiffU64(rootKey, standbyKey)
+    let sealedDigest = sealTelemetry(1.0, chosen)
+    let envelope = aeadSeal(42.5 + (delta * 0.0), rootKey)
+    send sealedDigest to radio
+    send envelope to radio
+    let alicePub = x25519PublicHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bobPub = x25519PublicHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let sharedSecretHex = x25519SharedHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", bobPub)
+    let sealedFrame = chachaSealStr(sharedSecretHex, "000102030405060708090a0b", "telemetry_ok")
+    let verified = chachaOpenVerifyStr(sharedSecretHex, "000102030405060708090a0b", sealedFrame, "telemetry_ok")
+    let auditHash = sha256Hex("mulk-zero-trust-audit")
+    send alicePub to console
+    send verified to console
+    send auditHash to console
+    send activeSlot to console
+}

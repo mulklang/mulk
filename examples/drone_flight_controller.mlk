@@ -1,0 +1,61 @@
+// examples/drone_flight_controller.mlk
+// 1 kHz Autonomous UAV Attitude Controller (SI Units + Spatial Frames + Exhaustive Enum Match)
+module examples.drone_flight_controller
+
+import std.units.{Radians, NewtonMeters, NmPerRad, Microseconds}
+import hal.{canBus, npu0, console}
+
+enum FlightMode {
+    Hover,
+    Cruise,
+    FailsafeLand
+}
+
+func computeAttitudeTorque(
+    mode: FlightMode,
+    err: f64,
+    kp: f64,
+    maxTorque: f64
+) -> f64
+    memory: noHeap
+    allow: []
+    requires: 40 > 0
+{
+    let gainScale = match mode {
+        FlightMode.Hover => 1.0,
+        FlightMode.Cruise => 1.35,
+        FlightMode.FailsafeLand => 0.65
+    }
+    let raw = err * kp * gainScale
+    if raw > maxTorque {
+        return maxTorque
+    }
+    if raw < -maxTorque {
+        return -maxTorque
+    }
+    return raw
+}
+
+func alignSensors(read lidarBias: LidarFrame, read bodyImu: BodyFrame) -> BodyFrame
+    memory: noHeap
+    allow: []
+{
+    let aligned = transform(lidarBias, from: LidarFrame, to: BodyFrame)
+    return aligned + bodyImu
+}
+
+task stabilizeAttitude
+    every: 1.ms
+    memory: noHeap
+    allow: [canBus, npu0, console]
+{
+    let measured = read canBus.jointAngles()
+    let target = latest aiPolicy.predict(on: npu0) or 0.0.rad
+    let errAngle = target - measured
+    let torqueCmd = errAngle * 36.0.NmPerRad
+    let safePhysical = torqueCmd.limit(between: -40.0.Nm, and: 40.0.Nm)
+    let fusedImu = alignSensors(0.02, 0.15)
+    let tuned = computeAttitudeTorque(FlightMode.Cruise, fusedImu, 18.0, 25.0)
+    send safePhysical to canBus
+    send tuned to console
+}

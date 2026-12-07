@@ -1,0 +1,24 @@
+// std/robot/bus.mlk
+module std.robot
+
+import hal.{canBus}
+
+record JointCommand {
+    jointId: u8,
+    torqueNm: f64,
+    timestampUs: u64
+}
+
+enum SupervisorState {
+    Nominal,
+    SafeHold,
+    Fault(i32)
+}
+
+func dispatchTorque(torque: f64)
+    memory: noHeap
+    allow: [canBus]
+{
+    let safe = torque.limit(between: -40.0.Nm, and: 40.0.Nm)
+    send safe to canBus
+}

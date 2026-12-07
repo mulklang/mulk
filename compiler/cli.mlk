@@ -1,0 +1,38 @@
+// compiler/cli.mlk
+module compiler.cli
+
+enum CliCommand {
+    Init,
+    Check,
+    Fmt,
+    Build,
+    Run,
+    Clean,
+    Doctor,
+    Approve
+}
+
+record CliOptions {
+    diagJson: bool,
+    dumpAst: bool,
+    releaseMode: bool,
+    verifyLock: bool
+}
+
+func commandRequiresManifest(cmdTag: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    // Approve(7) requires Mulk.toml
+    return cmdTag == 7
+}
+
+func exitCodeFromErrors(errorCount: u32) -> i32
+    memory: noHeap
+    allow: []
+{
+    if errorCount > 0 {
+        return 1
+    }
+    return 0
+}

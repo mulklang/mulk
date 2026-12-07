@@ -1,0 +1,9 @@
+[package]
+name = "mulk_parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mulk_ast = { path = "../ast" }
+mulk_lexer = { path = "../lexer" }

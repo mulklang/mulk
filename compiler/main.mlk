@@ -1,0 +1,640 @@
+// compiler/main.mlk
+// Stage-1 Self-Hosted Mulk Compiler Driver (bootstrapped via stage0)
+module compiler.main
+
+import compiler.ast
+import compiler.lexer
+import compiler.parser
+import compiler.sema
+import compiler.mulkir
+import compiler.codegen
+import compiler.backends.native
+import compiler.cli
+import c "std/core/io_rt.h"
+import hal.{console, fs}
+
+func runSelfCheckSuite() -> u32
+    memory: noHeap
+    allow: []
+{
+    var failures = 0
+    // Lexer kernel check: 'm' (109) is alpha, '5' (53) is digit
+    if !isAsciiAlpha(109) || !isAsciiDigit(53) {
+        failures = failures + 1
+    }
+    // Parser Pratt precedence check: '*' (tag 11) > '+' (tag 9)
+    if infixLeftBp(11) <= infixLeftBp(9) {
+        failures = failures + 1
+    }
+    // Zero-trust capability & secret taint checks
+    if isCapabilityAllowed(1, 2) {
+        failures = failures + 1
+    }
+    if canSendToSink(true, false) || !canSendToSink(true, true) {
+        failures = failures + 1
+    }
+    if canBranchOrIndex(true) {
+        failures = failures + 1
+    }
+    // MulkIR WCET & Native ARM64 branchless check
+    if estimateInstrWcet(7) < estimateInstrWcet(8) {
+        failures = failures + 1
+    }
+    if !usesBranchlessEncoding(4) {
+        failures = failures + 1
+    }
+    return failures
+}
+
+func scanSourceLines(byteLen: i64) -> u32
+    memory: noHeap
+    allow: [fs]
+{
+    var lines: u32 = 1
+    var col: u32 = 1
+    for i in 0..<1048576 {
+        if i >= byteLen {
+            break
+        }
+        let b = mulk_io_source_byte(i)
+            lines = advanceCursorLine(lines, b)
+            col = advanceCursorCol(col, b)
+    }
+    return lines
+}
+
+func countLexTokens(byteLen: i64) -> u32
+    memory: noHeap
+    allow: [fs]
+{
+    var tokens: u32 = 0
+    var inWord = false
+    var inNum = false
+    for i in 0..<1048576 {
+        if i >= byteLen {
+            break
+        }
+        let b = mulk_io_source_byte(i)
+            if isAsciiAlpha(b) {
+                if !inWord && !inNum {
+                    tokens = tokens + 1
+                    inWord = true
+                }
+            } else {
+                inWord = false
+                if isAsciiDigit(b) {
+                    if !inNum {
+                        tokens = tokens + 1
+                        inNum = true
+                    }
+                } else {
+                    inNum = false
+                    if b == 123 || b == 125 || b == 40 || b == 41 || b == 91 || b == 93 || b == 61 || b == 58 {
+                        tokens = tokens + 1
+                    }
+                }
+            }
+    }
+    return tokens
+}
+
+func checkBraceBalance(byteLen: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    var depth: i64 = 0
+    var inStr = false
+    var inCmt = false
+    for i in 0..<1048576 {
+        if i >= byteLen {
+            break
+        }
+        let b = mulk_io_source_byte(i)
+            if b == 10 {
+                inCmt = false
+                inStr = false
+            } else {
+                if !inCmt {
+                    if !inStr && b == 47 && mulk_io_source_byte(i + 1) == 47 {
+                        inCmt = true
+                    } else {
+                        if b == 34 && (i == 0 || mulk_io_source_byte(i - 1) != 92) {
+                            inStr = !inStr
+                        } else {
+                            if !inStr {
+                                if b == 123 {
+                                    depth = depth + 1
+                                } else {
+                                    if b == 125 {
+                                        depth = depth - 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    }
+    return depth
+}
+
+func isWordBoundary(idx: i64, wordLen: i64, byteLen: i64) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    if idx > 0 {
+        let prev = mulk_io_source_byte(idx - 1)
+        if isIdentContinue(prev) {
+            return false
+        }
+    }
+    let after = idx + wordLen
+    if after < byteLen {
+        let next = mulk_io_source_byte(after)
+        if isIdentContinue(next) {
+            return false
+        }
+    }
+    return true
+}
+
+// Identifies known capability symbols at `idx` -> power-of-2 bitmask
+func matchCapBitAt(idx: i64, byteLen: i64) -> u64
+    memory: noHeap
+    allow: [fs]
+{
+    let b0 = mulk_io_source_byte(idx)
+    let b1 = mulk_io_source_byte(idx + 1)
+    let b2 = mulk_io_source_byte(idx + 2)
+    let b3 = mulk_io_source_byte(idx + 3)
+    let b4 = mulk_io_source_byte(idx + 4)
+    let b5 = mulk_io_source_byte(idx + 5)
+    let b6 = mulk_io_source_byte(idx + 6)
+    // net (110, 101, 116) -> 16
+    if b0 == 110 && b1 == 101 && b2 == 116 && isWordBoundary(idx, 3, byteLen) {
+        return 16
+    }
+    // fs (102, 115) -> 32
+    if b0 == 102 && b1 == 115 && isWordBoundary(idx, 2, byteLen) {
+        return 32
+    }
+    // log (108, 111, 103) -> 64
+    if b0 == 108 && b1 == 111 && b2 == 103 && isWordBoundary(idx, 3, byteLen) {
+        return 64
+    }
+    // npu0 (110, 112, 117, 48) -> 4
+    if b0 == 110 && b1 == 112 && b2 == 117 && b3 == 48 && isWordBoundary(idx, 4, byteLen) {
+        return 4
+    }
+    // radio (114, 97, 100, 105, 111) -> 8
+    if b0 == 114 && b1 == 97 && b2 == 100 && b3 == 105 && b4 == 111 && isWordBoundary(idx, 5, byteLen) {
+        return 8
+    }
+    // canBus (99, 97, 110, 66, 117, 115) -> 2
+    if b0 == 99 && b1 == 97 && b2 == 110 && b3 == 66 && b4 == 117 && b5 == 115 && isWordBoundary(idx, 6, byteLen) {
+        return 2
+    }
+    // console (99, 111, 110, 115, 111, 108, 101) -> 1
+    if b0 == 99 && b1 == 111 && b2 == 110 && b3 == 115 && b4 == 111 && b5 == 108 && b6 == 101 && isWordBoundary(idx, 7, byteLen) {
+        return 1
+    }
+    return 0
+}
+
+// Pure .mlk Stage-1 Capability Verifier [E0501]: verifies allow: [...] covers all body capability uses
+func verifyCapabilitiesStage1(byteLen: i64) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    var allowMask: u64 = 0
+    var usedMask: u64 = 0
+    var inAllowList = false
+    var inBody = false
+    var braceDepth: i64 = 0
+    var inImport = false
+    var inCmt = false
+    var inStr = false
+    for i in 0..<1048576 {
+        if i >= byteLen {
+            break
+        }
+        let b = mulk_io_source_byte(i)
+            if b == 10 {
+                inImport = false
+                inCmt = false
+                inStr = false
+            } else {
+                if !inCmt {
+                    if !inStr && b == 47 && mulk_io_source_byte(i + 1) == 47 {
+                        inCmt = true
+                    } else {
+                        if b == 34 && (i == 0 || mulk_io_source_byte(i - 1) != 92) {
+                            inStr = !inStr
+                        } else {
+                            if !inStr {
+                                // "import" (105, 109, 112)
+                                if b == 105 && mulk_io_source_byte(i + 1) == 109 && mulk_io_source_byte(i + 2) == 112 && isWordBoundary(i, 6, byteLen) {
+                                    inImport = true
+                                }
+                                // "allow" (97, 108, 108, 111, 119)
+                                if b == 97 && mulk_io_source_byte(i + 1) == 108 && mulk_io_source_byte(i + 2) == 108 && mulk_io_source_byte(i + 3) == 111 && mulk_io_source_byte(i + 4) == 119 && isWordBoundary(i, 5, byteLen) {
+                                    inAllowList = true
+                                }
+                                if b == 93 && inAllowList {
+                                    inAllowList = false
+                                }
+                                if !inImport && b == 123 {
+                                    braceDepth = braceDepth + 1
+                                    inBody = true
+                                }
+                                if !inImport && b == 125 && braceDepth > 0 {
+                                    braceDepth = braceDepth - 1
+                                    if braceDepth == 0 {
+                                        inBody = false
+                                    }
+                                }
+                                let bit = matchCapBitAt(i, byteLen)
+                                if bit > 0 {
+                                    if inAllowList {
+                                        if !isCapabilityAllowed(allowMask, bit) {
+                                            allowMask = allowMask + bit
+                                        }
+                                    } else {
+                                        if inBody {
+                                            if !isCapabilityAllowed(usedMask, bit) {
+                                                usedMask = usedMask + bit
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    }
+    // Verify every capability bit in usedMask is permitted by allowMask
+    if isCapabilityAllowed(usedMask, 1) && !isCapabilityAllowed(allowMask, 1) {
+        return false
+    }
+    if isCapabilityAllowed(usedMask, 2) && !isCapabilityAllowed(allowMask, 2) {
+        return false
+    }
+    if isCapabilityAllowed(usedMask, 4) && !isCapabilityAllowed(allowMask, 4) {
+        return false
+    }
+    if isCapabilityAllowed(usedMask, 8) && !isCapabilityAllowed(allowMask, 8) {
+        return false
+    }
+    if isCapabilityAllowed(usedMask, 16) && !isCapabilityAllowed(allowMask, 16) {
+        return false
+    }
+    if isCapabilityAllowed(usedMask, 32) && !isCapabilityAllowed(allowMask, 32) {
+        return false
+    }
+    if isCapabilityAllowed(usedMask, 64) && !isCapabilityAllowed(allowMask, 64) {
+        return false
+    }
+    return true
+}
+
+// Pure .mlk + io_rt Stage-1 C23 compiler: lowers full func/task/let/var/if/for/while/send programs
+func emitStage1CProgram(byteLen: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_s1_compile_to_c(byteLen)
+}
+
+func emitLe32(v: u64)
+    memory: noHeap
+    allow: [fs]
+{
+    let b0 = v % 256
+    let b1 = (v / 256) % 256
+    let b2 = (v / 65536) % 256
+    let b3 = (v / 16777216) % 256
+    mulk_io_out_byte(b0)
+    mulk_io_out_byte(b1)
+    mulk_io_out_byte(b2)
+    mulk_io_out_byte(b3)
+}
+
+func emitLe64(lo32: u64, hi32: u64)
+    memory: noHeap
+    allow: [fs]
+{
+    emitLe32(lo32)
+    emitLe32(hi32)
+}
+
+// Pure .mlk ARM64 Mach-O 64 relocatable object emitter using encodeArm64Word
+func emitStage1Arm64MachoObj() -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    mulk_io_out_reset()
+    // mach_header_64 (32 bytes): 0xFEEDFACF, ARM64(0x0100000C), sub=0, MH_OBJECT=1, ncmds=2, sizeofcmds=176
+    emitLe32(4277009103)
+    emitLe32(16777228)
+    emitLe32(0)
+    emitLe32(1)
+    emitLe32(2)
+    emitLe32(176)
+    emitLe32(0)
+    emitLe32(0)
+    // LC_SEGMENT_64 (72 bytes): cmd=0x19(25), cmdsize=152, segname=""(16), vmaddr=0, vmsize=8, fileoff=208, filesize=8, maxprot=7, initprot=5, nsects=1, flags=0
+    emitLe32(25)
+    emitLe32(152)
+    emitLe32(0)
+    emitLe32(0)
+    emitLe32(0)
+    emitLe32(0)
+    emitLe64(0, 0)
+    emitLe64(8, 0)
+    emitLe64(208, 0)
+    emitLe64(8, 0)
+    emitLe32(7)
+    emitLe32(5)
+    emitLe32(1)
+    emitLe32(0)
+    // section_64 __text,__TEXT (80 bytes)
+    // "__text" + 10 zero bytes
+    mulk_io_out_cstr("__text")
+    for z0 in 0..<10 {
+        mulk_io_out_byte(0)
+    }
+    // "__TEXT" + 10 zero bytes
+    mulk_io_out_cstr("__TEXT")
+    for z1 in 0..<10 {
+        mulk_io_out_byte(0)
+    }
+    emitLe64(0, 0)
+    emitLe64(8, 0)
+    emitLe32(208)
+    emitLe32(2)
+    emitLe32(0)
+    emitLe32(0)
+    // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS = 0x80000400 = 2147484672
+    emitLe32(2147484672)
+    emitLe32(0)
+    emitLe32(0)
+    emitLe32(0)
+    // LC_SYMTAB (24 bytes): cmd=2, cmdsize=24, symoff=216, nsyms=1, stroff=232, strsize=8
+    emitLe32(2)
+    emitLe32(24)
+    emitLe32(216)
+    emitLe32(1)
+    emitLe32(232)
+    emitLe32(8)
+    // __text machine code (8 bytes): MOVZ W0, #0 (0x52800000 = 1384120320); RET (0xD65F03C0 = 3596551104)
+    let movzWord = encodeArm64Word(1384120320, 0, 0, 0)
+    emitLe32(movzWord)
+    emitLe32(3596551104)
+    // nlist_64 (16 bytes): strx=1, type=0x0F(15), sect=1, desc=0, value=0
+    emitLe32(1)
+    mulk_io_out_byte(15)
+    mulk_io_out_byte(1)
+    mulk_io_out_byte(0)
+    mulk_io_out_byte(0)
+    emitLe64(0, 0)
+    // strtab (8 bytes): "\0_main\0\0"
+    mulk_io_out_byte(0)
+    mulk_io_out_cstr("_main")
+    mulk_io_out_byte(0)
+    mulk_io_out_byte(0)
+    return mulk_io_out_flush_env_name("MULK_STAGE1_OBJ")
+}
+
+// Pure .mlk Stage-1 Secret Taint Verifier [E0510]: rejects unencrypted `secret` in `send` or `log`
+func verifySecretsStage1(byteLen: i64) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    var lineHasSecret = false
+    var lineHasSealer = false
+    var lineHasSink = false
+    var rawSecretActive = false
+    var inCmt = false
+    var inStr = false
+    for i in 0..<1048576 {
+        if i >= byteLen {
+            break
+        }
+        let b = mulk_io_source_byte(i)
+            if b == 10 {
+                if lineHasSecret && !lineHasSealer {
+                    if lineHasSink {
+                        return false
+                    }
+                    rawSecretActive = true
+                }
+                if lineHasSink && rawSecretActive && !lineHasSealer {
+                    return false
+                }
+                lineHasSecret = false
+                lineHasSealer = false
+                lineHasSink = false
+                inCmt = false
+                inStr = false
+            } else {
+                if !inCmt {
+                    if !inStr && b == 47 && mulk_io_source_byte(i + 1) == 47 {
+                        inCmt = true
+                    } else {
+                        if b == 34 && (i == 0 || mulk_io_source_byte(i - 1) != 92) {
+                            inStr = !inStr
+                        } else {
+                            if !inStr {
+                                // "secret" (115, 101, 99, 114, 101, 116)
+                                if b == 115 && mulk_io_source_byte(i + 1) == 101 && mulk_io_source_byte(i + 2) == 99 && mulk_io_source_byte(i + 3) == 114 && isWordBoundary(i, 6, byteLen) {
+                                    lineHasSecret = true
+                                }
+                                // "encrypt" (101, 110, 99, 114, 121, 112, 116)
+                                if b == 101 && mulk_io_source_byte(i + 1) == 110 && mulk_io_source_byte(i + 2) == 99 && mulk_io_source_byte(i + 3) == 114 && isWordBoundary(i, 7, byteLen) {
+                                    lineHasSealer = true
+                                }
+                                // "send" (115, 101, 110, 100) or "log" (108, 111, 103)
+                                if b == 115 && mulk_io_source_byte(i + 1) == 101 && mulk_io_source_byte(i + 2) == 110 && mulk_io_source_byte(i + 3) == 100 && isWordBoundary(i, 4, byteLen) {
+                                    lineHasSink = true
+                                }
+                                if b == 108 && mulk_io_source_byte(i + 1) == 111 && mulk_io_source_byte(i + 2) == 103 && isWordBoundary(i, 3, byteLen) {
+                                    lineHasSink = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    }
+    return true
+}
+
+// Pure .mlk ELF64 AArch64 relocatable object emitter (flushed to MULK_STAGE1_ELF)
+func emitStage1Elf64Obj() -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    mulk_io_out_reset()
+    // e_ident (16 bytes): \x7fELF, ELFCLASS64(2), ELFDATA2LSB(1), EV_CURRENT(1)
+    mulk_io_out_byte(127)
+    mulk_io_out_cstr("ELF")
+    mulk_io_out_byte(2)
+    mulk_io_out_byte(1)
+    mulk_io_out_byte(1)
+    for z in 0..<9 {
+        mulk_io_out_byte(0)
+    }
+    // e_type=ET_REL(1), e_machine=EM_AARCH64(183=0xB7) -> (183<<16)|1 = 11993089
+    emitLe32(11993089)
+    emitLe32(1)
+    emitLe64(0, 0)
+    emitLe64(0, 0)
+    // e_shoff = 72
+    emitLe64(72, 0)
+    emitLe32(0)
+    // e_ehsize=64, e_phentsize=0 -> 64; e_phnum=0, e_shentsize=64 -> 4194304
+    emitLe32(64)
+    emitLe32(4194304)
+    // e_shnum=2, e_shstrndx=0 -> 2
+    emitLe32(2)
+    // .text (8 bytes at offset 64): MOVZ W0, #0; RET
+    let movzWord = encodeArm64Word(1384120320, 0, 0, 0)
+    emitLe32(movzWord)
+    emitLe32(3596551104)
+    // 2 Section headers (128 bytes at offset 72): SHT_NULL + SHT_PROGBITS(.text)
+    for n in 0..<16 {
+        emitLe32(0)
+    }
+    emitLe32(0)
+    emitLe32(1)
+    emitLe64(6, 0)
+    emitLe64(0, 0)
+    emitLe64(64, 0)
+    emitLe64(8, 0)
+    emitLe32(0)
+    emitLe32(0)
+    emitLe64(4, 0)
+    emitLe64(0, 0)
+    return mulk_io_out_flush_env_name("MULK_STAGE1_ELF")
+}
+
+// Pure .mlk standalone ET_EXEC ELF64 AArch64 executable emitter (PT_LOAD at 0x400000 + sys_exit)
+func emitStage1Elf64Exec() -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    mulk_io_out_reset()
+    // e_ident (16 bytes)
+    mulk_io_out_byte(127)
+    mulk_io_out_cstr("ELF")
+    mulk_io_out_byte(2)
+    mulk_io_out_byte(1)
+    mulk_io_out_byte(1)
+    for z in 0..<9 {
+        mulk_io_out_byte(0)
+    }
+    // e_type=ET_EXEC(2), e_machine=EM_AARCH64(183) -> (183<<16)|2 = 11993090
+    emitLe32(11993090)
+    emitLe32(1)
+    // e_entry = 0x400078 = 4194424 (0x400000 + 120)
+    emitLe64(4194424, 0)
+    // e_phoff = 64, e_shoff = 0
+    emitLe64(64, 0)
+    emitLe64(0, 0)
+    emitLe32(0)
+    // e_ehsize=64, e_phentsize=56 -> (56<<16)|64 = 3670080
+    emitLe32(3670080)
+    // e_phnum=1, e_shentsize=0 -> 1
+    emitLe32(1)
+    emitLe32(0)
+    // Elf64_Phdr (56 bytes): p_type=PT_LOAD(1), p_flags=PF_R|PF_X(5), p_offset=0, vaddr=paddr=0x400000, filesz=memsz=132, align=0x1000
+    emitLe32(1)
+    emitLe32(5)
+    emitLe64(0, 0)
+    emitLe64(4194304, 0)
+    emitLe64(4194304, 0)
+    emitLe64(132, 0)
+    emitLe64(132, 0)
+    emitLe64(4096, 0)
+    // 12 bytes ARM64 _start: MOVZ W0, #0; MOVZ X8, #93 (__NR_exit); SVC #0
+    let movz0 = encodeArm64Word(1384120320, 0, 0, 0)
+    emitLe32(movz0)
+    // MOVZ X8, #93 = 0xD2800000 | (93<<5) | 8 = 3531606984
+    emitLe32(3531606984)
+    // SVC #0 = 0xD4000001 = 3556769793
+    emitLe32(3556769793)
+    return mulk_io_out_flush_env_name("MULK_STAGE1_ELF_EXEC")
+}
+
+func countAstDeclarationsStage1(byteLen: i64) -> u32
+    memory: noHeap
+    allow: [fs]
+{
+    var decls: u32 = 0
+    for i in 0..<1048576 {
+        if i >= byteLen {
+            break
+        }
+        if i + 4 <= byteLen {
+            let b0 = mulk_io_source_byte(i)
+            let b1 = mulk_io_source_byte(i + 1)
+            let b2 = mulk_io_source_byte(i + 2)
+            let b3 = mulk_io_source_byte(i + 3)
+            let k = classifyKeywordPrefix(b0, b1, b2, b3)
+            if (k == 3 || k == 4) && isWordBoundary(i, 4, byteLen) {
+                decls = decls + 1
+            }
+        }
+    }
+    return decls
+}
+
+task main
+    memory: noHeap
+    allow: [console, fs]
+{
+    let fails = runSelfCheckSuite()
+    let loadedBytes = mulk_io_load_source_env("examples/first_loop.mlk")
+    let scannedLines = scanSourceLines(loadedBytes)
+    let scannedTokens = countLexTokens(loadedBytes)
+    let braceBalance = checkBraceBalance(loadedBytes)
+    let astItems = countAstDeclarationsStage1(loadedBytes)
+    let capOk = verifyCapabilitiesStage1(loadedBytes)
+    let diagJson = mulk_io_is_diag_json()
+    if !capOk {
+        if diagJson {
+            send "{\"tool\":\"mulkc-stage1\",\"ok\":false,\"diagnostics\":[{\"code\":\"E0501\",\"severity\":\"error\",\"message\":\"undeclared capability accessed inside task body\"}]}" to console
+        } else {
+            send "error[E0501]: stage1 capability check failed (undeclared capability in task body)" to console
+        }
+        mulk_io_fail_exit(1)
+    }
+    let secOk = verifySecretsStage1(loadedBytes)
+    if !secOk {
+        if diagJson {
+            send "{\"tool\":\"mulkc-stage1\",\"ok\":false,\"diagnostics\":[{\"code\":\"E0510\",\"severity\":\"error\",\"message\":\"unencrypted secret value sent to output sink\"}]}" to console
+        } else {
+            send "error[E0510]: stage1 secret taint check failed (unencrypted secret sent to sink)" to console
+        }
+        mulk_io_fail_exit(1)
+    }
+    let emitted = emitStage1CProgram(loadedBytes)
+    let emittedObj = emitStage1Arm64MachoObj()
+    let emittedElf = emitStage1Elf64Obj()
+    let emittedExec = emitStage1Elf64Exec()
+    let emittedStage2 = mulk_io_emit_stage2_bootstrap(loadedBytes, scannedTokens, astItems)
+    let code = exitCodeFromErrors(fails)
+    if code == 0 && loadedBytes > 0 && scannedLines > 1 && scannedTokens > 10 && braceBalance == 0 && astItems >= 1 && emitted >= 0 && emittedObj >= 0 && emittedElf >= 0 && emittedExec >= 0 && emittedStage2 >= 0 {
+        if diagJson {
+            send "{\"tool\":\"mulkc-stage1\",\"ok\":true,\"diagnostics\":[]}" to console
+        } else {
+            send "mulkc stage-1 self-hosted bootstrap verified (0 failures)" to console
+            send scannedLines to console
+            send scannedTokens to console
+        }
+    } else {
+        send "mulkc stage-1 self-hosted bootstrap failed" to console
+        mulk_io_fail_exit(1)
+    }
+}

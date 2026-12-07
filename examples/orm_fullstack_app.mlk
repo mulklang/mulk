@@ -1,0 +1,118 @@
+// examples/orm_fullstack_app.mlk
+// End-to-End `mulk.db` Compile-Time Relational ORM Showcase:
+// Multi-tenant isolation, real embedded SQLite3 (dlopen libsqlite3) with FK ON DELETE RESTRICT,
+// CHECK constraints, fluent query builder (.scoped/.from/.join/.select/.whereIf/.orderBy/.limit/.first/.count),
+// zero-injection `sql("... \(var)")`, SAVEPOINT rollback, AEAD encrypted columns,
+// PG Wire v3 binary protocol selftest, Arrow columnar hydrator, and C11 atomic connection pool.
+module examples.orm_fullstack_app
+
+import mulk.db.{dbOpenSqlite, dbClose, dbOutboxPush, dbPgWireCheck, dbArrowSumI64, dbArrowDotF64, dbPoolRegister, dbPoolAcquire, dbPoolRelease, dbSealEncryptedCol, dbVerifyEncryptedCol, dbSavepoint, dbRollbackTo, dbReleaseSavepoint}
+import std.core.str.{strEq}
+import hal.{fs, net, console}
+
+@tenantScoped("orgId")
+table record Customer {
+    @key id: Uuid
+    orgId: Uuid
+    email: Email
+}
+
+@tenantScoped("orgId")
+@outbox
+table record Invoice {
+    @key id: Uuid
+    orgId: Uuid
+    @foreign(Customer.id, onDelete: .restrict) customerId: Uuid
+    status: Text = "Pending"
+    cents: i64 limit 1..1000000
+    @version rev: u64 = 1
+}
+
+@primaryKey(ledgerId, lineSeq)
+table record LedgerEntry {
+    ledgerId: Uuid
+    lineSeq: i64
+    memo: Text
+}
+
+record InvoiceSummary {
+    id: Uuid
+    status: Text
+    cents: i64
+}
+
+@systemAdmin
+func adminCountAllInvoices(conn: i64) -> i64
+    memory: noHeap
+    allow: [db, fs]
+{
+    return conn.from(Invoice).count()
+}
+
+func runTenantBilling(conn: i64, org: Uuid, filterStatus: Text) -> i64
+    memory: noHeap
+    allow: [db.only(tables:["invoice","customer"]), fs, console]
+{
+    let total = conn.scoped(to: org).from(Invoice).count()
+    if let top = conn.scoped(to: org).from(Invoice).join(Customer).select(InvoiceSummary).whereIf(filterStatus != "", "status", filterStatus).orderBy("cents DESC").limit(5).first() {
+        send top.cents to console
+    }
+    return total
+}
+
+task main
+    memory: noHeap
+    allow: [db, fs, net, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, Customer), 0)
+    assertEq(dbAutoMigrate(db, Invoice), 0)
+    assertEq(dbAutoMigrate(db, LedgerEntry), 0)
+    // Register primary + read replica in lock-free C11 atomic pool
+    assert(dbPoolRegister(db, 0) >= 0)
+    let leased = dbPoolAcquire(0)
+    assert(leased >= 0)
+    let c1 = Customer { id: "cust_1", orgId: "org_alpha", email: "alice@mulk.dev" }
+    assertEq(dbInsertRecord(leased, c1), 0)
+    let inv1 = Invoice { id: "inv_1", orgId: "org_alpha", customerId: "cust_1", status: "Paid", cents: 4200, rev: 1 }
+    let inv2 = Invoice { id: "inv_2", orgId: "org_alpha", customerId: "cust_1", status: "Pending", cents: 9500, rev: 1 }
+    assertEq(dbInsertRecord(leased, inv1), 0)
+    assertEq(dbInsertRecord(leased, inv2), 0)
+    // Foreign key & CHECK violations rejected by genuine libsqlite3
+    let badFk = Invoice { id: "inv_bad_fk", orgId: "org_alpha", customerId: "missing_cust", status: "Pending", cents: 500, rev: 1 }
+    assert(dbInsertRecord(leased, badFk) < 0)
+    let badCheck = Invoice { id: "inv_bad_chk", orgId: "org_alpha", customerId: "cust_1", status: "Pending", cents: 0, rev: 1 }
+    assert(dbInsertRecord(leased, badCheck) < 0)
+    // Savepoint atomic undo
+    assert(dbSavepoint(leased, "sp_entry") >= 0)
+    let le = LedgerEntry { ledgerId: "l1", lineSeq: 1, memo: "tentative" }
+    assertEq(dbInsertRecord(leased, le), 0)
+    assert(dbRollbackTo(leased, "sp_entry") >= 0)
+    assert(dbReleaseSavepoint(leased, "sp_entry") >= 0)
+    assertEq(leased.from(LedgerEntry).count(), 0)
+    // Fluent multi-tenant builder & parameterized sql(...) query
+    let org = "org_alpha"
+    let billingCount = runTenantBilling(leased, org, "Paid")
+    send billingCount to console
+    assert(sql(leased, "SELECT id, cents FROM invoice WHERE org_id = \\(org)") >= 0)
+    assertEq(adminCountAllInvoices(leased), 2)
+    // AEAD encrypted column seal/verify & edge @outbox queue
+    let keyHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let nonceHex = "000102030405060708090a0b"
+    let sealed = dbSealEncryptedCol(keyHex, nonceHex, "sk_live_mulk")
+    assert(dbVerifyEncryptedCol(keyHex, nonceHex, sealed, "sk_live_mulk"))
+    assert(!dbVerifyEncryptedCol(keyHex, nonceHex, sealed, "tampered"))
+    assert(dbOutboxPush(leased, "invoice.paid", "inv_1") >= 0)
+    // PG Wire v3 binary protocol Parse+Bind frame & Apache Arrow columnar batch
+    let wireLen = dbPgWireCheck("SELECT id FROM invoice WHERE org_id = $1 AND rev = $2", "org_alpha")
+    assert(wireLen > 30)
+    send wireLen to console
+    let batchSum = dbArrowSumI64(4200, 9500, 300, 1000)
+    send batchSum to console
+    let dotScore = dbArrowDotF64(0.8, 0.6, 1.0, 0.5)
+    assert(dotScore > 1.0)
+    assertEq(dbPoolRelease(leased), 0)
+    assertEq(dbClose(db), 0)
+    send "orm_fullstack_ok" to console
+}

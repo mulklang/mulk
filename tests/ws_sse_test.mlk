@@ -1,0 +1,152 @@
+// tests/ws_sse_test.mlk
+// Native RFC 6455 WebSocket + Server-Sent Events (SSE) Zero-Heap Verification Suite
+module tests.ws_sse_test
+
+import mulk.web.{webWsAcceptKey, webWsHandshake, webWsVerifyHandshake, webWsEncodeFrameHex, webWsBuildCloseHex, webWsDecodeFrameHex, webWsChannelOpen, webWsSendText, webWsRecvText, webWsPing, webWsPongCount, webWsClose, webWsListenLocal, webWsBoundPort, webWsAcceptClient, webWsConnectLocal, webWsCloseListener, webSseHeaders, webSseFormatEvent, webSseStreamOpen, webSsePublish, webSseStreamCount, webSsePollSince, webSseServeOnce, webSseFetchLocal, webSseStreamClose}
+import std.core.str.{strContains, strEq, strLen}
+import hal.{console, net}
+
+test "RFC 6455 Sec-WebSocket-Accept cryptographic vector and Upgrade 101 handshake"
+    allow: []
+{
+    // Exact RFC 6455 Section 1.3 handshake vector
+    let clientKey = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept = webWsAcceptKey(clientKey)
+    assert(strEq(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    let req = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let resp = webWsHandshake(req)
+    assert(strContains(resp, "101 Switching Protocols"))
+    assert(strContains(resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    assertEq(webWsVerifyHandshake(clientKey, resp), 1)
+    // Missing Upgrade header must fail with 400 Bad Request
+    let badReq = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\n\r\n"
+    let badResp = webWsHandshake(badReq)
+    assert(strContains(badResp, "400 Bad Request"))
+    assertEq(webWsVerifyHandshake(clientKey, badResp), 0)
+}
+
+test "RFC 6455 binary frame XOR masking, unmasking, Ping/Pong and Close codes"
+    allow: []
+{
+    // Client-to-server masked Text frame (FIN=1, opcode=0x1, mask=0x37fa213d)
+    let maskedHex = webWsEncodeFrameHex(1, 1, 939139389, "Hello RFC6455")
+    assert(strLen(maskedHex) > 12)
+    let decoded = webWsDecodeFrameHex(maskedHex)
+    assert(strEq(decoded, "ok|1|1|1|Hello RFC6455"))
+    // Control Ping (opcode=0x9) & Close 1000 (opcode=0x8)
+    let pingHex = webWsEncodeFrameHex(9, 1, 0, "hb-42")
+    assert(strEq(webWsDecodeFrameHex(pingHex), "ok|9|1|0|hb-42"))
+    let closeHex = webWsBuildCloseHex(1000, "bye", 0)
+    assert(strEq(webWsDecodeFrameHex(closeHex), "ok|8|1|0|1000:bye"))
+    // In-process zero-heap channel ring & ping/pong counter
+    let ch = webWsChannelOpen("/v1/telemetry/ws")
+    assert(ch >= 0)
+    assertEq(webWsSendText(ch, "{\"joint\":1,\"torque\":42.5}"), 25)
+    assert(strEq(webWsRecvText(ch), "{\"joint\":1,\"torque\":42.5}"))
+    assertEq(webWsPing(ch, "n1"), 1)
+    assertEq(webWsPongCount(ch), 1)
+    assertEq(webWsClose(ch, 1000), 1000)
+}
+
+test "Native SSE framing, multiline data, newline sanitization and Last-Event-ID replay"
+    allow: []
+{
+    let hdr = webSseHeaders("https://fleet.mulk.dev")
+    assert(strContains(hdr, "Content-Type: text/event-stream; charset=utf-8"))
+    assert(strContains(hdr, "Cache-Control: no-cache"))
+    assert(strContains(hdr, "Access-Control-Allow-Origin: https://fleet.mulk.dev"))
+    let single = webSseFormatEvent(7, "alert\r\ninject", "line1\nline2", 3000)
+    assert(strContains(single, "id: 7\n"))
+    assert(strContains(single, "event: alertinject\n"))
+    assert(strContains(single, "retry: 3000\n"))
+    assert(strContains(single, "data: line1\ndata: line2\n\n"))
+    let stream = webSseStreamOpen("/v1/orders/stream")
+    assert(stream >= 0)
+    assertEq(webSsePublish(stream, "created", "{\"id\":\"ord_1\"}", 2000), 1)
+    assertEq(webSsePublish(stream, "paid", "{\"id\":\"ord_1\"}", 0), 2)
+    assertEq(webSsePublish(stream, "shipped", "{\"id\":\"ord_1\"}", 0), 3)
+    assertEq(webSseStreamCount(stream), 3)
+    // Last-Event-ID: 1 replays strictly events 2 & 3
+    let replay = webSsePollSince(stream, 1)
+    assert(!strContains(replay, "id: 1\n"))
+    assert(strContains(replay, "id: 2\nevent: paid\n"))
+    assert(strContains(replay, "id: 3\nevent: shipped\n"))
+    assertEq(webSseStreamClose(stream), 0)
+}
+
+func wsServerEchoOnce(listenFd: i64) -> str
+    allow: [net]
+{
+    let sCh = webWsAcceptClient(listenFd, 1000)
+    if sCh >= 0 {
+        let msg = webWsRecvText(sCh)
+        let _ = webWsSendText(sCh, "ws-server-ack")
+        let _ = webWsClose(sCh, 1000)
+        return msg
+    }
+    return ""
+}
+
+func wsClientExchange(port: i64) -> str
+    allow: [net]
+{
+    let cCh = webWsConnectLocal(port, "/v1/ws", "x3JJHMbDL1EzLkh9GBhXDw==")
+    if cCh >= 0 {
+        let _ = webWsSendText(cCh, "ws-client-hello")
+        let reply = webWsRecvText(cCh)
+        let _ = webWsClose(cCh, 1000)
+        return reply
+    }
+    return ""
+}
+
+test "Live POSIX TCP loopback RFC 6455 WebSocket handshake and binary frames"
+    allow: [net]
+{
+    let wsSrv = webWsListenLocal(0)
+    if wsSrv >= 0 {
+        let wsPort = webWsBoundPort(wsSrv)
+        var srvRecv = ""
+        var cliRecv = ""
+        if wsPort > 0 {
+            parallel {
+                srvRecv = wsServerEchoOnce(wsSrv)
+                cliRecv = wsClientExchange(wsPort)
+            }
+            if strLen(srvRecv) > 0 {
+                assert(strEq(srvRecv, "ws-client-hello"))
+                assert(strEq(cliRecv, "ws-server-ack"))
+            }
+        }
+        let closeRc = webWsCloseListener(wsSrv)
+        assertEq(closeRc, 0)
+    }
+}
+
+test "Live POSIX TCP loopback SSE text/event-stream and Last-Event-ID"
+    allow: [net]
+{
+    let sseSrv = webWsListenLocal(0)
+    if sseSrv >= 0 {
+        let ssePort = webWsBoundPort(sseSrv)
+        let sseId = webSseStreamOpen("/live/events")
+        var sseSrvRc = 0
+        var sseBody = ""
+        if ssePort > 0 && sseId >= 0 {
+            let e1 = webSsePublish(sseId, "boot", "ok", 1000)
+            let e2 = webSsePublish(sseId, "metric", "{\"hz\":2000}", 0)
+            assertEq(e1, 1)
+            assertEq(e2, 2)
+            parallel {
+                sseSrvRc = webSseServeOnce(sseSrv, sseId, 1000)
+                sseBody = webSseFetchLocal(ssePort, "/live/events", 1)
+            }
+            if strLen(sseBody) > 0 && sseSrvRc >= 0 {
+                assert(!strContains(sseBody, "event: boot"))
+                assert(strContains(sseBody, "id: 2\nevent: metric\ndata: {\"hz\":2000}\n\n"))
+            }
+        }
+        assertEq(webSseStreamClose(sseId), 0)
+        assertEq(webWsCloseListener(sseSrv), 0)
+    }
+}

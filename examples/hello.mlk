@@ -1,0 +1,12 @@
+// examples/hello.mlk
+module examples.hello
+
+import hal.console
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let message = "Hello World from Mulk v0.1"
+    send message to console
+}

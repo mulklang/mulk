@@ -1,0 +1,90 @@
+// compiler/lexer.mlk
+module compiler.lexer
+
+enum TokenTag {
+    Eof,
+    Ident,
+    Keyword,
+    IntLit,
+    FloatLit,
+    StringLit,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Dot,
+    DotDotLt,
+    Comma,
+    Colon,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Eq
+}
+
+record LexToken {
+    tag: TokenTag,
+    offset: u64,
+    line: u32,
+    col: u32,
+    len: u32
+}
+
+record LexCursor {
+    pos: u64,
+    line: u32,
+    col: u32
+}
+
+func isAsciiDigit(ch: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    return ch >= 48 && ch <= 57
+}
+
+func isAsciiAlpha(ch: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    if ch >= 65 && ch <= 90 {
+        return true
+    }
+    if ch >= 97 && ch <= 122 {
+        return true
+    }
+    return ch == 95
+}
+
+func isIdentContinue(ch: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    if isAsciiAlpha(ch) {
+        return true
+    }
+    return isAsciiDigit(ch)
+}
+
+func advanceCursorCol(col: u32, ch: u8) -> u32
+    memory: noHeap
+    allow: []
+{
+    if ch == 10 {
+        return 1
+    }
+    return col + 1
+}
+
+func advanceCursorLine(line: u32, ch: u8) -> u32
+    memory: noHeap
+    allow: []
+{
+    if ch == 10 {
+        return line + 1
+    }
+    return line
+}

@@ -1,0 +1,53 @@
+// std/net/quic.mlk
+// Encrypted telemetry + non-blocking POSIX UDP loopback transport (`std.net.quic`)
+module std.net.quic
+
+import c "std/net/quic_rt.h"
+import hal.{net}
+
+record QuicFrameHeader {
+    streamId: u64
+    payloadLen: u32
+    encrypted: bool
+}
+
+func sendEncryptedTelemetry(sealedFrame: u64)
+    memory: noHeap
+    allow: [net]
+{
+    send sealedFrame to net
+}
+
+func udpBindLocal(port: i64) -> i64
+    allow: [net]
+{
+    return mulk_udp_bind_local(port + (net - net))
+}
+
+func udpBoundPort(fd: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_udp_bound_port(fd)
+}
+
+func udpSendLocal(fd: i64, port: i64, msg: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_udp_send_local(fd, port, msg)
+}
+
+func udpRecvLocal(fd: i64, timeoutMs: i64) -> str
+    allow: [net]
+{
+    return mulk_udp_recv_local(fd, timeoutMs)
+}
+
+func udpClose(fd: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    mulk_udp_close(fd)
+    return 0
+}

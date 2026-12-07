@@ -1,0 +1,291 @@
+// std/web/web.mlk
+// `mulk.web` Zero-GC 7-Layer Continuum Web Framework Runtime Wrapper
+module mulk.web
+
+import c "std/web/web_rt.h"
+import c "std/web/ws_sse_rt.h"
+import hal.{net}
+
+func webArenaReset() -> i64
+    memory: noHeap
+    allow: []
+{
+    mulk_web_arena_reset()
+    return 0
+}
+
+func webArenaAlloc(bytes: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_arena_alloc(bytes)
+}
+
+func webArenaRemaining() -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_arena_remaining()
+}
+
+func webCorsAllowOrigin(origin: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    mulk_web_cors_allow_origin(origin)
+    return 0
+}
+
+func webCorsCheckOrigin(origin: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_cors_check_origin(origin)
+}
+
+func webRegisterRoute(method: str, pattern: str, status: i64, body: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_web_register_route(method, pattern, status, body) + (net - net)
+}
+
+func webValidateHttp1(rawReq: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_validate_h1_request(rawReq)
+}
+
+func webCheckHttp2Headers(headerCount: i64, decompressedBytes: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_h2_check_bounds(headerCount, decompressedBytes)
+}
+
+func webTestRequest(rawHttp1: str) -> str
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_web_test_dispatch(rawHttp1)
+}
+
+func webScittReceipt(endpointName: str, payload: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_scitt_receipt(endpointName, payload)
+}
+
+func webVerifyAgentRfc9421(method: str, path: str, sigHex: str, secret key: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_verify_agent_rfc9421(method, path, sigHex, key)
+}
+
+func webMoqPublish(trackName: str, seq: i64, payload: str) -> str
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_web_moq_pack_object(trackName, seq, payload)
+}
+
+func webDurableStep(stepName: str, val: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_durable_step(stepName, val)
+}
+
+func webActorSend(actorKey: str, delta: i64, tag: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_actor_send(actorKey, delta, tag)
+}
+
+/* Native RFC 6455 WebSocket & Server-Sent Events (SSE) Zero-Heap APIs */
+func webWsAcceptKey(clientKey: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_accept_key(clientKey)
+}
+
+func webWsHandshake(rawHttpReq: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_handshake_response(rawHttpReq)
+}
+
+func webWsVerifyHandshake(clientKey: str, rawResp: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_verify_handshake_resp(clientKey, rawResp)
+}
+
+func webWsEncodeFrameHex(opcode: i64, fin: i64, maskKey: i64, payload: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_encode_frame_hex(opcode, fin, maskKey, payload)
+}
+
+func webWsBuildCloseHex(code: i64, reason: str, maskKey: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_build_close_hex(code, reason, maskKey)
+}
+
+func webWsDecodeFrameHex(frameHex: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_decode_frame_hex(frameHex)
+}
+
+func webWsChannelOpen(routePath: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_channel_open(routePath)
+}
+
+func webWsSendText(channel: i64, text: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_send_text(channel, text)
+}
+
+func webWsRecvText(channel: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_recv_text(channel)
+}
+
+func webWsPing(channel: i64, nonce: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_ping(channel, nonce)
+}
+
+func webWsPongCount(channel: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_pong_count(channel)
+}
+
+func webWsClose(channel: i64, code: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_ws_close(channel, code)
+}
+
+func webWsListenLocal(port: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_ws_listen_local(port + (net - net))
+}
+
+func webWsBoundPort(listenFd: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_ws_bound_port(listenFd + (net - net))
+}
+
+func webWsAcceptClient(listenFd: i64, timeoutMs: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_ws_accept_client(listenFd + (net - net), timeoutMs)
+}
+
+func webWsConnectLocal(port: i64, path: str, clientKey: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_ws_connect_local(port + (net - net), path, clientKey)
+}
+
+func webWsCloseListener(listenFd: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    mulk_ws_close_listener(listenFd + (net - net))
+    return 0
+}
+
+func webSseHeaders(corsOrigin: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_sse_response_headers(corsOrigin)
+}
+
+func webSseFormatEvent(id: i64, eventName: str, data: str, retryMs: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_sse_format_event(id, eventName, data, retryMs)
+}
+
+func webSseStreamOpen(topic: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sse_stream_open(topic)
+}
+
+func webSsePublish(streamId: i64, eventName: str, data: str, retryMs: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sse_publish(streamId, eventName, data, retryMs)
+}
+
+func webSseStreamCount(streamId: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sse_stream_count(streamId)
+}
+
+func webSsePollSince(streamId: i64, lastEventId: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_sse_poll_since(streamId, lastEventId)
+}
+
+func webSseServeOnce(listenFd: i64, streamId: i64, timeoutMs: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_sse_serve_once(listenFd + (net - net), streamId, timeoutMs)
+}
+
+func webSseFetchLocal(port: i64, path: str, lastEventId: i64) -> str
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_sse_fetch_local(port + (net - net), path, lastEventId)
+}
+
+func webSseStreamClose(streamId: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sse_stream_close(streamId)
+}

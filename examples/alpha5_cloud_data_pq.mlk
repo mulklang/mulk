@@ -1,0 +1,54 @@
+// examples/alpha5_cloud_data_pq.mlk
+// v0.1-alpha-5: io_uring HTTP/3, Auth, Agent, Data Drivers (ADBC/Kafka/RESP3/MQTT5/PG3),
+// Constant-Time AEAD + PQ (ML-KEM/ML-DSA), ctSelect, OpenAPI 3.1, Form & @wire Schema
+module examples.alpha5_cloud_data_pq
+
+import c "std/net/http3_uring_rt.h"
+import c "std/data/data_rt.h"
+import c "std/crypto/pq_aead_rt.h"
+import mulk.schema.{Slug, Port, check, parse, toOpenApiSchema}
+import hal.{net, npu0, console}
+
+record ServiceForm {
+    slug: Slug
+    port: Port
+}
+
+func runCloudDataPipeline(authHint: i64) -> u64
+    memory: noHeap
+    allow: [net, npu0]
+{
+    let h3Status = mulk_uring_submit_h3_get("/v1/predict", 101 + net)
+    let agentRes = mulk_agent_tool_call("query_wcet", 2 + npu0)
+    let rows = mulk_adbc_batch_sum(128, 4)
+    let kafkaOff = mulk_kafka_produce("telemetry", 0, rows)
+    let respLen = mulk_resp3_ping("session_ok")
+    let mqttHdr = mulk_mqtt5_publish("robot/cmd", 1)
+    let pgMsg = mulk_pg3_query_digest("SELECT 1")
+    return kafkaOff + respLen + mqttHdr + pgMsg + h3Status + agentRes + authHint
+}
+
+task cloudDataGateway
+    memory: noHeap
+    allow: [net, npu0, console]
+{
+    let secret rootKey: u64 = 0x123456789ABCDEF0
+    let secret maskBit: i64 = 1
+    let authOk = mulk_auth_verify_bearer_hs256("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJtdWxrIiwic2NvcGUiOiJlZGdlIn0.RZ5ZoyCk0MTxlheAkmi5c0flIQI6ZBx_BCcP2ATL2DE", "signing-secret-key")
+    let payloadDigest = runCloudDataPipeline(authOk)
+    let ntt = mulk_mlkem_ntt_checksum(99)
+    let sealed = mulk_aead_chacha_seal(payloadDigest, rootKey, ntt)
+    let ctChoice = ctSelect(maskBit, 1, 2)
+    let mldsaOk = mulk_mldsa_verify_sig(4242, 4242)
+    send sealed to console
+    send ctChoice to console
+    send mldsaOk to console
+    let oapi = toOpenApiSchema(ServiceForm)
+    send oapi to console
+    let formOk = check(ServiceForm, form: "slug=edge-gw&port=8443")
+    let parsedForm = parse(ServiceForm, form: "slug=edge-gw&port=8443")
+    let wireOk = check(ServiceForm, wire: "MWIR:edge-gw|8443")
+    if formOk && wireOk {
+        send parsedForm.port to console
+    }
+}

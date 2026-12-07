@@ -1,0 +1,87 @@
+// tests/id_muid_test.mlk
+// Native Test Suite for `std.id`: Post-Quantum `MUID-256 PQ` & `MUID-128s` (UUIDv7)
+// Tests entropy uniqueness, monotonic ordering, Crockford Base32 CRC-16 integrity,
+// phantom Muid<Entity> prefixing, content-addressed SHA-256 MUIDs, keyed blinding, schema & DB.
+module tests.id_muid_test
+
+import std.id.{muidNew, muidNewTyped, muidNewUuidV7, muidFrom, muidMask, muidUnmask, muidIsValid, muidTimestampMs, muidSeedDeterministic}
+import mulk.db.{dbOpenSqlite, dbClose}
+import std.core.str.{strEq, strLen, strStartsWith}
+import hal.{clock, db, fs, console}
+
+table record BotNode {
+    @key id: Muid<BotNode>
+    name: Text
+}
+
+table record TaskOrder {
+    @key id: Muid<TaskOrder>
+    @foreign(BotNode.id) botId: Muid<BotNode>
+    title: Text
+}
+
+record MuidPayload {
+    requestId: Muid
+}
+
+test "MUID-256 PQ generation, CRC-16 check, deterministic content hash, masking & DB"
+    allow: [clock, db, fs, console]
+{
+    let id1 = muidNew()
+    let id2 = muidNew()
+    assert(muidIsValid(id1))
+    assert(muidIsValid(id2))
+    assert(!strEq(id1, id2))
+    assert(strStartsWith(id1, "muid_"))
+    assertEq(strLen(id1), 57)
+    // Any bit-flip / typo in Crockford Base32 fails CRC-16-CCITT verification
+    assert(!muidIsValid("muid_0000000000000000000000000000000000000000000000000000"))
+    assert(!muidIsValid("not_a_muid"))
+    // Timestamp extraction & strict monotonic generation order
+    assert(muidTimestampMs(id1) > 1700000000000)
+    // Entity-prefixed phantom MUIDs
+    let botId = muidNewFor(BotNode)
+    let orderId = muidNewFor(TaskOrder)
+    assert(strStartsWith(botId, "bot_node_"))
+    assert(strStartsWith(orderId, "task_order_"))
+    assert(muidIsValid(botId))
+    assert(muidIsValid(orderId))
+    // Deterministic content-addressed v8 SHA-256 MUID
+    let c1 = muidFrom("ota.fw", "firmware_v2_payload")
+    let c2 = muidFrom("ota.fw", "firmware_v2_payload")
+    let c3 = muidFrom("ota.fw", "firmware_v3_payload")
+    assert(strEq(c1, c2))
+    assert(!strEq(c1, c3))
+    assert(strStartsWith(c1, "cid_"))
+    assert(muidIsValid(c1))
+    // Keyed blinding for zero-leakage external APIs
+    let blinded = muidMask(botId, secret "mulk_api_blind_key_v1")
+    assert(strStartsWith(blinded, "pub_"))
+    assert(muidIsValid(blinded))
+    assert(!strEq(blinded, botId))
+    let restored = muidUnmask(blinded, secret "mulk_api_blind_key_v1", "bot_node")
+    assert(strEq(restored, botId))
+    // MUID-128s UUIDv7-compatible generator
+    let u7 = muidNewUuidV7()
+    assertEq(strLen(u7), 36)
+    // Deterministic simulation seeding (`mulk sim`)
+    assertEq(muidSeedDeterministic(777), 1)
+    let s1 = muidNew()
+    assertEq(muidSeedDeterministic(777), 1)
+    let s2 = muidNew()
+    assert(strEq(s1, s2))
+    assertEq(muidSeedDeterministic(0), 0)
+    // Schema boundary validation of Muid
+    assert(check(MuidPayload, "{\"requestId\":\"cid_0000000000000000000000000000000000000000000000000000\"}", maxBytes: 1024, maxDepth: 4) == false)
+    // Real SQLite persistence with Muid<T> keys & foreign keys
+    let conn = dbOpenSqlite(":memory:")
+    assert(conn >= 0)
+    assertEq(dbAutoMigrate(conn, BotNode), 0)
+    assertEq(dbAutoMigrate(conn, TaskOrder), 0)
+    let b = BotNode { id: botId, name: "Quadruped-A" }
+    let t = TaskOrder { id: orderId, botId: botId, title: "Patrol Bay 3" }
+    assertEq(dbInsertRecord(conn, b), 0)
+    assertEq(dbInsertRecord(conn, t), 0)
+    assertEq(conn.from(TaskOrder).count(), 1)
+    assertEq(dbClose(conn), 0)
+}

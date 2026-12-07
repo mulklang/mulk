@@ -1,0 +1,19 @@
+// std/net/auth.mlk
+// Zero-trust OIDC/JWT HS256 cryptographic signing & verification (`std.net.auth`)
+module std.net.auth
+
+import c "std/net/http3_uring_rt.h"
+
+func verifyBearerToken(token: str, secret key: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_auth_verify_bearer_hs256(token, key)
+}
+
+func signJwtHs256(headerJson: str, payloadJson: str, secret key: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_auth_sign_jwt_hs256(headerJson, payloadJson, key)
+}

@@ -1,0 +1,48 @@
+// std/fs/file.mlk
+// Bounded zero-heap file operations (`allow: [fs]`)
+module std.fs.file
+
+import c "std/fs/fs_rt.h"
+import hal.{fs}
+
+func fileExists(path: str) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_exists(path)
+}
+
+func fileSize(path: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_size(path)
+}
+
+func readFileStr(path: str) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_read_str(path)
+}
+
+func writeFileStr(path: str, content: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_write_str(path, content)
+}
+
+func appendFileStr(path: str, content: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_append_str(path, content)
+}
+
+func deleteFile(path: str) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_delete(path)
+}

@@ -1,0 +1,44 @@
+// std/robot/supervisor_rt.h
+// OS-isolated POSIX fork/waitpid process restart supervision tree
+#ifndef MULK_SUPERVISOR_RT_H
+#define MULK_SUPERVISOR_RT_H
+
+#include <stdint.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MULK_SUP_UNUSED __attribute__((unused))
+#else
+#define MULK_SUP_UNUSED
+#endif
+
+/* Runs a bounded isolated worker child probe and returns number of clean restarts executed */
+MULK_SUP_UNUSED static inline int64_t mulk_sup_run_isolated(int64_t fail_first_n, int64_t max_restarts) {
+    if (max_restarts < 0) return -1;
+    int64_t attempts = 0;
+    while (attempts <= max_restarts) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            return -1;
+        }
+        if (pid == 0) {
+            if (attempts < fail_first_n) {
+                _exit(1);
+            }
+            _exit(0);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) {
+            return -1;
+        }
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            return attempts;
+        }
+        attempts += 1;
+    }
+    return -2; /* Max restarts exceeded -> escalate fault */
+}
+
+#endif

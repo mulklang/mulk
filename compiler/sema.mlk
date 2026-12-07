@@ -1,0 +1,73 @@
+// compiler/sema.mlk
+module compiler.sema
+
+record CapSet {
+    allowMask: u64
+}
+
+record TaintState {
+    isSecret: bool
+}
+
+// Capability check [E0501]: verifies requested capability bit is present in allowMask
+func isCapabilityAllowed(allowMask: u64, requiredBit: u64) -> bool
+    memory: noHeap
+    allow: []
+{
+    if requiredBit == 0 {
+        return true
+    }
+    if allowMask == 0 {
+        return false
+    }
+    return (allowMask % (requiredBit * 2)) >= requiredBit
+}
+
+// Secret taint propagation [E0510]: taint propagates across binary operations
+func combineTaint(lhsSecret: bool, rhsSecret: bool) -> bool
+    memory: noHeap
+    allow: []
+{
+    if lhsSecret {
+        return true
+    }
+    return rhsSecret
+}
+
+// Secret sink guard [E0510]: unsealed secret values cannot flow to log/radio/net
+func canSendToSink(valueIsSecret: bool, isCryptoSealer: bool) -> bool
+    memory: noHeap
+    allow: []
+{
+    if isCryptoSealer {
+        return true
+    }
+    return !valueIsSecret
+}
+
+// Constant-time guard [E0510]: forbids branching or indexing on secret values
+func canBranchOrIndex(condIsSecret: bool) -> bool
+    memory: noHeap
+    allow: []
+{
+    return !condIsSecret
+}
+
+// Static container bounds guard [E0316]
+func isIndexInBounds(idx: i64, len: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    if idx < 0 {
+        return false
+    }
+    return idx < len
+}
+
+// Static contract invariant guard [E0315]
+func holdsStaticContract(cond: bool) -> bool
+    memory: noHeap
+    allow: []
+{
+    return cond
+}

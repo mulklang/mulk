@@ -1,0 +1,55 @@
+// std/data/postgres.mlk
+// Zero-heap PostgreSQL Wire v3 transactional client module
+module std.data.postgres
+
+import c "std/data/pg_rt.h"
+import hal.{net}
+
+func pgConnect(url: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_connect(url) + (net - net)
+}
+
+func pgConnectStrict(url: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_connect_strict(url) + (net - net)
+}
+
+func pgIsTcpLive(conn: i64) -> bool
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_is_tcp_live(conn)
+}
+
+func pgExec(conn: i64, sql: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_exec(conn, sql) + (net - net)
+}
+
+func pgInsertLedger(conn: i64, refId: str, cents: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_insert_ledger(conn, refId, cents) + (net - net)
+}
+
+func pgCommittedTotalCents(conn: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_committed_total_cents(conn) + (net - net)
+}
+
+func pgClose(conn: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_close(conn) + (net - net)
+}

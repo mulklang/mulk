@@ -1,0 +1,109 @@
+// examples/modern_systems_showcase.mlk
+// Complete Language & Stdlib Showcase: Record Literals, `impl` Methods, `while`/`break`/`continue`,
+// Polymorphic Generics (`i64` & `f64`), POSIX `pthread` Concurrency (`parallel`/`race`), Atomic SPSC Ring & Native `test`
+module examples.modern_systems_showcase
+
+import std.sync.{ringOpen, ringPush, ringPop, ringClose}
+import std.math.{clamp}
+import hal.{console}
+
+record TelemetrySample {
+    seq: i64
+    value: i64
+}
+
+impl TelemetrySample {
+    func scaled(read self: TelemetrySample, factor: i64) -> i64
+        memory: noHeap
+        allow: []
+    {
+        return self.value * factor
+    }
+}
+
+func clampGeneric<T>(x: T, lo: T, hi: T) -> T
+    memory: noHeap
+    allow: []
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func sumEvenUntil(limitVal: i64, stopAt: i64) -> i64
+    allow: []
+{
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < limitVal {
+        i = i + 1
+        if i == stopAt {
+            break
+        }
+        if (i % 2) != 0 {
+            continue
+        }
+        total = total + i
+    }
+    return total
+}
+
+task showcaseMain
+    allow: [console]
+{
+    // 1. Record literal initialization + `impl` method call
+    let sample = TelemetrySample { seq: 1, value: 21 }
+    let doubled = sample.scaled(2)
+    send doubled to console
+    // 2. Polymorphic generics monomorphized across `i64` and `f64`
+    let clampedI = clampGeneric(120, 0, 100)
+    let clampedF = clampGeneric(3.75, 0.0, 2.5)
+    send clampedI to console
+    send clampedF to console
+    // 3. `while` / `continue` / `break` bounded accumulation
+    let evens = sumEvenUntil(20, 9)
+    send evens to console
+    // 4. Lock-free C11 atomic SPSC ring + pthread structured concurrency (`parallel` & `race`)
+    let ring = ringOpen()
+    let pushed = ringPush(ring, sample.value)
+    let popped = ringPop(ring, 0)
+    ringClose(ring)
+    if pushed {
+        send popped to console
+    }
+    parallel {
+        {
+            send "worker_a_ok" to console
+        }
+        {
+            send "worker_b_ok" to console
+        }
+    }
+    race {
+        {
+            send "fast_lane_won" to console
+        }
+        {
+            let _ = clamp(5.0, 0.0, 10.0)
+        }
+    }
+}
+
+test "record literals, while loops, generics, and atomic ring"
+    allow: [console]
+{
+    let s = TelemetrySample { seq: 2, value: 15 }
+    assertEq(s.scaled(3), 45)
+    assertEq(sumEvenUntil(20, 9), 20)
+    assertEq(clampGeneric(120, 0, 100), 100)
+    let f = clampGeneric(3.75, 0.0, 2.5)
+    assert(f > 2.49 && f < 2.51)
+    let r = ringOpen()
+    assert(ringPush(r, 99))
+    assertEq(ringPop(r, -1), 99)
+    ringClose(r)
+}

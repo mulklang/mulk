@@ -1,0 +1,112 @@
+// tests/db_web_test.mlk
+// Native Verification Suite for `mulk.db`, `mulk.web`, Non-Blocking Reactor, POSIX Supervisor & bf16/int8/int4 Tensors
+module tests.db_web_test
+
+import mulk.db.{dbOpenSqlite, dbSql, dbInsertRow, dbUpdateVersioned, dbFindValue, dbCountRows, dbSealEncryptedCol, dbVerifyEncryptedCol, dbBeginTx, dbCommitTx, dbRollbackTx, dbVectorCosineDist, dbOutboxPush, dbClose}
+import mulk.web.{webArenaReset, webArenaAlloc, webArenaRemaining, webRegisterRoute, webValidateHttp1, webCheckHttp2Headers, webCorsCheckOrigin, webCorsAllowOrigin, webTestRequest, webDurableStep, webActorSend, webScittReceipt, webVerifyAgentRfc9421, webMoqPublish}
+import std.net.reactor.{reactorOpen, reactorPollTimerMs, reactorBackendName, reactorClose}
+import std.robot.supervisor.{superviseIsolatedWorker}
+import std.tensor.{quantizeBf16Bits, dequantizeBf16, dotInt8Quad, dotInt4Packed, launchAcceleratorMatmul}
+import std.core.str.{strContains, strEq, strLen}
+import hal.{fs, net, console}
+
+table record TestOrders {
+    @key id: Uuid
+    orgId: Uuid
+    status: Text
+    @version rev: u64 = 1
+}
+
+test "mulk.db transactions, @version locking, AEAD columns, vector <=> and outbox"
+    allow: [fs, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    dbSql(db, "CREATE TABLE IF NOT EXISTS test_orders (id TEXT, org_id TEXT, status TEXT, rev INT, key TEXT, value TEXT, amount INT)")
+    dbBeginTx(db)
+    dbInsertRow(db, "test_orders", "o1", "Pending", 1)
+    dbCommitTx(db)
+    // Optimistic locking succeeds on rev=1 -> rev=2, then conflicts (-2) on stale rev=1
+    assertEq(dbUpdateVersioned(db, "test_orders", "o1", 1, "Confirmed"), 2)
+    assertEq(dbUpdateVersioned(db, "test_orders", "o1", 1, "Stale"), -2)
+    assert(strEq(dbFindValue(db, "test_orders", "o1"), "Confirmed"))
+    // Verified static SQL against `table record TestOrders`
+    assert(dbSql(db, "SELECT id, status FROM test_orders WHERE org_id = 't1'") >= 0)
+    // Rollback restores state cleanly
+    dbBeginTx(db)
+    dbRollbackTx(db)
+    // @encrypted(.aead) column protection & tamper detection
+    let k = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let n = "000102030405060708090a0b"
+    let sealed = dbSealEncryptedCol(k, n, "tok_secret_value")
+    assert(dbVerifyEncryptedCol(k, n, sealed, "tok_secret_value"))
+    assert(!dbVerifyEncryptedCol(k, n, sealed, "wrong_value"))
+    // Cosine distance & edge @outbox queue
+    let distSame = dbVectorCosineDist(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    assert(distSame < 0.001)
+    assert(dbOutboxPush(db, "orders.events", "o1") >= 0)
+    assertEq(dbCountRows(db, "test_orders"), 1)
+    assertEq(dbClose(db), 0)
+}
+
+test "mulk.web strict smuggling shield, dual-tier router, security headers, durable steps & actors"
+    allow: [net, console]
+{
+    webArenaReset()
+    assertEq(webArenaAlloc(1024), 0)
+    assertEq(webArenaRemaining(), 65536 - 1024)
+    // HTTP/1.1 anti-smuggling rules (400 Bad Request)
+    assertEq(webValidateHttp1("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"), 400)
+    assertEq(webValidateHttp1("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"), 400)
+    assertEq(webValidateHttp1("GET / HTTP/1.1\r\nHost : evil.com\r\n\r\n"), 400)
+    assertEq(webValidateHttp1("GET / HTTP/1.1\r\nX-Test: a\r\n folded\r\n\r\n"), 400)
+    assertEq(webValidateHttp1("GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200)
+    // HTTP/2 HPACK bomb shield (431)
+    assertEq(webCheckHttp2Headers(101, 512), 431)
+    assertEq(webCheckHttp2Headers(12, 70000), 431)
+    assertEq(webCheckHttp2Headers(12, 2048), 200)
+    // Deny-all CORS default + explicit allowlist
+    assertEq(webCorsCheckOrigin("https://evil.example"), 0)
+    webCorsAllowOrigin("https://console.mulk.dev")
+    assertEq(webCorsCheckOrigin("https://console.mulk.dev"), 1)
+    // Route dispatch + 7 strict security headers
+    assert(webRegisterRoute("GET", "/v1/robots/{id}/status", 200, "{\"ok\":true}") >= 0)
+    let res = webTestRequest("GET /v1/robots/bot99/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert(strContains(res, "200 OK"))
+    assert(strContains(res, "Strict-Transport-Security:"))
+    assert(strContains(res, "Content-Security-Policy:"))
+    assert(strContains(res, "X-Content-Type-Options: nosniff"))
+    assert(strContains(res, "X-Frame-Options: DENY"))
+    assert(strContains(res, "Referrer-Policy: no-referrer"))
+    assert(strContains(res, "Cache-Control: no-store"))
+    // Durable execution replay, virtual actor serialization, SCITT receipt, MOQT framing
+    assertEq(webDurableStep("step_alpha", "v1"), 0)
+    assertEq(webDurableStep("step_alpha", "v1"), 1)
+    assertEq(webActorSend("twin_1", 10, "ready"), 10)
+    assertEq(webActorSend("twin_1", 5, "active"), 15)
+    assertEq(strLen(webScittReceipt("create_order", "ord_1")), 64)
+    assert(strContains(webMoqPublish("lidar", 7, "pts"), "MOQT|track=lidar|seq=7"))
+    let badSig = webVerifyAgentRfc9421("POST", "/v2/missions", "0000", secret "agent-secret")
+    assertEq(badSig, 0)
+}
+
+test "reactor backend, POSIX child supervisor restarts, and bf16/int8/int4 tensors"
+    allow: [net, console]
+{
+    let rx = reactorOpen()
+    assert(rx >= 0)
+    assert(reactorPollTimerMs(rx, 1) >= 0)
+    let bname = reactorBackendName(rx)
+    assert(strLen(bname) >= 4)
+    assertEq(reactorClose(rx), 0)
+    // POSIX fork/waitpid worker supervisor restarts failed child 1 time before succeeding
+    assertEq(superviseIsolatedWorker(1, 2), 1)
+    assertEq(superviseIsolatedWorker(3, 1), -2)
+    // bf16, int8, int4 mixed precision + host accelerator launch
+    let bits = quantizeBf16Bits(2.5)
+    let back = dequantizeBf16(bits)
+    assert(back > 2.49 && back < 2.51)
+    assertEq(dotInt8Quad(1, 2, 3, 4, 2, 2, 2, 2), 20)
+    assertEq(dotInt4Packed(0x00000012, 0x00000034), 11)
+    assert(launchAcceleratorMatmul(0, 4, 4, 4) >= 64)
+}

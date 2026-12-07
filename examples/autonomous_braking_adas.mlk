@@ -1,0 +1,67 @@
+// examples/autonomous_braking_adas.mlk
+// 2 ms Automotive ADAS Emergency Braking (AEB): Spatial Frames + SI Physics + Schema + Match
+module examples.autonomous_braking_adas
+
+import mulk.schema.{check, parse}
+import hal.{canBus, console}
+
+enum BrakeCommand {
+    Release,
+    GentleDecel,
+    EmergencyStop
+}
+
+record AdasCalibration {
+    minGapMeters: Int limit 2..50
+    maxDecelNm:   Int limit 10..80
+}
+
+func selectBrakeMode(distanceCm: i64, thresholdCm: i64) -> BrakeCommand
+    memory: noHeap
+    allow: []
+    requires: 100 > 0
+{
+    if distanceCm <= thresholdCm {
+        return BrakeCommand.EmergencyStop
+    }
+    if distanceCm <= thresholdCm * 2 {
+        return BrakeCommand.GentleDecel
+    }
+    return BrakeCommand.Release
+}
+
+func brakeTorqueNm(cmd: BrakeCommand, maxDecel: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return match cmd {
+        BrakeCommand.Release => 0.0,
+        BrakeCommand.GentleDecel => -0.4 * maxDecel,
+        BrakeCommand.EmergencyStop => -1.0 * maxDecel
+    }
+}
+
+func fuseRadarToBody(read lidarDist: LidarFrame, read chassisOffset: BodyFrame) -> BodyFrame
+    memory: noHeap
+    allow: []
+{
+    let aligned = transform(lidarDist, from: LidarFrame, to: BodyFrame)
+    return aligned + chassisOffset
+}
+
+task aebLoop
+    every: 2.ms
+    memory: noHeap
+    allow: [canBus, console]
+{
+    let calJson = "{\"minGapMeters\":12,\"maxDecelNm\":40}"
+    let okCal = check(AdasCalibration, from: calJson)
+    let cal = parse(AdasCalibration, from: calJson)
+    let fusedRange = fuseRadarToBody(8.5, 0.4)
+    let cmd = selectBrakeMode(900, cal.minGapMeters * 100)
+    let appliedTorque = brakeTorqueNm(cmd, 40.0).limit(between: -40.0.Nm, and: 40.0.Nm)
+    if okCal {
+        send appliedTorque to canBus
+        send fusedRange + cal.minGapMeters to console
+    }
+}

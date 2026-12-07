@@ -1,0 +1,96 @@
+// examples/multi_tenant_saas_ledger.mlk
+// Multi-Tenant Zero-Trust FinTech SaaS Ledger (`mulk.db` + `mulk.schema` + AEAD + PG Wire v3):
+// Demonstrates JSON boundary ingestion, composite @primaryKey(orgId, seqId),
+// @foreign(..., onDelete: .restrict), @encrypted(.aead), scoped db.only(...) queries,
+// @systemAdmin reconciliation, and zero-injection parameterized sql(...).
+module examples.multi_tenant_saas_ledger
+
+import mulk.db.{dbOpenSqlite, dbClose, dbSealEncryptedCol, dbVerifyEncryptedCol, dbPgWireCheck}
+import hal.{fs, net, console}
+
+record DepositRequest {
+    orgId: Uuid
+    amountCents: i64 limit 1..10000000
+    currency: Text limit 3..3
+    apiKey: secret Text
+}
+
+@tenantScoped("orgId")
+table record TenantAccount {
+    @key id: Uuid
+    orgId: Uuid
+    @unique code: Text
+    @encrypted(.aead) apiSecret: Text
+}
+
+@tenantScoped("orgId")
+@primaryKey(orgId, seqId)
+table record LedgerTx {
+    orgId: Uuid
+    seqId: i64
+    @foreign(TenantAccount.id, onDelete: .restrict) accountId: Uuid
+    amountCents: i64 limit 1..10000000
+    status: Text = "Posted"
+}
+
+record LedgerTxView {
+    seqId: i64
+    amountCents: i64
+    status: Text
+}
+
+func postScopedLedger(conn: i64, org: Uuid, filterStatus: Text) -> i64
+    memory: noHeap
+    allow: [db.only(tables:["ledger_tx","tenant_account"]), fs, console]
+{
+    if let latestTx = conn.scoped(to: org).from(LedgerTx).join(TenantAccount).select(LedgerTxView).whereIf(filterStatus != "", "status", filterStatus).orderBy("seq_id DESC").limit(1).first() {
+        send latestTx.amountCents to console
+    }
+    return conn.scoped(to: org).from(LedgerTx).count()
+}
+
+@systemAdmin
+func globalReconcileCount(conn: i64) -> i64
+    memory: noHeap
+    allow: [db, fs]
+{
+    return conn.from(LedgerTx).count()
+}
+
+task main
+    memory: noHeap
+    allow: [db, fs, net, console]
+{
+    // 1. Validate zero-heap inbound JSON API payload before touching DB
+    let payload = "{\"orgId\":\"550e8400-e29b-41d4-a716-446655440000\",\"amountCents\":125000,\"currency\":\"USD\",\"apiKey\":\"sk_live_demo\"}"
+    assert(check(DepositRequest, payload, maxBytes: 4096, maxDepth: 8))
+    let req = parse(DepositRequest, payload, maxBytes: 4096, maxDepth: 8)
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, TenantAccount), 0)
+    assertEq(dbAutoMigrate(db, LedgerTx), 0)
+    let keyHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let nonceHex = "000102030405060708090a0b"
+    let sealedSecret = dbSealEncryptedCol(keyHex, nonceHex, "tenant_master_token")
+    let acc = TenantAccount { id: "acc_fin_1", orgId: "550e8400-e29b-41d4-a716-446655440000", code: "FIN-01", apiSecret: sealedSecret }
+    assertEq(dbInsertRecord(db, acc), 0)
+    let tx1 = LedgerTx { orgId: "550e8400-e29b-41d4-a716-446655440000", seqId: 1, accountId: "acc_fin_1", amountCents: req.amountCents, status: "Posted" }
+    let tx2 = LedgerTx { orgId: "550e8400-e29b-41d4-a716-446655440000", seqId: 2, accountId: "acc_fin_1", amountCents: 45000, status: "Settled" }
+    assertEq(dbInsertRecord(db, tx1), 0)
+    assertEq(dbInsertRecord(db, tx2), 0)
+    // Duplicate composite key (orgId, seqId) rejected by genuine SQLite
+    assert(dbInsertRecord(db, tx1) < 0)
+    // Isolated tenant query vs @systemAdmin global count
+    let org = "550e8400-e29b-41d4-a716-446655440000"
+    let tenantTotal = postScopedLedger(db, org, "Posted")
+    assertEq(tenantTotal, 2)
+    assertEq(db.scoped(to: "other_org").from(LedgerTx).count(), 0)
+    assertEq(globalReconcileCount(db), 2)
+    // Zero-injection parameterized sql(...) template & PG Wire v3 binary protocol check
+    let targetStatus = "Settled"
+    assert(sql(db, "SELECT seq_id, amount_cents FROM ledger_tx WHERE org_id = \\(org) AND status = \\(targetStatus)") >= 0)
+    assert(dbVerifyEncryptedCol(keyHex, nonceHex, sealedSecret, "tenant_master_token"))
+    assert(dbPgWireCheck("SELECT seq_id FROM ledger_tx WHERE org_id = $1 AND seq_id = $2", org) > 30)
+    assertEq(dbClose(db), 0)
+    send "multi_tenant_saas_ledger_ok" to console
+}

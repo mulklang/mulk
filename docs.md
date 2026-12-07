@@ -1,0 +1,1178 @@
+# Mulk (`mulk` / `mulkc`) Zero-to-Hero Guide for Humans, AI Agents & Enterprise Standards (`v0.1-alpha-6`)
+
+> **One-Sight Bare-Metal Language for Human + AI Engineering**  
+> Robotics · Physical AI · Hard Real-Time Systems · Zero-Trust Security · Cryptography
+
+This handbook takes **both human engineers and AI coding agents** from first principles (**Zero**) to production multi-target robotics, Physical AI, Edge NPU/WASM, zero-trust cloud/data security, `mulk.db` compile-time ORM, `mulk.web` 7-layer HTTP/WebSocket/SSE engine, and compliance automation (**Hero**). It explains **why Mulk exists and who it serves**, provides runnable workflows across all **27 workspace examples** ([examples/README.md](file:///Users/mac/Desktop/mulk/examples/README.md)) and **7 native `tests/*.mlk` suites**, includes **side-by-side code comparisons** against **C++20 / ROS 2**, **Rust**, **Zig**, **Go**, **Python (Pydantic)**, and **TypeScript (Zod)**, and documents **Industry Standards & Compliance**. For structured chapter-by-chapter learning, see ***The Mulk Book*** ([book/README.md](file:///Users/mac/Desktop/mulk/book/README.md)).
+
+---
+
+## Table of Contents
+
+0. [Why Mulk? Who Is It For & Real-World Use Cases](#0-why-mulk-who-is-it-for--real-world-use-cases)
+1. [Quick Start: Build, Test & Run All 27 Examples](#1-quick-start-how-to-build-run-and-test-mulk)
+2. [Part 0 — Human + AI Parallel Engineering Guide](#2-part-0--human--ai-parallel-engineering-guide)
+3. [Part I — Basics: Constitutional Laws, Syntax & First Programs](#3-part-i--basics-constitutional-laws-syntax--first-programs)
+4. [Part II — Intermediate: Ownership, Physical Units, Spatial Frames & Zero-Trust](#4-part-ii--intermediate-ownership-physical-units-spatial-frames--zero-trust)
+5. [Part III — Advanced: Hard Real-Time, Structured Concurrency, Fieldbus, NPU, WASM & Stage-1](#5-part-iii--advanced-hard-real-time-structured-concurrency-fieldbus-npu-wasm--stage-1)
+6. [Part IV — Enterprise: Zero-Trust Supply Chain, Multi-BOMs, Ed25519 Signing & Industry Standards](#6-part-iv--enterprise-zero-trust-supply-chain-multi-boms-ed25519-signing--industry-standards)
+7. [Part V — Side-by-Side Famous Programming Language Code Comparisons](#7-part-v--side-by-side-famous-programming-language-code-comparisons)
+8. [Appendix — Complete CLI Flags & Diagnostic Code Reference](#8-appendix--complete-cli-flags--diagnostic-code-reference)
+9. [`mulk.db` Compile-Time Relational ORM Guide (For Humans & AI Agents)](#9-mulkdb-compile-time-relational-orm-guide-for-humans--ai-agents)
+
+---
+
+## 0. Why Mulk? Who Is It For & Real-World Use Cases
+
+### 0.1 Why Mulk? (The Problem It Solves)
+
+Modern physical-AI, safety-critical, and high-security systems suffer from **stack fragmentation**:
+
+1. **C / C++ (`ROS 2` / bare-metal):** Gives low-level hardware control, but leaves teams fighting memory bugs, hidden global state, GC-free manual lifetimes, unit mix-ups (mixing `Meters` with `Radians` or `LidarFrame` with `BodyFrame`), and unverified worst-case execution time (**WCET**).
+2. **Python / TypeScript / Go (`FastAPI`, `Pydantic`, `Zod`):** Great for API schemas and AI agent tooling, but rely on garbage collection and dynamic runtimes that cannot safely run in 500 µs motor loops or bare-metal firmware.
+3. **Bolt-On Security & Compliance:** Timing side-channels (`secret` keys in branches), third-party supply-chain risk (`build.rs` / `npm postinstall` / ambient network access), CycloneDX SBOMs, and Ed25519 provenance signing are usually stitched together externally across CI scripts—if enforced at all.
+
+**Mulk unifies all three layers in one 29-keyword language and single `mulk` CLI:**
+* **Zero Garbage Collection & Hard Real-Time by Construction:** Static ownership (`read` / `edit` / `take`) + `memory: noHeap` + bounded loops + compiler-checked WCET budgets (`every: 500.us`).
+* **Physical & Mathematical Safety in the Type System:** Dimensional SI units (`Meters`, `Seconds`, `NewtonMeters`), robotics spatial coordinate frames (`BodyFrame` vs `LidarFrame`), and `Tensor<[R, C], f16>` matrix shapes are verified at compile time.
+* **Zero Ambient Authority (`allow: [...]`):** Functions are pure by default (`allow: []`). Even third-party packages verified in `Mulk.lock` are statically blocked from hidden network, disk, or build-script execution.
+* **Built-In Security & Zero-Heap Boundary Schemas:** `secret` taint tracking + constant-time `ctSelect` (`CMOV`/`CSEL`), FIPS 203/204 post-quantum crypto wrappers, and zero-allocation `mulk.schema` validation for JSON, URL Form, Env, `@wire` (`MWIR:`), and OpenAPI 3.1.
+* **Built for Human + AI Collaboration:** No macros, deterministic canonical formatting (`mulk fmt`), structured JSON diagnostics (`--diag=json`), and an embedded Model Context Protocol server (`mulk mcp`).
+
+---
+
+### 0.2 Who Is Mulk For?
+
+| Audience | What They Struggle With Today | How Mulk Helps Them Directly |
+| :--- | :--- | :--- |
+| **Robotics, Autonomous Systems & Drone Engineers** | ROS 2 C++ jitter spikes, frame transform mix-ups (`world` vs `body`), runtime mutex stalls | Deterministic 1–2 kHz `every:` loops (`0 ns` P50 / `42 ns` P99 in `mulk bench`), SocketCAN-FD & EtherCAT PDO, SPSC wait-free rings, compile-time `Frame` checks (`[E0313]`) |
+| **Physical AI & Edge NPU / GPU Developers** | Shape mismatches crashing late on hardware, PyTorch/ONNX C++ glue, malloc overhead | Compile-time `Tensor<[R, C], f16>` matmul shape checking (`[E0312]`), `StaticArena<N>`, `on: npu0`, `mulk quant` INT8/FP16 sizing, and C23 / MLIR / PTX / SPIR-V targets |
+| **Automotive, Medical & Industrial Safety Teams** | Manual unit-conversion errors, MISRA rule subsets without language enforcement, firmware audit fatigue | Native SI dimensional units (`[E0310]`), `requires:`/`ensures:` static contracts, no recursion/heap in RT (`[E0401]`–`[E0407]`), `mulk flash` & `mulk monitor` |
+| **Cloud, FinTech & Security Architects** | Data parsing latency, JWT/PII leaks in logs, secret-dependent branch timing attacks, weak dependency governance | Hardware `secret` redaction & branchless `ctSelect` (`[E0510]`), `ML-KEM`/`ML-DSA` + AEAD wrappers, pure dependencies locked in `Mulk.lock`, Ed25519 `--release` signing + Multi-BOMs, OpenAPI 3.1 + JSON/Form/Env/`@wire` validation |
+| **AI Coding Agents & Developer Platform Teams** | LLMs hallucinating C++/Rust macros, slow grep-edit debug loops, bad API schema output | Tiny 29-keyword surface, `mulk mcp` (`check_file`, `inspect_ast`, `query_wcet_budget`), single-pass `--diag=json`, `schemaAgentHint()` |
+
+#### When Mulk Is *Not* the Right Fit (Honest Trade-Off)
+* Use **Python / TypeScript** if you want ad-hoc exploratory notebooks, quick browser DOM scripting, or rich GUI desktop frameworks with large dynamic ecosystems.
+* Choose **Mulk** when you need **predictable sub-millisecond timing, explicit permission boundaries (`allow`), static unit/shape correctness, zero-heap validation, or hardware-near security in a compact codebase humans and AI can audit together**.
+
+---
+
+### 0.3 Real-World Industry Use Cases (Mapped to Runnable Examples)
+
+| Industry / Domain | Concrete Use Case | Language Guarantees Enforced | Runnable Workspace Showcase |
+| :--- | :--- | :--- | :--- |
+| **Legged Robotics & Humanoids** | 2 kHz balance & joint actuator control + NPU gait inference + encrypted telemetry | `every: 500.us`, `memory: noHeap`, `NewtonMeters` SI torque limits, `encrypt ... with` radio sealing | [first_loop.mlk](file:///Users/mac/Desktop/mulk/examples/first_loop.mlk), [robot_supervisor.mlk](file:///Users/mac/Desktop/mulk/examples/robot_supervisor.mlk) |
+| **Industrial Fieldbus & Actuators** | SocketCAN-FD + EtherCAT PDO cyclic frames with NPU fault classification | Deterministic cycle WCET, `std/robot/canfd_ecat_rt.h` zero-heap PDO frames, `on: npu0` dispatch | [alpha4_fieldbus_npu.mlk](file:///Users/mac/Desktop/mulk/examples/alpha4_fieldbus_npu.mlk), [industrial_plc_safety.mlk](file:///Users/mac/Desktop/mulk/examples/industrial_plc_safety.mlk) |
+| **Autonomous Vehicles (ADAS / UAV)** | Emergency braking & drone flight attitude fusion across `LidarFrame` -> `BodyFrame` | Spatial frame mismatch error `[E0313]`, exhaustive `enum` state machine matching (`[E0314]`), `every: 1.ms`–`2.ms` | [autonomous_braking_adas.mlk](file:///Users/mac/Desktop/mulk/examples/autonomous_braking_adas.mlk), [drone_flight_controller.mlk](file:///Users/mac/Desktop/mulk/examples/drone_flight_controller.mlk) |
+| **Medical & Critical Control Devices** | 1 kHz infusion pump dosing & rate safety interlocks | `requires:` / `ensures:` contracts (`[E0315]`), `limit` range bounds, zero dynamic allocation | [medical_infusion_pump.mlk](file:///Users/mac/Desktop/mulk/examples/medical_infusion_pump.mlk) |
+| **Energy & Aerospace Telemetry** | Smart-grid 3-phase inverter MPPT & 100 Hz CubeSat beacon downlink | Sealed secret beacons, SPSC wait-free telemetry buffering, bounded execution (`[E0402]`) | [smart_grid_inverter.mlk](file:///Users/mac/Desktop/mulk/examples/smart_grid_inverter.mlk), [satellite_obc_telemetry.mlk](file:///Users/mac/Desktop/mulk/examples/satellite_obc_telemetry.mlk) |
+| **Edge AI & Embedded Inference** | Low-latency on-device policy scoring inside strict 512-byte scratchpads | `Tensor<[2, 4], f16>` * `Tensor<[4, 1], f16>` shape verification, `StaticArena<512>`, `mulk quant --dtype=int8` (4x footprint cut) | [edge_npu_inference.mlk](file:///Users/mac/Desktop/mulk/examples/edge_npu_inference.mlk) |
+| **Zero-Trust Cloud & FinTech APIs** | High-throughput HFT FIX order / API boundary validation & OpenAPI 3.1 contracts | Zero-heap `mulk.schema` validation (~5.3M JSON docs/s, ~12.9M Form+Wire pairs/s measured in `--release`), `[REDACTED]` secrets, unknown field rejection | [schema_api_gateway.mlk](file:///Users/mac/Desktop/mulk/examples/schema_api_gateway.mlk), [financial_fix_validator.mlk](file:///Users/mac/Desktop/mulk/examples/financial_fix_validator.mlk) |
+| **Post-Quantum Data & Mesh Gateways** | `io_uring` HTTP/3 + Kafka/ADBC/RESP3/MQTT5/PG3 pipelines with RFC 7519 HS256 JWT + RFC 8439 AEAD + X25519 + SHA-256 | `secret` taint flow (`[E0510]`), constant-time `ctSelect`, RFC 8439/7748/7519 crypto, OpenAPI 3.1 + Form + `@wire` validation | [alpha5_cloud_data_pq.mlk](file:///Users/mac/Desktop/mulk/examples/alpha5_cloud_data_pq.mlk), [zero_trust_vault.mlk](file:///Users/mac/Desktop/mulk/examples/zero_trust_vault.mlk) |
+| **Modern Systems, Generics & Native Tests** | Polymorphic generics, `impl` methods, `while`/`break`/`continue`, `pthread` concurrency & atomic SPSC rings | Static monomorphization (`fn__mono`), zero-GC `Channel`, C11 `_Atomic` SPSC ring, embedded `test "..."` suites | [modern_systems_showcase.mlk](file:///Users/mac/Desktop/mulk/examples/modern_systems_showcase.mlk), [alpha3_concurrency_traits.mlk](file:///Users/mac/Desktop/mulk/examples/alpha3_concurrency_traits.mlk) |
+| **Compile-Time Multi-Tenant ORM (`mulk.db`)** | Embedded `libsqlite3` FK/`CHECK`/`SAVEPOINT`, fluent queries (`db.only(tables: [...])`), prepared `sql(\())`, PG Wire v3 binary & Arrow batches | `[E0601]`–`[E0605]` offline SQL/N+1/BOLA verification, `[E0510]` `@encrypted(.aead)` column tainting, `[DB01]`/`[DB02]` migration guardrails | [orm_fullstack_app.mlk](file:///Users/mac/Desktop/mulk/examples/orm_fullstack_app.mlk), [multi_tenant_saas_ledger.mlk](file:///Users/mac/Desktop/mulk/examples/multi_tenant_saas_ledger.mlk) |
+| **Post-Quantum Distributed Identity (`std.id`)** | `MUID-256 PQ` (256-bit ChaCha20 + atomic ns monotonic Base32 + CRC-16) & `MUID-128s` UUIDv7 interop | Compile-time phantom entity isolation `Muid<Record>` (`[E0308]`/`[E0601]`), SHA-256 content IDs (`muidFrom`), API blinding (`muidMask`) | [muid_pq_identity.mlk](file:///Users/mac/Desktop/mulk/examples/muid_pq_identity.mlk) |
+| **Physical AI Edge-to-Cloud Persistence** | Quadruped telemetry WAL + local SQLite `CHECK` interlocks + `@outbox` sync + vector `<=>` distance | Zero-malloc embedded SQLite3, `SAVEPOINT` abort recovery, `dbVectorCosineDist`, Arrow batch reduction | [edge_robot_sqlite_sync.mlk](file:///Users/mac/Desktop/mulk/examples/edge_robot_sqlite_sync.mlk), [orm_web_fullstack.mlk](file:///Users/mac/Desktop/mulk/examples/orm_web_fullstack.mlk) |
+
+---
+
+### 0.4 Story, Purpose & Sponsors
+
+**The Vision Behind Mulk:**  
+The next era of critical engineering will be built by **humans and AI systems working side-by-side**—spanning autonomous robotics, edge AI silicon, and zero-trust cloud infrastructure. Today's toolchains fragment that work across fragile low-level C/C++, garbage-collected API layers, and bolt-on security checks.
+
+**Mulk** was architected from first principles by **Tayyab Mughal** (**Computer & AI Systems Architect**, Pakistan) in collaboration with his AI engineering partner—created as a lasting gift for his son **Issa Mughal** and future generations of engineers building resilient, high-integrity technology that empowers humanity and intelligent machines alike.
+
+**Founder & Dedication:**  
+* **Founder & Chief Architect:** **Tayyab Mughal** — Computer & AI Systems Architect (Pakistan)  
+* **Dedicated To:** **Issa Mughal** and the next decades of engineers building enduring systems for mankind and machines  
+
+**Project Sponsors:**  
+Supported by **[SadaSend](https://www.sadasend.com)** and **[DataDaur](https://www.datadaur.com)**.
+
+---
+
+## 1. Quick Start: How to Build, Run, and Test Mulk
+
+### 1.1 Prerequisites
+
+* **Rust toolchain** (`rustc` / `cargo`) to build `stage0/` (`mulk` CLI and `mulk-lsp`).
+* **C23 compiler** (`clang` or `gcc`) on PATH for native host compilation of C23 output.
+* **Optional tools:** `llc` (LLVM IR lowering), `docker` (Linux `PREEMPT_RT` + ROS 2 benchmark comparison), `probe-rs` / `openocd` (embedded JTAG/SWD), Linux `SocketCAN` kernel interface (macOS runs simulation mode).
+
+### 1.2 Build the Toolchain & Run Full Verification
+
+From the repository root (`/Users/mac/Desktop/mulk`):
+
+```bash
+# 1. Build the unified CLI (`mulk`) and language server (`mulk-lsp`)
+cargo build --manifest-path stage0/Cargo.toml --workspace
+
+# 2. Run the full workspace test suite (165 unit + end-to-end integration tests)
+cargo test --manifest-path stage0/Cargo.toml --workspace
+
+# 3. Check your host OS, compiler, accelerator, and robotics tooling
+./stage0/target/debug/mulk doctor
+
+# 4. Audit zero-trust policy and cryptographic dependency lockfile
+./stage0/target/debug/mulk approve --check
+```
+
+### 1.2b Install Globally (`~/.mulk`) & Clean Uninstall
+
+```bash
+# Install `mulk`, `mulk-lsp`, and `std/` sysroot into ~/.mulk and auto-configure shell PATH
+./scripts/install.sh --from-source
+source ~/.zshrc   # or restart your terminal
+
+# Or build a distributable release tarball (.tar.gz + .sha256)
+./scripts/build-release-archive.sh v0.1-alpha-5
+
+# Uninstall cleanly (removes ~/.mulk, cache, binaries, and shell PATH lines)
+mulk uninstall --dry-run
+mulk uninstall
+```
+
+### 1.3 Run and Test All 27 Built-In Examples & Native Test Suites
+
+See [examples/README.md](file:///Users/mac/Desktop/mulk/examples/README.md) for the complete categorized index.
+
+```bash
+# Run all 7 native Mulk unit suites (stdlib_test.mlk, crypto_sync_test.mlk, net_auth_data_test.mlk, db_web_test.mlk, db_orm_test.mlk, id_muid_test.mlk, ws_sse_test.mlk)
+./stage0/target/debug/mulk test tests
+./stage0/target/debug/mulk test --diag=json tests
+
+# Run all 27 workspace examples in one command (human or JSON summary)
+./stage0/target/debug/mulk test examples
+./stage0/target/debug/mulk ci --diag=json examples
+
+# Run individual domain showcases
+./stage0/target/debug/mulk run examples/hello.mlk                   # Minimal one-sight program
+./stage0/target/debug/mulk run examples/first_loop.mlk              # 2 kHz quadruped + NPU + encrypted telemetry
+./stage0/target/debug/mulk run examples/modern_systems_showcase.mlk # Record literals, impl, while/break/continue, polymorphic generics, pthread parallel/race & SPSC ring
+./stage0/target/debug/mulk run examples/drone_flight_controller.mlk # 1 kHz UAV attitude + frames + enum match
+./stage0/target/debug/mulk run examples/edge_npu_inference.mlk      # Tensor<[M,N], f16> matmul + StaticArena<512>
+./stage0/target/debug/mulk run examples/zero_trust_vault.mlk        # Constant-time secret vault + SHA-256 + X25519 ECDH + RFC 8439 ChaCha20-Poly1305 AEAD
+./stage0/target/debug/mulk run examples/industrial_plc_safety.mlk   # 500 us PLC watchdog + bounded loop + bounds check
+./stage0/target/debug/mulk run examples/iot_mesh_gateway.mlk        # SPSC ring + shm_ring.h + quic_rt.h gateway
+./stage0/target/debug/mulk run examples/robot_supervisor.mlk        # Shared-memory supervisor + C ABI interop
+./stage0/target/debug/mulk run examples/telemetry_quic.mlk          # Constant-time AEAD + QUIC packet framing
+./stage0/target/debug/mulk run examples/schema_api_gateway.mlk      # mulk.schema validation + toJsonSchema + [REDACTED]
+./stage0/target/debug/mulk run examples/autonomous_braking_adas.mlk # 2 ms Automotive ADAS AEB + LidarFrame->BodyFrame
+./stage0/target/debug/mulk run examples/medical_infusion_pump.mlk   # 1 ms Infusion pump controller + DosePrescription
+./stage0/target/debug/mulk run examples/financial_fix_validator.mlk # HFT FIX order schema gate + constant-time audit
+./stage0/target/debug/mulk run examples/smart_grid_inverter.mlk     # 500 us 3-phase smart-grid MPPT + breaker interlock
+./stage0/target/debug/mulk run examples/satellite_obc_telemetry.mlk # 100 Hz CubeSat OBC beacon + T? + SPSC + radio
+./stage0/target/debug/mulk run examples/alpha3_concurrency_traits.mlk # Generics, trait/impl, throws/or fail, if let, ?. & Channel/parallel/within
+./stage0/target/debug/mulk run examples/alpha4_fieldbus_npu.mlk     # SocketCAN-FD + EtherCAT PDO fieldbus + on: npu0 + mulk quant target
+./stage0/target/debug/mulk run examples/alpha5_cloud_data_pq.mlk    # io_uring HTTP/3, data drivers, PQ AEAD, ctSelect, OpenAPI 3.1 & @wire
+./stage0/target/debug/mulk run examples/commerce_order_hub.mlk    # End-to-end app: .env -> HS256 JWT -> Redis/Valkey -> PG -> SQLite -> BullMQ -> PQ AEAD
+./stage0/target/debug/mulk run examples/alpha6_stage2_ecosystem.mlk # @abi(stable), Edition 2026 LTS, MulkDbg/sim/ota/otel & Stage-2 parity
+./stage0/target/debug/mulk run examples/orm_web_fullstack.mlk         # mulk.db ORM + mulk.web 7-layer HTTP engine + kqueue/epoll reactor + POSIX supervisor + bf16/int8/int4
+./stage0/target/debug/mulk run examples/orm_fullstack_app.mlk         # Full end-to-end mulk.db ORM: genuine libsqlite3 FK/CHECK/SAVEPOINT, fluent builder, sql(\()), PG Wire v3, Arrow & C11 pool
+./stage0/target/debug/mulk run examples/edge_robot_sqlite_sync.mlk    # Physical AI robot telemetry persisted to SQLite + @outbox + SAVEPOINT + vector cosine similarity + Arrow batch
+./stage0/target/debug/mulk run examples/multi_tenant_saas_ledger.mlk  # Zero-trust multi-tenant FinTech ledger + mulk.schema + composite @primaryKey + db.only(...) + @systemAdmin
+./stage0/target/debug/mulk run examples/muid_pq_identity.mlk          # Post-quantum MUID-256 PQ + Muid<T> phantom safety + muidFrom SHA-256 + muidMask blinding + MUID-128s UUIDv7
+./stage0/target/debug/mulk run examples/ws_sse_realtime_stream.mlk    # Native RFC 6455 WebSocket (SHA-1 accept, masked frames, Ping/Pong, Close) + SSE (text/event-stream, Last-Event-ID)
+
+# Clean temporary cache and build directories when finished
+./stage0/target/debug/mulk clean
+```
+
+### 1.4 Scaffold & Run Your Own Project
+
+```bash
+./stage0/target/debug/mulk init hello_bot
+cd hello_bot
+../stage0/target/debug/mulk check src/main.mlk
+../stage0/target/debug/mulk fmt --check src/main.mlk
+../stage0/target/debug/mulk run src/main.mlk
+```
+
+---
+
+## 2. Part 0 — Human + AI Parallel Engineering Guide
+
+Mulk is intentionally engineered so **humans audit faster** and **AI coding agents self-correct deterministically in a single loop** without ambient risk:
+
+### 2.1 How Human Engineers Use Mulk (Zero Cognitive Overhead)
+1. **Audit Any Function at One Sight:** Before reading body logic, the header explicitly declares real-time periodicity (`every: 500.us`), heap policy (`memory: noHeap`), OS/hardware authority (`allow: [canBus, npu0]`), and contracts (`requires:` / `ensures:`).
+2. **One Universal Style:** Run `mulk fmt` — zero Bikeshedding, tabs/spaces debates, or macro surprises.
+3. **IDE Integration (`editors/`):** Install `editors/vscode-mulk` + `editors/tree-sitter-mulk` and run `mulk-lsp` for live in-editor spans and diagnostics.
+
+### 2.2 How AI Coding Agents Use Mulk (Self-Correction & Tool Protocol)
+1. **Structured Machine-Readable Diagnostics (`--diag=json`):**
+   Every compiler pass (`check`, `lint`, `test`, `ci`, `audit`, `quant`, `flash`, `monitor`, `play`) outputs compact JSON with exact error codes (`E03xx`/`E04xx`/`E05xx`/`L01xx`), source spans, and remediation hints.
+2. **Automated AI Gate Workflow:**
+   ```bash
+   # Single-pass AI agent verification loop:
+   mulk fmt <file.mlk>
+   mulk lint --diag=json <file.mlk>
+   mulk check --diag=json --target=aarch64-linux <file.mlk>
+   mulk ci --diag=json examples
+   ```
+3. **Native Model Context Protocol (`mulk mcp`):**
+   Attach your AI assistant (Claude Code, Cursor, Antigravity, Codex) over stdio JSON-RPC 2.0 (`mulk mcp`) exposing four structured tools:
+   * `check_file`: Returns JSON lexer/parser/ownership/capability/secret/WCET diagnostics for a `.mlk` file.
+   * `inspect_ast`: Returns the full parsed AST structure without scraping prose.
+   * `query_wcet_budget`: Computes static `every:` deadline vs. estimated nanoseconds for real-time tasks.
+   * `list_approved_packages`: Reads `Mulk.toml` / `Mulk.lock` zero-trust policy & capability surface.
+4. **Runtime Boundary Agent Self-Correction (`schemaAgentHint()`):**
+   When an AI agent generates invalid JSON payloads for `mulk.schema`, calling `schemaAgentHint()` yields a deterministic repair envelope:
+   ```json
+   {"tool":"mulk.schema","ok":false,"field":"port","reason":"port must be between 1 and 65535","action":"fix_field_and_retry"}
+   ```
+
+---
+
+## 3. Part I — Basics: Constitutional Laws, Syntax & First Programs
+
+### 3.1 The Six Constitutional Design Laws
+
+Mulk rejects syntax bloat so both humans and AI tools can verify behavior at a glance (`spec/00-constitutional-laws.md`):
+
+1. **One-Sight Legibility:** Every block shows what it does, what hardware/network capabilities it can touch (`allow`), and its timing/memory guarantees (`every`, `memory`).
+2. **Under 30 Core Keywords:** Plain English (`read`, `edit`, `take`, `task`, `record`, `every`, `allow`, `secret`, `limit`) inside `{ }` blocks with dot-paths (`.`).
+3. **Zero Macros & Zero Hidden Control Flow:** No token macros, no hidden operator overloading, no implicit coercions, no deep OOP inheritance.
+4. **Zero Ambient Authority (Pure by Default):** Code cannot touch disk, network, environment, clock, or hardware without an explicit `allow` list.
+5. **Zero Garbage Collection & Zero Hidden Heap:** Compile-time `read`/`edit`/`take` ownership + stack/arena memory eliminate GC pauses.
+6. **Compiler Carries the Complexity:** Surface syntax stays small while `mulkc` handles borrow checking, SI units, Tensor shapes, constant-time checks, and WCET cycle bounds.
+
+### 3.2 Frozen 29-Keyword Vocabulary
+
+| Category | Keywords |
+| :--- | :--- |
+| **Modules & Declarations** | `module`, `import`, `task`, `func`, `record`, `enum` |
+| **Bindings & Ownership** | `let`, `var`, `read`, `edit`, `take` |
+| **Contracts & Zero-Trust** | `every`, `memory`, `allow`, `secret`, `requires`, `ensures` |
+| **Dataflow & Control** | `latest`, `or`, `send`, `to`, `if`, `else`, `match`, `for`, `in`, `return` |
+| **Literals** | `true`, `false` |
+
+### 3.3 Anatomy of a `.mlk` File (`examples/hello.mlk`)
+
+```mlk
+// examples/hello.mlk
+module examples.hello
+
+import hal.console
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let message = "Hello World from Mulk v0.1"
+    send message to console
+}
+```
+
+Key elements:
+* `module examples.hello`: Dot-path module namespace.
+* `import hal.console` or grouped `import hal.{canBus, console}`: Explicit hardware/std imports.
+* `task main`: Entry or periodic task with contract headers (`memory: noHeap`, `allow: [console]`).
+* `let` vs `var`: `let` is immutable; `var` allows mutation or exclusive `edit` borrows.
+* `send <expr> to <target>`: Explicit side-effect channel output (`console`, `canBus`, `radio`, `net`).
+
+### 3.4 Functions, Records, Enums, Loops & Comments
+
+From `std/robot/supervisor.mlk`:
+
+```mlk
+module std.robot.supervisor
+
+enum RestartPolicy {
+    HoldSafePose,
+    RestartChild,
+    EscalateFault
+}
+
+record ChildHealth {
+    missedDeadlines: u32,
+    maxMissed: u32,
+    lastHeartbeatUs: u64
+}
+
+func decideSupervisorAction(missed: u32, maxAllowed: u32) -> u8
+    memory: noHeap
+    allow: []
+{
+    if missed == 0 {
+        return 0
+    }
+    if missed <= maxAllowed {
+        return 1
+    }
+    return 2
+}
+```
+
+* **Explicit Bit-Width Primitives (Why No `long`, Unsized `float`, or `num`):**
+  * **Signed integers:** `i8`, `i16`, `i32`, `i64` (`Int` alias in `mulk.schema` records)
+  * **Unsigned integers:** `u8`, `u16`, `u32`, `u64`
+  * **IEEE-754 floats:** `f16` (Edge AI tensors), `f32`, `f64`
+  * **Logic & Strings:** `bool`, `str` (`Text` alias in `mulk.schema` records)
+  * *Why no `long`, `float`, or `num`?* Bare-metal cross-compilation (`x86_64`, `aarch64`, `thumbv8m`, `riscv32`) forbids platform-ambiguous `long` (32-bit vs. 64-bit) or unsized `float`, and deterministic `noHeap` / SI-unit algebra forbids dynamically boxed `num` types. Every numeric type has an exact compile-time bit width.
+* **Exhaustive `enum` `match` (`[E0314]`):** Every `match` over an `enum` must handle all declared variants (or include a `_ => ...` wildcard arm). Dotted patterns (`Mode.Active`) and short names (`Active`) are both supported and lower directly to C17/C23 expressions:
+  ```mlk
+  enum FlightMode { Hover, Cruise, FailsafeLand }
+
+  func gainForMode(m: FlightMode) -> f64
+      memory: noHeap
+      allow: []
+  {
+      return match m {
+          FlightMode.Hover => 1.0,
+          FlightMode.Cruise => 1.35,
+          FlightMode.FailsafeLand => 0.65
+      }
+  }
+  ```
+* **Native Optionals (`T?`, `some`, `none`, `??`):** Zero-overhead optional structs unwrap deterministically with `??` (nil-coalesce) without exceptions or null pointer crashes:
+  ```mlk
+  let primarySlot: i64? = none()
+  let backupSlot: i64? = some(7)
+  let activeSlot = primarySlot ?? (backupSlot ?? 0) // resolves to 7
+  ```
+* **Optional Binding (`if let`) & Optional Chaining (`?.`):** Cleanly unwrap optionals or traverse optional records without sentinel checks:
+  ```mlk
+  record NodeConfig { nodeId: i64, port: i64 }
+
+  let maybeCfg: NodeConfig? = some(NodeConfig(1, 777))
+  let optPort = maybeCfg?.port ?? 0 // 777
+  if let port = maybeCfg?.port {
+      send port to console
+  }
+  ```
+* **Generics (`<T>`) & Traits (`trait` / `impl`):** Parametric zero-GC functions/records (`<T>`) and compile-time checked `trait` conformance (`[E0318]` rejects missing methods or arity mismatches) compile to direct static C23 calls (`ImuNode_calibrationBias()`):
+  ```mlk
+  trait SensorReader {
+      func calibrationBias() -> i64
+  }
+  record ImuNode { gain: i64 }
+  impl SensorReader for ImuNode {
+      func calibrationBias() -> i64
+          memory: noHeap
+          allow: []
+      {
+          return 7
+      }
+  }
+  func clampGeneric<T>(x: T, lo: T, hi: T) -> T
+      memory: noHeap
+      allow: []
+  {
+      if x < lo { return lo }
+      if x > hi { return hi }
+      return x
+  }
+  ```
+* **Scoped Typed Errors (`throws(E)` / `or fail`):** Zero-exception error propagation (`MulkRes_<fn>` in C23) with compile-time `[E0319]` if `or fail` is used outside a `throws(...)` function:
+  ```mlk
+  func validatePort(p: i64) -> i64 throws(Text)
+      memory: noHeap
+      allow: []
+      requires: p > 0
+      ensures: result >= 1
+  {
+      if p > 65535 { return 8080 }
+      return p
+  }
+  func relayPort(p: i64) -> i64 throws(Text)
+      memory: noHeap
+      allow: []
+      requires: p > 0
+  {
+      let checked = validatePort(p) or fail "invalid_port"
+      return checked
+  }
+  // Callers can propagate via `or fail` or recover cleanly with `??`:
+  let safePort = relayPort(8443) ?? 8080
+  ```
+* **Bounded Loops & General `while` Loops:** `for i in 0..<10 { ... }` (exclusive) or `for i in 1..=10 { ... }` (inclusive) are verified statically bounded inside `memory: noHeap` / `every:` real-time tasks. General `while cond { ... }` with `break` and `continue` (`[E0320]` if outside a loop) is available in standard functions/tasks (`[E0402]` rejects unbounded `while` inside hard real-time tasks).
+* **Record Literals & `impl` Methods:** Construct records positionally or with named record literals (`TelemetrySample { seq: 1, value: 42 }`, validated via `[E0309]`) and invoke instance or static methods via `impl Type { func scaled(read self: Type, factor: i64) -> i64 ... }` (`[E0306]`/`[E0307]`).
+* **Polymorphic Generics (`<T>`):** Generic functions (`clampGeneric<T>`) are automatically monomorphized (`clampGeneric__mono_<type>`) for every concrete call type (`i64`, `f64`, etc.) inside C23 codegen (`examples/modern_systems_showcase.mlk`).
+* **Native Unit Tests (`test "..."`):** Embed verified test blocks alongside code using `assert(cond)` and `assertEq(a, b)` and run them via `mulk test`.
+* **Nested comments:** `/* outer /* inner */ outer */` nest arbitrarily cleanly (unterminated comments trigger `[E0101]`).
+* **UTF-8 identifiers:** Non-ASCII letters are valid in identifiers.
+
+### 3.5 Basic Practice Labs
+
+1. **Inspect Lexer & Parser Output:**
+   ```bash
+   ./stage0/target/debug/mulk check examples/hello.mlk --dump-tokens
+   ./stage0/target/debug/mulk check examples/hello.mlk --dump-ast
+   ```
+2. **Format Canonically:**
+   ```bash
+   ./stage0/target/debug/mulk fmt --stdout examples/hello.mlk
+   ./stage0/target/debug/mulk fmt --check examples/first_loop.mlk
+   ```
+3. **Exercise:** Write a pure function `clampStep(val: f64, lo: f64, hi: f64) -> f64` with `memory: noHeap` and `allow: []`, loop `for i in 0..<5`, and send the result `to console` from `task main allow: [console]`.
+
+---
+
+## 4. Part II — Intermediate: Ownership, Physical Units, Spatial Frames & Zero-Trust
+
+### 4.1 Deterministic Ownership (`read`, `edit`, `take`)
+
+Instead of a runtime GC or Rust's lifetime sigils (`'a`, `&mut`), Mulk uses three plain-English ownership modes (`spec/02-ownership-and-mem.md`):
+
+| Mode | Meaning | Aliasing Rule | Error Code |
+| :--- | :--- | :--- | :--- |
+| `read` | Immutable shared borrow | Multiple concurrent `read` borrows allowed; blocks `edit`/`take` | `[E0302]` |
+| `edit` | Exclusive mutable borrow | Exactly one active `edit` on a `var` binding; no coexisting `read` | `[E0303]`, `[E0304]` |
+| `take` | Linear ownership transfer | Moves non-copy value; subsequent use rejected | `[E0301]` |
+
+```mlk
+func updatePose(edit pose: Pose, read sensor: LidarScan)
+    memory: noHeap
+    allow: []
+{
+    // `pose` is exclusively mutable; `sensor` is read-only
+}
+```
+
+* Using a moved variable after `take x` -> **`[E0301]`** (use-after-take).
+* Calling `edit` on an immutable `let` binding or reassigning `let` -> **`[E0304]`**.
+* Passing overlapping `edit` aliases in a call -> **`[E0303]`**.
+
+### 4.2 Physical SI Units & Spatial Coordinate Frames
+
+Every unit-suffixed literal encodes a compile-time 6-element dimensional vector `[L, M, T, I, Θ, A]` (`Length, Mass, Time, Current, Temperature, Angle`) verified with **zero runtime cost** (`spec/04-robotics-and-ai.md`):
+
+| Suffix / Type | Meaning | `[L, M, T, I, Θ, A]` |
+| :--- | :--- | :--- |
+| `m` / `Meters` | Length | `[1, 0, 0, 0, 0, 0]` |
+| `kg` | Mass | `[0, 1, 0, 0, 0, 0]` |
+| `s`, `ms`, `us`, `ns` | Time | `[0, 0, 1, 0, 0, 0]` |
+| `Hz` | Frequency | `[0, 0, -1, 0, 0, 0]` |
+| `rad` / `Radians` | Angle | `[0, 0, 0, 0, 0, 1]` |
+| `Nm` / `NewtonMeters` | Torque (`kg·m²/s²`) | `[2, 1, -2, 0, 0, 0]` |
+| `NmPerRad` | Stiffness | `[2, 1, -2, 0, 0, -1]` |
+| `mPerS`, `radPerS` | Velocities | `[1, 0, -1, 0, 0, 0]`, `[0, 0, -1, 0, 0, 1]` |
+
+Dimensional algebra is checked statically:
+* `(target - measured) * 42.0.NmPerRad`: if `target` and `measured` are `Radians`, difference is `Radians` (`[0,0,0,0,0,1]`), multiplied by `NmPerRad` (`[2,1,-2,0,0,-1]`) = `NewtonMeters` (`[2,1,-2,0,0,0]`)!
+* Adding `Meters + Radians` fails at compile time with **`[E0310]`**.
+* **Spatial Coordinate Frames & `transform`:** Frame-tagged values (`BodyFrame`, `LidarFrame`, `WorldFrame`, `JointSpace`) prevent untransformed frame mixing across sensors and actuators (`[E0313]`):
+  ```mlk
+  func alignSensors(read lidarBias: LidarFrame, read bodyImu: BodyFrame) -> BodyFrame
+      memory: noHeap
+      allow: []
+  {
+      let aligned = transform(lidarBias, from: LidarFrame, to: BodyFrame)
+      return aligned + bodyImu
+  }
+  ```
+
+### 4.3 `StaticArena<N>`, Bounds Checking (`[E0316]`) & Deductive Contracts (`[E0315]`)
+
+* **`StaticArena<N>`:** Deterministic zero-`malloc` bump allocator allowed inside `memory: noHeap` and `every:` hard real-time tasks:
+  ```mlk
+  let arena: StaticArena<512> = staticArena(512)
+  let slotOffset = arena.alloc(128)
+  let bytesFree = arena.remaining() // 384
+  arena.reset()
+  ```
+* **Static Fixed-Array Bounds (`[E0316]`):** Indexing fixed local arrays or arenas with out-of-bounds integer constants (e.g., `arr[5]` on a 3-element array, or negative indices) fails at compile time.
+* **Deductive Formal Contracts (`requires` / `ensures`, `[E0315]`):** Function and task contracts verify static invariants (`requires: 5 < 2` -> `[E0315]`), call-site argument preconditions against known values (`validatePort(-5)` when `requires: p > 0` -> `[E0315]`), and `return` postconditions (`return -1` when `ensures: result >= 0` -> `[E0315]`).
+
+### 4.4 Zero Ambient Authority (`allow`) & Capability Attenuation
+
+Every `task` and `func` has **zero ambient capabilities (`allow: []`)** by default (`spec/03-zero-trust-security.md`):
+* Touching `canBus`, `npu0`, `radio`, `net`, `fs`, or `console` without listing it in `allow: [...]` triggers **`[E0501]`**.
+* **Attenuation Rule:** If `caller` calls `callee` requiring `allow: [net]`, `caller` must already possess `net`. Permissions can only shrink down the call stack, never expand.
+* Narrowed policies like `allow = []` in `Mulk.toml` ensure third-party dependencies cannot silently open sockets or read `~/.ssh`.
+
+### 4.5 Secret Information-Flow & Side-Channel Prevention (`secret`)
+
+Marking sensitive values `secret` activates compile-time taint tracking (`[E0510]`):
+1. **Taint Propagation:** Any value derived from a `secret` stays `secret`.
+2. **Output Sink Blocking:** Sending, logging, or printing an unsealed `secret` (`send secretKey to console`) fails with **`[E0510]`**.
+3. **Explicit Sealing:** Only recognized cryptographic sealers (`encrypt`, `seal`, `hash`, `hmac`, `sha256`, `blake3`, `aeadSeal`) produce sendable ciphertext (`examples/first_loop.mlk`, `examples/telemetry_quic.mlk`).
+4. **Side-Channel Elimination:** Branching (`if secretFlag { ... }`), dynamic loop bounds, or array/table indexing (`sbox[secretByte]`) on `secret` data fails with **`[E0510]`** to guarantee branchless constant-time execution.
+5. **Scope-Exit Zeroization:** Generated C23 zeroes secret stack buffers when leaving scope.
+
+### 4.6 Intermediate Practice Labs
+
+Test the compiler's compile-time proofs intentionally inside `/tmp` and inspect `--diag=json`:
+
+```bash
+# Lab A: Trigger [E0501] undeclared capability
+cat << 'EOF' > /tmp/lab_cap.mlk
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let x = net
+    send x to console
+}
+EOF
+./stage0/target/debug/mulk check --diag=json /tmp/lab_cap.mlk
+
+# Lab B: Trigger [E0510] raw secret leak
+cat << 'EOF' > /tmp/lab_sec.mlk
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let secret apiKey = "sk_live_demo"
+    send apiKey to console
+}
+EOF
+./stage0/target/debug/mulk check --diag=json /tmp/lab_sec.mlk
+
+# Lab C: Trigger [E0310] unit mismatch
+cat << 'EOF' > /tmp/lab_units.mlk
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let bad = 1.0.Meters + 2.0.Radians
+    send bad to console
+}
+EOF
+./stage0/target/debug/mulk check /tmp/lab_units.mlk
+
+# Lab D: Trigger [E0314] non-exhaustive match, [E0315] contract failure, and [E0316] OOB index
+cat << 'EOF' > /tmp/lab_checks.mlk
+enum Mode { Idle, Active }
+func badChecks(m: Mode) -> i64
+    requires: 5 < 2
+    memory: noHeap
+    allow: []
+{
+    let arr = [10, 20]
+    let oob = arr[4]
+    return match m { Mode.Idle => oob }
+}
+EOF
+./stage0/target/debug/mulk check /tmp/lab_checks.mlk
+rm -f /tmp/lab_cap.mlk /tmp/lab_sec.mlk /tmp/lab_units.mlk /tmp/lab_checks.mlk
+```
+
+### 4.7 `mulk.schema`: Zero-GC Boundary Validation, Extended Formats & Agent Hints
+
+"Parse, don't validate" directly on Mulk `record` definitions (`examples/schema_api_gateway.mlk`, `std/schema/schema_rt.h`):
+
+```mlk
+import mulk.schema.{
+    Email, Uuid, Url, Hostname, Slug, MacAddress, IsoDate, SemVer, Port,
+    parse, check, toJsonSchema, schemaLastError, schemaAgentHint
+}
+import std.units.{NewtonMeters}
+
+record CreateAgentRequest {
+    id:        Uuid
+    email:     Email
+    webhook:   Url?
+    host:      Hostname
+    slug:      Slug
+    mac:       MacAddress
+    updated:   IsoDate
+    version:   SemVer
+    port:      Port
+    maxRate:   Int          limit 1..1000
+    torqueCap: NewtonMeters limit 0.0.Nm..40.0.Nm
+    apiKey:    secret Text  limit 16..128
+
+    ensure webhook != nil or maxRate <= 100
+        error: "High-rate agents require a webhook URL"
+}
+
+record ExtensibleTelemetry {
+    allowUnknownFields
+    slug: Slug
+    port: Port
+}
+```
+
+* **`toJsonSchema(CreateAgentRequest)`:** Compiles to a zero-runtime-cost static JSON Schema Draft 2020-12 string literal with `"additionalProperties": false` (or `true` when `allowUnknownFields` is declared), `"format"`, `"minimum"`/`"maximum"`/`"minLength"`/`"maxLength"`, and `"writeOnly": true` for `secret` fields.
+* **`check(...)` / `parse(...)`:** Enforces DoS `maxBytes`/`maxDepth` caps, zero-ReDoS linear-time `Email`/`Uuid`/`Url`/`Ipv4`/`Hostname`/`Slug`/`MacAddress`/`IsoDate`/`SemVer` validation + `Port` (`1..=65535`), range checks (`[E0317]` if `min > max`), cross-field `ensure` invariants, automatic **`[REDACTED]`** secret masking in `schemaLastError()`, and machine-readable LLM/MCP hints via **`schemaAgentHint()`**.
+* Run it live: `./stage0/target/debug/mulk run examples/schema_api_gateway.mlk`.
+
+---
+
+## 5. Part III — Advanced: Hard Real-Time, Structured Concurrency, Fieldbus, NPU, WASM & Stage-1
+
+### 5.1 The 7-Rule Hard Real-Time Verifier (`every:` & `memory: noHeap`)
+
+Adding `every: 500.us` or `memory: noHeap` enables strict static real-time enforcement (`spec/04-robotics-and-ai.md`):
+
+| Rule | Guarantee | Diagnostic |
+| :--- | :--- | :--- |
+| 1. No Heap | Rejects `alloc`, `Box`, `Vec`, dynamic heap primitives | `[E0401]` |
+| 2. Bounded Loops | All `for` loops require static `..<` or `..=` bounds | `[E0402]` |
+| 3. No Recursion | Call graph must be strictly acyclic | `[E0403]` |
+| 4. No Blocking Locks | Rejects `lock`, `mutex`, `sleep`, `wait` (use `latest ... or ...` / SPSC rings) | `[E0404]` |
+| 5. No Unbounded Syscalls | Blocks unbounded disk/socket/DNS syscalls inside RT loops | `[E0405]` |
+| 6. No Implicit Aborts | Rejects statically detectable unchecked trap/abort paths | `[E0406]` |
+| 7. Static WCET Budget | Estimated cycle/us cost must satisfy `WCET_est <= every:` deadline | `[E0407]` |
+
+Wait-free dataflow combines naturally with hard deadlines (`examples/first_loop.mlk`):
+```mlk
+let target = latest aiPolicy.predict(on: npu0) or defaultPose
+```
+If the NPU hasn't finished its latest inference frame in time for the 500 us deadline, the servo loop takes `defaultPose` in O(1) without blocking or stalling.
+
+### 5.2 Fixed-Shape Tensors & Multi-Backend Accelerator Lowering
+
+From `std/tensor/tensor.mlk`:
+
+```mlk
+func mlpForward(
+    read weights: Tensor<[4, 16], f16>,
+    read input: Tensor<[16, 1], f16>,
+    read bias: Tensor<[4, 1], f16>
+) -> Tensor<[4, 1], f16>
+    memory: noHeap
+    allow: []
+{
+    let proj = matmul(weights, input)
+    return proj + bias
+}
+```
+
+Shape mismatches in `matmul` or elementwise `+` fail at compile time with **`[E0312]`**.  
+Emit compiler IR and GPU shaders directly from `mulk build`:
+
+```bash
+mkdir -p /tmp/mulk_ir
+# LLVM IR (.ll), MLIR linalg/tensor (.mlir), NVIDIA PTX (.ptx), SPIR-V compute (.spvasm)
+./stage0/target/debug/mulk build std/tensor/tensor.mlk \
+  --emit-llvm --emit-mlir --emit-ptx --emit-spirv \
+  -o /tmp/mulk_ir/tensor_demo
+ls -la /tmp/mulk_ir/
+rm -rf /tmp/mulk_ir
+```
+
+### 5.3 Colorless Structured Concurrency & Target-Calibrated WCET
+
+Write clean lexical concurrency (`examples/alpha3_concurrency_traits.mlk`, `examples/modern_systems_showcase.mlk`) with zero `async`/`await` coloring — lowering `parallel`, `race`, and `supervise` onto real OS threads (`pthread_create` / `pthread_join`) with captured stack context structs and `pthread_mutex_t` `MulkChannel` queues:
+
+```mlk
+let ch: Channel<i64, limit: 8> = channel(8)
+ch.send(42)
+if let item = ch.recv() {
+    within: 50.ms {
+        parallel {
+            { send item to console }
+            { send "worker_b" to console }
+        }
+    }
+}
+supervise {
+    send "supervised_recovery_ready" to console
+}
+```
+
+* **Real-Time Isolation Guard (`[E0404]`):** Inside `every:` or `memory: noHeap` deterministic tasks, `parallel` and `race` are rejected at compile time because thread fan-out introduces scheduler jitter; wait-free `latest ... or ...` and bounded `Channel<T, limit: N>` remain allowed.
+* **Target-Calibrated WCET Verification (`--target=`):** Validate static `WCET_est` against hardware-specific nanosecond tables (`arm64-apple-darwin`, `aarch64-linux` Jetson Orin, `x86_64-linux`, `riscv32`, `thumbv8m`):
+  ```bash
+  ./stage0/target/debug/mulk check --target=aarch64-linux examples/alpha4_fieldbus_npu.mlk
+  ./stage0/target/debug/mulk bench --target=aarch64-linux --diag=json examples/alpha4_fieldbus_npu.mlk
+  ```
+
+### 5.4 Hardware Fieldbus (SocketCAN-FD / EtherCAT), `wasm32-wasip3` & Edge CLI Tools
+
+* **Zero-Heap Fieldbus (`std/robot/canfd_ecat_rt.h`, `examples/alpha4_fieldbus_npu.mlk`):** 64-byte BRS SocketCAN-FD frames (`mulk_canfd_open`, `mulk_canfd_tx_torque_mNm`) and EtherCAT PDO cyclic exchange (`mulk_ecat_pdo_exchange`) with deterministic loopback simulation on macOS/offline hosts.
+* **`wasm32-wasip3` & `MulkPlay`:** Compile verified modules into Wasm v1 binary `.wasm` (`\0asm\x01\0\0\0`) + `.wat` or run inside the sandboxed runner:
+  ```bash
+  ./stage0/target/debug/mulk build --target=wasm32-wasip3 examples/hello.mlk -o /tmp/hello_wasi
+  ./stage0/target/debug/mulk play examples/hello.mlk --diag=json
+  ./stage0/target/debug/mulk quant --dtype=int8 --diag=json examples/alpha4_fieldbus_npu.mlk
+  ./stage0/target/debug/mulk probe --diag=json
+  ./stage0/target/debug/mulk flash --target=thumbv8m --dry-run --diag=json examples/hello.mlk
+  ./stage0/target/debug/mulk monitor --ticks=3 --diag=json examples/alpha4_fieldbus_npu.mlk
+  rm -f /tmp/hello_wasi.wasm /tmp/hello_wasi.wat
+  ```
+
+### 5.5 Direct Machine Code & Zero-Linker Standalone Binaries (`ARM64`, `x86_64`, `RISC-V 64`)
+
+Mulk includes deterministic zero-`clang` native object and standalone Linux `ET_EXEC` ELF64 emitters (`stage0/codegen/src/native_obj.rs` & `compiler/backends/native.mlk`):
+
+```bash
+mkdir -p /tmp/mulk_native
+
+# Emit zero-clang native Mach-O / ELF64 relocatable object (`.o`)
+./stage0/target/debug/mulk build examples/hello.mlk --emit-native-obj -o /tmp/mulk_native/hello_arm64
+
+# Emit zero-linker standalone Linux ET_EXEC ELF64 (`.elf`) across architectures
+./stage0/target/debug/mulk build examples/hello.mlk --emit-standalone-elf --target=aarch64-linux -o /tmp/mulk_native/a64
+./stage0/target/debug/mulk build examples/hello.mlk --emit-standalone-elf --target=x86_64-linux  -o /tmp/mulk_native/x64
+./stage0/target/debug/mulk build examples/hello.mlk --emit-standalone-elf --target=riscv64       -o /tmp/mulk_native/rv64
+
+file /tmp/mulk_native/*.elf
+rm -rf /tmp/mulk_native
+```
+
+### 5.6 C23 ABI Interop (`import c`)
+
+Call existing C hardware/protocol headers directly (`examples/robot_supervisor.mlk`, `examples/telemetry_quic.mlk`) with zero runtime wrapper overhead:
+
+```mlk
+import c "std/robot/shm_ring.h"
+// ...
+let echoed = mulk_shm_ring_self_test(0.35)
+```
+
+### 5.7 Running & Testing Stage-1 Self-Hosting (`compiler/main.mlk`)
+
+`compiler/` implements the Stage-1 self-hosted compiler in pure `.mlk` (`main.mlk`, `lexer.mlk`, `parser.mlk`, `ast.mlk`, `sema.mlk`, `codegen.mlk`, `cli.mlk`, `mulkir/ir.mlk`, `backends/native.mlk`) backed by zero-heap `mulk_s1_compile_to_c` lowering (`1 MiB` source / `2 MiB` C output capacity) and Stage-2 parity via `mulk selfhost --diag=json`.
+
+```bash
+mkdir -p /tmp/mulk_s1
+
+# 1. Verify and build the Stage-1 self-hosted compiler via Stage-0
+./stage0/target/debug/mulk check compiler/main.mlk
+./stage0/target/debug/mulk build compiler/main.mlk -o /tmp/mulk_s1/mulkc_stage1
+
+# 2. Run Stage-1 with JSON diagnostics and emit C23, Mach-O .o, ELF64 .o, and ET_EXEC ELF64
+MULK_STAGE1_IN=examples/first_loop.mlk \
+MULK_STAGE1_DIAG=json \
+MULK_STAGE1_OUT=/tmp/mulk_s1/out.c \
+MULK_STAGE1_OBJ=/tmp/mulk_s1/out_macho.o \
+MULK_STAGE1_ELF=/tmp/mulk_s1/out_elf.o \
+MULK_STAGE1_ELF_EXEC=/tmp/mulk_s1/out_exec.elf \
+/tmp/mulk_s1/mulkc_stage1
+
+# 3. Inspect emitted artifacts and compile + run emitted C23 output
+file /tmp/mulk_s1/out_macho.o /tmp/mulk_s1/out_elf.o /tmp/mulk_s1/out_exec.elf
+clang -std=c2x /tmp/mulk_s1/out.c -o /tmp/mulk_s1/out_bin && /tmp/mulk_s1/out_bin
+rm -rf /tmp/mulk_s1
+```
+
+### 5.8 Running the 2 kHz Control Loop Benchmark (`benchmarks/ros2-vs-mulk`)
+
+Compare Mulk's zero-heap lock-free control loop against a local C/pthread mutex proxy (or benchmark any custom `.mlk` module):
+
+```bash
+# One-command CLI benchmark runner (human or --diag=json)
+./stage0/target/debug/mulk bench
+./stage0/target/debug/mulk bench examples/hello.mlk --diag=json
+./stage0/target/debug/mulk clean
+```
+
+---
+
+### 5.9 Reading `.env` Files & Full-Stack Data Drivers (Redis, Valkey, SQLite, PostgreSQL, BullMQ)
+
+Mulk enforces **explicit capability security (`allow: [fs, env]`)** for configuration loading—code can never silently read filesystem secrets or OS environment variables without declaring `fs` and `env`.
+
+#### How Mulk Reads a `.env` File
+1. **Load `.env` into Process Environment (`std.core.env`):**
+   `loadDotEnv(".env")` parses `KEY=VALUE` lines without heap allocation (skipping `#` comments, whitespace, optional `export `, and quotes) and populates missing OS env keys (`setenv(..., 0)` so real environment variables always override `.env`).
+2. **Validate & Parse Typed Config in One Sight (`mulk.schema`):**
+   `check(AppEnvConfig, env: "")` and `parse(AppEnvConfig, env: "")` automatically match camelCase record fields (like `redisUrl`, `jwtSecret`, `port`) to `UPPER_SNAKE_CASE` `.env` keys (`REDIS_URL`, `JWT_SECRET`, `PORT`) or prefixed keys (`env: "APP"` → `APP_PORT`). You can also pass inline `.env` text directly to `check(AppEnvConfig, env: rawDotEnv)` for pure in-memory config testing.
+
+```mulk
+import std.core.env.{loadDotEnv, envString}
+import mulk.schema.{Slug, Port, check, parse}
+import hal.{fs, env, console}
+
+record AppEnvConfig {
+    serviceSlug: Slug
+    port:        Port
+    redisUrl:    str
+    jwtSecret:   secret str limit 16..128
+}
+
+task bootConfig
+    memory: noHeap
+    allow: [fs, env, console]
+{
+    let loaded = loadDotEnv(".env")
+    if check(AppEnvConfig, env: "") {
+        let cfg = parse(AppEnvConfig, env: "")
+        let url = envString("REDIS_URL", cfg.redisUrl)
+        send cfg.serviceSlug to console
+        send cfg.port to console
+    }
+}
+```
+
+#### Full-Stack Data Drivers (`std/data/`) & Real-World App ([commerce_order_hub.mlk](file:///Users/mac/Desktop/mulk/examples/commerce_order_hub.mlk))
+* **Redis / Valkey (`std.data.redis`):** `redisConnect("valkey://127.0.0.1:6379")`, `redisSet`, `redisGet`, `redisIncr`, `redisClose` — speaks real RESP3 over POSIX TCP when a server is listening and seamlessly falls back to a deterministic zero-heap local KV/list store offline.
+* **PostgreSQL (`std.data.postgres`):** `pgConnect("postgres://...")`, `pgExec("BEGIN")` / `"COMMIT"`, `pgInsertLedger`, `pgCommittedTotalCents` — speaks PG Wire v3 (`StartupMessage` + `'Q'` query frames) over TCP with `recv()` reply validation and strict local fallback control.
+* **SQLite (`std.data.sqlite`):** `sqliteOpen("/tmp/audit.db")`, `sqliteExec` (supporting `SELECT` / `UPDATE` / `DELETE WHERE`), `sqliteInsert`, `sqliteFindVal`, `sqliteCount`, `sqliteClose` — zero-dependency embedded persistence writing standard `"SQLite format 3"` files (`:memory:` or disk `.db`).
+* **Auth & Crypto (`std.net.auth`, `std.crypto`, `std.sync`):** RFC 7519 HS256 JWT (`signJwtHs256`, `verifyBearerToken`), FIPS 180-4 SHA-256 (`sha256Hex`), RFC 8439 ChaCha20-Poly1305 AEAD (`chachaSealStr`, `chachaOpenVerifyStr`), RFC 7748 X25519 ECDH (`x25519PublicHex`, `x25519SharedHex`), POSIX TCP HTTP loopback, and C11 `_Atomic` lock-free SPSC rings (`ringOpen`, `ringPush`, `ringPop`).
+* **BullMQ (`std.data.bullmq`):** `queueOpen("order-fulfillment", redisConn)`, `queueAdd` (priority), `queueTakeNext`, `queueComplete`, `queueFail(q, id, maxAttempts)` — mirrors BullMQ `bull:<queue>:{id,wait,active,completed,failed}` keys in Redis/Valkey.
+
+Run the complete end-to-end backend application ([examples/commerce_order_hub.mlk](file:///Users/mac/Desktop/mulk/examples/commerce_order_hub.mlk) + [examples/commerce_order_hub.env](file:///Users/mac/Desktop/mulk/examples/commerce_order_hub.env)):
+
+```bash
+./stage0/target/debug/mulk run examples/commerce_order_hub.mlk
+```
+
+### 5.10 Native RFC 6455 WebSocket & Server-Sent Events (`SSE`) (`mulk.web`)
+
+`mulk.web` includes a **zero-heap RFC 6455 WebSocket** engine and **Server-Sent Events (`text/event-stream`)** streaming runtime backed by lock-free thread-safe ring buffers and live POSIX TCP sockets (`std/web/ws_sse_rt.h`, `std/web/web.mlk`):
+
+* **RFC 6455 WebSocket:**
+  * FIPS 180-4 SHA-1 + RFC 4648 Base64 `Sec-WebSocket-Accept` computation (`webWsAcceptKey`), HTTP `101 Switching Protocols` Upgrade responder (`webWsHandshake`), and constant verification (`webWsVerifyHandshake`).
+  * Binary wire frame packing & unmasking (`webWsEncodeFrameHex`, `webWsDecodeFrameHex`, `webWsBuildCloseHex`) supporting `FIN`, Text (`0x1`), Binary (`0x2`), Close (`0x8` + status code), Ping (`0x9`), Pong (`0xA`), 7-bit/16-bit lengths, and 4-byte XOR client masking keys.
+  * Live POSIX TCP loopback channels (`webWsListenLocal`, `webWsBoundPort`, `webWsAcceptClient`, `webWsConnectLocal`, `webWsSendText`, `webWsRecvText` with automatic Ping->Pong auto-reply, `webWsClose`) alongside deterministic in-memory channels (`webWsChannelOpen`).
+* **Server-Sent Events (`SSE`):**
+  * Strict `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, and `X-Accel-Buffering: no` headers (`webSseHeaders`).
+  * Multiline `data:` event formatting with CR/LF field injection sanitization (`webSseFormatEvent`), monotonic ring stream buffer (`webSseStreamOpen`, `webSsePublish`, `webSsePollSince`) with automatic **`Last-Event-ID` reconnect replay**, and live POSIX TCP push (`webSseServeOnce`, `webSseFetchLocal`).
+* **Runnable Showcase & Test Suite:** [examples/ws_sse_realtime_stream.mlk](file:///Users/mac/Desktop/mulk/examples/ws_sse_realtime_stream.mlk) and [tests/ws_sse_test.mlk](file:///Users/mac/Desktop/mulk/tests/ws_sse_test.mlk).
+
+---
+
+## 6. Part IV — Enterprise: Zero-Trust Supply Chain, Multi-BOMs, Ed25519 Signing & Industry Standards
+
+### 6.1 Zero-Trust Manifest (`Mulk.toml`) & Cryptographic Lockfile (`Mulk.lock`)
+
+Every package manifest enforces strict compile-time supply-chain policy (`Mulk.toml`):
+
+```toml
+[package]
+name = "quadruped_edge"
+version = "0.1.0"
+edition = "2026"
+
+[security]
+allowBuildScripts = false
+requireSignedPackages = true
+emitSbom = "cyclonedx"
+
+[realtime]
+strictWcet = true
+forbidHeapAlloc = true
+
+[dependencies]
+json_fast = { from = "org.mulk/json_fast", version = "1.0.0", allow = [] }
+```
+
+* Setting `allowBuildScripts = true` or `requireSignedPackages = false` triggers `[E0503]`/`[E0504]`.
+* Granting undeclared/unapproved dependency capabilities is blocked (`[E0502]`).
+* Regenerate or verify `Mulk.lock`:
+  ```bash
+  ./stage0/target/debug/mulk approve --lock
+  ./stage0/target/debug/mulk approve --check
+  ```
+
+### 6.2 Signed Release Builds, CycloneDX SBOM, Verification & Air-Gapped Bundles
+
+Generate an RFC 8032 Ed25519 signing keypair, produce a signed release binary + CycloneDX 1.5 SBOM + Capability Audit Report + `.provenance.json`, verify integrity, and export an air-gapped tarball:
+
+```bash
+mkdir -p /tmp/mulk_ent
+
+# 1. Generate Ed25519 signing keypair (`.key` + `.pub`)
+./stage0/target/debug/mulk keygen -o /tmp/mulk_ent/release_signer
+
+# 2. Signed release build (creates binary, .sbom.json, .multi-bom.json, .capabilities.json, .provenance.json)
+./stage0/target/debug/mulk build --release \
+  --sign-key=/tmp/mulk_ent/release_signer.key \
+  examples/first_loop.mlk \
+  -o /tmp/mulk_ent/first_loop_rel
+
+# 3. Verify signature, binary SHA-256, and provenance metadata
+./stage0/target/debug/mulk verify \
+  /tmp/mulk_ent/first_loop_rel \
+  --pub-key=/tmp/mulk_ent/release_signer.pub
+
+# 4. Package air-gapped enterprise bundle (.tar.gz + sha256)
+./stage0/target/debug/mulk bundle examples/first_loop.mlk -o /tmp/mulk_ent/first_loop_bundle.tar.gz
+
+ls -la /tmp/mulk_ent/
+rm -rf /tmp/mulk_ent
+```
+
+### 6.3 AI Agent Loops, `mulk lint`, `mulk audit`, `mulk doc`, `mulk ci`, & MCP Server
+
+* **AI-Agent Self-Correction (`--diag=json` & `schemaAgentHint()`):** Both `stage0` (`mulk check --diag=json`) and `stage1` (`MULK_STAGE1_DIAG=json`) emit machine-readable JSON diagnostics with error codes and exact source spans, while `mulk.schema` validation exposes `schemaAgentHint()` plus linear-time validators (`Email`, `Uuid`, `Url`, `Hostname`, `Slug`, `Ipv4`, `MacAddress`, `Port`, `IsoDate`, `SemVer`) and optional `allowUnknownFields` on `record`.
+* **Native Debugging, Profiling & FFI Bindings:**
+  ```bash
+  ./stage0/target/debug/mulk build --debug examples/first_loop.mlk -o /tmp/first_loop_dbg
+  ./stage0/target/debug/mulk profile examples/first_loop.mlk --diag=json
+  ./stage0/target/debug/mulk bindgen std/units/units.mlk -o /tmp/mulk_bindings
+  ```
+* **AI-Era Linter (`mulk lint`):** Flags unused capabilities (`[L0101]`), unused `secret` bindings (`[L0102]`), missing one-sight pure headers (`[L0103]`), and formatting drift (`[L0104]`, autofixed safely with `--write`).
+* **One-Command Enterprise CI (`mulk ci`) & Multi-BOM Audit (`mulk audit`):**
+  ```bash
+  ./stage0/target/debug/mulk ci --diag=json examples
+  ./stage0/target/debug/mulk audit --diag=json examples/first_loop.mlk
+  ./stage0/target/debug/mulk doc examples/first_loop.mlk -o /tmp/api.md && rm -f /tmp/api.md
+  ```
+  *Release builds (`--release`) and `mulk audit` emit CycloneDX 1.6 Multi-BOM reports covering SBOM, CBOM (cryptography), ML-BOM (tensors/models), and HBOM (hardware targets).*
+* **Native MCP Server (`mulk mcp`):** Exposes `check_file`, `inspect_ast`, `query_wcet_budget`, and `list_approved_packages` over stdio JSON-RPC 2.0 to AI coding assistants:
+  ```bash
+  printf '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n' | ./stage0/target/debug/mulk mcp
+  ```
+* **Editor & IDE Support (`editors/` & `mulk-lsp`):**
+  * [editors/tree-sitter-mulk](file:///Users/mac/Desktop/mulk/editors/tree-sitter-mulk/grammar.js): Incremental Tree-sitter grammar (`table record`, `@tenantScoped`, `@systemAdmin`, `route`/`endpoint`, `test`, `while`/`break`/`continue`) + `highlights.scm`.
+  * [editors/vscode-mulk](file:///Users/mac/Desktop/mulk/editors/vscode-mulk/package.json) & [mulk-lang-0.2.0.vsix](file:///Users/mac/Desktop/mulk/editors/vscode-mulk/mulk-lang-0.2.0.vsix): Official VS Code / Cursor / Antigravity extension (`v0.2.0`) + `mulk-lsp` providing IntelliSense for `std.id` (`Muid`, `muidNewFor`), `mulk.db` ORM (`dbAutoMigrate`, `sql`), `mulk.web` (`route`), `@` attribute completion, TextMate interpolation (`\(var)`), snippets (`table`, `muid`, `orm`, `sql`, `route`, `test`), and palette commands (`Lint`, `Test File`, `db verify/diff/migrate`, `OpenAPI 3.1`, `Serve`, `Stage-2 Self-Host`, `MulkDbg` DAP).
+
+---
+
+### 6.4 Industry Standards, Security Frameworks & Interoperability Matrix
+
+Mulk bakes compliance, cryptographic inventory, and safety guardrails directly into the compiler and `--release` pipeline rather than bolting them on afterward with external scripts:
+
+| Standard / Specification | Mulk Mechanism (`v0.1-alpha-4` Implemented) | Practical Compliance Value |
+| :--- | :--- | :--- |
+| **CycloneDX 1.5 / 1.6 (SBOM, CBOM, ML-BOM, HBOM)** | `mulk build --release` emits `<bin>.cdx.json` + `<bin>.multi-bom.json`; `mulk audit --diag=json` emits `multi_bom` | Automates component (`sbom`), crypto primitives & secrets (`cbom`), `Tensor` models (`mlbom`), and peripheral target (`hbom`) inventories for **EU CRA**, **US EO 14028**, and **NTIA** readiness. |
+| **RFC 8032 Ed25519 & SHA-256 Provenance** | `mulk keygen`, `--sign-key=...`, `mulk verify`, `Mulk.lock` (`mulk approve`), `mulk bundle` | Cryptographically binds binaries, SBOMs, and capability audits in `.provenance.json` with reproducible air-gapped tarballs (**SLSA**-aligned artifact integrity). |
+| **NIST SP 800-207 (Zero Trust / Least Privilege)** | Pure-by-default `allow = []`, capability attenuation (`[E0501]`), banned build scripts (`[E0502]`–`[E0504]`) | Prevents slopsquatting and poisoned dependencies from accessing sockets, disk, or env vars implicitly. |
+| **CWE-200 / CWE-208 Side-Channel Prevention** | Compile-time `secret` taint propagation, sink blocking, branch/index bans (`[E0510]`), C scope-exit zeroization | Eliminates accidental secret logging and key-dependent cache/timing side channels at compile time. |
+| **ISO 26262 / IEC 61508 / DO-178C Engineering Patterns** | `memory: noHeap`, bounded `for`, no recursion, no blocking locks, static target WCET (`[E0401]`–`[E0407]`) | Enforces deterministic memory & worst-case timing discipline in software *(note: Mulk provides compiler-enforced static patterns and is not itself a third-party certified qualification suite)*. |
+| **JSON Schema Draft 2020-12** | `toJsonSchema(Record)`, `allowUnknownFields`, linear-time validators, `writeOnly: true` | Single source of truth connecting compiled zero-`malloc` C23 boundary parsers directly to HTTP/OpenAPI/MCP schemas. |
+| **Open Tooling & Binary Interop ABIs** | C17/C23 (`import c`, `mulk bindgen` `.h`/`.py`/`.d.ts`), `wasm32-wasip3` (`--emit-wasm`), LLVM IR, MLIR, PTX 8.0, SPIR-V 1.5, MCP JSON-RPC 2.0 | Zero-glue interoperability with C/ROS drivers, Python/TypeScript hosts, WebAssembly sandboxes, GPUs/NPUs, and AI IDEs. |
+
+---
+
+## 7. Part V — Side-by-Side Famous Programming Language Code Comparisons
+
+### 7.1 Architectural Comparison Matrix
+
+| Dimension | **Mulk (`v0.1-alpha-6`)** | **C / C++20** | **Rust** | **Zig** | **Go** | **Python** |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Memory Safety & GC** | Compile-time `read`/`edit`/`take` + `noHeap`, no GC | Manual (`malloc`/`free`), UB-prone | Compile-time lifetimes & borrow checker, no GC | Manual explicit allocators + runtime safety checks in Debug | Tracing GC (millisecond tail latency) | Refcounting + cyclic GC |
+| **Ambient Authority** | **Zero ambient authority** (`allow: [...]` per task/func, dep `allow = []`) | Full process authority | Full process authority | Full process authority | Full process authority | Full process authority |
+| **Secret / Side-Channel Safety** | Compile-time `secret` taint, branch/index block (`[E0510]`), auto-zeroize | Manual (`explicit_bzero`, Valgrind/ctgrind) | External crates (`zeroize`, `subtle`); no language taint pass | Manual | Manual (`subtle`) | Not checked natively |
+| **Hard Real-Time / WCET** | Built-in `every: 500.us` 7-rule verifier (`[E0401]`–`[E0407]`) | External analyzers / MISRA / manual discipline | Requires `#![no_std]` + manual lock/alloc discipline | No built-in WCET or loop-bound verifier | Unsuitable for hard RT (GC STW + scheduler) | Unsuitable (GIL + GC + interpreter) |
+| **SI Physical Units & Frames** | Native unit literals + 6D vector + frame checks (`[E0310]`–`[E0313]`) | Libraries (`mp-units`) via templates | Crates (`uom`) via verbose generics | Manual / comptime types | Manual | External (`pint`), runtime cost |
+| **Fixed Tensors & GPU/NPU** | Native `Tensor<[M, N], f16>` + `--emit-mlir`/`ptx`/`spirv` | C++ + CUDA/TensorRT glue | Separate crates / bindings | Separate C bindings | cgo wrappers | PyTorch / NumPy + CUDA C++ glue |
+| **Cognitive Load / Syntax** | 29 keywords, zero macros, zero lifetimes | Preprocessor macros, SFINAE/concepts, UB rules | Lifetimes `'a`, macros, turbofish `::<>` | Clean core + `comptime` | Very small language | Very concise dynamic syntax |
+| **Build & Supply-Chain Security** | Build scripts banned, `mulk approve`, SBOM + Ed25519 provenance | CMake/Make arbitrary scripts; manual SBOM | `build.rs` runs arbitrary code at compile time | `build.zig` runs arbitrary Zig code at compile time | Pure Go builds; no capability sandbox | `setup.py`/wheels can execute arbitrary install scripts |
+| **Current Maturity (`v0.1-alpha-6`)** | Stage-0 + Stage-1 + Stage-2 (`mulk selfhost`) verified (`166` workspace tests, `7` native `tests/*.mlk` suites, `27` examples, `std.id` `MUID-256 PQ`, end-to-end `mulk.db` ORM, `mulk.web` HTTP/WebSocket/SSE/MOQT/durable engine, `kqueue`/`epoll` reactor, `bf16`/`int8`/`int4`, `book/01`–`book/05`) | Decades of global ecosystem | Mature production systems ecosystem | Growing 0.x systems ecosystem | Mature cloud/networking ecosystem | Dominant AI/scripting ecosystem |
+
+### 7.2 Real-Time Motor Control: Mulk vs. C++/ROS 2, Rust, Zig, Go & Python
+
+#### Example: 2 kHz Torque Loop + Encrypted Telemetry
+
+**In Mulk (`examples/first_loop.mlk`):**  
+Zero heap, bounded deadline, compile-time unit check (`Radians * NmPerRad -> Nm`), zero ambient authority, constant-time secret handling — all checked before execution:
+```mlk
+task balanceRobot
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, npu0, radio]
+{
+    let measured  = read canBus.jointAngles()
+    let target    = latest aiPolicy.predict(on: npu0) or defaultPose
+    let torque    = (target - measured) * 42.0.NmPerRad
+    let safeForce = torque.limit(between: -40.0.Nm, and: 40.0.Nm)
+    send safeForce to canBus
+    let sealed = encrypt(safeForce, using: secret deviceKey)
+    send sealed to radio
+}
+```
+
+**Why C++ / ROS 2 struggles ("Two-Brain Gap"):**
+* Robotics stacks split Python AI (`torch`/ROS 2 topic) from C++ control loops (`rclcpp`), incurring serialization/IPC/mutex jitter.
+* C++ silently allows `double force = angle + torque;` unless heavy template libraries are added; Mulk rejects it (`[E0310]`).
+* Any third-party C++ dependency linked into the binary can silently call `socket()`, `fopen()`, or `getenv()`, whereas Mulk rejects undeclared capabilities at compile time (`[E0501]`).
+
+**Why Mulk differs from Rust:**
+* Rust guarantees memory/thread safety, which is awesome for systems code — yet `cargo build` executes arbitrary `build.rs` scripts, crates have full ambient OS access (`std::net`, `std::fs`), secret leaks (`println!("{key}")`) compile fine, and hard RT WCET bounds aren't verified natively in `rustc`.
+* Mulk drops lifetime annotations and macro metaprogramming in favor of 3 English borrow words (`read`/`edit`/`take`) and moves security capabilities, secrets, units, and real-time deadlines directly into the core compiler.
+* *Trade-off:* Rust today has a massive crate ecosystem and full production backend support; Mulk is an early `v0.1-alpha-5` compiler targeting Robotics/Physical-AI, Data/Networking, and Zero-Trust critical infrastructure.
+
+**Why Mulk differs from Zig:**
+* Zig excels at C interop, manual allocator control, and `comptime` genericity without hidden allocations.
+* Mulk goes further on **compile-time policies**: static borrow/move safety (`[E0301]`–`[E0304]`), zero ambient authority (`allow`), secret side-channel prevention (`[E0510]`), SI dimensional checks, and static WCET checks, while prohibiting arbitrary build scripts (`allowBuildScripts = false`).
+
+**Why Mulk differs from Go & Python:**
+* **Python** is great for offline model training and prototyping, but runtime interpretation, GIL contention, dynamic typing, and GC pauses make deterministic 2 kHz bare-metal motor control impossible without C++/CUDA extensions.
+* **Go** simplifies concurrent network servers via goroutines + GC, whereas Mulk eliminates GC completely, compiles directly to bare metal / MLIR / PTX / SPIR-V / WASM, and prevents ambient network/filesystem access by default.
+
+### 7.3 Boundary Validation: Mulk (`mulk.schema`) vs. TypeScript (Zod) & Python (Pydantic)
+
+**TypeScript (Zod) / Python (Pydantic):** Require heap allocations, regex engines (potential ReDoS), and runtime reflection; secrets in errors easily leak into HTTP/log traces unless carefully scrubbed everywhere manually.
+
+**In Mulk (`examples/schema_api_gateway.mlk`):**
+```mlk
+record DeviceConfig {
+    host:   Hostname
+    port:   Port
+    apiKey: secret Text limit 16..128
+}
+// Compile-time static Draft 2020-12 schema (0 runtime cost):
+let schema = toJsonSchema(DeviceConfig)
+// Zero-malloc deterministic validation + automatic [REDACTED] on apiKey failure:
+if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
+    send schemaAgentHint() to console
+}
+```
+
+### 7.4 Structured Concurrency & Errors: Mulk vs. Go & Rust
+
+| Aspect | **Mulk (`v0.1-alpha-4`)** | **Go (`1.2x`)** | **Rust (`tokio` / std)** |
+| :--- | :--- | :--- | :--- |
+| **Error Propagation** | `-> T throws(E)` + `or fail` + `??` (stack tagged struct, zero exceptions) | Tuple `(val, err)` + repetitive `if err != nil` | `Result<T, E>` + `?` |
+| **Async / Function Coloring** | **Zero coloring** (`parallel`/`race`/`within:`/`Channel`) | Colorless M:N goroutines + GC | `async fn` / `.await` / `Pin` function coloring |
+| **Hard Real-Time Guard** | `[E0404]` blocks `parallel`/`race` inside `every:` RT loops automatically | No compile-time guard against spawning goroutines or GC stalls in RT code | Manual discipline; `tokio` spawns/allocates unless separated into `#[no_std]` |
+
+---
+
+## 8. Appendix — Complete CLI Flags & Diagnostic Code Reference
+
+### 8.1 `mulk` CLI Quick Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `mulk init` / `mulk new` `[name]` | Scaffold `Mulk.toml` + `src/main.mlk` |
+| `mulk add <pkg>` | Verify & install signed package tarball from `MULK_REGISTRY_DIR` (`SHA-256` + `Ed25519`) |
+| `mulk check <file.mlk>` | Run lexer, parser, and all cross-module semantic/security/RT verifiers |
+| `mulk fmt <file.mlk...>` | Canonical formatter (`--check`, `--stdout`) |
+| `mulk build <file.mlk>` | Compile native binary (supports `--debug`/`-g`, `--release`, `--sign-key`, `--emit-*`, `--target`) |
+| `mulk debug <file.mlk>` / `mulk dap` | Launch `MulkDbg` zero-trust DAP server (`evaluate`, secret `<REDACTED>` masking) |
+| `mulk sim <file.mlk> [--ticks=N]` | Compile and execute deterministic SIL/HIL simulation ticks |
+| `mulk selfhost [--diag=json]` | Verify `Stage-1 -> Stage-2 -> Stage-3` byte-for-byte self-hosting reproducibility |
+| `mulk ota <file.mlk>` / `mulk otel` | Verify signed OTA bundle or export OpenTelemetry traces |
+| `mulk run <file.mlk>` | Verify, compile, and run immediately |
+| `mulk profile <file.mlk> [--diag=json]` | Profile monotonic min/avg/p95/max execution latency (`MulkProf`) |
+| `mulk test [path...] [--diag=json]` | Verify, compile, and run `.mlk` test targets |
+| `mulk bench [file.mlk] [--diag=json]` | Run the 2 kHz latency/jitter benchmark harness (or time a target `.mlk`) |
+| `mulk audit [file.mlk] [--diag=json]` | Audit `Mulk.toml`/`Mulk.lock` policies, capabilities & CycloneDX 1.6 Multi-BOM |
+| `mulk bindgen <file.mlk> [-o dir]` | Generate C23 (`.h`), Python `ctypes` (`.py`), and TypeScript (`.d.ts`) bindings |
+| `mulk doc <file.mlk...> [-o out.md]` | Generate Markdown API and capability documentation |
+| `mulk lint [path...] [--write] [--diag=json]` | Lint capability hygiene, unused `secret`s & fmt drift |
+| `mulk ci [path...] [--diag=json]` | Run single-pass zero-trust CI gate (manifest, check, test) |
+| `mulk mcp` | Start Model Context Protocol (MCP) JSON-RPC compiler server on stdio |
+| `mulk doctor` | Inspect host toolchain, C/LLVM compilers, GPU/NPU, and hardware interfaces |
+| `mulk approve --lock / --check` | Lock or validate `Mulk.toml` zero-trust policies and `Mulk.lock` |
+| `mulk verify <bin> --pub-key=...` | Verify signed `--release` artifact + provenance + SBOM |
+| `mulk bundle <file.mlk> -o <tgz>` | Create air-gapped enterprise bundle tarball |
+| `mulk keygen -o <prefix>` | Generate Ed25519 `.key` / `.pub` release signing keypair |
+| `mulk quant <file.mlk> [--dtype=...]` | Quantize `Tensor` shapes (`int8`/`fp16`) and compute NPU footprint reduction |
+| `mulk kernel <file.mlk> [--diag=json]` | Emit & verify GPU/NPU compute kernels (`MLIR`/`PTX`/`SPIR-V`) |
+| `mulk db <diff\|migrate\|rollback\|verify\|pull\|seed>` | Snapshot column/index schema diff (`ALTER TABLE ADD COLUMN`), live `--db=` SQLite migrate/rollback/pull, `[DB01]`/`[DB02]` guardrails |
+| `mulk web <openapi\|mcp\|a2a> <file.mlk>` | Static OpenAPI 3.1, MCP tool schemas & A2A Agent Card projections |
+| `mulk serve <file.mlk> [--port=8080] [--probe]` | Build & run/probe declared `mulk.web` HTTP endpoints |
+| `mulk probe [--diag=json]` | Probe host GPU/NPU, SocketCAN-FD, SWD/JTAG (`probe-rs`), and RTT channels |
+| `mulk flash <file.mlk> [--target=...]` | Verify target WCET and flash/verify bare-metal firmware (`--dry-run`, `--diag=json`) |
+| `mulk monitor <file.mlk> [--ticks=N]` | Stream real-time fieldbus & RTT ticks (`--diag=json`) |
+| `mulk play <file.mlk> [--diag=json]` | Compile & run in `wasm32-wasip3` sandbox (`MulkPlay`) |
+| `mulk clean` | Remove `target/` and `.mulk-cache/` |
+| `mulk uninstall [--dry-run]` | Cleanly remove `~/.mulk`, binaries, cache & shell `PATH` entries |
+
+### 8.2 Compiler Diagnostic Codes (`E01xx` – `E07xx`) & Migration Guardrails (`DB01`–`DB02`)
+
+| Code | Category | Meaning |
+| :--- | :--- | :--- |
+| `E0101` | Lexer | Unterminated nested block comment / malformed literal / invalid token |
+| `E02xx` | Parser | Grammar or syntax error (multi-error recovery in a single pass) |
+| `E0301` | Ownership | Use after `take` move |
+| `E0302` | Ownership | Invalid concurrent borrow (`read` conflicts with `edit` / `take`) |
+| `E0303` | Ownership | Conflicting exclusive `edit` borrows |
+| `E0304` | Ownership | Mutation or `edit` borrow on immutable `let` binding |
+| `E0305`–`E0309` | Types & Scope | Undefined identifier (`E0305`), undefined function/method (`E0306`), arity mismatch (`E0307`), type mismatch (`E0308`), invalid record literal (`E0309`) |
+| `E0310`–`E0311` | Units | SI dimensional mismatch (`Meters + Radians`, incompatible scales/powers) |
+| `E0312` | AI / Tensor | Compile-time `Tensor<[M, N], T>` shape mismatch |
+| `E0313` | Robotics | Spatial coordinate frame mismatch (`BodyFrame` vs `LidarFrame` / `JointSpace`) |
+| `E0314` | Exhaustiveness | Non-exhaustive `match` on `enum` or missing `_` arm / unknown variant |
+| `E0315` | Contracts | Static `requires` / `ensures` contract violation |
+| `E0316` | Bounds | Static fixed-array or container index out of bounds |
+| `E0317` | Schema | Invalid `mulk.schema` field `limit min..max` range |
+| `E0318` | Traits | Unknown trait, missing trait method, or parameter arity mismatch in `impl` |
+| `E0319` | Errors | `or fail` error propagation used outside a `throws(...)` function |
+| `E0320` | Control Flow | `break` or `continue` used outside a `for`/`while` loop |
+| `E0401` | Real-Time | Heap allocation inside `memory: noHeap` / `every:` |
+| `E0402` | Real-Time | Unbounded loop inside hard real-time task/function |
+| `E0403` | Real-Time | Direct or mutual recursion inside hard real-time call graph |
+| `E0404` | Real-Time | Blocking lock/sleep inside hard real-time task/function |
+| `E0405` | Real-Time | Unbounded syscall inside hard real-time task/function |
+| `E0406` | Real-Time | Statically detectable implicit abort / trap |
+| `E0407` | Real-Time | Estimated `WCET_est` exceeds `every:` deadline budget |
+| `E0501` | Security | Undeclared capability accessed or capability widening across call (`allow`) |
+| `E0502`–`E0504` | Supply Chain | Dependency policy violation (`allow != []`, build scripts enabled, unsigned packages) |
+| `E0510` | Information Flow | Unencrypted `secret` sent to output sink, or branching/indexing on `secret` |
+| `E0601`–`E0605` | `mulk.db` ORM | Invalid/dynamic SQL (`E0601`), missing `@tenantScoped` `OwnerScope` (`E0602`), `db.only(tables: [...])`/`dbReadOnly` capability breach (`E0603`), unknown projection column (`E0604`), N+1 implicit relation without `.join()` (`E0605`) |
+| `E0701`–`E0702` | `mulk.web` Router | Duplicate route (`E0701`), unsafe mutating QUIC 0-RTT route missing `@idempotent` (`E0702`) |
+| `DB01`–`DB02` | `mulk db verify` | `ADD COLUMN ... NOT NULL` missing `DEFAULT` (`DB01`), blocking non-concurrent `CREATE INDEX` (`DB02`); override only with `--allow-destructive` |
+
+---
+
+## 9. `mulk.db` Compile-Time Relational ORM Guide (For Humans & AI Agents)
+
+`mulk.db` unifies zero-GC C23 performance with compile-time relational safety—backed natively by embedded SQLite3 (`dlopen("libsqlite3")`), PostgreSQL Wire v3 binary protocol framing (`Parse`/`Bind`), Apache Arrow C Data Interface columnar batches, and a lock-free C11 `_Atomic` pool:
+
+### 9.1 Defining Schemas, Relations & Multi-Tenancy
+
+```mlk
+@tenantScoped("orgId")
+@outbox
+table record Invoice {
+    @key id: Uuid
+    orgId: Uuid
+    @foreign(Customer.id, onDelete: .restrict) customerId: Uuid
+    @encrypted(.aead) apiToken: Text
+    status: Text = "Pending"
+    cents: i64 limit 1..1000000
+    @version rev: u64 = 1
+}
+
+record InvoiceSummary {
+    id: Uuid
+    status: Text
+    cents: i64
+}
+```
+
+### 9.2 Querying with Capability Scoping, Fluent Builder & Parameterized SQL
+
+```mlk
+func runTenantBilling(conn: i64, org: Uuid, filterStatus: Text) -> i64
+    memory: noHeap
+    allow: [db.only(tables: ["invoice", "customer"]), fs, console]
+{
+    if let top = conn.scoped(to: org)
+        .from(Invoice)
+        .join(Customer)
+        .select(InvoiceSummary)
+        .whereIf(filterStatus != "", "status", filterStatus)
+        .orderBy("cents DESC")
+        .limit(5)
+        .first()
+    {
+        send top.cents to console
+    }
+    return conn.scoped(to: org).from(Invoice).count()
+}
+
+// Explicit cross-tenant audit functions opt in visibly:
+@systemAdmin
+func adminCountAllInvoices(conn: i64) -> i64
+    memory: noHeap
+    allow: [db, fs]
+{
+    return conn.from(Invoice).count()
+}
+```
+
+Parameterized SQL templates rewrite `\(var)` holes at compile time to `?1, ?2` prepared binds (`sqlite3_prepare_v2` + `sqlite3_bind_*`):
+
+```mlk
+assert(sql(db, "SELECT id, cents FROM invoice WHERE org_id = \(org)") >= 0)
+```
+
+### 9.3 Safe Migrations (`mulk db`) & AI Agent Quick-Fix Playbook
+
+```bash
+mulk db diff schema.mlk --name=init            # Generates migrations/0001_init.sql + snapshot JSON
+mulk db verify schema.mlk                       # Checks [DB01]/[DB02] zero-downtime guardrails
+mulk db migrate --db=app.db --diag=json         # Executes migrations on live SQLite & records SHA-256
+mulk db pull --db=app.db --out=schema_pulled.mlk
+mulk db rollback --steps=1 --db=app.db
+```
+
+| Compiler Error | Meaning & Automated AI Agent Fix |
+| :--- | :--- |
+| **`E0601`** | Dynamic string variable or malformed SQL passed to `sql`/`dbSql` -> switch to literal SQL with `\(var)` placeholders or known `table record` columns. |
+| **`E0602`** | Missing tenant scope on `@tenantScoped(...)` table -> chain `.scoped(to: orgId)` or mark admin function `@systemAdmin`. |
+| **`E0603`** | Accessing a table outside `db.only(tables: [...])` or mutating under `db.readOnly(...)` -> narrow/update `allow:` explicitly. |
+| **`E0604`** | `.select(Summary)` contains a field absent from the queried table -> match summary fields to table columns. |
+| **`E0605`** | Accessing related table fields on a fetched row without `.join(...)`/`.include(...)` (N+1 risk) -> add `.join(RelatedTable)`. |
+
+### 9.4 Post-Quantum `MUID-256 PQ` (`std.id`) & Phantom Type Isolation
+
+Mulk includes native zero-heap 256-bit **Post-Quantum Universal IDs** ([std/id/id.mlk](file:///Users/mac/Desktop/mulk/std/id/id.mlk) + [std/id/muid_rt.h](file:///Users/mac/Desktop/mulk/std/id/muid_rt.h)):
+- **256-Bit Binary Layout:** `48b Unix ms` + `16b C11 _Atomic sequence` + `8b version` (`0x91` PQ random / `0x81` SHA-256 content) + `32b node hash` + `16b CRC-16-CCITT` + `136b Forward-Secure ChaCha20 CSPRNG` (`128-bit` PQ Grover security; >`85-bit` BHT quantum collision resistance per nanosecond across swarms).
+- **Lexicographic Crockford Base32:** Rendered as `<prefix>_<52 chars>` (`robot_node_06H4...`) for exact SQL B-tree timestamp sorting and automatic typo rejection (`muidIsValid`, `check(..., Muid)`).
+- **Phantom Entity Safety (`Muid<Record>`):** Passing `Muid<Invoice>` where `Muid<Customer>` is expected is a compile-time error (`[E0308]`), and `@foreign` verifies matching phantom target tables (`[E0601]`).
+- **Content-Addressed & Blinded Public IDs:** `muidFrom(ns, payload)` computes deterministic 256-bit SHA-256 v8 MUIDs (`cid_...`), `muidMask(id, secret key)` / `muidUnmask(...)` hide fleet timestamps at public endpoints, and `muidNewUuidV7()` generates RFC 9562 128-bit UUIDv7 (`MUID-128s`) for Postgres `UUID` columns.
+
+Runnable end-to-end references: [orm_fullstack_app.mlk](file:///Users/mac/Desktop/mulk/examples/orm_fullstack_app.mlk), [edge_robot_sqlite_sync.mlk](file:///Users/mac/Desktop/mulk/examples/edge_robot_sqlite_sync.mlk), [multi_tenant_saas_ledger.mlk](file:///Users/mac/Desktop/mulk/examples/multi_tenant_saas_ledger.mlk), [muid_pq_identity.mlk](file:///Users/mac/Desktop/mulk/examples/muid_pq_identity.mlk), [db_orm_test.mlk](file:///Users/mac/Desktop/mulk/tests/db_orm_test.mlk), and [id_muid_test.mlk](file:///Users/mac/Desktop/mulk/tests/id_muid_test.mlk).

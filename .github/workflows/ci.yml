@@ -1,0 +1,57 @@
+name: Mulk v0.1 CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Stage-0 unit and v0.1-alpha DoD tests
+        run: cargo test --manifest-path stage0/Cargo.toml --workspace
+
+      - name: Build mulk CLI
+        run: cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+
+      - name: Run mulk doctor and lockfile verification
+        run: |
+          ./stage0/target/release/mulk doctor
+          ./stage0/target/release/mulk approve --check
+
+      - name: Check examples, std, tests, compiler, and benchmarks .mlk modules
+        run: |
+          for f in examples/*.mlk std/*/*.mlk tests/*.mlk compiler/*.mlk compiler/*/*.mlk benchmarks/ros2-vs-mulk/*.mlk; do
+            ./stage0/target/release/mulk check "$f"
+          done
+
+      - name: Run native Mulk unit test suites & CI
+        run: |
+          ./stage0/target/release/mulk test --diag=json tests
+          ./stage0/target/release/mulk ci --diag=json examples
+
+      - name: Build release first_loop, run ASan+UBSan check, and verify SBOM
+        run: |
+          ./stage0/target/release/mulk build --release examples/first_loop.mlk -o .mulk-cache/first_loop
+          test -f .mulk-cache/first_loop.cdx.json
+          test -f .mulk-cache/first_loop.audit.json
+          ./.mulk-cache/first_loop
+          clang -std=c17 -O1 -g -fsanitize=address,undefined -I. .mulk-cache/first_loop.c -lm -lpthread -o .mulk-cache/first_loop_asan
+          ./.mulk-cache/first_loop_asan
+          ./stage0/target/release/mulk clean
+
+      - name: Smoke test install.sh and uninstall.sh
+        run: |
+          ./scripts/install.sh --from-source --prefix /tmp/mulk-ci-prefix --no-modify-path
+          test -x /tmp/mulk-ci-prefix/bin/mulk
+          test -x /tmp/mulk-ci-prefix/bin/mulk-lsp
+          ./scripts/uninstall.sh --prefix /tmp/mulk-ci-prefix --yes

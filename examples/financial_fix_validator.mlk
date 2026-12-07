@@ -1,0 +1,44 @@
+// examples/financial_fix_validator.mlk
+// High-Frequency Order Gatekeeper: Zero-GC Schema + Constant-Time Auth + Sealed Audit
+module examples.financial_fix_validator
+
+import mulk.schema.{Uuid, check, parse, toJsonSchema, schemaLastError}
+import std.crypto.{ctDiffU64, sealTelemetry}
+import hal.{net, console}
+
+record LimitOrderRequest {
+    orderId:     Uuid
+    symbol:      Text        limit 2..8
+    qty:         Int         limit 1..100000
+    priceCents:  Int         limit 1..10000000
+    traderToken: secret Text limit 16..64
+
+    ensure qty <= 10000 or priceCents <= 500000
+        error: "Large block order exceeds per-order notional limit"
+}
+
+task orderIngressGate
+    memory: noHeap
+    allow: [net, console]
+{
+    let schema = toJsonSchema(LimitOrderRequest)
+    let orderJson = "{\"orderId\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"symbol\":\"NVDA\",\"qty\":250,\"priceCents\":14250,\"traderToken\":\"tok_desk_alpha_9911\"}"
+
+    if check(LimitOrderRequest, from: orderJson, maxBytes: 2048, maxDepth: 4) {
+        let order = parse(LimitOrderRequest, from: orderJson, maxBytes: 2048, maxDepth: 4)
+        let secret expectedSig = 5511223344
+        let secret orderSig = 5511223344
+        let diff = ctDiffU64(expectedSig, orderSig)
+        let sealedAudit = sealTelemetry(order.qty * 1.0, expectedSig + (diff * 0))
+        send sealedAudit to net
+        send order.symbol to console
+        send order.qty to console
+    }
+
+    // Verify secret token length failures never leak plaintext secret token
+    let badOrder = "{\"orderId\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"symbol\":\"NVDA\",\"qty\":250,\"priceCents\":14250,\"traderToken\":\"bad\"}"
+    if !check(LimitOrderRequest, from: badOrder) {
+        send schemaLastError() to console
+    }
+    send schema to console
+}

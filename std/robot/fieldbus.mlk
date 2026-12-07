@@ -1,0 +1,56 @@
+// std/robot/fieldbus.mlk
+// Deterministic zero-heap SocketCAN-FD (64B BRS) & EtherCAT PDO fieldbus primitives
+module std.robot.fieldbus
+
+import c "std/robot/canfd_ecat_rt.h"
+import hal.{canBus}
+
+record CanFdFrame {
+    canId: i64
+    len: i64 limit 0..64
+    torqueMnm: i64
+}
+
+record EcatPdo {
+    slaveIdx: i64 limit 0..65535
+    cmdMnm: i64
+}
+
+func sendCanFdTorque(canId: i64, torqueMnm: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    let bus = mulk_canfd_open("can0")
+    let tx = mulk_canfd_tx_torque_mNm(bus, canId, torqueMnm)
+    let _ = mulk_canfd_close(bus)
+    return tx
+}
+
+func openCanFd(iface: str) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    return mulk_canfd_open(iface) + (canBus - canBus)
+}
+
+func sendCanFdOn(bus: i64, canId: i64, torqueMnm: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    return mulk_canfd_tx_torque_mNm(bus, canId, torqueMnm) + (canBus - canBus)
+}
+
+func closeCanFd(bus: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    return mulk_canfd_close(bus) + (canBus - canBus)
+}
+
+func exchangeEcatPdo(slaveIdx: i64, cmdMnm: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    let fb = mulk_ecat_pdo_exchange(slaveIdx, cmdMnm)
+    return fb
+}

@@ -1,0 +1,31 @@
+// examples/edge_npu_inference.mlk
+// Deterministic Zero-Heap Neural Policy Layer + StaticArena Scratchpad
+module examples.edge_npu_inference
+
+import hal.{console}
+
+func inferLayer(read w: Tensor<[2, 4], f16>, read x: Tensor<[4, 1], f16>, read b: Tensor<[2, 1], f16>) -> Tensor<[2, 1], f16>
+    memory: noHeap
+    allow: []
+{
+    let hidden = matmul(w, x)
+    return hidden + b
+}
+
+task npuInferenceTick
+    every: 1.ms
+    memory: noHeap
+    allow: [console]
+{
+    let weights = tensorOnes([2, 4])
+    let obs = tensorOnes([4, 1])
+    let bias = tensorZeros([2, 1])
+    let logits = inferLayer(weights, obs, bias)
+    let arena: StaticArena<512> = staticArena(512)
+    let slotOffset = arena.alloc(128)
+    let bytesFree = arena.remaining()
+    // Extract inference logit[0] and confirm scratchpad arena headroom with zero heap malloc
+    let actionScore = logits[0]
+    send actionScore to console
+    send slotOffset + bytesFree to console
+}

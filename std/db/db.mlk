@@ -1,0 +1,252 @@
+// std/db/db.mlk
+// `mulk.db` Zero-GC Compile-Time Relational Layer Runtime Wrapper
+module mulk.db
+
+import c "std/db/db_rt.h"
+import c "std/crypto/pq_aead_rt.h"
+import hal.{fs, net}
+
+func dbOpenSqlite(path: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_open_sqlite(path) + (fs - fs)
+}
+
+func dbOpenPostgres(dsn: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_db_open_postgres(dsn) + (net - net)
+}
+
+func dbClose(conn: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_close(conn) + (fs - fs)
+}
+
+func dbSql(conn: i64, queryText: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_exec(conn, queryText) + (fs - fs)
+}
+
+func dbPrepare(conn: i64, queryText: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_prep_query(conn, queryText) + (fs - fs)
+}
+
+func dbBindStr(stmt: i64, pos1: i64, value: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_bind_str(stmt, pos1, value) + (fs - fs)
+}
+
+func dbBindI64(stmt: i64, pos1: i64, value: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_bind_i64(stmt, pos1, value) + (fs - fs)
+}
+
+func dbBindF64(stmt: i64, pos1: i64, value: f64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_bind_f64(stmt, pos1, value) + (fs - fs)
+}
+
+func dbStep(stmt: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_step(stmt) + (fs - fs)
+}
+
+func dbColStr(stmt: i64, col0: i64) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_col_str(stmt, col0)
+}
+
+func dbColI64(stmt: i64, col0: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_col_i64(stmt, col0) + (fs - fs)
+}
+
+func dbColF64(stmt: i64, col0: i64) -> f64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_col_f64(stmt, col0)
+}
+
+func dbFinish(stmt: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_finish(stmt) + (fs - fs)
+}
+
+func dbChanges(conn: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_changes(conn) + (fs - fs)
+}
+
+func dbLastError() -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_db_last_error()
+}
+
+func dbInsertRow(conn: i64, tableName: str, key: str, value: str, revOrAmount: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_exec_param2(conn, tableName, key, value, revOrAmount) + (fs - fs)
+}
+
+func dbUpdateVersioned(conn: i64, tableName: str, key: str, expectedRev: i64, newValue: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_update_versioned(conn, tableName, key, expectedRev, newValue) + (fs - fs)
+}
+
+func dbFindValue(conn: i64, tableName: str, key: str) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_find_val(conn, tableName, key)
+}
+
+func dbCountRows(conn: i64, tableName: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_count(conn, tableName) + (fs - fs)
+}
+
+func dbBeginTx(conn: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_tx_begin(conn) + (fs - fs)
+}
+
+func dbCommitTx(conn: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_tx_commit(conn) + (fs - fs)
+}
+
+func dbRollbackTx(conn: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_tx_rollback(conn) + (fs - fs)
+}
+
+func dbSavepoint(conn: i64, name: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_savepoint(conn, name) + (fs - fs)
+}
+
+func dbReleaseSavepoint(conn: i64, name: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_release_savepoint(conn, name) + (fs - fs)
+}
+
+func dbRollbackTo(conn: i64, name: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_rollback_to(conn, name) + (fs - fs)
+}
+
+func dbSealEncryptedCol(keyHex: str, nonceHex: str, plaintext: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_chacha20_seal_str(keyHex, nonceHex, plaintext)
+}
+
+func dbVerifyEncryptedCol(keyHex: str, nonceHex: str, sealedHex: str, expected: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_chacha20_open_verify_str(keyHex, nonceHex, sealedHex, expected)
+}
+
+func dbVectorCosineDist(a0: f64, a1: f64, a2: f64, a3: f64, b0: f64, b1: f64, b2: f64, b3: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_db_vector_cosine_dist4(a0, a1, a2, a3, b0, b1, b2, b3)
+}
+
+func dbOutboxPush(conn: i64, topic: str, payload: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_outbox_push(conn, topic, payload) + (fs - fs)
+}
+
+func dbPgWireCheck(queryText: str, orgId: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_db_pg_wire_selftest(queryText, orgId) + (net - net)
+}
+
+func dbArrowSumI64(a0: i64, a1: i64, a2: i64, a3: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_db_arrow_sum_i64(a0, a1, a2, a3)
+}
+
+func dbArrowDotF64(a0: f64, a1: f64, b0: f64, b1: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_db_arrow_dot_f64(a0, a1, b0, b1)
+}
+
+func dbPoolRegister(conn: i64, isReplica: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_pool_register(conn, isReplica) + (fs - fs)
+}
+
+func dbPoolAcquire(preferReplica: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_pool_acquire(preferReplica) + (fs - fs)
+}
+
+func dbPoolRelease(conn: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_db_pool_release(conn) + (fs - fs)
+}

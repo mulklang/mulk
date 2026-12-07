@@ -1,0 +1,41 @@
+// std/data/bullmq.mlk
+// Zero-heap BullMQ distributed job queue module backed by Redis/Valkey
+module std.data.bullmq
+
+import c "std/data/bullmq_rt.h"
+import hal.{net}
+
+func queueOpen(name: str, redisConn: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_bullmq_open(name, redisConn) + (net - net)
+}
+
+func queueAdd(queue: i64, jobName: str, payloadJson: str, priority: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_bullmq_enqueue(queue, jobName, payloadJson, priority) + (net - net)
+}
+
+func queueTakeNext(queue: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_bullmq_take_next(queue) + (net - net)
+}
+
+func queueComplete(queue: i64, jobId: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_bullmq_complete(queue, jobId) + (net - net)
+}
+
+func queueFail(queue: i64, jobId: i64, maxAttempts: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_bullmq_fail(queue, jobId, maxAttempts) + (net - net)
+}

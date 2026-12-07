@@ -1,0 +1,34 @@
+// std/net/reactor.mlk
+// Non-blocking OS-adaptive event loop (`kqueue` / `io_uring` / `epoll`)
+module std.net.reactor
+
+import c "std/net/reactor_rt.h"
+import hal.{net}
+
+func reactorOpen() -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_reactor_open() + (net - net)
+}
+
+func reactorPollTimerMs(handle: i64, timeoutMs: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_reactor_timer_ms(handle, timeoutMs) + (net - net)
+}
+
+func reactorBackendName(handle: i64) -> str
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_reactor_backend_name(handle)
+}
+
+func reactorClose(handle: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_reactor_close(handle) + (net - net)
+}

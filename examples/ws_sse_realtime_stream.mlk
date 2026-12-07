@@ -1,0 +1,66 @@
+// examples/ws_sse_realtime_stream.mlk
+// Native RFC 6455 WebSocket + Server-Sent Events (SSE) Zero-Heap Realtime Stream
+module examples.ws_sse_realtime_stream
+
+import mulk.web.{webWsAcceptKey, webWsHandshake, webWsVerifyHandshake, webWsEncodeFrameHex, webWsDecodeFrameHex, webWsChannelOpen, webWsSendText, webWsRecvText, webWsPing, webWsPongCount, webWsClose, webSseHeaders, webSseStreamOpen, webSsePublish, webSsePollSince, webSseStreamClose}
+import std.core.str.{strContains, strEq}
+import hal.{console, net}
+
+route WS "/v1/fleet/ws"
+    expose: [.http]
+    allow: [net, console]
+{
+    let ch = webWsChannelOpen("/v1/fleet/ws")
+    let _ = webWsSendText(ch, "{\"event\":\"ws_connected\",\"status\":\"ready\"}")
+    let frame = webWsRecvText(ch)
+    send frame to console
+    let _ = webWsClose(ch, 1000)
+}
+
+route SSE "/v1/fleet/events"
+    expose: [.http]
+    allow: [net, console]
+{
+    let s = webSseStreamOpen("/v1/fleet/events")
+    let _ = webSsePublish(s, "heartbeat", "{\"node\":\"arm-edge-1\",\"ok\":true}", 2500)
+    let wire = webSsePollSince(s, 0)
+    send wire to console
+    let _ = webSseStreamClose(s)
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    // 1. RFC 6455 WebSocket Upgrade Handshake & Wire Frame Roundtrip
+    let clientKey = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept = webWsAcceptKey(clientKey)
+    assert(strEq(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    let upgradeReq = "GET /v1/fleet/ws HTTP/1.1\r\nHost: edge.mulk.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let upgradeResp = webWsHandshake(upgradeReq)
+    assertEq(webWsVerifyHandshake(clientKey, upgradeResp), 1)
+    let wireHex = webWsEncodeFrameHex(1, 1, 939139389, "{\"robot\":\"atlas-7\",\"hz\":2000}")
+    let decoded = webWsDecodeFrameHex(wireHex)
+    assert(strEq(decoded, "ok|1|1|1|{\"robot\":\"atlas-7\",\"hz\":2000}"))
+    let ch = webWsChannelOpen("/v1/fleet/ws")
+    assertEq(webWsSendText(ch, "COMMAND:ARM_HOME"), 16)
+    assert(strEq(webWsRecvText(ch), "COMMAND:ARM_HOME"))
+    assertEq(webWsPing(ch, "hb"), 1)
+    assertEq(webWsPongCount(ch), 1)
+    assertEq(webWsClose(ch, 1000), 1000)
+    // 2. Native Server-Sent Events (SSE) with Last-Event-ID Replay
+    let sseHdr = webSseHeaders("https://dashboard.mulk.dev")
+    assert(strContains(sseHdr, "Content-Type: text/event-stream; charset=utf-8"))
+    let stream = webSseStreamOpen("/v1/fleet/events")
+    assertEq(webSsePublish(stream, "boot", "subsystem=ok", 3000), 1)
+    assertEq(webSsePublish(stream, "pose", "{\"x\":1.25,\"y\":-0.40}", 0), 2)
+    assertEq(webSsePublish(stream, "battery", "{\"soc\":94}", 0), 3)
+    // Client reconnects with Last-Event-ID: 1 -> replays events 2 & 3 only
+    let delta = webSsePollSince(stream, 1)
+    assert(!strContains(delta, "id: 1\n"))
+    assert(strContains(delta, "id: 2\nevent: pose\n"))
+    assert(strContains(delta, "id: 3\nevent: battery\n"))
+    assertEq(webSseStreamClose(stream), 0)
+    send accept to console
+    send delta to console
+}

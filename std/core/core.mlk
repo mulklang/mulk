@@ -1,0 +1,31 @@
+// std/core/core.mlk
+module std.core
+
+record Slice {
+    ptr: u64,
+    len: u64
+}
+
+record StaticArena {
+    base: u64,
+    capacity: u64,
+    used: u64
+}
+
+enum Status {
+    Ok,
+    Err(i32)
+}
+
+func clampScalar(value: f64, lo: f64, hi: f64) -> f64
+    memory: noHeap
+    allow: []
+{
+    if value < lo {
+        return lo
+    }
+    if value > hi {
+        return hi
+    }
+    return value
+}

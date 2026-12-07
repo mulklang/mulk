@@ -1,0 +1,69 @@
+// std/id/id.mlk
+// `std.id`: Native Zero-Heap Post-Quantum MUID-256 & MUID-128s (UUIDv7) Standard Library
+module std.id
+
+import c "std/id/muid_rt.h"
+import hal.{clock}
+
+func muidNew() -> str
+    memory: noHeap
+    allow: [clock]
+{
+    return mulk_muid_new()
+}
+
+func muidNewTyped(prefix: str) -> str
+    memory: noHeap
+    allow: [clock]
+{
+    return mulk_muid_new_prefixed(prefix)
+}
+
+func muidNewUuidV7() -> str
+    memory: noHeap
+    allow: [clock]
+{
+    return mulk_muid_new_uuid_v7()
+}
+
+func muidFrom(ns: str, payload: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_muid_from_content(ns, payload)
+}
+
+func muidMask(id: str, secret key: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_muid_mask(id, key)
+}
+
+func muidUnmask(maskedId: str, secret key: str, prefix: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_muid_unmask(maskedId, key, prefix)
+}
+
+func muidIsValid(id: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_muid_is_valid(id)
+}
+
+func muidTimestampMs(id: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_muid_timestamp_ms(id)
+}
+
+func muidSeedDeterministic(seed: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_muid_seed_deterministic(seed)
+}

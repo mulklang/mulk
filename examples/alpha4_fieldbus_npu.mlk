@@ -1,0 +1,28 @@
+// examples/alpha4_fieldbus_npu.mlk
+// v0.1-alpha-4: SocketCAN-FD (64B BRS) + EtherCAT PDO Fieldbus + Live NPU Dispatch + Target WCET
+module examples.alpha4_fieldbus_npu
+
+import c "std/robot/canfd_ecat_rt.h"
+import hal.{npu0, console}
+
+func quantizePolicy(read weights: Tensor<[4, 16], f16>, read input: Tensor<[16, 2], f16>) -> Tensor<[4, 2], f16>
+    memory: noHeap
+    allow: []
+{
+    let y = matmul(weights, input)
+    return y
+}
+
+task fieldbusLoop
+    every: 500.us
+    memory: noHeap
+    allow: [npu0, console]
+{
+    let bus = mulk_canfd_open("can0")
+    let targetPose = latest aiPolicy.predict(on: npu0) or 0.5
+    let torqueMnm = mulk_canfd_tx_torque_mNm(bus, 321, 14700)
+    let ecatFb = mulk_ecat_pdo_exchange(1, torqueMnm)
+    send torqueMnm to console
+    send ecatFb to console
+    send targetPose to console
+}

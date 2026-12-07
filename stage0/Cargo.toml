@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "ast",
+    "lexer",
+    "parser",
+    "sema",
+    "codegen",
+    "cli",
+    "lsp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,47 @@
+// compiler/mulkir/ir.mlk
+module compiler.mulkir
+
+enum IrOp {
+    ConstInt(i64),
+    ConstFloat(f64),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    SecretSelect,
+    SealCipher,
+    Call(u32),
+    Send(u32),
+    Return
+}
+
+record IrValue {
+    id: u32,
+    isSecret: bool,
+    dimLen: i32,
+    dimMass: i32,
+    dimTime: i32,
+    dimAngle: i32,
+    wcetCycles: u32
+}
+
+record IrInstr {
+    op: IrOp,
+    dst: u32,
+    lhs: u32,
+    rhs: u32,
+    wcetCost: u32
+}
+
+func estimateInstrWcet(opTag: u32) -> u32
+    memory: noHeap
+    allow: []
+{
+    if opTag == 7 {
+        return 250
+    }
+    if opTag == 8 {
+        return 40
+    }
+    return 4
+}

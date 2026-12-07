@@ -1,0 +1,43 @@
+// examples/industrial_plc_safety.mlk
+// 500 us Industrial PLC Safety Interlock: Bounded Sensor Scan, Exhaustive Match & Arena Telemetry
+module examples.industrial_plc_safety
+
+import hal.{canBus, console}
+
+enum RelayState {
+    Closed,
+    OpenSafe,
+    EmergencyTrip
+}
+
+func evaluateRelay(state: RelayState, peakGain: i64) -> i64
+    memory: noHeap
+    allow: []
+    requires: 100 > 0
+{
+    return match state {
+        RelayState.Closed => peakGain,
+        RelayState.OpenSafe => 0,
+        RelayState.EmergencyTrip => -999
+    }
+}
+
+task plcInterlock
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, console]
+{
+    let channelGains = [10, 20, 30, 40]
+    var sumGain = 0
+    for ch in 0..<4 {
+        sumGain = sumGain + channelGains[ch]
+    }
+
+    let arena: StaticArena<256> = staticArena(256)
+    let logOff = arena.alloc(64)
+    let cmd = evaluateRelay(RelayState.Closed, channelGains[3])
+    let dampedTorque = (sumGain * 0.1).limit(between: -20.0.Nm, and: 20.0.Nm)
+
+    send dampedTorque to canBus
+    send cmd + logOff + arena.remaining() to console
+}

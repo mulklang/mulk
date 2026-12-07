@@ -1,0 +1,58 @@
+// std/sync/ring.mlk
+// Lock-free atomic SPSC ring buffer (`std.sync`) backed by C11 stdatomic primitives
+module std.sync
+
+import c "std/sync/ring_rt.h"
+
+record SpscHeader {
+    head: u64
+    tail: u64
+    capacity: u64
+}
+
+func ringNextIndex(index: u64, capacity: u64) -> u64
+    memory: noHeap
+    allow: []
+{
+    let next = index + 1
+    if next >= capacity {
+        return 0
+    }
+    return next
+}
+
+func ringOpen() -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sync_ring_open()
+}
+
+func ringPush(handle: i64, val: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_sync_ring_push(handle, val)
+}
+
+func ringPop(handle: i64, fallback: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sync_ring_pop(handle, fallback)
+}
+
+func ringLen(handle: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_sync_ring_len(handle)
+}
+
+func ringClose(handle: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    mulk_sync_ring_close(handle)
+    return 0
+}

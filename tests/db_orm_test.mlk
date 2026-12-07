@@ -1,0 +1,108 @@
+// tests/db_orm_test.mlk
+// End-to-End Native Test Suite for `mulk.db` Compile-Time ORM:
+// Genuine libsqlite3 FKs, CHECK constraints, SAVEPOINT rollback, composite PKs,
+// fluent tenant-scoped query builder, parameterized sql(...), Arrow & PG v3 binary wire, C11 pool.
+module tests.db_orm_test
+
+import mulk.db.{dbOpenSqlite, dbClose, dbSavepoint, dbRollbackTo, dbReleaseSavepoint, dbOutboxPush, dbPgWireCheck, dbArrowSumI64, dbArrowDotF64, dbPoolRegister, dbPoolAcquire, dbPoolRelease, dbSealEncryptedCol, dbVerifyEncryptedCol}
+import hal.{fs, net, console}
+
+@tenantScoped("orgId")
+table record Account {
+    @key id: Uuid
+    orgId: Uuid
+    @unique code: Text
+}
+
+@tenantScoped("orgId")
+@outbox
+table record OrderLine {
+    @key id: Uuid
+    orgId: Uuid
+    @foreign(Account.id, onDelete: .restrict) accountId: Uuid
+    @encrypted(.aead) secretToken: Text
+    qty: i64 limit 1..500
+    state: Text = "Open"
+}
+
+@primaryKey(tenantId, seqNo)
+table record AuditSeq {
+    tenantId: Uuid
+    seqNo: i64
+    eventKind: Text
+}
+
+record OrderBrief {
+    id: Uuid
+    state: Text
+    qty: i64
+}
+
+func countOrgOrders(conn: i64, org: Uuid) -> i64
+    memory: noHeap
+    allow: [db.only(tables:["order_line","account"]), fs]
+{
+    return conn.scoped(to: org).from(OrderLine).count()
+}
+
+test "real SQLite FK, CHECK, composite PK, SAVEPOINT, fluent builder & prepared sql"
+    allow: [db, fs, net, console]
+{
+    let db = dbOpenSqlite(":memory:")
+    assert(db >= 0)
+    assertEq(dbAutoMigrate(db, Account), 0)
+    assertEq(dbAutoMigrate(db, OrderLine), 0)
+    assertEq(dbAutoMigrate(db, AuditSeq), 0)
+    let a1 = Account { id: "acc_1", orgId: "t_one", code: "A-100" }
+    assertEq(dbInsertRecord(db, a1), 0)
+    // Duplicate @unique code fails in genuine libsqlite3
+    let dupCode = Account { id: "acc_2", orgId: "t_one", code: "A-100" }
+    assert(dbInsertRecord(db, dupCode) < 0)
+    // Composite primary key enforcement
+    let seq1 = AuditSeq { tenantId: "t_one", seqNo: 1, eventKind: "init" }
+    assertEq(dbInsertRecord(db, seq1), 0)
+    assert(dbInsertRecord(db, seq1) < 0)
+    // Valid OrderLine insert
+    let kHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let nHex = "000102030405060708090a0b"
+    let sealedTok = dbSealEncryptedCol(kHex, nHex, "tok_secret_row")
+    let o1 = OrderLine { id: "ord_1", orgId: "t_one", accountId: "acc_1", secretToken: sealedTok, qty: 25, state: "Open" }
+    let o2 = OrderLine { id: "ord_2", orgId: "t_one", accountId: "acc_1", secretToken: sealedTok, qty: 75, state: "Shipped" }
+    assertEq(dbInsertRecord(db, o1), 0)
+    assertEq(dbInsertRecord(db, o2), 0)
+    // CHECK(qty BETWEEN 1..500) violation rejected
+    let badQty = OrderLine { id: "ord_bad", orgId: "t_one", accountId: "acc_1", secretToken: sealedTok, qty: 0, state: "Open" }
+    assert(dbInsertRecord(db, badQty) < 0)
+    // Foreign key violation rejected
+    let badFk = OrderLine { id: "ord_nofk", orgId: "t_one", accountId: "missing", secretToken: sealedTok, qty: 10, state: "Open" }
+    assert(dbInsertRecord(db, badFk) < 0)
+    // Tenant-scoped fluent builder + JOIN + projection + orderBy + limit + first()
+    let org = "t_one"
+    assertEq(countOrgOrders(db, org), 2)
+    assertEq(db.scoped(to: "t_other").from(OrderLine).count(), 0)
+    let wantShipped = true
+    if let topShipped = db.scoped(to: org).from(OrderLine).join(Account).select(OrderBrief).whereIf(wantShipped, "state", "Shipped").orderBy("qty DESC").limit(1).first() {
+        assertEq(topShipped.qty, 75)
+    }
+    // SAVEPOINT rollback preserves prior committed rows and reverts rolled-back inserts
+    assert(dbSavepoint(db, "sp_audit") >= 0)
+    let seq2 = AuditSeq { tenantId: "t_one", seqNo: 2, eventKind: "rollback_me" }
+    assertEq(dbInsertRecord(db, seq2), 0)
+    assert(dbRollbackTo(db, "sp_audit") >= 0)
+    assert(dbReleaseSavepoint(db, "sp_audit") >= 0)
+    assertEq(db.from(AuditSeq).count(), 1)
+    // Parameterized zero-injection sql(...) template
+    let stFilter = "Open"
+    assert(sql(db, "SELECT id FROM order_line WHERE org_id = \\(org) AND state = \\(stFilter)") >= 0)
+    // AEAD column decryption verification, PG v3 binary wire, Arrow columnar, C11 pool, outbox
+    assert(dbVerifyEncryptedCol(kHex, nHex, sealedTok, "tok_secret_row"))
+    assert(dbPgWireCheck("SELECT id FROM order_line WHERE org_id = $1 AND qty = $2", "t_one") > 30)
+    assertEq(dbArrowSumI64(25, 75, 10, 40), 150)
+    assert(dbArrowDotF64(1.0, 2.0, 3.0, 4.0) > 10.5)
+    assert(dbOutboxPush(db, "order.created", "ord_1") >= 0)
+    assert(dbPoolRegister(db, 0) >= 0)
+    let c = dbPoolAcquire(0)
+    assert(c >= 0)
+    assertEq(dbPoolRelease(c), 0)
+    assertEq(dbClose(db), 0)
+}

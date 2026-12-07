@@ -1,0 +1,12 @@
+[package]
+name = "mulk_sema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mulk_ast = { path = "../ast" }
+
+[dev-dependencies]
+mulk_lexer = { path = "../lexer" }
+mulk_parser = { path = "../parser" }

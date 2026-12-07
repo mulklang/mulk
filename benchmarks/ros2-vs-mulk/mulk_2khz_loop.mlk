@@ -1,0 +1,19 @@
+// benchmarks/ros2-vs-mulk/mulk_2khz_loop.mlk
+module bench.control2khz
+
+import std.units.{Radians, NewtonMeters, NmPerRad, Microseconds}
+import hal.{canBus, npu0, radio}
+
+task torqueLoop2kHz
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, npu0, radio]
+{
+    let measured = read canBus.jointAngles()
+    let target = latest aiPolicy.predict(on: npu0) or defaultPose
+    let torque = (target - measured) * 42.0.NmPerRad
+    let safeForce = torque.limit(between: -40.0.Nm, and: 40.0.Nm)
+    send safeForce to canBus
+    let sealed = encrypt(safeForce, using: secret deviceKey)
+    send sealed to radio
+}

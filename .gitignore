@@ -1,0 +1,8 @@
+# Target/`
+target/
+dist/
+.mulk-cache/
+*.o
+*.out
+.DS_Store
+todo.md
