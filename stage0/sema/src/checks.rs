@@ -119,6 +119,11 @@ pub fn check_program_contracts_and_safety(
         traits,
         trait_impls,
         records,
+        generic_order_tparams: func_sigs
+            .iter()
+            .filter(|(_, f)| !f.type_params.is_empty())
+            .map(|(n, f)| (n.clone(), collect_generic_order_tparams(f)))
+            .collect(),
         func_sigs,
         impl_methods,
         known_globals,
@@ -134,6 +139,73 @@ pub fn check_program_contracts_and_safety(
     checker.check_module(module);
 }
 
+fn collect_generic_order_tparams(f: &FuncDecl) -> HashSet<String> {
+    let mut var_tp: HashMap<String, String> = HashMap::new();
+    for p in &f.params {
+        if f.type_params.contains(&p.ty.name) {
+            var_tp.insert(p.name.clone(), p.ty.name.clone());
+        }
+    }
+    let mut out = HashSet::new();
+    fn visit_expr(e: &Expr, var_tp: &HashMap<String, String>, out: &mut HashSet<String>) {
+        match &e.kind {
+            ExprKind::Binary { op, left, right } => {
+                if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
+                    if let ExprKind::Ident(l) = &left.kind {
+                        if let Some(tp) = var_tp.get(l) {
+                            out.insert(tp.clone());
+                        }
+                    }
+                    if let ExprKind::Ident(r) = &right.kind {
+                        if let Some(tp) = var_tp.get(r) {
+                            out.insert(tp.clone());
+                        }
+                    }
+                }
+                visit_expr(left, var_tp, out);
+                visit_expr(right, var_tp, out);
+            }
+            ExprKind::Paren(i) | ExprKind::Unary { expr: i, .. } | ExprKind::Secret(i) | ExprKind::Ownership { expr: i, .. } => {
+                visit_expr(i, var_tp, out);
+            }
+            ExprKind::Call { callee, args } => {
+                visit_expr(callee, var_tp, out);
+                for a in args {
+                    visit_expr(&a.value, var_tp, out);
+                }
+            }
+            ExprKind::Block(b) => visit_block(b, var_tp, out),
+            _ => {}
+        }
+    }
+    fn visit_block(b: &Block, var_tp: &HashMap<String, String>, out: &mut HashSet<String>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Return { value: Some(v), .. } | Stmt::Expr { expr: v, .. } | Stmt::Let { value: v, .. } => {
+                    visit_expr(v, var_tp, out);
+                }
+                Stmt::If { cond, then_block, else_block, .. } => {
+                    visit_expr(cond, var_tp, out);
+                    visit_block(then_block, var_tp, out);
+                    if let Some(eb) = else_block {
+                        visit_block(eb, var_tp, out);
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    visit_expr(cond, var_tp, out);
+                    visit_block(body, var_tp, out);
+                }
+                Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::Block(body) | Stmt::Cleanup { body, .. } => {
+                    visit_block(body, var_tp, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    visit_block(&f.body, &var_tp, &mut out);
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SimpleType {
     /// Used strictly for external C header FFI calls / generic `T` / untyped polymorphic builtins
@@ -146,6 +218,7 @@ enum SimpleType {
     Str,
     Muid(Option<String>),
     Sealed(Box<SimpleType>),
+    Fn(Vec<SimpleType>, Box<SimpleType>),
     Record(String),
     Enum(String),
 }
@@ -195,6 +268,7 @@ struct SafetyChecker<'a> {
     traits: HashMap<String, &'a TraitDecl>,
     trait_impls: HashSet<(String, String)>,
     records: HashMap<String, &'a RecordDecl>,
+    generic_order_tparams: HashMap<String, HashSet<String>>,
     func_sigs: HashMap<String, &'a FuncDecl>,
     impl_methods: HashMap<(String, String), &'a FuncDecl>,
     known_globals: HashSet<String>,
@@ -470,6 +544,21 @@ impl<'a> SafetyChecker<'a> {
     }
 
     fn resolve_type(&self, ty: &TypeExpr) -> SimpleType {
+        if ty.name == "Fn" && !ty.generics.is_empty() {
+            let n = ty.generics.len() - 1;
+            let ps = ty.generics[..n]
+                .iter()
+                .map(|g| match g {
+                    TypeArg::Type(t) => self.resolve_type(t),
+                    _ => SimpleType::External,
+                })
+                .collect();
+            let rt = match ty.generics.last() {
+                Some(TypeArg::Type(t)) => self.resolve_type(t),
+                _ => SimpleType::External,
+            };
+            return SimpleType::Fn(ps, Box::new(rt));
+        }
         if matches!(
             ty.name.as_str(),
             "Radians" | "NewtonMeters" | "NmPerRad" | "Microseconds" | "Milliseconds"
@@ -641,6 +730,9 @@ impl<'a> SafetyChecker<'a> {
                         ExprKind::Ident(s) => Some(s),
                         _ => None,
                     } {
+                        if let Some(SimpleType::Fn(_, rt)) = env.var_types.get(fn_name) {
+                            return (**rt).clone();
+                        }
                         if let Some(fdecl) = self.func_sigs.get(fn_name.as_str()).copied() {
                             if let Some(rt) = &fdecl.return_type {
                                 return self.resolve_type(rt);
@@ -669,6 +761,41 @@ impl<'a> SafetyChecker<'a> {
                 }
                 SimpleType::External
             }
+            ExprKind::Closure {
+                params,
+                param_types,
+                return_type,
+                is_fn_syntax,
+                body,
+            } => {
+                if *is_fn_syntax || !param_types.is_empty() || return_type.is_some() {
+                    let ps: Vec<SimpleType> = (0..params.len())
+                        .map(|i| {
+                            param_types
+                                .get(i)
+                                .and_then(|o| o.as_ref())
+                                .map(|t| self.resolve_type(t))
+                                .unwrap_or(SimpleType::External)
+                        })
+                        .collect();
+                    let rt = if let Some(r) = return_type {
+                        self.resolve_type(r)
+                    } else {
+                        let mut c_env = env.clone();
+                        for (p, pty) in params.iter().zip(&ps) {
+                            c_env.vars.insert(p.clone());
+                            c_env.var_types.insert(p.clone(), pty.clone());
+                        }
+                        match body.stmts.last() {
+                            Some(Stmt::Expr { expr: le, .. }) => self.infer_simple_expr_type(le, &c_env),
+                            Some(Stmt::Return { value: Some(le), .. }) => self.infer_simple_expr_type(le, &c_env),
+                            _ => SimpleType::External,
+                        }
+                    };
+                    return SimpleType::Fn(ps, Box::new(rt));
+                }
+                SimpleType::External
+            }
             _ => SimpleType::External,
         }
     }
@@ -689,6 +816,19 @@ impl<'a> SafetyChecker<'a> {
             (SimpleType::Record(a), SimpleType::Record(b)) => a == b,
             (SimpleType::Enum(a), SimpleType::Enum(b)) => a == b,
             (SimpleType::Sealed(a), SimpleType::Sealed(b)) => Self::is_type_compatible(a, b),
+            (SimpleType::Fn(ep, er), SimpleType::Fn(ap, ar)) => {
+                ep.len() == ap.len()
+                    && ep.iter().zip(ap.iter()).all(|(e, a)| {
+                        matches!(
+                            (e, a),
+                            (SimpleType::External | SimpleType::Error, _)
+                                | (_, SimpleType::External | SimpleType::Error)
+                        ) || e == a
+                    })
+                    && (matches!(er.as_ref(), SimpleType::External | SimpleType::Error)
+                        || matches!(ar.as_ref(), SimpleType::External | SimpleType::Error)
+                        || er == ar)
+            }
             _ => false,
         }
     }
@@ -749,6 +889,54 @@ impl<'a> SafetyChecker<'a> {
                     }
                     if self.enums.contains_key(&t.name) {
                         env.enum_types.insert(name.clone(), t.name.clone());
+                        if let Some(ed) = self.enum_decls.get(&t.name).copied() {
+                            if !ed.type_params.is_empty() && t.generics.len() == ed.type_params.len() {
+                                if let ExprKind::Call { callee, args } = &value.kind {
+                                    if let ExprKind::Member { target, member } = &callee.kind {
+                                        if matches!(&target.kind, ExprKind::Ident(en) if en == &t.name) {
+                                            if let Some(ev) = ed.variants.iter().find(|v| &v.name == member) {
+                                                if args.len() != ev.fields.len() {
+                                                    self.diags.push(Diagnostic::error(
+                                                        "E0307",
+                                                        format!(
+                                                            "enum variant `{}.{}` expects {} argument(s), found {}",
+                                                            t.name, member, ev.fields.len(), args.len()
+                                                        ),
+                                                        value.span,
+                                                    ));
+                                                } else {
+                                                    let tp_map: HashMap<&str, &TypeExpr> = ed
+                                                        .type_params
+                                                        .iter()
+                                                        .zip(t.generics.iter())
+                                                        .filter_map(|(tp, ga)| match ga {
+                                                            TypeArg::Type(sub) => Some((tp.as_str(), sub)),
+                                                            _ => None,
+                                                        })
+                                                        .collect();
+                                                    for (vf, arg) in ev.fields.iter().zip(args.iter()) {
+                                                        let concrete_ty = tp_map.get(vf.name.as_str()).copied().unwrap_or(vf);
+                                                        let exp = self.resolve_type(concrete_ty);
+                                                        let act = self.infer_simple_expr_type(&arg.value, env);
+                                                        if !Self::is_type_compatible(&exp, &act) {
+                                                            self.diags.push(Diagnostic::error(
+                                                                "E0308",
+                                                                format!(
+                                                                    "argument to `{}.{}` has wrong type: expected `{:?}`, found `{:?}`",
+                                                                    t.name, member, exp, act
+                                                                ),
+                                                                arg.value.span,
+                                                            ));
+                                                        }
+                                                        self.check_int_literal_range(&concrete_ty.name, &arg.value);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     if t.name == "StaticArena" {
                         if let Some(cap) = extract_static_arena_cap(t) {
@@ -1184,6 +1372,34 @@ impl<'a> SafetyChecker<'a> {
                 match &callee.kind {
                     ExprKind::Ident(fn_name) => {
                         if let Some(callee_fn) = self.func_sigs.get(fn_name).copied() {
+                            if args.iter().any(|a| a.label.is_some()) {
+                                let mut seen_label = false;
+                                let mut seen_lbls: HashSet<&str> = HashSet::new();
+                                for a in args {
+                                    if let Some(lbl) = &a.label {
+                                        seen_label = true;
+                                        if !callee_fn.params.iter().any(|p| &p.name == lbl) {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0318",
+                                                format!("unknown argument label `{}` in call to `{}`", lbl, fn_name),
+                                                a.value.span,
+                                            ));
+                                        } else if !seen_lbls.insert(lbl.as_str()) {
+                                            self.diags.push(Diagnostic::error(
+                                                "E0318",
+                                                format!("duplicate argument label `{}` in call to `{}`", lbl, fn_name),
+                                                a.value.span,
+                                            ));
+                                        }
+                                    } else if seen_label {
+                                        self.diags.push(Diagnostic::error(
+                                            "E0318",
+                                            format!("positional argument cannot follow a labelled argument in call to `{}`", fn_name),
+                                            a.value.span,
+                                        ));
+                                    }
+                                }
+                            }
                             if args.len() != callee_fn.params.len() {
                                 self.diags.push(Diagnostic::error(
                                     "E0307",
@@ -1196,7 +1412,26 @@ impl<'a> SafetyChecker<'a> {
                                     expr.span,
                                 ));
                             } else {
-                                for (param, arg) in callee_fn.params.iter().zip(args.iter()) {
+                                let ordered_args: Vec<&CallArg> = if args.iter().any(|a| a.label.is_some()) {
+                                    let mut slots: Vec<Option<&CallArg>> = vec![None; callee_fn.params.len()];
+                                    for (i, a) in args.iter().enumerate() {
+                                        if let Some(lbl) = &a.label {
+                                            if let Some(pi) = callee_fn.params.iter().position(|p| &p.name == lbl) {
+                                                slots[pi] = Some(a);
+                                            }
+                                        } else if i < slots.len() {
+                                            slots[i] = Some(a);
+                                        }
+                                    }
+                                    if slots.iter().all(|s| s.is_some()) {
+                                        slots.into_iter().flatten().collect()
+                                    } else {
+                                        args.iter().collect()
+                                    }
+                                } else {
+                                    args.iter().collect()
+                                };
+                                for (param, arg) in callee_fn.params.iter().zip(ordered_args.iter().copied()) {
                                     let exp = self.resolve_type(&param.ty);
                                     let act = self.infer_simple_expr_type(&arg.value, env);
                                     if !Self::is_type_compatible(&exp, &act) {
@@ -1209,7 +1444,95 @@ impl<'a> SafetyChecker<'a> {
                                             arg.value.span,
                                         ));
                                     }
+                                    if let Some(exp_len) = extract_fixed_array_len(&param.ty) {
+                                        let act_len = match &arg.value.kind {
+                                            ExprKind::List(items) => Some(items.len()),
+                                            ExprKind::Ident(vn) => env.fixed_lens.get(vn).copied(),
+                                            _ => None,
+                                        };
+                                        if let Some(got_len) = act_len {
+                                            if got_len != exp_len {
+                                                self.diags.push(Diagnostic::error(
+                                                    "E0316",
+                                                    format!(
+                                                        "array length mismatch for parameter `{}` of `{}`: expected {} element(s), found {}",
+                                                        param.name, fn_name, exp_len, got_len
+                                                    ),
+                                                    arg.value.span,
+                                                ));
+                                            }
+                                        }
+                                    }
                                     self.check_int_literal_range(&param.ty.name, &arg.value);
+                                }
+                                // Check mixed argument types mapped to the same generic type parameter
+                                for tp in &callee_fn.type_params {
+                                    let mut bound_ty: Option<SimpleType> = None;
+                                    for (param, arg) in callee_fn.params.iter().zip(ordered_args.iter().copied()) {
+                                        if param.ty.name == *tp {
+                                            let act = self.infer_simple_expr_type(&arg.value, env);
+                                            if matches!(act, SimpleType::External | SimpleType::Error) {
+                                                continue;
+                                            }
+                                            if let Some(ref prev) = bound_ty {
+                                                if prev != &act {
+                                                    self.diags.push(Diagnostic::error(
+                                                        "E0308",
+                                                        format!(
+                                                            "inconsistent types inferred for type parameter `{}` in call to `{}`: expected `{:?}`, found `{:?}`",
+                                                            tp, fn_name, prev, act
+                                                        ),
+                                                        arg.value.span,
+                                                    ));
+                                                }
+                                            } else {
+                                                bound_ty = Some(act);
+                                            }
+                                        }
+                                    }
+                                }
+                                // Check ordering operations used on generic type params in callee body
+                                if let Some(ord_tps) = self.generic_order_tparams.get(fn_name).cloned() {
+                                    for tp in ord_tps {
+                                        if callee_fn.trait_bounds.iter().any(|(btp, tr)| btp == &tp && matches!(tr.as_str(), "Order" | "Compare")) {
+                                            continue;
+                                        }
+                                        for (param, arg) in callee_fn.params.iter().zip(ordered_args.iter().copied()) {
+                                            if param.ty.name == tp {
+                                                let arg_simple = self.infer_simple_expr_type(&arg.value, env);
+                                                if matches!(arg_simple, SimpleType::External | SimpleType::Error | SimpleType::Int | SimpleType::Float | SimpleType::Str) {
+                                                    continue;
+                                                }
+                                                let concrete = match &arg_simple {
+                                                    SimpleType::Record(r) | SimpleType::Enum(r) => Some(r.clone()),
+                                                    _ => match &arg.value.kind {
+                                                        ExprKind::RecordLit { name, .. } => Some(name.clone()),
+                                                        ExprKind::Ident(vn) => env.var_type_names.get(vn).cloned(),
+                                                        _ => None,
+                                                    },
+                                                };
+                                                let impl_ok = concrete.as_ref().is_some_and(|rn| {
+                                                    self.trait_impls.contains(&("Order".to_string(), rn.clone()))
+                                                        || self.trait_impls.contains(&("Compare".to_string(), rn.clone()))
+                                                });
+                                                if !impl_ok {
+                                                    let ty_label = concrete.unwrap_or_else(|| format!("{:?}", arg_simple));
+                                                    self.diags.push(
+                                                        Diagnostic::error(
+                                                            "E0318",
+                                                            format!(
+                                                                "type `{}` does not implement trait `Order` required by comparison in generic function `{}`",
+                                                                ty_label, fn_name
+                                                            ),
+                                                            arg.value.span,
+                                                        )
+                                                        .with_hint(format!("add `where {}: Order` and `impl Order for {}`", tp, ty_label)),
+                                                    );
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 for (tp, tr_name) in &callee_fn.trait_bounds {
                                     let bound_known = matches!(
@@ -1224,7 +1547,7 @@ impl<'a> SafetyChecker<'a> {
                                         ));
                                         continue;
                                     }
-                                    for (param, arg) in callee_fn.params.iter().zip(args.iter()) {
+                                    for (param, arg) in callee_fn.params.iter().zip(ordered_args.iter().copied()) {
                                         let matches_tp = param.ty.name == *tp;
                                         if matches_tp {
                                             let arg_simple = self.infer_simple_expr_type(&arg.value, env);
@@ -1646,10 +1969,19 @@ impl<'a> SafetyChecker<'a> {
                 let mut child = env.clone();
                 self.check_block(body, &mut child);
             }
-            ExprKind::Closure { params, body, .. } => {
+            ExprKind::Closure {
+                params,
+                param_types,
+                body,
+                ..
+            } => {
                 let mut child = env.clone();
-                for p in params {
+                for (i, p) in params.iter().enumerate() {
                     child.vars.insert(p.clone());
+                    if let Some(Some(pt)) = param_types.get(i) {
+                        child.var_types.insert(p.clone(), self.resolve_type(pt));
+                        child.var_type_names.insert(p.clone(), pt.name.clone());
+                    }
                 }
                 self.check_block(body, &mut child);
             }

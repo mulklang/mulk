@@ -33,6 +33,7 @@ enum LlType {
     F64,
     I1,
     Ptr,
+    Own(Box<LlType>),
     Opt(Box<LlType>),
     Fn(Vec<LlType>, Box<LlType>),
     Struct(String),
@@ -55,6 +56,7 @@ impl LlType {
             LlType::F64 => "double".to_string(),
             LlType::I1 => "i1".to_string(),
             LlType::Ptr
+            | LlType::Own(_)
             | LlType::List(_)
             | LlType::Map(_, _)
             | LlType::Set(_)
@@ -77,6 +79,7 @@ impl LlType {
             LlType::F64 => "0.0",
             LlType::I1 => "false",
             LlType::Ptr
+            | LlType::Own(_)
             | LlType::List(_)
             | LlType::Map(_, _)
             | LlType::Set(_)
@@ -98,6 +101,7 @@ impl LlType {
             LlType::F64 => "f64".to_string(),
             LlType::I1 => "bool".to_string(),
             LlType::Ptr => "str".to_string(),
+            LlType::Own(inner) => format!("own_{}", inner.mangle_suffix()),
             LlType::Opt(inner) => format!("opt_{}", inner.mangle_suffix()),
             LlType::Fn(_, r) => format!("fn_{}", r.mangle_suffix()),
             LlType::Struct(n) | LlType::Enum(n) => n.clone(),
@@ -163,13 +167,18 @@ pub fn emit_llvm_ir(
         enums: HashMap::new(),
         generic_enums: HashMap::new(),
         enum_variants: HashMap::new(),
+        enum_variant_field_tys: HashMap::new(),
         generic_funcs: HashMap::new(),
         impl_methods: HashMap::new(),
         mono_emitted: HashSet::new(),
         active_tparam_subst: HashMap::new(),
+        expected_enum_name: None,
         loop_stack: Vec::new(),
+        cleanup_frames: Vec::new(),
+        loop_cleanup_depths: Vec::new(),
         current_ret_ty: LlType::Void,
         needs_alloc: false,
+        needs_arith_rt: false,
         needs_str_rt: false,
         needs_list_rt: false,
         needs_map_rt: false,
@@ -201,13 +210,18 @@ struct LlvmGen {
     enums: HashMap<String, Vec<String>>,
     generic_enums: HashMap<String, EnumDecl>,
     enum_variants: HashMap<String, (String, usize, bool)>,
+    enum_variant_field_tys: HashMap<(String, usize), Vec<LlType>>,
     generic_funcs: HashMap<String, FuncDecl>,
     impl_methods: HashMap<(String, String), FuncDecl>,
     mono_emitted: HashSet<String>,
     active_tparam_subst: HashMap<String, LlType>,
+    expected_enum_name: Option<String>,
     loop_stack: Vec<(String, String)>,
+    cleanup_frames: Vec<Vec<(CleanupKind, Block)>>,
+    loop_cleanup_depths: Vec<usize>,
     current_ret_ty: LlType,
     needs_alloc: bool,
+    needs_arith_rt: bool,
     needs_str_rt: bool,
     needs_list_rt: bool,
     needs_map_rt: bool,
@@ -268,12 +282,14 @@ impl LlvmGen {
                 variants: vec![
                     EnumVariant {
                         name: "Ok".to_string(),
-                        fields: Vec::new(),
+                        field_names: Vec::new(),
+                        fields: vec![TypeExpr { name: "T".to_string(), generics: Vec::new(), optional: false, span: main_module.span }],
                         span: main_module.span,
                     },
                     EnumVariant {
                         name: "Err".to_string(),
-                        fields: Vec::new(),
+                        field_names: Vec::new(),
+                        fields: vec![TypeExpr { name: "E".to_string(), generics: Vec::new(), optional: false, span: main_module.span }],
                         span: main_module.span,
                     },
                 ],
@@ -288,11 +304,13 @@ impl LlvmGen {
                 variants: vec![
                     EnumVariant {
                         name: "Some".to_string(),
-                        fields: Vec::new(),
+                        field_names: Vec::new(),
+                        fields: vec![TypeExpr { name: "T".to_string(), generics: Vec::new(), optional: false, span: main_module.span }],
                         span: main_module.span,
                     },
                     EnumVariant {
                         name: "None".to_string(),
+                        field_names: Vec::new(),
                         fields: Vec::new(),
                         span: main_module.span,
                     },
@@ -311,15 +329,35 @@ impl LlvmGen {
             for (idx, (vn, pts)) in edef.variants.iter().enumerate() {
                 vnames.push(vn.clone());
                 self.enum_variants
+                    .insert(format!("{}.{}", en, vn), (en.clone(), idx, !pts.is_empty()));
+                self.enum_variants
                     .insert(vn.clone(), (en.clone(), idx, !pts.is_empty()));
+                self.enum_variant_field_tys.insert(
+                    (en.clone(), idx),
+                    pts.iter().map(from_ir_type).collect(),
+                );
             }
             self.enums.insert(en.clone(), vnames);
         }
         for m in imported_modules.iter().chain(std::iter::once(main_module)) {
             for item in &m.items {
                 match item {
+                    Item::Record(r) => {
+                        let f_ll: Vec<(String, LlType)> = r
+                            .fields
+                            .iter()
+                            .map(|f| (f.name.clone(), self.map_type_expr(&f.ty)))
+                            .collect();
+                        self.records.insert(r.name.clone(), f_ll);
+                    }
                     Item::Enum(e) if !e.type_params.is_empty() => {
                         self.generic_enums.insert(e.name.clone(), e.clone());
+                    }
+                    Item::Enum(e) => {
+                        for (idx, v) in e.variants.iter().enumerate() {
+                            let ftys: Vec<LlType> = v.fields.iter().map(|ft| self.map_type_expr(ft)).collect();
+                            self.enum_variant_field_tys.insert((e.name.clone(), idx), ftys);
+                        }
                     }
                     Item::Func(f) if !f.type_params.is_empty() => {
                         self.generic_funcs.insert(f.name.clone(), f.clone());
@@ -487,6 +525,13 @@ impl LlvmGen {
             d.push_str("declare ptr @memcpy(ptr, ptr, i64)\n");
             d.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
         }
+        if self.needs_arith_rt {
+            d.push_str("declare i32 @dprintf(i32, ptr, ...)\n");
+            d.push_str("declare void @exit(i32) noreturn\n");
+            d.push_str("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n");
+            d.push_str("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n");
+            d.push_str("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n");
+        }
         if self.needs_pthread || self.needs_lock_rt || self.needs_rw_rt {
             d.push_str("declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
             d.push_str("declare i32 @pthread_join(ptr, ptr)\n");
@@ -503,6 +548,19 @@ impl LlvmGen {
 
     fn build_runtime_helpers(&self) -> String {
         let mut h = String::new();
+        if self.needs_arith_rt {
+            h.push_str(
+                r#"
+@.mulk_ovf_fmt = private unnamed_addr constant [51 x i8] c"panic: signed integer overflow in `%s` at line %d\0A\00"
+@.mulk_neg_fmt = private unnamed_addr constant [56 x i8] c"panic: signed integer overflow in unary `-` at line %d\0A\00"
+@.mulk_div_fmt = private unnamed_addr constant [44 x i8] c"panic: integer division by zero at line %d\0A\00"
+@.mulk_op_add = private unnamed_addr constant [2 x i8] c"+\00"
+@.mulk_op_sub = private unnamed_addr constant [2 x i8] c"-\00"
+@.mulk_op_mul = private unnamed_addr constant [2 x i8] c"*\00"
+@.mulk_op_div = private unnamed_addr constant [2 x i8] c"/\00"
+"#,
+            );
+        }
         let need_eq = self.needs_list_rt || self.needs_map_rt || self.needs_set_rt;
         if need_eq {
             h.push_str(
@@ -916,6 +974,12 @@ entry:
                 self.extra_defs
                     .push_str(&format!("%Enum_{} = type {{ i64, i64 }}\n", mangled));
                 let mut vnames = Vec::new();
+                let tp_map: HashMap<String, LlType> = ed
+                    .type_params
+                    .iter()
+                    .zip(args_ty.iter())
+                    .map(|(tp, ty)| (tp.clone(), ty.clone()))
+                    .collect();
                 for (idx, v) in ed.variants.iter().enumerate() {
                     vnames.push(v.name.clone());
                     self.enum_variants.insert(
@@ -926,6 +990,18 @@ entry:
                         v.name.clone(),
                         (mangled.clone(), idx, !v.fields.is_empty()),
                     );
+                    let ftys: Vec<LlType> = v
+                        .fields
+                        .iter()
+                        .map(|ft| {
+                            if let Some(sub) = tp_map.get(&ft.name) {
+                                sub.clone()
+                            } else {
+                                self.map_type_expr(ft)
+                            }
+                        })
+                        .collect();
+                    self.enum_variant_field_tys.insert((mangled.clone(), idx), ftys);
                 }
                 self.enums.insert(mangled.clone(), vnames);
             }
@@ -1057,6 +1133,17 @@ entry:
                     .unwrap_or(LlType::I64);
                 return LlType::Opt(Box::new(inner));
             }
+            "Own" => {
+                let inner = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                LlType::Own(Box::new(inner))
+            }
             n if self.generic_enums.contains_key(n) => {
                 let args: Vec<LlType> = ty
                     .generics
@@ -1151,6 +1238,8 @@ entry:
     fn emit_task(&mut self, t: &TaskDecl) {
         self.locals.clear();
         self.tmp = 0;
+        self.cleanup_frames.clear();
+        self.loop_cleanup_depths.clear();
         self.current_ret_ty = LlType::Void;
         self.out
             .push_str(&format!("define internal void @mulk_task_{}() {{\nentry:\n", t.name));
@@ -1161,16 +1250,45 @@ entry:
         self.out.push_str("}\n\n");
     }
 
+    fn emit_cleanup_frames(&mut self, from_depth: usize) {
+        let frames: Vec<Vec<(CleanupKind, Block)>> = self
+            .cleanup_frames
+            .get(from_depth..)
+            .unwrap_or(&[])
+            .to_vec();
+        for frame in frames.into_iter().rev() {
+            for (kind, cbody) in frame.into_iter().rev() {
+                if kind == CleanupKind::Always {
+                    let _ = self.emit_block(&cbody);
+                }
+            }
+        }
+    }
+
     fn emit_block(&mut self, block: &Block) -> bool {
         let saved_locals = self.locals.clone();
+        self.cleanup_frames.push(Vec::new());
+        let mut terminated = false;
         for stmt in &block.stmts {
-            if self.emit_stmt(stmt) {
-                self.locals = saved_locals;
-                return true;
+            if let Stmt::Cleanup { kind, body, .. } = stmt {
+                if let Some(frame) = self.cleanup_frames.last_mut() {
+                    frame.push((*kind, body.clone()));
+                }
+            } else if self.emit_stmt(stmt) {
+                terminated = true;
+                break;
+            }
+        }
+        let frame = self.cleanup_frames.pop().unwrap_or_default();
+        if !terminated {
+            for (kind, cbody) in frame.into_iter().rev() {
+                if kind == CleanupKind::Always {
+                    let _ = self.emit_block(&cbody);
+                }
             }
         }
         self.locals = saved_locals;
-        false
+        terminated
     }
 
     fn pack_i64(&mut self, reg: &str, ty: &LlType) -> String {
@@ -1187,6 +1305,7 @@ entry:
                 r
             }
             LlType::Ptr
+            | LlType::Own(_)
             | LlType::List(_)
             | LlType::Map(_, _)
             | LlType::Set(_)
@@ -1198,6 +1317,18 @@ entry:
                 let r = self.next_reg();
                 self.out.push_str(&format!("  {} = ptrtoint ptr {} to i64\n", r, reg));
                 r
+            }
+            LlType::Struct(_) | LlType::Enum(_) => {
+                self.needs_alloc = true;
+                let ll_ty = ty.as_ll();
+                let gep = self.next_reg();
+                let sz = self.next_reg();
+                let mem = self.next_reg();
+                let i64v = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {gep} = getelementptr {ll_ty}, ptr null, i32 1\n  {sz} = ptrtoint ptr {gep} to i64\n  {mem} = call ptr @calloc(i64 1, i64 {sz})\n  store {ll_ty} {reg}, ptr {mem}\n  {i64v} = ptrtoint ptr {mem} to i64\n"
+                ));
+                i64v
             }
             _ => "0".to_string(),
         }
@@ -1217,6 +1348,7 @@ entry:
                 r
             }
             LlType::Ptr
+            | LlType::Own(_)
             | LlType::List(_)
             | LlType::Map(_, _)
             | LlType::Set(_)
@@ -1228,6 +1360,15 @@ entry:
                 let r = self.next_reg();
                 self.out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", r, reg));
                 r
+            }
+            LlType::Struct(_) | LlType::Enum(_) => {
+                let ll_ty = to.as_ll();
+                let p = self.next_reg();
+                let val = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {p} = inttoptr i64 {reg} to ptr\n  {val} = load {ll_ty}, ptr {p}\n"
+                ));
+                val
             }
             _ => reg.to_string(),
         }
@@ -1349,11 +1490,14 @@ entry:
             Stmt::Let {
                 name, ty, value, ..
             } => {
+                let expected_ty_hint = ty.as_ref().map(|t| self.map_type_expr(t));
+                let prev_exp = self.expected_enum_name.take();
+                if let Some(LlType::Enum(ref en)) = expected_ty_hint {
+                    self.expected_enum_name = Some(en.clone());
+                }
                 let (val_reg, inferred_ty) = self.emit_expr(value);
-                let final_ty = ty
-                    .as_ref()
-                    .map(|t| self.map_type_expr(t))
-                    .unwrap_or(inferred_ty.clone());
+                self.expected_enum_name = prev_exp;
+                let final_ty = expected_ty_hint.unwrap_or(inferred_ty.clone());
                 let slot = self.next_reg();
                 self.out
                     .push_str(&format!("  {} = alloca {}\n", slot, final_ty.as_ll()));
@@ -1421,17 +1565,25 @@ entry:
                     if let Some(v) = value {
                         let _ = self.emit_expr(v);
                     }
+                    self.emit_cleanup_frames(0);
                     self.out.push_str("  ret void\n");
                 } else if let Some(v) = value {
+                    let prev_exp = self.expected_enum_name.take();
+                    if let LlType::Enum(ref en) = self.current_ret_ty {
+                        self.expected_enum_name = Some(en.clone());
+                    }
                     let (reg, ty) = self.emit_expr(v);
+                    self.expected_enum_name = prev_exp;
                     let target_ty = self.current_ret_ty.clone();
                     let coerced = self.coerce(&reg, &ty, &target_ty);
+                    self.emit_cleanup_frames(0);
                     self.out.push_str(&format!(
                         "  ret {} {}\n",
                         target_ty.as_ll(),
                         coerced
                     ));
                 } else {
+                    self.emit_cleanup_frames(0);
                     self.out.push_str(&format!(
                         "  ret {} {}\n",
                         self.current_ret_ty.as_ll(),
@@ -1501,10 +1653,11 @@ entry:
                 };
                 let hv = self.next_reg();
                 let raw_v = self.next_reg();
+                let opt_val = if oreg == "0" { "zeroinitializer" } else { oreg.as_str() };
                 self.out
-                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 0\n", hv, oreg));
+                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 0\n", hv, opt_val));
                 self.out
-                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 1\n", raw_v, oreg));
+                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 1\n", raw_v, opt_val));
                 let then_lbl = self.next_lbl("iflet_then");
                 let else_lbl = self.next_lbl("iflet_else");
                 let merge_lbl = self.next_lbl("iflet_end");
@@ -1559,16 +1712,6 @@ entry:
                         let (r, ty) = self.emit_expr(value);
                         match ty {
                             LlType::Ptr => {
-                                let pfx = self.next_reg();
-                                self.out.push_str(&format!(
-                                    "  {} = getelementptr inbounds [11 x i8], ptr @.console_pfx, i64 0, i64 0\n",
-                                    pfx
-                                ));
-                                let _ = self.next_reg();
-                                self.out.push_str(&format!(
-                                    "  call i32 (ptr, ...) @printf(ptr {})\n",
-                                    pfx
-                                ));
                                 let _ = self.next_reg();
                                 self.out.push_str(&format!("  call i32 @puts(ptr {})\n", r));
                             }
@@ -1786,6 +1929,8 @@ entry:
             }
             Stmt::Break { .. } => {
                 if let Some((_, break_lbl)) = self.loop_stack.last().cloned() {
+                    let d = self.loop_cleanup_depths.last().copied().unwrap_or(0);
+                    self.emit_cleanup_frames(d);
                     self.out.push_str(&format!("  br label %{}\n", break_lbl));
                     return true;
                 }
@@ -1793,6 +1938,8 @@ entry:
             }
             Stmt::Continue { .. } => {
                 if let Some((cont_lbl, _)) = self.loop_stack.last().cloned() {
+                    let d = self.loop_cleanup_depths.last().copied().unwrap_or(0);
+                    self.emit_cleanup_frames(d);
                     self.out.push_str(&format!("  br label %{}\n", cont_lbl));
                     return true;
                 }
@@ -1808,7 +1955,13 @@ entry:
                     self.emit_block(body)
                 }
             }
-            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => self.emit_block(b),
+            Stmt::Block(b) => self.emit_block(b),
+            Stmt::Cleanup { kind, body, .. } => {
+                if let Some(frame) = self.cleanup_frames.last_mut() {
+                    frame.push((*kind, body.clone()));
+                }
+                false
+            }
         }
     }
 
@@ -2030,7 +2183,16 @@ entry:
                         }
                     }
                 }
-                let (obj_reg, obj_ty) = self.emit_expr(target);
+                let (mut obj_reg, mut obj_ty) = self.emit_expr(target);
+                if let LlType::Own(inner) = obj_ty {
+                    let loaded = self.next_reg();
+                    self.out.push_str(&format!(
+                        "  {} = load {}, ptr {}\n",
+                        loaded, inner.as_ll(), obj_reg
+                    ));
+                    obj_reg = loaded;
+                    obj_ty = *inner;
+                }
                 if let LlType::Struct(rec_name) = obj_ty {
                     if let Some(fields) = self.records.get(&rec_name).cloned() {
                         if let Some((idx, (_, fty))) = fields
@@ -2147,6 +2309,14 @@ entry:
                     }
                     (UnaryOp::Neg, _) => {
                         let r64 = self.coerce(&r, &ty, &LlType::I64);
+                        self.needs_arith_rt = true;
+                        let is_min = self.next_reg();
+                        let trap_lbl = self.next_lbl("neg_trap");
+                        let ok_lbl = self.next_lbl("neg_ok");
+                        self.out.push_str(&format!(
+                            "  {} = icmp eq i64 {}, -9223372036854775808\n  br i1 {}, label %{}, label %{}\n{}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_neg_fmt, i32 {})\n  call void @exit(i32 1)\n  unreachable\n{}:\n",
+                            is_min, r64, is_min, trap_lbl, ok_lbl, trap_lbl, expr.span.line, ok_lbl
+                        ));
                         self.out
                             .push_str(&format!("  {} = sub i64 0, {}\n", out_r, r64));
                         (out_r, LlType::I64)
@@ -2259,24 +2429,61 @@ entry:
                 } else {
                     let li = self.coerce(&lr, &lt, &LlType::I64);
                     let ri = self.coerce(&rr, &rt, &LlType::I64);
+                    if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+                        self.needs_arith_rt = true;
+                        let (intrinsic, op_sym) = match op {
+                            BinaryOp::Add => ("llvm.sadd.with.overflow.i64", "@.mulk_op_add"),
+                            BinaryOp::Sub => ("llvm.ssub.with.overflow.i64", "@.mulk_op_sub"),
+                            BinaryOp::Mul => ("llvm.smul.with.overflow.i64", "@.mulk_op_mul"),
+                            _ => unreachable!(),
+                        };
+                        let pair_r = self.next_reg();
+                        let obit = self.next_reg();
+                        let trap_lbl = self.next_lbl("ovf_trap");
+                        let ok_lbl = self.next_lbl("ovf_ok");
+                        self.out.push_str(&format!(
+                            "  {} = call {{ i64, i1 }} @{}(i64 {}, i64 {})\n\
+                             \x20 {} = extractvalue {{ i64, i1 }} {}, 0\n\
+                             \x20 {} = extractvalue {{ i64, i1 }} {}, 1\n\
+                             \x20 br i1 {}, label %{}, label %{}\n\
+                             {}:\n\
+                             \x20 call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_ovf_fmt, ptr {}, i32 {})\n\
+                             \x20 call void @exit(i32 1)\n\
+                             \x20 unreachable\n\
+                             {}:\n",
+                            pair_r, intrinsic, li, ri,
+                            out_r, pair_r,
+                            obit, pair_r,
+                            obit, trap_lbl, ok_lbl,
+                            trap_lbl, op_sym, expr.span.line,
+                            ok_lbl
+                        ));
+                        return (out_r, LlType::I64);
+                    }
                     if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                        self.needs_arith_rt = true;
                         let zero_cmp = self.next_reg();
                         let trap_lbl = self.next_lbl("idiv_trap");
                         let ok_lbl = self.next_lbl("idiv_ok");
                         self.out
                             .push_str(&format!("  {} = icmp eq i64 {}, 0\n", zero_cmp, ri));
                         self.out.push_str(&format!(
-                            "  br i1 {}, label %{}, label %{}\n{}:\n  call void @abort()\n  unreachable\n{}:\n",
-                            zero_cmp, trap_lbl, ok_lbl, trap_lbl, ok_lbl
+                            "  br i1 {}, label %{}, label %{}\n{}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_div_fmt, i32 {})\n  call void @exit(i32 1)\n  unreachable\n{}:\n",
+                            zero_cmp, trap_lbl, ok_lbl, trap_lbl, expr.span.line, ok_lbl
                         ));
+                        if *op == BinaryOp::Div {
+                            let is_min = self.next_reg();
+                            let is_neg1 = self.next_reg();
+                            let both = self.next_reg();
+                            let ov_trap = self.next_lbl("div_ovf_trap");
+                            let ov_ok = self.next_lbl("div_ovf_ok");
+                            self.out.push_str(&format!(
+                                "  {} = icmp eq i64 {}, -9223372036854775808\n  {} = icmp eq i64 {}, -1\n  {} = and i1 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_ovf_fmt, ptr @.mulk_op_div, i32 {})\n  call void @exit(i32 1)\n  unreachable\n{}:\n",
+                                is_min, li, is_neg1, ri, both, is_min, is_neg1, both, ov_trap, ov_ok, ov_trap, expr.span.line, ov_ok
+                            ));
+                        }
                     }
-                    let inst = match op {
-                        BinaryOp::Add => "add",
-                        BinaryOp::Sub => "sub",
-                        BinaryOp::Mul => "mul",
-                        BinaryOp::Div => "sdiv",
-                        _ => "srem",
-                    };
+                    let inst = if *op == BinaryOp::Div { "sdiv" } else { "srem" };
                     self.out.push_str(&format!(
                         "  {} = {} i64 {}, {}\n",
                         out_r, inst, li, ri
@@ -2286,6 +2493,14 @@ entry:
             }
             ExprKind::Match { subject, arms } => {
                 let (sub_reg, sub_ty) = self.emit_expr(subject);
+                let sub_enum_name = match &sub_ty {
+                    LlType::Enum(en) => Some(en.clone()),
+                    _ => None,
+                };
+                let opt_inner_ty = match &sub_ty {
+                    LlType::Opt(inner) => Some(*inner.clone()),
+                    _ => None,
+                };
                 let (tag_reg, payload_reg) = match &sub_ty {
                     LlType::Enum(en) => {
                         let tr = self.next_reg();
@@ -2319,20 +2534,34 @@ entry:
                 let mut arm_lbls = Vec::with_capacity(arms.len());
                 let mut switch_cases = Vec::new();
                 let mut default_lbl = merge_lbl.clone();
+                let mut arm_var_idxs: Vec<Option<usize>> = Vec::with_capacity(arms.len());
 
                 for (i, arm) in arms.iter().enumerate() {
                     let lbl = self.next_lbl(&format!("arm{}", i));
+                    let mut v_idx_opt = None;
+                    let leaf = arm.pattern.rsplit('.').next().unwrap_or(arm.pattern.as_str());
                     if arm.pattern == "_" {
                         default_lbl = lbl.clone();
+                    } else if let Some(ref en) = sub_enum_name {
+                        if let Some((_, idx, _)) = self.enum_variants.get(&format!("{}.{}", en, leaf)).cloned().or_else(|| self.resolve_enum_variant(&arm.pattern)) {
+                            switch_cases.push(format!("    i64 {}, label %{}", idx, lbl));
+                            v_idx_opt = Some(idx);
+                        } else if default_lbl == merge_lbl && i + 1 == arms.len() {
+                            default_lbl = lbl.clone();
+                        }
                     } else if let Some((_, idx, _)) = self.resolve_enum_variant(&arm.pattern) {
                         switch_cases.push(format!("    i64 {}, label %{}", idx, lbl));
+                        v_idx_opt = Some(idx);
                     } else if arm.pattern == "Some" || arm.pattern.ends_with(".Some") {
                         switch_cases.push(format!("    i64 0, label %{}", lbl));
+                        v_idx_opt = Some(0);
                     } else if arm.pattern == "None" || arm.pattern.ends_with(".None") {
                         switch_cases.push(format!("    i64 1, label %{}", lbl));
+                        v_idx_opt = Some(1);
                     } else if default_lbl == merge_lbl && i + 1 == arms.len() {
                         default_lbl = lbl.clone();
                     }
+                    arm_var_idxs.push(v_idx_opt);
                     arm_lbls.push(lbl);
                 }
 
@@ -2349,12 +2578,24 @@ entry:
                     self.locals = saved_locals.clone();
                     self.out.push_str(&format!("{}:\n", arm_lbls[i]));
                     if let Some(bname) = arm.bindings.first() {
+                        let bind_ty = if let (Some(ref en), Some(vidx)) = (&sub_enum_name, arm_var_idxs[i]) {
+                            self.enum_variant_field_tys
+                                .get(&(en.clone(), vidx))
+                                .and_then(|fs| fs.first())
+                                .cloned()
+                                .unwrap_or(LlType::I64)
+                        } else if let Some(ref ot) = opt_inner_ty {
+                            ot.clone()
+                        } else {
+                            LlType::I64
+                        };
+                        let unp = self.unpack_i64(&payload_reg, &bind_ty);
                         let bslot = self.next_reg();
                         self.out.push_str(&format!(
-                            "  {} = alloca i64\n  store i64 {}, ptr {}\n",
-                            bslot, payload_reg, bslot
+                            "  {} = alloca {}\n  store {} {}, ptr {}\n",
+                            bslot, bind_ty.as_ll(), bind_ty.as_ll(), unp, bslot
                         ));
-                        self.locals.insert(bname.clone(), (bslot, LlType::I64));
+                        self.locals.insert(bname.clone(), (bslot, bind_ty));
                     }
                     match &arm.body.kind {
                         ExprKind::Block(b) => {
@@ -2395,6 +2636,26 @@ entry:
         // Qualified constructors & member calls
         if let ExprKind::Member { target, member } = &callee.kind {
             if let ExprKind::Ident(cls) = &target.kind {
+                if cls == "Own" {
+                    if member == "new" && args.len() == 1 {
+                        self.needs_alloc = true;
+                        let (vr, vt) = self.emit_expr(&args[0].value);
+                        let ll_ty = vt.as_ll();
+                        let gep = self.next_reg();
+                        let sz = self.next_reg();
+                        let mem = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {gep} = getelementptr {ll_ty}, ptr null, i32 1\n  {sz} = ptrtoint ptr {gep} to i64\n  {mem} = call ptr @calloc(i64 1, i64 {sz})\n  store {ll_ty} {vr}, ptr {mem}\n"
+                        ));
+                        return (mem, LlType::Own(Box::new(vt)));
+                    }
+                    if member == "free" && args.len() == 1 {
+                        self.needs_alloc = true;
+                        let (pr, _) = self.emit_expr(&args[0].value);
+                        self.out.push_str(&format!("  call void @free(ptr {})\n", pr));
+                        return ("0".to_string(), LlType::Void);
+                    }
+                }
                 if member == "new" {
                     match cls.as_str() {
                         "List" => {
@@ -2461,29 +2722,40 @@ entry:
                         }
                         return ("zeroinitializer".to_string(), LlType::Opt(Box::new(LlType::I64)));
                     }
-                    let arg_tys: Vec<LlType> = if let Some(a0) = args.first() {
-                        let (_r, t) = self.emit_expr(&a0.value);
-                        vec![t]
+                    let hint_mangled = self
+                        .expected_enum_name
+                        .as_ref()
+                        .filter(|en| en.starts_with(&format!("{}_", cls)))
+                        .cloned();
+                    let resolved_mangled = if let Some(hm) = hint_mangled {
+                        hm
                     } else {
-                        vec![LlType::I64]
+                        let arg_tys: Vec<LlType> = if let Some(a0) = args.first() {
+                            let (_r, t) = self.emit_expr(&a0.value);
+                            vec![t]
+                        } else {
+                            vec![LlType::I64]
+                        };
+                        match self.ensure_enum_instantiation(cls, &arg_tys) {
+                            LlType::Enum(m) => m,
+                            _ => cls.clone(),
+                        }
                     };
-                    if let LlType::Enum(mangled) = self.ensure_enum_instantiation(cls, &arg_tys) {
-                        if let Some(vlist) = self.enums.get(&mangled).cloned() {
-                            if let Some(idx) = vlist.iter().position(|v| v == member) {
-                                let payload = if let Some(a0) = args.first() {
-                                    let (pr, pt) = self.emit_expr(&a0.value);
-                                    self.pack_i64(&pr, &pt)
-                                } else {
-                                    "0".to_string()
-                                };
-                                let t1 = self.next_reg();
-                                let t2 = self.next_reg();
-                                self.out.push_str(&format!(
-                                    "  {} = insertvalue %Enum_{} zeroinitializer, i64 {}, 0\n  {} = insertvalue %Enum_{} {}, i64 {}, 1\n",
-                                    t1, mangled, idx, t2, mangled, t1, payload
-                                ));
-                                return (t2, LlType::Enum(mangled));
-                            }
+                    if let Some(vlist) = self.enums.get(&resolved_mangled).cloned() {
+                        if let Some(idx) = vlist.iter().position(|v| v == member) {
+                            let payload = if let Some(a0) = args.first() {
+                                let (pr, pt) = self.emit_expr(&a0.value);
+                                self.pack_i64(&pr, &pt)
+                            } else {
+                                "0".to_string()
+                            };
+                            let t1 = self.next_reg();
+                            let t2 = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = insertvalue %Enum_{} zeroinitializer, i64 {}, 0\n  {} = insertvalue %Enum_{} {}, i64 {}, 1\n",
+                                t1, resolved_mangled, idx, t2, resolved_mangled, t1, payload
+                            ));
+                            return (t2, LlType::Enum(resolved_mangled));
                         }
                     }
                 }
@@ -2514,6 +2786,11 @@ entry:
             // Instance method calls on containers / sync / records
             let (t_reg, t_ty) = self.emit_expr(target);
             match t_ty {
+                LlType::Own(inner) if member == "get" && args.is_empty() => {
+                    let r = self.next_reg();
+                    self.out.push_str(&format!("  {} = load {}, ptr {}\n", r, inner.as_ll(), t_reg));
+                    return (r, *inner);
+                }
                 LlType::Struct(ref rec_name) => {
                     let impl_cname = format!("{}_{}", rec_name, member);
                     if let Some(ret_ty) = self.fn_sigs.get(&impl_cname).cloned() {

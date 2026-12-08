@@ -6,8 +6,9 @@ use std::io::{self, BufRead, BufReader, Write};
 
 use intel::{
     DocState, handle_code_actions, handle_code_lens, handle_completion, handle_definition,
-    handle_document_symbols, handle_formatting, handle_hover, handle_inlay_hints,
-    handle_prepare_rename, handle_references, handle_rename, handle_signature_help, json_escape,
+    handle_document_symbols, handle_folding_ranges, handle_formatting, handle_hover,
+    handle_inlay_hints, handle_prepare_rename, handle_references, handle_rename,
+    handle_semantic_tokens, handle_signature_help, handle_workspace_symbols, json_escape,
 };
 use mulk_ast::{Diagnostic, Module, Severity, SourceFile};
 use mulk_lexer::tokenize;
@@ -38,7 +39,7 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
             "initialize" => {
                 if let Some(req_id) = id {
                     let body = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"keyword\",\"modifier\",\"number\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"secret\",\"unit\"]}},\"full\":true}}}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"{}\"}}}}}}",
                         req_id, mulk_ast::MULK_VERSION
                     );
                     write_lsp_message(writer, &body)?;
@@ -215,6 +216,36 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
                         .get(&uri)
                         .map(handle_inlay_hints)
                         .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/foldingRange" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let res = docs
+                        .get(&uri)
+                        .map(handle_folding_ranges)
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/semanticTokens/full" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let res = docs
+                        .get(&uri)
+                        .map(handle_semantic_tokens)
+                        .unwrap_or_else(|| "{\"data\":[]}".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "workspace/symbol" => {
+                if let Some(req_id) = id {
+                    let query = extract_json_string(&msg, "query").unwrap_or_default();
+                    let res = handle_workspace_symbols(&docs, &query);
                     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
                     write_lsp_message(writer, &body)?;
                 }
@@ -651,5 +682,78 @@ test "math check"
         assert!(resp.contains("\"command\":\"mulk.testFile\""), "codeLens test: {resp}");
         assert!(resp.contains("\"command\":\"mulk.dbVerify\""), "codeLens dbVerify: {resp}");
         assert!(resp.contains("\": Radians\""), "inlay hint Radians: {resp}");
+    }
+
+    #[test]
+    fn lsp_super_intelligence_containers_temps_folding_semantic_tokens() {
+        let src = r#"module demo.super_intel
+import hal.{console}
+
+record Node {
+    val: i64
+}
+
+func useBadNoHeap() -> i64
+    memory: noHeap
+    allow: []
+{
+    let items = List.new()
+    return items.len()
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let secret apiKey = "sk-live"
+    let t = 25.0.degC
+    let xs = List.new()
+    let p = Own.new(Node { val: 7 })
+    always {
+        Own.free(p)
+    }
+    send t to console
+    send xs.len() to console
+}
+"#;
+        let open_body = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///super.mlk\",\"text\":\"{}\"}}}}}}",
+            json_escape(src)
+        );
+        // `xs.` completion at line 27 col 12 (`    send xs.`)
+        let dot_req = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///super.mlk\"},\"position\":{\"line\":27,\"character\":12}}}";
+        let mem_req = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///super.mlk\"},\"position\":{\"line\":8,\"character\":11}}}";
+        let hint_req = "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"file:///super.mlk\"}}}";
+        let act_req = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///super.mlk\"}}}";
+        let fold_req = "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"textDocument/foldingRange\",\"params\":{\"textDocument\":{\"uri\":\"file:///super.mlk\"}}}";
+        let sem_req = "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///super.mlk\"}}}";
+        let ws_req = "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"Node\"}}";
+        let exit = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+
+        let input = format!(
+            "{}{}{}{}{}{}{}{}{}",
+            frame(&open_body),
+            frame(dot_req),
+            frame(mem_req),
+            frame(hint_req),
+            frame(act_req),
+            frame(fold_req),
+            frame(sem_req),
+            frame(ws_req),
+            frame(exit)
+        );
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        run_server(&mut reader, &mut out).unwrap();
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.contains("\"label\":\"push\""), "List receiver dot completion: {resp}");
+        assert!(resp.contains("\"label\":\"arena\""), "memory: completion: {resp}");
+        assert!(resp.contains("\": TempC\""), "TempC inlay hint: {resp}");
+        assert!(resp.contains("\": Own<Node>\""), "Own<Node> inlay hint: {resp}");
+        assert!(resp.contains("memory: heap"), "E0401 noHeap->heap quickfix: {resp}");
+        assert!(resp.contains("\"startLine\":23"), "always block fold range: {resp}");
+        assert!(resp.contains("\"data\":["), "semantic tokens data: {resp}");
+        assert!(resp.contains("\"name\":\"Node\""), "workspace/symbol Node: {resp}");
     }
 }

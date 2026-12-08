@@ -290,5 +290,125 @@
       "let sig = dynamoSignSigV4(secret \"${1:aws-secret-key}\", \"${2:20270115}\", \"${3:us-east-1}\", \"${4:DynamoDB_20120810.PutItem}\", ${5:payloadJson})"
     ],
     "description": "Deterministic AWS SigV4 HMAC-SHA256 request signing"
+  },
+  "Heap Own<T> with always Cleanup": {
+    "prefix": "own",
+    "body": [
+      "let ${1:ptr}: Own<${2:Node}> = Own.new(${2:Node} { ${3:val}: ${4:42} })",
+      "always {",
+      "    Own.free(${1:ptr})",
+      "}",
+      "$0"
+    ],
+    "description": "Heap-owned Own<T> allocation paired with guaranteed LIFO always cleanup"
+  },
+  "always / onFail Scope Cleanup": {
+    "prefix": "always",
+    "body": [
+      "always {",
+      "    $0",
+      "}"
+    ],
+    "description": "Guaranteed LIFO cleanup block running on every exit path"
+  },
+  "onFail Error Cleanup": {
+    "prefix": "onfail",
+    "body": [
+      "onFail {",
+      "    $0",
+      "}"
+    ],
+    "description": "Rollback cleanup block running only on throws / or fail exits"
+  },
+  "Dynamic List<T> with for..in Loop": {
+    "prefix": "list",
+    "body": [
+      "let ${1:items}: List<${2:i64}> = List.new()",
+      "${1:items}.push(${3:10})",
+      "for ${4:item} in ${1:items} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Growable typed List<T> with collection iteration (memory: heap)"
+  },
+  "Dynamic Map<K, V> & Set<T>": {
+    "prefix": "map",
+    "body": [
+      "let ${1:scores}: Map<${2:str}, ${3:i64}> = Map.new()",
+      "${1:scores}.set(\"${4:alpha}\", ${5:100})",
+      "if let ${6:v} = ${1:scores}.get(\"${4:alpha}\") {",
+      "    $0",
+      "}"
+    ],
+    "description": "Typed Map<K, V> lookup (memory: heap)"
+  },
+  "Thread-Safe Lock<T> in parallel": {
+    "prefix": "lock",
+    "body": [
+      "let ${1:counter}: Lock<${2:i64}> = Lock.new(${3:0})",
+      "parallel {",
+      "    ${1:counter}.update(fn(v: ${2:i64}) -> ${2:i64} => v + 1)",
+      "} and {",
+      "    ${1:counter}.update(fn(v: ${2:i64}) -> ${2:i64} => v + 1)",
+      "}",
+      "let ${4:finalVal} = ${1:counter}.get()"
+    ],
+    "description": "Race-free Lock<T> shared mutation inside parallel block"
+  },
+  "Lock-Free Atomic<T> Counter": {
+    "prefix": "atomic",
+    "body": [
+      "let ${1:ticks}: Atomic<i64> = Atomic.new(${2:0})",
+      "let ${3:prev} = ${1:ticks}.add(${4:1})"
+    ],
+    "description": "Lock-free C11 Atomic<T> safe in both parallel and noHeap real-time loops"
+  },
+  "Generic Function with where Trait Bound": {
+    "prefix": "where",
+    "body": [
+      "func ${1:minValue}<T>(a: T, b: T) -> T",
+      "    where T: ${2:Order}",
+      "    allow: []",
+      "{",
+      "    if a < b {",
+      "        return a",
+      "    }",
+      "    return b",
+      "}"
+    ],
+    "description": "Constrained generic function with compile-time trait bound"
+  },
+  "Closure Lambda": {
+    "prefix": "fn",
+    "body": [
+      "fn(${1:x}: ${2:i64}) -> ${3:i64} => ${4:x + 1}"
+    ],
+    "description": "First-class capturing Mulk closure"
+  },
+  "Affine Temperature Units": {
+    "prefix": "temp",
+    "body": [
+      "let ${1:coreTemp}: TempC = ${2:40.0}.degC",
+      "let ${3:ambient}: TempF = ${4:72.0}.degF",
+      "let ${5:rise}: DeltaC = ${6:5.0}.DeltaC",
+      "let ${7:kelvin}: Kelvin = ${8:313.15}.K"
+    ],
+    "description": "Affine temperature units displaying °C / °F / Δ°C / K cleanly on console"
+  },
+  "TLS 1.3 Production Cloud Endpoint": {
+    "prefix": "tls",
+    "body": [
+      "route ${1:GET} \"${2:/v1/status}\"",
+      "    expose: [.http]",
+      "    crypto: .pqcHybrid",
+      "    allow: [${3:net, console}]",
+      "    within: ${4:1.s}",
+      "{",
+      "    let pg = pgConnect(\"${5:postgresql://user:pass@db.internal:5432/app?sslmode=verify-full}\")",
+      "    let rd = redisConnect(\"${6:rediss://cache.internal:6379?verify=full}\")",
+      "    send \"{\\\"ok\\\":true}\" to console",
+      "}"
+    ],
+    "description": "HTTPS TLS 1.3 route with keep-alive, /healthz, Postgres verify-full & rediss:// TLS"
   }
 }

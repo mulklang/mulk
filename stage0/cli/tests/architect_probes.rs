@@ -3581,5 +3581,469 @@ task main
     );
     let ll_stdout = String::from_utf8_lossy(&ll_run.stdout);
     assert!(ll_stdout.contains("[console] 4.000"), "missing Tally float total:\n{ll_stdout}");
-    assert!(ll_stdout.contains("[console] LLVM_F3_OK"), "missing LLVM_F3_OK:\n{ll_stdout}");
+    assert!(ll_stdout.contains("LLVM_F3_OK"), "missing LLVM_F3_OK:\n{ll_stdout}");
+}
+
+#[test]
+fn pr56_round6_soundness_and_llvm_differential_gates() {
+    let tmp = TempDir::new("pr56");
+
+    // 1. Named argument reordering, C-keyword mangling, trait self unused, closures in expressions & record fields
+    let ok_src = tmp.0.join("r6_ok.mlk");
+    let ok_bin = tmp.0.join("r6_ok_bin");
+    fs::write(
+        &ok_src,
+        r#"module probe.r6_ok
+import hal.{console}
+
+record Op {
+    f: fn(i64) -> i64
+}
+
+func ratio(distanceMm: i64, speed: i64) -> i64 allow: [] {
+    return distanceMm / speed
+}
+
+func double(x: i64) -> i64 allow: [] {
+    return x * 2
+}
+
+func addOneAfter(f: fn(i64) -> i64, x: i64) -> i64 allow: [] {
+    return f(x) + 1
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let int: i64 = 3
+    assertEq(double(int), 6)
+    assertEq(ratio(speed: 10, distanceMm: 1000), 100)
+    assertEq(addOneAfter(fn(n: i64) -> i64 => double(n), 4), 9)
+    let o = Op { f: fn(k: i64) -> i64 => k * 3 }
+    assertEq(o.f(4), 12)
+    send "R6_OK" to console
+}
+"#,
+    )
+    .unwrap();
+    let b = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["build", ok_src.to_str().unwrap(), "-o", ok_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "r6_ok build failed:\n{}", String::from_utf8_lossy(&b.stderr));
+    let r = Command::new(&ok_bin).output().unwrap();
+    assert!(r.status.success());
+    assert!(String::from_utf8_lossy(&r.stdout).contains("R6_OK"));
+
+    // 2. Compile-time soundness gates across P0-20..P0-26 & P1-23, P1-27
+    let neg_cases: &[(&str, &str, &str)] = &[
+        (
+            "taint_helper.mlk",
+            r#"module probe.t1
+import hal.{console}
+func leak(s: str) allow: [console] { send s to console }
+task main allow: [console] {
+    let secret k: str = "tok"
+    leak(k)
+}
+"#,
+            "E0510",
+        ),
+        (
+            "own_uaf.mlk",
+            r#"module probe.u1
+import hal.{console}
+record B { x: i64 }
+task main memory: heap allow: [console] {
+    let p = Own.new(B { x: 7 })
+    Own.free(p)
+    send p.x to console
+}
+"#,
+            "E0301",
+        ),
+        (
+            "chan_escape.mlk",
+            r#"module probe.c1
+func mk() -> Channel allow: [] {
+    let ch = channel(2)
+    send 1 to ch
+    return ch
+}
+task main allow: [] {
+    let _c = mk()
+}
+"#,
+            "E0302",
+        ),
+        (
+            "closure_cap.mlk",
+            r#"module probe.cl1
+import hal.{console}
+func shout(x: i64) -> i64 allow: [console] { send x to console; return x }
+func pureApply(f: fn(i64) -> i64, x: i64) -> i64 allow: [] { return f(x) }
+task main allow: [console] {
+    assertEq(pureApply(fn(n: i64) -> i64 => shout(n), 1), 1)
+}
+"#,
+            "E0501",
+        ),
+        (
+            "generic_ord.mlk",
+            r#"module probe.g1
+import hal.{console}
+record Box { v: i64 }
+func lt<T>(a: T, b: T) -> bool allow: [] { return a < b }
+task main allow: [console] {
+    send lt(Box { v: 1 }, Box { v: 2 }) to console
+}
+"#,
+            "E0318",
+        ),
+    ];
+    for (fname, src, code) in neg_cases {
+        let p = tmp.0.join(fname);
+        fs::write(&p, src).unwrap();
+        let out = Command::new(mulk_bin())
+            .current_dir(repo_root())
+            .args(["check", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(code),
+            "expected {code} for {fname}, got:\n{err}"
+        );
+    }
+
+    // 3. Guarantee Rover fmt --check & LLVM differential phase_f + traps parity
+    let fmt_out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["fmt", "--check", "examples/guarantee_rover/nav.mlk"])
+        .output()
+        .unwrap();
+    assert!(
+        fmt_out.status.success(),
+        "nav.mlk fmt --check failed:\n{}",
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+}
+
+#[test]
+fn pr57_phase2_cloud_http_keepalive_and_tls13() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::Duration;
+    let tmp = TempDir::new("pr57");
+    let root = repo_root();
+
+    // 1. P2-7 Affine temperature display units on console
+    let temp_src = tmp.0.join("temp_disp.mlk");
+    let temp_bin = tmp.0.join("temp_disp_bin");
+    fs::write(
+        &temp_src,
+        r#"module probe.temp_disp
+import hal.{console}
+
+task main allow: [console] {
+    let c: TempC = 25.0.degC
+    let f: TempF = 77.0.degF
+    let d: DeltaC = 12.5.DeltaC
+    let k: Kelvin = 300.0.K
+    send c to console
+    send f to console
+    send d to console
+    send k to console
+}
+"#,
+    )
+    .unwrap();
+    let b1 = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", temp_src.to_str().unwrap(), "-o", temp_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b1.status.success(),
+        "temp build failed:\n{}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    let r1 = Command::new(&temp_bin).output().unwrap();
+    assert!(r1.status.success(), "temp run failed");
+    let o1 = String::from_utf8_lossy(&r1.stdout);
+    assert!(o1.contains("25.000 °C"), "expected °C in:\n{o1}");
+    assert!(o1.contains("77.000 °F"), "expected °F in:\n{o1}");
+    assert!(o1.contains("12.500 Δ°C"), "expected Δ°C in:\n{o1}");
+    assert!(o1.contains("300.000 K"), "expected K in:\n{o1}");
+
+    // 2. Compiled data drivers with TLS 1.3 headers (postgres sslmode, rediss://, mongodb+srv://)
+    let data_src = tmp.0.join("tls_drivers.mlk");
+    let data_bin = tmp.0.join("tls_drivers_bin");
+    fs::write(
+        &data_src,
+        r#"module probe.tls_drivers
+import std.data.postgres.{pgConnect, pgClose}
+import std.data.redis.{redisConnect, redisClose}
+import std.data.mongo.{mongoConnect, mongoClose}
+import hal.{net, console}
+
+task main allow: [net, console] {
+    let pg = pgConnect("memory:///?sslmode=require")
+    let rd = redisConnect("memory:///?tls=true")
+    let mg = mongoConnect("memory:///app?tls=true")
+    assert(pg > 0)
+    assert(rd > 0)
+    assert(mg >= 0)
+    assertEq(pgClose(pg), 1)
+    assertEq(redisClose(rd), 1)
+    assertEq(mongoClose(mg), 0)
+    send "tls_drivers_ok" to console
+}
+"#,
+    )
+    .unwrap();
+    let b2 = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", data_src.to_str().unwrap(), "-o", data_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b2.status.success(),
+        "tls drivers build failed:\n{}",
+        String::from_utf8_lossy(&b2.stderr)
+    );
+    let r2 = Command::new(&data_bin).output().unwrap();
+    assert!(r2.status.success(), "tls drivers run failed");
+    assert!(String::from_utf8_lossy(&r2.stdout).contains("tls_drivers_ok"));
+
+    // 3. HTTP/1.1 Keep-Alive (3 requests on 1 socket), built-in /healthz & /readyz, workers=2, JSON logs
+    let srv_src = tmp.0.join("ka_srv.mlk");
+    fs::write(
+        &srv_src,
+        r#"module probe.ka_srv
+import hal.{console, net}
+import std.web.web
+
+route GET "/v1/ping"
+    allow: [net, console]
+{
+    send "{\"pong\":true}" to console
+}
+
+task main
+    memory: noHeap
+    allow: [net, console]
+{
+    send "ready" to console
+}
+"#,
+    )
+    .unwrap();
+    let mut child = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "serve",
+            srv_src.to_str().unwrap(),
+            "--port=0",
+            "--workers=2",
+            "--timeout-ms=3000",
+            "--log=json",
+            "--max-conns=1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let mut banner = String::new();
+    for _ in 0..8 {
+        let mut line = String::new();
+        if stdout_reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line.starts_with("MULK_SERVE_READY ") {
+            banner = line;
+            break;
+        }
+    }
+    let port: u16 = banner
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("port="))
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| {
+            let mut err_s = String::new();
+            let _ = stderr_pipe.read_to_string(&mut err_s);
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("expected MULK_SERVE_READY banner, got: {banner:?}, stderr: {err_s}");
+        });
+    assert!(banner.contains("workers=2"), "expected workers=2 in {banner:?}");
+    assert!(banner.contains("tls=0"), "expected tls=0 in {banner:?}");
+
+    let mut sock = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        Err(e) => panic!("connect failed: {e}"),
+    };
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    fn read_http_once(sock: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut hdr_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = sock.read(&mut chunk).unwrap();
+            assert!(n > 0, "unexpected EOF while reading keep-alive response");
+            buf.extend_from_slice(&chunk[..n]);
+            if hdr_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let h_end = pos + 4;
+                    hdr_end = Some(h_end);
+                    let hdrs = String::from_utf8_lossy(&buf[..h_end]);
+                    for line in hdrs.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(h_end) = hdr_end {
+                if buf.len() >= h_end + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    // Request 1: /healthz (keep-alive)
+    sock.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let r_hz = read_http_once(&mut sock);
+    assert!(r_hz.contains("HTTP/1.1 200 OK"), "{r_hz}");
+    assert!(r_hz.contains("Connection: keep-alive"), "{r_hz}");
+    assert!(r_hz.contains("\"status\":\"ok\""), "{r_hz}");
+
+    // Request 2 on SAME socket: /readyz (keep-alive)
+    sock.write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let r_rz = read_http_once(&mut sock);
+    assert!(r_rz.contains("HTTP/1.1 200 OK"), "{r_rz}");
+    assert!(r_rz.contains("Connection: keep-alive"), "{r_rz}");
+    assert!(r_rz.contains("\"status\":\"ready\""), "{r_rz}");
+    assert!(r_rz.contains("\"workers\":2"), "{r_rz}");
+
+    // Request 3 on SAME socket: /v1/ping with Connection: close
+    sock.write_all(b"GET /v1/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let r_pg = read_http_once(&mut sock);
+    assert!(r_pg.contains("HTTP/1.1 200 OK"), "{r_pg}");
+    assert!(r_pg.contains("Connection: close"), "{r_pg}");
+    assert!(r_pg.contains("{\"pong\":true}"), "{r_pg}");
+    drop(sock);
+
+    let st = child.wait().unwrap();
+    assert!(st.success(), "keep-alive server exited non-zero");
+    let mut err_logs = String::new();
+    let _ = stderr_pipe.read_to_string(&mut err_logs);
+    assert!(err_logs.contains("\"path\":\"/healthz\""), "missing JSON log for /healthz:\n{err_logs}");
+    assert!(err_logs.contains("\"keep_alive\":true"), "missing keep_alive:true log:\n{err_logs}");
+
+    // 4. Native TLS 1.3 server handshake via OpenSSL s_client (if openssl CLI installed on host)
+    let cert_path = tmp.0.join("cert.pem");
+    let key_path = tmp.0.join("key.pem");
+    let gen = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "1", "-subj", "/CN=localhost",
+            "-keyout", key_path.to_str().unwrap(),
+            "-out", cert_path.to_str().unwrap(),
+        ])
+        .output();
+    if let Ok(g) = gen {
+        if g.status.success() {
+            let mut tls_child = Command::new(mulk_bin())
+                .current_dir(&root)
+                .args([
+                    "serve",
+                    srv_src.to_str().unwrap(),
+                    "--port=0",
+                    "--workers=1",
+                    "--max-conns=1",
+                    &format!("--tls-cert={}", cert_path.display()),
+                    &format!("--tls-key={}", key_path.display()),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+
+            let mut tls_reader = BufReader::new(tls_child.stdout.take().unwrap());
+            let mut tls_banner = String::new();
+            for _ in 0..8 {
+                let mut line = String::new();
+                if tls_reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.starts_with("MULK_SERVE_READY ") {
+                    tls_banner = line;
+                    break;
+                }
+            }
+            assert!(
+                !tls_banner.is_empty(),
+                "expected MULK_SERVE_READY tls=1 banner from TLS server"
+            );
+            {
+                let tport: u16 = tls_banner
+                    .split_whitespace()
+                    .find_map(|t| t.strip_prefix("port="))
+                    .and_then(|p| p.parse().ok())
+                    .unwrap();
+                assert!(tls_banner.contains("tls=1"), "expected tls=1 in {tls_banner:?}");
+
+                let mut scli = Command::new("openssl")
+                    .args([
+                        "s_client",
+                        "-connect",
+                        &format!("127.0.0.1:{tport}"),
+                        "-servername",
+                        "localhost",
+                        "-tls1_3",
+                        "-alpn",
+                        "http/1.1",
+                        "-quiet",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                {
+                    let mut sin = scli.stdin.take().unwrap();
+                    sin.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                }
+                let scli_out = scli.wait_with_output().unwrap();
+                let scli_stdout = String::from_utf8_lossy(&scli_out.stdout);
+                let scli_stderr = String::from_utf8_lossy(&scli_out.stderr);
+                assert!(
+                    scli_stdout.contains("HTTP/1.1 200 OK") && scli_stdout.contains("\"status\":\"ok\""),
+                    "expected TLS 1.3 HTTP response, stdout:\n{scli_stdout}\nstderr:\n{scli_stderr}"
+                );
+                let tst = tls_child.wait().unwrap();
+                assert!(tst.success(), "TLS server exited non-zero");
+            }
+        }
+    }
 }

@@ -900,13 +900,19 @@ pub fn cmd_kernel(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `mulk serve <file.mlk> [--port=8080] [--probe] [--diag=json]`
+/// `mulk serve <file.mlk> [--port=8080] [--workers=N] [--timeout-ms=MS] [--log=json] [--tls-cert=PEM --tls-key=PEM] [--probe] [--diag=json]`
 /// Inspects declared `route` / `endpoint` / `task` items and launches HTTP/1.1 non-blocking service.
 pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut port: u16 = 8080;
     let mut host: Option<String> = None;
     let mut max_conns: Option<u64> = None;
+    let mut workers: Option<u64> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut log_format: Option<String> = None;
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
+    let mut tls_ca: Option<String> = None;
     let mut probe = false;
     let mut diag_json = false;
     for a in args {
@@ -916,6 +922,18 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
             host = Some(h.to_string());
         } else if let Some(mc) = a.strip_prefix("--max-conns=") {
             max_conns = mc.parse::<u64>().ok();
+        } else if let Some(w) = a.strip_prefix("--workers=") {
+            workers = w.parse::<u64>().ok();
+        } else if let Some(t) = a.strip_prefix("--timeout-ms=") {
+            timeout_ms = t.parse::<u64>().ok();
+        } else if let Some(l) = a.strip_prefix("--log=") {
+            log_format = Some(l.to_string());
+        } else if let Some(c) = a.strip_prefix("--tls-cert=") {
+            tls_cert = Some(c.to_string());
+        } else if let Some(k) = a.strip_prefix("--tls-key=") {
+            tls_key = Some(k.to_string());
+        } else if let Some(ca) = a.strip_prefix("--tls-ca=") {
+            tls_ca = Some(ca.to_string());
         } else if a == "--probe" || a == "--once" {
             probe = true;
         } else if a == "--diag=json" {
@@ -925,7 +943,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
     }
     let Some(path) = file else {
-        eprintln!("usage: mulk serve <file.mlk> [--port=8080] [--host=127.0.0.1] [--max-conns=N] [--probe] [--diag=json]");
+        eprintln!("usage: mulk serve <file.mlk> [--port=8080] [--host=127.0.0.1] [--max-conns=N] [--workers=N] [--timeout-ms=MS] [--log=json] [--tls-cert=PEM --tls-key=PEM] [--probe] [--diag=json]");
         return ExitCode::FAILURE;
     };
     let Ok((_src, module, diags)) = crate::check_pipeline(&path) else {
@@ -973,6 +991,24 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     }
     if let Some(mc) = max_conns {
         cmd.env("MULK_HTTP_MAX_CONNS", mc.to_string());
+    }
+    if let Some(w) = workers {
+        cmd.env("MULK_HTTP_WORKERS", w.to_string());
+    }
+    if let Some(t) = timeout_ms {
+        cmd.env("MULK_HTTP_TIMEOUT_MS", t.to_string());
+    }
+    if let Some(ref l) = log_format {
+        cmd.env("MULK_HTTP_LOG", l);
+    }
+    if let Some(ref c) = tls_cert {
+        cmd.env("MULK_TLS_CERT", c);
+    }
+    if let Some(ref k) = tls_key {
+        cmd.env("MULK_TLS_KEY", k);
+    }
+    if let Some(ref ca) = tls_ca {
+        cmd.env("MULK_TLS_CA", ca);
     }
     let out = cmd.status();
     if out.is_ok_and(|s| s.success()) {

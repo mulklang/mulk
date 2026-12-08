@@ -7,14 +7,13 @@ import std.units.{NewtonMeters}
 import hal.{console}
 
 record CreateAgentRequest {
-    id:        Uuid
-    email:     Email
-    webhook:   Url?
-    maxRate:   Int          limit 1..1000
+    id: Uuid
+    email: Email
+    webhook: Url?
+    maxRate: Int limit 1..1000
     torqueCap: NewtonMeters limit 0.0.Nm..40.0.Nm
-    apiKey:    secret Text  limit 16..128
-
-    ensure webhook != nil or maxRate <= 100
+    apiKey: secret Text limit 16..128
+    ensure webhook != nil || maxRate <= 100
         error: "High-rate agents require a webhook URL"
 }
 
@@ -24,7 +23,6 @@ task schemaBoundaryDemo
 {
     let schema = toJsonSchema(CreateAgentRequest)
     send schema to console
-
     let validJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulklang.org\",\"webhook\":\"https://hook.mulklang.org/cb\",\"maxRate\":250,\"torqueCap\":24.5,\"apiKey\":\"sk_live_0123456789abcdef\"}"
     if check(CreateAgentRequest, from: validJson, maxBytes: 4096, maxDepth: 8) {
         let req = parse(CreateAgentRequest, from: validJson, maxBytes: 4096, maxDepth: 8)
@@ -32,13 +30,11 @@ task schemaBoundaryDemo
         send req.maxRate to console
         send req.torqueCap to console
     }
-
     // Secret field failure redacts value ([REDACTED]); unknown fields and cross-field invariants fail safely
     let badSecretJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulklang.org\",\"maxRate\":50,\"torqueCap\":10.0,\"apiKey\":\"short\"}"
     if !check(CreateAgentRequest, from: badSecretJson) {
         send schemaLastError() to console
     }
-
     let unknownFieldJson = "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"email\":\"ops@mulklang.org\",\"maxRate\":50,\"torqueCap\":10.0,\"apiKey\":\"sk_live_0123456789abcdef\",\"admin\":true}"
     if !check(CreateAgentRequest, from: unknownFieldJson) {
         send schemaLastError() to console

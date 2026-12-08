@@ -184,7 +184,9 @@ pub fn emit_c23_program_with_source(
     let mut g = CGen {
         out: String::new(),
         var_types: HashMap::new(),
+        var_unit_names: HashMap::new(),
         func_ret_types: HashMap::new(),
+        func_ret_unit_names: HashMap::new(),
         c_fn_names: HashMap::new(),
         func_throws: HashMap::new(),
         impl_methods: HashMap::new(),
@@ -200,6 +202,7 @@ pub fn emit_c23_program_with_source(
         mono_calls: HashMap::new(),
         thread_thunks: String::new(),
         func_param_edit: HashMap::new(),
+        func_param_names: HashMap::new(),
         active_edit_vars: HashSet::new(),
         payload_enums: HashMap::new(),
         generic_enums: HashMap::new(),
@@ -211,6 +214,7 @@ pub fn emit_c23_program_with_source(
         emitted_fn_typedefs: HashSet::new(),
         emitted_f2_defs: HashSet::new(),
         fn_typedef_buf: String::new(),
+        fn_thunks_buf: String::new(),
         source_path: source_path.map(str::to_string),
         last_emitted_line: 0,
         emit_lines_for_current: false,
@@ -219,6 +223,10 @@ pub fn emit_c23_program_with_source(
     let f1_defs = std::mem::take(&mut g.fn_typedef_buf);
     if g.out.contains("/* __MULK_F1_TYPEDEFS__ */\n") {
         g.out = g.out.replacen("/* __MULK_F1_TYPEDEFS__ */\n", &f1_defs, 1);
+    }
+    let fn_thunks = std::mem::take(&mut g.fn_thunks_buf);
+    if g.out.contains("/* __MULK_FN_THUNKS__ */\n") {
+        g.out = g.out.replacen("/* __MULK_FN_THUNKS__ */\n", &fn_thunks, 1);
     }
     g.out
 }
@@ -479,58 +487,77 @@ pub fn emit_capability_audit(module: &Module) -> String {
     format!("{{\n  \"items\": [\n{}\n  ]\n}}\n", entries.join(",\n"))
 }
 
-fn is_c_reserved_fn(name: &str) -> bool {
+fn is_c_keyword(name: &str) -> bool {
     matches!(
         name,
-        "abs"
-            | "min"
-            | "max"
-            | "clamp"
-            | "sin"
-            | "cos"
-            | "tan"
-            | "asin"
-            | "acos"
-            | "atan"
-            | "atan2"
-            | "sqrt"
-            | "pow"
-            | "exp"
-            | "log"
-            | "floor"
-            | "ceil"
-            | "round"
-            | "fabs"
-            | "fmin"
-            | "fmax"
-            | "abort"
-            | "exit"
-            | "malloc"
-            | "free"
-            | "realloc"
-            | "calloc"
-            | "strlen"
-            | "strcmp"
-            | "strcpy"
-            | "memcpy"
-            | "memset"
-            | "printf"
-            | "fprintf"
-            | "sprintf"
-            | "snprintf"
-            | "fopen"
-            | "fclose"
-            | "fread"
-            | "fwrite"
-            | "sleep"
-            | "usleep"
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do"
+            | "double" | "else" | "enum" | "extern" | "false" | "float" | "for" | "goto"
+            | "if" | "inline" | "int" | "long" | "register" | "restrict" | "return"
+            | "short" | "signed" | "sizeof" | "static" | "struct" | "switch" | "true"
+            | "typedef" | "typeof" | "typeof_unqual" | "union" | "unsigned" | "void"
+            | "volatile" | "while" | "bool" | "nullptr" | "alignas" | "alignof"
+            | "static_assert" | "thread_local" | "_Alignas" | "_Alignof" | "_Atomic"
+            | "_BitInt" | "_Bool" | "_Complex" | "_Decimal128" | "_Decimal32"
+            | "_Decimal64" | "_Generic" | "_Imaginary" | "_Noreturn" | "_Static_assert"
+            | "_Thread_local"
     )
+}
+
+fn is_c_reserved_ident(name: &str) -> bool {
+    is_c_keyword(name)
+        || matches!(
+            name,
+            "abs" | "min" | "max" | "clamp" | "sin" | "cos" | "tan" | "asin" | "acos"
+                | "atan" | "atan2" | "sqrt" | "pow" | "exp" | "log" | "log10" | "log2"
+                | "floor" | "ceil" | "round" | "trunc" | "fabs" | "fmin" | "fmax"
+                | "fmod" | "hypot" | "abort" | "exit" | "_Exit" | "atexit" | "malloc"
+                | "free" | "realloc" | "calloc" | "aligned_alloc" | "div" | "ldiv"
+                | "lldiv" | "rand" | "srand" | "strtol" | "strtoul" | "strtod" | "atoi"
+                | "atol" | "atof" | "strlen" | "strcmp" | "strncmp" | "strcpy"
+                | "strncpy" | "strcat" | "strchr" | "strstr" | "memcpy" | "memmove"
+                | "memset" | "memcmp" | "printf" | "fprintf" | "sprintf" | "snprintf"
+                | "vprintf" | "scanf" | "sscanf" | "puts" | "getchar" | "putchar"
+                | "fopen" | "fclose" | "fread" | "fwrite" | "fseek" | "ftell"
+                | "rewind" | "fflush" | "feof" | "ferror" | "remove" | "rename"
+                | "tmpfile" | "perror" | "sleep" | "usleep" | "read" | "write" | "open"
+                | "close" | "lseek" | "pipe" | "dup" | "dup2" | "fork" | "wait"
+                | "waitpid" | "execv" | "execve" | "kill" | "signal" | "raise"
+                | "alarm" | "pause" | "getpid" | "getppid" | "time" | "clock"
+                | "difftime" | "mktime" | "localtime" | "gmtime" | "strftime"
+                | "select" | "poll" | "send" | "recv" | "socket" | "bind" | "listen"
+                | "accept" | "connect" | "errno" | "stdin" | "stdout" | "stderr"
+                | "NULL" | "EOF" | "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t"
+                | "uintptr_t" | "int8_t" | "int16_t" | "int32_t" | "int64_t"
+                | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" | "main"
+        )
+}
+
+fn is_c_reserved_fn(name: &str) -> bool {
+    is_c_reserved_ident(name)
+}
+
+fn c_safe_var(name: &str) -> String {
+    if name != "self" && is_c_reserved_ident(name) {
+        format!("mulk_u_{}", name)
+    } else {
+        name.to_string()
+    }
+}
+
+fn c_safe_field(name: &str) -> String {
+    if is_c_keyword(name) {
+        format!("mulk_f_{}", name)
+    } else {
+        name.to_string()
+    }
 }
 
 struct CGen {
     out: String,
     var_types: HashMap<String, CType>,
+    var_unit_names: HashMap<String, String>,
     func_ret_types: HashMap<String, CType>,
+    func_ret_unit_names: HashMap<String, String>,
     c_fn_names: HashMap<String, String>,
     func_throws: HashMap<String, (String, CType, CType)>,
     impl_methods: HashMap<(String, String), FuncDecl>,
@@ -546,6 +573,7 @@ struct CGen {
     mono_calls: HashMap<(String, Vec<CType>), (String, CType)>,
     thread_thunks: String,
     func_param_edit: HashMap<String, Vec<bool>>,
+    func_param_names: HashMap<String, Vec<String>>,
     active_edit_vars: HashSet<String>,
     payload_enums: HashMap<String, EnumDecl>,
     generic_enums: HashMap<String, EnumDecl>,
@@ -557,6 +585,7 @@ struct CGen {
     emitted_fn_typedefs: HashSet<String>,
     emitted_f2_defs: HashSet<String>,
     fn_typedef_buf: String,
+    fn_thunks_buf: String,
     source_path: Option<String>,
     last_emitted_line: usize,
     emit_lines_for_current: bool,
@@ -951,11 +980,13 @@ impl CGen {
                 variants: vec![
                     EnumVariant {
                         name: "Some".to_string(),
+                        field_names: Vec::new(),
                         fields: vec![TypeExpr { name: "T".to_string(), generics: Vec::new(), optional: false, span: main_module.span }],
                         span: main_module.span,
                     },
                     EnumVariant {
                         name: "None".to_string(),
+                        field_names: Vec::new(),
                         fields: Vec::new(),
                         span: main_module.span,
                     },
@@ -971,11 +1002,13 @@ impl CGen {
                 variants: vec![
                     EnumVariant {
                         name: "Ok".to_string(),
+                        field_names: Vec::new(),
                         fields: vec![TypeExpr { name: "T".to_string(), generics: Vec::new(), optional: false, span: main_module.span }],
                         span: main_module.span,
                     },
                     EnumVariant {
                         name: "Err".to_string(),
+                        field_names: Vec::new(),
                         fields: vec![TypeExpr { name: "E".to_string(), generics: Vec::new(), optional: false, span: main_module.span }],
                         span: main_module.span,
                     },
@@ -1050,6 +1083,10 @@ impl CGen {
                                 .map(|p| p.mode == Some(OwnershipMode::Edit) && p.ty.name != "Array")
                                 .collect(),
                         );
+                        self.func_param_names.insert(
+                            f.name.clone(),
+                            f.params.iter().map(|p| p.name.clone()).collect(),
+                        );
                         let tps: HashSet<String> = f.type_params.iter().cloned().collect();
                         let val_ty = f
                             .return_type
@@ -1064,6 +1101,11 @@ impl CGen {
                                 .insert(f.name.clone(), CType::Result(st_name, f.name.clone()));
                         } else if f.return_type.is_some() {
                             self.func_ret_types.insert(f.name.clone(), val_ty);
+                        }
+                        if let Some(rt) = &f.return_type {
+                            if is_affine_temp_name(&rt.name) {
+                                self.func_ret_unit_names.insert(f.name.clone(), rt.name.clone());
+                            }
                         }
                     }
                     Item::Impl(im) => {
@@ -1160,6 +1202,7 @@ impl CGen {
                 }
             }
         }
+        self.out.push_str("/* __MULK_FN_THUNKS__ */\n");
         for (f, mangled, subst) in mono_queue {
             self.active_tparam_subst = subst;
             self.emit_func(&f, &mangled, &f.type_params);
@@ -1553,6 +1596,31 @@ MULK_UNUSED static inline double mulk_limit(double v, double lo, double hi) {
     return v;
 }
 
+MULK_UNUSED static inline int64_t mulk_check_limit_i64(int64_t v, int64_t lo, int64_t hi, const char* rec, const char* fld, int line) {
+    if (v < lo || v > hi) {
+        fprintf(stderr, "panic: field %s.%s value %lld violates limit %lld..%lld at line %d\n", rec, fld, (long long)v, (long long)lo, (long long)hi, line);
+        exit(1);
+    }
+    return v;
+}
+
+MULK_UNUSED static inline double mulk_check_limit_f64(double v, double lo, double hi, const char* rec, const char* fld, int line) {
+    if (v < lo || v > hi) {
+        fprintf(stderr, "panic: field %s.%s value %g violates limit %g..%g at line %d\n", rec, fld, v, lo, hi, line);
+        exit(1);
+    }
+    return v;
+}
+
+MULK_UNUSED static inline const char* mulk_check_limit_str(const char* v, int64_t lo, int64_t hi, const char* rec, const char* fld, int line) {
+    int64_t n = v ? (int64_t)strlen(v) : 0;
+    if (n < lo || n > hi) {
+        fprintf(stderr, "panic: field %s.%s length %lld violates limit %lld..%lld at line %d\n", rec, fld, (long long)n, (long long)lo, (long long)hi, line);
+        exit(1);
+    }
+    return v;
+}
+
 typedef struct MulkOptI64 { bool has_value; int64_t value; } MulkOptI64;
 typedef struct MulkOptF64 { bool has_value; double value; } MulkOptF64;
 typedef struct MulkOptStr { bool has_value; const char* value; } MulkOptStr;
@@ -1910,8 +1978,8 @@ MULK_UNUSED static inline double mulk_div_f64(double a, double b, int line) {
 
 #ifndef MULK_ROUTE_CAPTURE_DEFINED
 #define MULK_ROUTE_CAPTURE_DEFINED 1
-static int mulk_route_capture_on = 0;
-static char mulk_route_capture_buf[8192] = {0};
+static __thread int mulk_route_capture_on = 0;
+static __thread char mulk_route_capture_buf[65536] = {0};
 #endif
 
 MULK_UNUSED static inline void mulk_send_console_str(const char* s) {
@@ -1957,11 +2025,11 @@ MULK_UNUSED static const int64_t env = 0;
             let cty = map_record_field_type_with_tparams(&f.ty, &tps).as_c();
             if idx == 0 {
                 if let Some(align) = r.align_bytes {
-                    self.out.push_str(&format!("    _Alignas({}) {} {};\n", align, cty, f.name));
+                    self.out.push_str(&format!("    _Alignas({}) {} {};\n", align, cty, c_safe_field(&f.name)));
                     continue;
                 }
             }
-            self.out.push_str(&format!("    {} {};\n", cty, f.name));
+            self.out.push_str(&format!("    {} {};\n", cty, c_safe_field(&f.name)));
         }
         self.out.push_str(&format!("}} {};\n\n", r.name));
         if r.wire_endian.is_some() {
@@ -2601,11 +2669,17 @@ MULK_UNUSED static const int64_t env = 0;
                     self.resolve_type_expr(&p.ty, &active_tps)
                 };
                 self.var_types.insert(p.name.clone(), cty.clone());
+                if is_affine_temp_name(&p.ty.name) {
+                    self.var_unit_names.insert(p.name.clone(), p.ty.name.clone());
+                } else {
+                    self.var_unit_names.remove(&p.name);
+                }
+                let c_pname = c_safe_var(&p.name);
                 if p.mode == Some(OwnershipMode::Edit) && !matches!(cty, CType::FixedArray(_, _)) {
                     self.active_edit_vars.insert(p.name.clone());
-                    format!("{}* {}", cty.as_c(), p.name)
+                    format!("{}* {}", cty.as_c(), c_pname)
                 } else {
-                    format!("{} {}", cty.as_c(), p.name)
+                    format!("{} {}", cty.as_c(), c_pname)
                 }
             })
             .collect();
@@ -2617,8 +2691,44 @@ MULK_UNUSED static const int64_t env = 0;
         (ret, param_str, throws_info, ret_cty)
     }
 
+    fn infer_temp_display_unit<'a>(&'a self, expr: &'a Expr) -> Option<&'a str> {
+        match &expr.kind {
+            ExprKind::Int { unit: Some(u), .. } | ExprKind::Float { unit: Some(u), .. } => {
+                if is_affine_temp_name(u) {
+                    Some(u.as_str())
+                } else {
+                    None
+                }
+            }
+            ExprKind::Ident(n) => self.var_unit_names.get(n).map(|s| s.as_str()),
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if matches!(fn_name.as_str(), "toKelvin" | "toCelsius") {
+                        return None;
+                    }
+                    return self.func_ret_unit_names.get(fn_name).map(|s| s.as_str());
+                }
+                None
+            }
+            ExprKind::Paren(inner) | ExprKind::Secret(inner) => self.infer_temp_display_unit(inner),
+            ExprKind::Binary { op, left, right } => {
+                let lu = self.infer_temp_display_unit(left);
+                let ru = self.infer_temp_display_unit(right);
+                match (op, lu, ru) {
+                    (BinaryOp::Add, Some(u @ ("degC" | "TempC" | "degF" | "TempF")), Some("DeltaC" | "DeltaCelsius")) => Some(u),
+                    (BinaryOp::Add, Some("DeltaC" | "DeltaCelsius"), Some(u @ ("degC" | "TempC" | "degF" | "TempF"))) => Some(u),
+                    (BinaryOp::Sub, Some("degC" | "TempC" | "degF" | "TempF" | "K" | "Kelvin"), Some("degC" | "TempC" | "degF" | "TempF" | "K" | "Kelvin")) => Some("DeltaC"),
+                    (BinaryOp::Sub, Some(u @ ("degC" | "TempC" | "degF" | "TempF")), Some("DeltaC" | "DeltaCelsius")) => Some(u),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn emit_func_proto(&mut self, f: &FuncDecl, c_name: &str, type_params: &[String]) {
         self.var_types.clear();
+        self.var_unit_names.clear();
         self.active_edit_vars.clear();
         let (ret, param_str, _, _) = self.resolve_func_sig(f, type_params);
         if f.abi_stable {
@@ -2633,6 +2743,7 @@ MULK_UNUSED static const int64_t env = 0;
 
     fn emit_func(&mut self, f: &FuncDecl, c_name: &str, type_params: &[String]) {
         self.var_types.clear();
+        self.var_unit_names.clear();
         self.active_edit_vars.clear();
         self.sealed_vars.clear();
         self.declassified_vars.clear();
@@ -2653,6 +2764,9 @@ MULK_UNUSED static const int64_t env = 0;
             self.out
                 .push_str(&format!("MULK_UNUSED static {} {}({}) {{\n", ret, c_name, param_str));
         }
+        if f.params.iter().any(|p| p.name == "self") {
+            self.out.push_str("    (void)self;\n");
+        }
         self.emit_block(&f.body, 1);
         self.out.push_str("}\n\n");
         let fn_body_str = std::mem::replace(&mut self.out, saved_out);
@@ -2667,6 +2781,7 @@ MULK_UNUSED static const int64_t env = 0;
 
     fn emit_task(&mut self, t: &TaskDecl) {
         self.var_types.clear();
+        self.var_unit_names.clear();
         self.active_edit_vars.clear();
         self.sealed_vars.clear();
         self.declassified_vars.clear();
@@ -2683,7 +2798,7 @@ MULK_UNUSED static const int64_t env = 0;
             .iter()
             .map(|p| {
                 let cty = self.resolve_type_expr(&p.ty, &active_tps);
-                let s = format!("{} {}", cty.as_c(), p.name);
+                let s = format!("{} {}", cty.as_c(), c_safe_var(&p.name));
                 self.var_types.insert(p.name.clone(), cty);
                 s
             })
@@ -2854,7 +2969,7 @@ MULK_UNUSED static const int64_t env = 0;
                     self.indent(level);
                     self.out.push_str(&format!(
                         "MulkStaticArena {} = {{ {}, {}, 0 }};\n",
-                        name, buf_name, cap
+                        c_safe_var(name), buf_name, cap
                     ));
                     return;
                 }
@@ -2864,7 +2979,7 @@ MULK_UNUSED static const int64_t env = 0;
                     self.indent(level);
                     self.out.push_str(&format!(
                         "MULK_UNUSED __attribute__((cleanup(mulk_channel_cleanup))) MulkChannel {} = mulk_channel_init({});\n",
-                        name, cap
+                        c_safe_var(name), cap
                     ));
                     return;
                 }
@@ -2880,6 +2995,11 @@ MULK_UNUSED static const int64_t env = 0;
                     self.ensure_f2_type_def(&cty);
                 }
                 self.var_types.insert(name.clone(), cty.clone());
+                if let Some(u) = ty.as_ref().map(|t| t.name.as_str()).filter(|n| is_affine_temp_name(n)).map(str::to_string).or_else(|| self.infer_temp_display_unit(value).map(str::to_string)) {
+                    self.var_unit_names.insert(name.clone(), u);
+                } else {
+                    self.var_unit_names.remove(name);
+                }
                 self.record_var_provenance(name, value, &cty);
                 let rhs = if matches!(cty, CType::List(_) | CType::Map(_, _) | CType::Set(_) | CType::TextBuf | CType::Bytes | CType::Lock(_) | CType::ReadWrite(_) | CType::Atomic(_))
                     && matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Member { target, member } if member == "new" && matches!(&target.kind, ExprKind::Ident(id) if matches!(id.as_str(), "List" | "Map" | "Set" | "Text" | "TextBuf" | "Bytes" | "Lock" | "ReadWrite" | "Atomic"))))
@@ -2974,26 +3094,27 @@ MULK_UNUSED static const int64_t env = 0;
                     self.out.push_str(&format!(
                         "MULK_UNUSED __attribute__((cleanup(mulk_channel_cleanup))) {} {} = {};\n",
                         cty.as_c(),
-                        name,
+                        c_safe_var(name),
                         rhs
                     ));
                 } else if let CType::FixedArray(inner, len) = &cty {
                     self.out.push_str(&format!(
                         "MULK_UNUSED {} {}[{}] = {};\n",
                         inner.as_c(),
-                        name,
+                        c_safe_var(name),
                         len,
                         rhs
                     ));
                 } else if let CType::Array(inner) = cty {
                     self.out
-                        .push_str(&format!("MULK_UNUSED {} {}[] = {};\n", inner.as_c(), name, rhs));
+                        .push_str(&format!("MULK_UNUSED {} {}[] = {};\n", inner.as_c(), c_safe_var(name), rhs));
                 } else {
                     self.out
-                        .push_str(&format!("MULK_UNUSED {} {} = {};\n", cty.as_c(), name, rhs));
+                        .push_str(&format!("MULK_UNUSED {} {} = {};\n", cty.as_c(), c_safe_var(name), rhs));
                 }
             }
             Stmt::Assign { target, value, .. } => {
+                let mut lhs_limit: Option<(String, FieldDecl)> = None;
                 let lhs_ctype = match &target.kind {
                     ExprKind::Ident(lhs_name) => {
                         let cty = self.var_types.get(lhs_name).cloned().unwrap_or_else(|| self.infer_expr_type(value));
@@ -3002,10 +3123,18 @@ MULK_UNUSED static const int64_t env = 0;
                     }
                     ExprKind::Member { target: rec_target, member } => {
                         if let CType::Named(rec_name) = self.infer_expr_type(rec_target) {
-                            self.records
-                                .get(&rec_name)
-                                .and_then(|r| r.fields.iter().find(|f| &f.name == member))
-                                .map(|rf| map_record_field_type(&rf.ty))
+                            let rec_opt = self.records.get(&rec_name).cloned();
+                            rec_opt
+                                .and_then(|r| {
+                                    r.fields.iter().find(|f| &f.name == member).cloned().map(|rf| (r.is_table, rf))
+                                })
+                                .map(|(is_tbl, rf)| {
+                                    let f_cty = map_record_field_type(&rf.ty);
+                                    if !is_tbl {
+                                        lhs_limit = Some((rec_name, rf));
+                                    }
+                                    f_cty
+                                })
                         } else {
                             None
                         }
@@ -3014,8 +3143,9 @@ MULK_UNUSED static const int64_t env = 0;
                 };
                 let lhs = self.emit_expr(target);
                 let rhs = self.emit_expr_stmt_prep(value, level);
-                let rhs = if let Some(ref cty) = lhs_ctype {
-                    wrap_narrow_cast(cty, rhs, value.span.line)
+                let rhs = wrap_narrow_cast_if(&lhs_ctype, rhs, value.span.line);
+                let rhs = if let Some((rec_n, rf)) = lhs_limit {
+                    self.wrap_field_limit(&rec_n, &rf, rhs, value.span.line)
                 } else {
                     rhs
                 };
@@ -3123,9 +3253,27 @@ MULK_UNUSED static const int64_t env = 0;
                             tmp, val_s, tmp
                         ));
                     }
-                    ("console", CType::F32 | CType::F64) => self
-                        .out
-                        .push_str(&format!("printf(\"[console] %.3f\\n\", (double)({}));\n", val_s)),
+                    ("console", CType::F32 | CType::F64) => match self.infer_temp_display_unit(value) {
+                        Some("degC" | "TempC") => self.out.push_str(&format!(
+                            "printf(\"[console] %.3f °C\\n\", (double)({}) - 273.15);\n",
+                            val_s
+                        )),
+                        Some("degF" | "TempF") => self.out.push_str(&format!(
+                            "printf(\"[console] %.3f °F\\n\", ((double)({}) - 273.15) * 9.0 / 5.0 + 32.0);\n",
+                            val_s
+                        )),
+                        Some("DeltaC" | "DeltaCelsius") => self.out.push_str(&format!(
+                            "printf(\"[console] %.3f Δ°C\\n\", (double)({}));\n",
+                            val_s
+                        )),
+                        Some("K" | "Kelvin") => self.out.push_str(&format!(
+                            "printf(\"[console] %.3f K\\n\", (double)({}));\n",
+                            val_s
+                        )),
+                        _ => self
+                            .out
+                            .push_str(&format!("printf(\"[console] %.3f\\n\", (double)({}));\n", val_s)),
+                    },
                     ("console", CType::U8 | CType::U16 | CType::U32 | CType::U64) => self
                         .out
                         .push_str(&format!("printf(\"[console] %llu\\n\", (unsigned long long)({}));\n", val_s)),
@@ -3232,10 +3380,11 @@ MULK_UNUSED static const int64_t env = 0;
                 let s = self.emit_expr(start);
                 let e = self.emit_expr(end);
                 let cmp = if *inclusive { "<=" } else { "<" };
+                let c_var = c_safe_var(var);
                 self.indent(level);
                 self.out.push_str(&format!(
                     "for (int64_t {} = {}; {} {} {}; ++{}) {{\n",
-                    var, s, var, cmp, e, var
+                    c_var, s, c_var, cmp, e, c_var
                 ));
                 self.loop_cleanup_depths.push(self.cleanup_frames.len());
                 self.emit_block(body, level + 1);
@@ -3249,6 +3398,7 @@ MULK_UNUSED static const int64_t env = 0;
                 let it_ty = self.infer_expr_type(iter);
                 let it_s = self.emit_expr_stmt_prep(iter, level);
                 let idx = self.next_tmp("fi");
+                let c_var = c_safe_var(var);
                 match it_ty {
                     CType::List(elem) => {
                         self.ensure_f2_type_def(&CType::List(elem.clone()));
@@ -3261,7 +3411,7 @@ MULK_UNUSED static const int64_t env = 0;
                         self.indent(level + 1);
                         self.out.push_str(&format!(
                             "MULK_UNUSED {} {} = ({}).data[{}];\n",
-                            elem.as_c(), var, it_s, idx
+                            elem.as_c(), c_var, it_s, idx
                         ));
                         self.loop_cleanup_depths.push(self.cleanup_frames.len());
                         self.emit_block(body, level + 1);
@@ -3280,7 +3430,7 @@ MULK_UNUSED static const int64_t env = 0;
                         self.indent(level + 1);
                         self.out.push_str(&format!(
                             "MULK_UNUSED int64_t {} = (int64_t)(({}).data[{}]);\n",
-                            var, it_s, idx
+                            c_var, it_s, idx
                         ));
                         self.loop_cleanup_depths.push(self.cleanup_frames.len());
                         self.emit_block(body, level + 1);
@@ -3298,7 +3448,7 @@ MULK_UNUSED static const int64_t env = 0;
                         self.indent(level + 1);
                         self.out.push_str(&format!(
                             "MULK_UNUSED {} {} = ({})[{}];\n",
-                            elem.as_c(), var, it_s, idx
+                            elem.as_c(), c_var, it_s, idx
                         ));
                         self.loop_cleanup_depths.push(self.cleanup_frames.len());
                         self.emit_block(body, level + 1);
@@ -3343,7 +3493,7 @@ MULK_UNUSED static const int64_t env = 0;
                 else_block,
                 ..
             } => {
-                let c = self.emit_expr(cond);
+                let c = self.emit_expr_stmt_prep(cond, level);
                 let cond_trimmed = if c.starts_with('(') && c.ends_with(')') {
                     &c[1..c.len() - 1]
                 } else {
@@ -3386,7 +3536,7 @@ MULK_UNUSED static const int64_t env = 0;
                 self.out.push_str(&format!(
                     "{} {} = {}.value;\n",
                     inner_ty.as_c(),
-                    name,
+                    c_safe_var(name),
                     opt_tmp
                 ));
                 let saved = self.var_types.insert(name.clone(), inner_ty);
@@ -3693,7 +3843,7 @@ MULK_UNUSED static const int64_t env = 0;
                             self.out.push_str(&format!(
                                 "MULK_UNUSED {} {} = {}.data.{}.f{};\n",
                                 cty.as_c(),
-                                bname,
+                                c_safe_var(bname),
                                 subj_tmp,
                                 vp,
                                 fi
@@ -3926,7 +4076,8 @@ MULK_UNUSED static const int64_t env = 0;
                     return orm_s;
                 }
                 if args.iter().any(|a| self.expr_needs_stmt_prep(&a.value)) {
-                    let prepped_args: Vec<(String, CType)> = args
+                    let ordered_args = self.reorder_call_args(callee, args);
+                    let prepped_args: Vec<(String, CType)> = ordered_args
                         .iter()
                         .map(|a| {
                             let ty = self.infer_expr_type(&a.value);
@@ -3937,103 +4088,7 @@ MULK_UNUSED static const int64_t env = 0;
                             (t, ty)
                         })
                         .collect();
-                    if let ExprKind::Member { target, member } = &callee.kind {
-                    if let CType::Lock(inner) = self.infer_expr_type(target) {
-                        if matches!(member.as_str(), "withLock" | "update") && args.len() == 1 {
-                            self.ensure_f2_type_def(&CType::Lock(inner.clone()));
-                            let t_s = self.emit_expr(target);
-                            let fn_ty = self.infer_expr_type(&args[0].value);
-                            if let CType::Fn(ref ps, ref rt) = fn_ty {
-                                self.ensure_fn_typedef(ps, rt);
-                            }
-                            let ret_ty = match &fn_ty {
-                                CType::Fn(_, r) => *r.clone(),
-                                _ => *inner.clone(),
-                            };
-                            let fn_s = self.emit_expr_stmt_prep(&args[0].value, level);
-                            let fn_tmp = self.next_tmp("lfn");
-                            self.indent(level);
-                            self.out.push_str(&format!("{} {} = {};\n", fn_ty.as_c(), fn_tmp, fn_s));
-                            self.indent(level);
-                            self.out.push_str(&format!("pthread_mutex_lock(&({}).mu);\n", t_s));
-                            if ret_ty == CType::Void {
-                                self.indent(level);
-                                self.out.push_str(&format!("{}.call({}.env, ({}).value);\n", fn_tmp, fn_tmp, t_s));
-                                self.indent(level);
-                                self.out.push_str(&format!("pthread_mutex_unlock(&({}).mu);\n", t_s));
-                                return "0".to_string();
-                            }
-                            let res_tmp = self.next_tmp("lres");
-                            self.indent(level);
-                            if member == "update" {
-                                self.out.push_str(&format!(
-                                    "{} {} = {}.call({}.env, ({}).value);\n",
-                                    inner.as_c(), res_tmp, fn_tmp, fn_tmp, t_s
-                                ));
-                                self.indent(level);
-                                self.out.push_str(&format!("({}).value = {};\n", t_s, res_tmp));
-                            } else {
-                                self.out.push_str(&format!(
-                                    "{} {} = {}.call({}.env, ({}).value);\n",
-                                    ret_ty.as_c(), res_tmp, fn_tmp, fn_tmp, t_s
-                                ));
-                            }
-                            self.indent(level);
-                            self.out.push_str(&format!("pthread_mutex_unlock(&({}).mu);\n", t_s));
-                            return res_tmp;
-                        }
-                    }
-                    if let CType::ReadWrite(inner) = self.infer_expr_type(target) {
-                        if matches!(member.as_str(), "withRead" | "withWrite") && args.len() == 1 {
-                            self.ensure_f2_type_def(&CType::ReadWrite(inner.clone()));
-                            let t_s = self.emit_expr(target);
-                            let fn_ty = self.infer_expr_type(&args[0].value);
-                            if let CType::Fn(ref ps, ref rt) = fn_ty {
-                                self.ensure_fn_typedef(ps, rt);
-                            }
-                            let ret_ty = match &fn_ty {
-                                CType::Fn(_, r) => *r.clone(),
-                                _ => *inner.clone(),
-                            };
-                            let fn_s = self.emit_expr_stmt_prep(&args[0].value, level);
-                            let fn_tmp = self.next_tmp("rwfn");
-                            self.indent(level);
-                            self.out.push_str(&format!("{} {} = {};\n", fn_ty.as_c(), fn_tmp, fn_s));
-                            self.indent(level);
-                            if member == "withRead" {
-                                self.out.push_str(&format!("pthread_rwlock_rdlock(&({}).rw);\n", t_s));
-                            } else {
-                                self.out.push_str(&format!("pthread_rwlock_wrlock(&({}).rw);\n", t_s));
-                            }
-                            if ret_ty == CType::Void {
-                                self.indent(level);
-                                self.out.push_str(&format!("{}.call({}.env, ({}).value);\n", fn_tmp, fn_tmp, t_s));
-                                self.indent(level);
-                                self.out.push_str(&format!("pthread_rwlock_unlock(&({}).rw);\n", t_s));
-                                return "0".to_string();
-                            }
-                            let res_tmp = self.next_tmp("rwres");
-                            self.indent(level);
-                            if member == "withWrite" {
-                                self.out.push_str(&format!(
-                                    "{} {} = {}.call({}.env, ({}).value);\n",
-                                    inner.as_c(), res_tmp, fn_tmp, fn_tmp, t_s
-                                ));
-                                self.indent(level);
-                                self.out.push_str(&format!("({}).value = {};\n", t_s, res_tmp));
-                            } else {
-                                self.out.push_str(&format!(
-                                    "{} {} = {}.call({}.env, ({}).value);\n",
-                                    ret_ty.as_c(), res_tmp, fn_tmp, fn_tmp, t_s
-                                ));
-                            }
-                            self.indent(level);
-                            self.out.push_str(&format!("pthread_rwlock_unlock(&({}).rw);\n", t_s));
-                            return res_tmp;
-                        }
-                    }
-                }
-                if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if let ExprKind::Ident(fn_name) = &callee.kind {
                         if fn_name == "assert" && prepped_args.len() == 1 {
                             return format!("mulk_assert((bool)({}), {})", prepped_args[0].0, expr.span.line);
                         }
@@ -4060,7 +4115,30 @@ MULK_UNUSED static const int64_t env = 0;
                     }
                     let arg_strs: Vec<String> = prepped_args.into_iter().map(|(s, _)| s).collect();
                     let callee_s = match &callee.kind {
-                        ExprKind::Ident(s) => self.c_fn_names.get(s).cloned().unwrap_or_else(|| s.clone()),
+                        ExprKind::Ident(s) => {
+                            if let Some(gf) = self.generic_funcs.get(s).cloned() {
+                                let arg_tys: Vec<CType> = args.iter().map(|a| self.infer_expr_type(&a.value)).collect();
+                                let tvec: Vec<CType> = gf
+                                    .type_params
+                                    .iter()
+                                    .map(|tp| {
+                                        gf.params
+                                            .iter()
+                                            .zip(&arg_tys)
+                                            .find(|(p, _)| &p.ty.name == tp)
+                                            .map(|(_, t)| t.clone())
+                                            .unwrap_or(CType::I64)
+                                    })
+                                    .collect();
+                                if let Some((mangled, _)) = self.mono_calls.get(&(s.clone(), tvec)) {
+                                    mangled.clone()
+                                } else {
+                                    self.c_fn_names.get(s).cloned().unwrap_or_else(|| s.clone())
+                                }
+                            } else {
+                                self.c_fn_names.get(s).cloned().unwrap_or_else(|| s.clone())
+                            }
+                        }
                         _ => self.emit_expr(callee),
                     };
                     return format!("{}({})", callee_s, arg_strs.join(", "));
@@ -4136,41 +4214,56 @@ MULK_UNUSED static const int64_t env = 0;
                 body,
                 ..
             } => self.emit_closure_prep(params, param_types, return_type.as_ref(), body, level),
-            ExprKind::Binary { op, left, right } if matches!(op, BinaryOp::Add | BinaryOp::Sub) => {
-                let lt = self.infer_expr_type(left);
-                let rt = self.infer_expr_type(right);
-                if let (CType::Tensor(r, c), CType::Tensor(r2, c2)) = (lt, rt) {
-                    if r == r2 && c == c2 {
-                        let ls = self.emit_expr_stmt_prep(left, level);
-                        let rs = self.emit_expr_stmt_prep(right, level);
-                        let tmp = self.next_tmp("ew");
-                        let c_op = if *op == BinaryOp::Add { '+' } else { '-' };
-                        self.indent(level);
-                        self.out.push_str(&format!("MulkTensor_{}x{} {};\n", r, c, tmp));
-                        self.indent(level);
-                        self.out.push_str(&format!(
-                            "for (size_t __i = 0; __i < {}; ++__i) {}.data[__i] = {}.data[__i] {} {}.data[__i];\n",
-                            r * c, tmp, ls, c_op, rs
-                        ));
-                        return tmp;
-                    }
+            ExprKind::RecordLit { name, fields } => {
+                let rec_decl = self.records.get(name).cloned();
+                let prepped: Vec<(&str, &Expr, String)> = fields
+                    .iter()
+                    .map(|(k, v)| {
+                        let f_cty = rec_decl
+                            .as_ref()
+                            .and_then(|r| r.fields.iter().find(|fl| &fl.name == k))
+                            .map(|fl| map_record_field_type(&fl.ty));
+                        let s = if matches!(f_cty, Some(CType::OptOwn(_)) | Some(CType::OptNamed(_)) | Some(CType::OptF64) | Some(CType::OptStr)) && is_none_call(v) {
+                            String::new()
+                        } else {
+                            self.emit_expr_stmt_prep(v, level)
+                        };
+                        (k.as_str(), v, s)
+                    })
+                    .collect();
+                self.finish_record_lit(name, prepped)
+            }
+            ExprKind::Binary { op, left, right }
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                    && matches!(
+                        (self.infer_expr_type(left), self.infer_expr_type(right)),
+                        (CType::Tensor(r, c), CType::Tensor(r2, c2)) if r == r2 && c == c2
+                    ) =>
+            {
+                if let (CType::Tensor(r, c), CType::Tensor(_, _)) =
+                    (self.infer_expr_type(left), self.infer_expr_type(right))
+                {
+                    let ls = self.emit_expr_stmt_prep(left, level);
+                    let rs = self.emit_expr_stmt_prep(right, level);
+                    let tmp = self.next_tmp("ew");
+                    let c_op = if *op == BinaryOp::Add { '+' } else { '-' };
+                    self.indent(level);
+                    self.out.push_str(&format!("MulkTensor_{}x{} {};\n", r, c, tmp));
+                    self.indent(level);
+                    self.out.push_str(&format!(
+                        "for (size_t __i = 0; __i < {}; ++__i) {}.data[__i] = {}.data[__i] {} {}.data[__i];\n",
+                        r * c, tmp, ls, c_op, rs
+                    ));
+                    return tmp;
                 }
-                self.emit_expr(expr)
+                unreachable!()
             }
             ExprKind::Binary { op, left, right }
                 if self.expr_needs_stmt_prep(left) || self.expr_needs_stmt_prep(right) =>
             {
                 let ls = self.emit_expr_stmt_prep(left, level);
                 let rs = self.emit_expr_stmt_prep(right, level);
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-                    && self.infer_expr_type(left) == CType::Str
-                    && self.infer_expr_type(right) == CType::Str
-                {
-                    let cmp_op = if *op == BinaryOp::Eq { "==" } else { "!=" };
-                    format!("(strcmp(({}) ? ({}) : \"\", ({}) ? ({}) : \"\") {} 0)", ls, ls, rs, rs, cmp_op)
-                } else {
-                    format!("({} {} {})", ls, op, rs)
-                }
+                self.emit_binary_with_operands(op, left, right, ls, rs, expr.span.line)
             }
             ExprKind::Paren(inner) if self.expr_needs_stmt_prep(inner) => {
                 format!("({})", self.emit_expr_stmt_prep(inner, level))
@@ -4701,10 +4794,15 @@ MULK_UNUSED static const int64_t env = 0;
     fn emit_expr(&self, expr: &Expr) -> String {
         match &expr.kind {
             ExprKind::Ident(s) => {
-                if self.active_edit_vars.contains(s) {
-                    format!("(*{})", s)
+                let cname = if self.var_types.contains_key(s) {
+                    c_safe_var(s)
                 } else {
                     s.clone()
+                };
+                if self.active_edit_vars.contains(s) {
+                    format!("(*{})", cname)
+                } else {
+                    cname
                 }
             }
             ExprKind::Int { raw, unit } => {
@@ -4750,110 +4848,9 @@ MULK_UNUSED static const int64_t env = 0;
                 UnaryOp::Not => format!("(!{})", self.emit_expr(inner)),
             },
             ExprKind::Binary { op, left, right } => {
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-                    && self.infer_expr_type(left) == CType::Str
-                    && self.infer_expr_type(right) == CType::Str
-                {
-                    let ls = self.emit_expr(left);
-                    let rs = self.emit_expr(right);
-                    let cmp_op = if *op == BinaryOp::Eq { "==" } else { "!=" };
-                    return format!(
-                        "(strcmp(({}) ? ({}) : \"\", ({}) ? ({}) : \"\") {} 0)",
-                        ls, ls, rs, rs, cmp_op
-                    );
-                }
-                if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-                    let lt = self.infer_expr_type(left);
-                    let rt = self.infer_expr_type(right);
-                    let ls = self.emit_expr(left);
-                    let rs = self.emit_expr(right);
-                    let is_float =
-                        matches!(lt, CType::F32 | CType::F64) || matches!(rt, CType::F32 | CType::F64);
-                    let is_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
-                        && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
-                    if *op == BinaryOp::Div {
-                        if is_float {
-                            return format!(
-                                "mulk_div_f64((double)({}), (double)({}), {})",
-                                ls, rs, expr.span.line
-                            );
-                        } else if is_unsigned {
-                            return format!(
-                                "mulk_div_u64((uint64_t)({}), (uint64_t)({}), {})",
-                                ls, rs, expr.span.line
-                            );
-                        } else {
-                            return format!(
-                                "mulk_div_i64((int64_t)({}), (int64_t)({}), {})",
-                                ls, rs, expr.span.line
-                            );
-                        }
-                    } else if is_unsigned {
-                        return format!(
-                            "mulk_mod_u64((uint64_t)({}), (uint64_t)({}), {})",
-                            ls, rs, expr.span.line
-                        );
-                    } else {
-                        return format!(
-                            "mulk_mod_i64((int64_t)({}), (int64_t)({}), {})",
-                            ls, rs, expr.span.line
-                        );
-                    }
-                }
-                if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
-                    let lt = self.infer_expr_type(left);
-                    let rt = self.infer_expr_type(right);
-                    let ls = self.emit_expr(left);
-                    let rs = self.emit_expr(right);
-                    let is_int_l = matches!(lt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
-                    let is_int_r = matches!(rt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
-                    if is_int_l && is_int_r {
-                        let both_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
-                            && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
-                        if both_unsigned {
-                            let fn_u = match op {
-                                BinaryOp::Add => "mulk_add_u64",
-                                BinaryOp::Sub => "mulk_sub_u64",
-                                BinaryOp::Mul => "mulk_mul_u64",
-                                _ => unreachable!(),
-                            };
-                            let expr_s = format!(
-                                "{fn_u}((uint64_t)({ls}), (uint64_t)({rs}), {})",
-                                expr.span.line
-                            );
-                            if lt == rt {
-                                match lt {
-                                    CType::U8 => return format!("mulk_narrow_u8((int64_t)({}), {})", expr_s, expr.span.line),
-                                    CType::U16 => return format!("mulk_narrow_u16((int64_t)({}), {})", expr_s, expr.span.line),
-                                    CType::U32 => return format!("mulk_narrow_u32((int64_t)({}), {})", expr_s, expr.span.line),
-                                    _ => {}
-                                }
-                            }
-                            return expr_s;
-                        }
-                        let fn_i = match op {
-                            BinaryOp::Add => "mulk_add_i64",
-                            BinaryOp::Sub => "mulk_sub_i64",
-                            BinaryOp::Mul => "mulk_mul_i64",
-                            _ => unreachable!(),
-                        };
-                        let expr_s = format!(
-                            "{fn_i}((int64_t)({ls}), (int64_t)({rs}), {})",
-                            expr.span.line
-                        );
-                        if lt == rt {
-                            match lt {
-                                CType::I8 => return format!("mulk_narrow_i8({}, {})", expr_s, expr.span.line),
-                                CType::I16 => return format!("mulk_narrow_i16({}, {})", expr_s, expr.span.line),
-                                CType::I32 => return format!("mulk_narrow_i32({}, {})", expr_s, expr.span.line),
-                                _ => {}
-                            }
-                        }
-                        return expr_s;
-                    }
-                    return format!("({} {} {})", ls, op, rs);
-                }
-                format!("({} {} {})", self.emit_expr(left), op, self.emit_expr(right))
+                let ls = self.emit_expr(left);
+                let rs = self.emit_expr(right);
+                self.emit_binary_with_operands(op, left, right, ls, rs, expr.span.line)
             }
             ExprKind::Paren(inner) => format!("({})", self.emit_expr(inner)),
             ExprKind::LeadingDot(name) => {
@@ -4974,10 +4971,11 @@ MULK_UNUSED static const int64_t env = 0;
                         return format!("{}_{}", e, member);
                     }
                 }
+                let sf = c_safe_field(member);
                 if matches!(self.infer_expr_type(target), CType::Own(_)) {
-                    return format!("({})->{}", self.emit_expr(target), member);
+                    return format!("({})->{}", self.emit_expr(target), sf);
                 }
-                format!("{}.{}", self.emit_expr(target), member)
+                format!("{}.{}", self.emit_expr(target), sf)
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Member { target, member } = &callee.kind {
@@ -5168,6 +5166,7 @@ MULK_UNUSED static const int64_t env = 0;
                             "get" | "load" if args.is_empty() => return format!("atomic_load(&({}).val)", t_s),
                             "set" | "store" if args.len() == 1 => return format!("(atomic_store(&({}).val, ({})), 0LL)", t_s, self.emit_expr(&args[0].value)),
                             "add" if args.len() == 1 => return format!("mulk_{}_add(&({}), {})", m_sfx, t_s, self.emit_expr(&args[0].value)),
+                            "wrappingAdd" if args.len() == 1 => return format!("mulk_{}_wrap_add(&({}), {})", m_sfx, t_s, self.emit_expr(&args[0].value)),
                             "swap" if args.len() == 1 => return format!("atomic_exchange(&({}).val, ({}))", t_s, self.emit_expr(&args[0].value)),
                             "compareExchange" if args.len() == 2 => return format!("mulk_{}_cas(&({}), {}, {})", m_sfx, t_s, self.emit_expr(&args[0].value), self.emit_expr(&args[1].value)),
                             _ => {}
@@ -5529,7 +5528,8 @@ MULK_UNUSED static const int64_t env = 0;
                     ExprKind::Ident(s) => self.func_param_edit.get(s).cloned().unwrap_or_default(),
                     _ => Vec::new(),
                 };
-                let arg_list: Vec<String> = args
+                let ordered_args = self.reorder_call_args(callee, args);
+                let arg_list: Vec<String> = ordered_args
                     .iter()
                     .enumerate()
                     .map(|(idx, a)| {
@@ -5545,7 +5545,7 @@ MULK_UNUSED static const int64_t env = 0;
                             }
                             if let ExprKind::Ident(id) = &inner.kind {
                                 if self.active_edit_vars.contains(id) {
-                                    return id.clone();
+                                    return c_safe_var(id);
                                 }
                             }
                             format!("&({})", self.emit_expr(inner))
@@ -5588,29 +5588,22 @@ MULK_UNUSED static const int64_t env = 0;
             }
             ExprKind::RecordLit { name, fields } => {
                 let rec_decl = self.records.get(name).cloned();
-                let parts: Vec<String> = fields
+                let rendered: Vec<(&str, &Expr, String)> = fields
                     .iter()
                     .map(|(k, v)| {
                         let f_cty = rec_decl
                             .as_ref()
                             .and_then(|r| r.fields.iter().find(|fl| &fl.name == k))
                             .map(|fl| map_record_field_type(&fl.ty));
-                        let val_s = match f_cty {
-                            Some(CType::OptOwn(ref inner)) if is_none_call(v) => format!(
-                                "((MulkOptOwn_{}){{ .has_value = false, .value = NULL }})",
-                                inner.mangle_suffix()
-                            ),
-                            Some(CType::OptNamed(ref rn)) if is_none_call(v) => {
-                                format!("((MulkOpt_{}){{ .has_value = false }})", rn)
-                            }
-                            Some(CType::OptF64) if is_none_call(v) => "mulk_none_f64()".to_string(),
-                            Some(CType::OptStr) if is_none_call(v) => "mulk_none_str()".to_string(),
-                            _ => self.emit_expr(v),
+                        let s = if matches!(f_cty, Some(CType::OptOwn(_)) | Some(CType::OptNamed(_)) | Some(CType::OptF64) | Some(CType::OptStr)) && is_none_call(v) {
+                            String::new()
+                        } else {
+                            self.emit_expr(v)
                         };
-                        format!(".{} = {}", k, val_s)
+                        (k.as_str(), v, s)
                     })
                     .collect();
-                format!("({}){{ {} }}", name, parts.join(", "))
+                self.finish_record_lit(name, rendered)
             }
             ExprKind::Match { subject, arms } => {
                 if arms.is_empty() {
@@ -5735,6 +5728,192 @@ MULK_UNUSED static const int64_t env = 0;
                 out
             }
         }
+    }
+
+    fn emit_binary_with_operands(
+        &self,
+        op: &BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        ls: String,
+        rs: String,
+        line: usize,
+    ) -> String {
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && self.infer_expr_type(left) == CType::Str
+            && self.infer_expr_type(right) == CType::Str
+        {
+            let cmp_op = if *op == BinaryOp::Eq { "==" } else { "!=" };
+            return format!(
+                "(strcmp(({}) ? ({}) : \"\", ({}) ? ({}) : \"\") {} 0)",
+                ls, ls, rs, rs, cmp_op
+            );
+        }
+        if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+            let lt = self.infer_expr_type(left);
+            let rt = self.infer_expr_type(right);
+            let is_float =
+                matches!(lt, CType::F32 | CType::F64) || matches!(rt, CType::F32 | CType::F64);
+            let is_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
+                && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
+            if *op == BinaryOp::Div {
+                if is_float {
+                    return format!("mulk_div_f64((double)({}), (double)({}), {})", ls, rs, line);
+                } else if is_unsigned {
+                    return format!("mulk_div_u64((uint64_t)({}), (uint64_t)({}), {})", ls, rs, line);
+                } else {
+                    return format!("mulk_div_i64((int64_t)({}), (int64_t)({}), {})", ls, rs, line);
+                }
+            } else if is_unsigned {
+                return format!("mulk_mod_u64((uint64_t)({}), (uint64_t)({}), {})", ls, rs, line);
+            } else {
+                return format!("mulk_mod_i64((int64_t)({}), (int64_t)({}), {})", ls, rs, line);
+            }
+        }
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+            let lt = self.infer_expr_type(left);
+            let rt = self.infer_expr_type(right);
+            let is_int_l = matches!(lt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
+            let is_int_r = matches!(rt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
+            if is_int_l && is_int_r {
+                let both_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
+                    && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
+                if both_unsigned {
+                    let fn_u = match op {
+                        BinaryOp::Add => "mulk_add_u64",
+                        BinaryOp::Sub => "mulk_sub_u64",
+                        BinaryOp::Mul => "mulk_mul_u64",
+                        _ => unreachable!(),
+                    };
+                    let expr_s = format!("{fn_u}((uint64_t)({ls}), (uint64_t)({rs}), {line})");
+                    if lt == rt {
+                        match lt {
+                            CType::U8 => return format!("mulk_narrow_u8((int64_t)({}), {})", expr_s, line),
+                            CType::U16 => return format!("mulk_narrow_u16((int64_t)({}), {})", expr_s, line),
+                            CType::U32 => return format!("mulk_narrow_u32((int64_t)({}), {})", expr_s, line),
+                            _ => {}
+                        }
+                    }
+                    return expr_s;
+                }
+                let fn_i = match op {
+                    BinaryOp::Add => "mulk_add_i64",
+                    BinaryOp::Sub => "mulk_sub_i64",
+                    BinaryOp::Mul => "mulk_mul_i64",
+                    _ => unreachable!(),
+                };
+                let expr_s = format!("{fn_i}((int64_t)({ls}), (int64_t)({rs}), {line})");
+                if lt == rt {
+                    match lt {
+                        CType::I8 => return format!("mulk_narrow_i8({}, {})", expr_s, line),
+                        CType::I16 => return format!("mulk_narrow_i16({}, {})", expr_s, line),
+                        CType::I32 => return format!("mulk_narrow_i32({}, {})", expr_s, line),
+                        _ => {}
+                    }
+                }
+                return expr_s;
+            }
+        }
+        format!("({} {} {})", ls, op, rs)
+    }
+
+    fn reorder_call_args<'a>(&self, callee: &Expr, args: &'a [CallArg]) -> Vec<&'a CallArg> {
+        if args.iter().any(|a| a.label.is_some()) {
+            if let ExprKind::Ident(fn_name) = &callee.kind {
+                if let Some(pnames) = self.func_param_names.get(fn_name) {
+                    if pnames.len() == args.len() {
+                        let mut slots: Vec<Option<&'a CallArg>> = vec![None; pnames.len()];
+                        for (i, a) in args.iter().enumerate() {
+                            if let Some(lbl) = &a.label {
+                                if let Some(pi) = pnames.iter().position(|n| n == lbl) {
+                                    slots[pi] = Some(a);
+                                }
+                            } else if i < slots.len() {
+                                slots[i] = Some(a);
+                            }
+                        }
+                        if slots.iter().all(|s| s.is_some()) {
+                            return slots.into_iter().flatten().collect();
+                        }
+                    }
+                }
+            }
+        }
+        args.iter().collect()
+    }
+
+    fn wrap_field_limit(&self, rec_name: &str, rf: &FieldDecl, val_s: String, line: usize) -> String {
+        let Some((lo, hi)) = &rf.limit else {
+            return val_s;
+        };
+        let lo_s = self.emit_expr(lo);
+        let hi_s = self.emit_expr(hi);
+        match map_record_field_type(&rf.ty) {
+            CType::Str => format!(
+                "mulk_check_limit_str({}, (int64_t)({}), (int64_t)({}), {:?}, {:?}, {})",
+                val_s, lo_s, hi_s, rec_name, rf.name, line
+            ),
+            CType::F32 | CType::F64 => format!(
+                "mulk_check_limit_f64((double)({}), (double)({}), (double)({}), {:?}, {:?}, {})",
+                val_s, lo_s, hi_s, rec_name, rf.name, line
+            ),
+            CType::I8 | CType::I16 | CType::I32 | CType::I64
+            | CType::U8 | CType::U16 | CType::U32 | CType::U64 => format!(
+                "mulk_check_limit_i64((int64_t)({}), (int64_t)({}), (int64_t)({}), {:?}, {:?}, {})",
+                val_s, lo_s, hi_s, rec_name, rf.name, line
+            ),
+            _ => val_s,
+        }
+    }
+
+    fn finish_record_lit(&self, name: &str, fields: Vec<(&str, &Expr, String)>) -> String {
+        let rec_decl = self.records.get(name);
+        let parts: Vec<String> = fields
+            .into_iter()
+            .map(|(k, v, raw_s)| {
+                let rf_opt = rec_decl.and_then(|r| r.fields.iter().find(|fl| fl.name == k));
+                let f_cty = rf_opt.map(|fl| map_record_field_type(&fl.ty));
+                let rendered = match f_cty {
+                    Some(CType::OptOwn(ref inner)) if is_none_call(v) => format!(
+                        "((MulkOptOwn_{}){{ .has_value = false, .value = NULL }})",
+                        inner.mangle_suffix()
+                    ),
+                    Some(CType::OptNamed(ref rn)) if is_none_call(v) => {
+                        format!("((MulkOpt_{}){{ .has_value = false }})", rn)
+                    }
+                    Some(CType::OptF64) if is_none_call(v) => "mulk_none_f64()".to_string(),
+                    Some(CType::OptStr) if is_none_call(v) => "mulk_none_str()".to_string(),
+                    _ => raw_s,
+                };
+                let val_s = if let Some(rf) = rf_opt {
+                    let narrowed = wrap_narrow_cast(&map_record_field_type(&rf.ty), rendered, v.span.line);
+                    if !rec_decl.is_some_and(|r| r.is_table) {
+                        self.wrap_field_limit(name, rf, narrowed, v.span.line)
+                    } else {
+                        narrowed
+                    }
+                } else {
+                    rendered
+                };
+                format!(".{} = {}", c_safe_field(k), val_s)
+            })
+            .collect();
+        format!("({}){{ {} }}", name, parts.join(", "))
+    }
+}
+
+fn is_affine_temp_name(name: &str) -> bool {
+    matches!(
+        name,
+        "TempC" | "degC" | "TempF" | "degF" | "DeltaC" | "DeltaCelsius" | "Kelvin" | "K"
+    )
+}
+
+fn wrap_narrow_cast_if(cty: &Option<CType>, expr_s: String, line: usize) -> String {
+    if let Some(ref c) = cty {
+        wrap_narrow_cast(c, expr_s, line)
+    } else {
+        expr_s
     }
 }
 
@@ -6458,8 +6637,9 @@ impl CGen {
                     "typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;\n\
                      MULK_UNUSED static inline MulkBytes mulk_bytes_new(void) { return (MulkBytes){ NULL, 0, 0 }; }\n\
                      MULK_UNUSED static inline int64_t mulk_bytes_add_byte(MulkBytes* b, int64_t byte_v) {\n\
+                     \x20   if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.addByte value %lld out of 0..255 range\\n\", (long long)byte_v); exit(1); }\n\
                      \x20   if (b->len >= b->cap) { int64_t nc = b->cap ? b->cap * 2 : 32; b->data = (uint8_t*)mulk_heap_realloc(b->data, (size_t)nc); b->cap = nc; }\n\
-                     \x20   b->data[b->len++] = (uint8_t)(byte_v & 0xFF); return b->len;\n\
+                     \x20   b->data[b->len++] = (uint8_t)byte_v; return b->len;\n\
                      }\n\
                      MULK_UNUSED static inline int64_t mulk_bytes_add_str(MulkBytes* b, const char* s) {\n\
                      \x20   if (!s) s = \"\"; for (const unsigned char* p = (const unsigned char*)s; *p; ++p) mulk_bytes_add_byte(b, *p);\n\
@@ -6471,8 +6651,9 @@ impl CGen {
                      }\n\
                      MULK_UNUSED static inline int64_t mulk_bytes_set(MulkBytes* b, int64_t idx, int64_t byte_v, int line) {\n\
                      \x20   if (idx < 0 || idx >= b->len) { fprintf(stderr, \"panic: Bytes index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)b->len, line); exit(1); }\n\
-                     \x20   b->data[idx] = (uint8_t)(byte_v & 0xFF); return 0;\n\
-                     }\n\
+                     \x20   if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.set value %lld out of 0..255 range at line %d\\n\", (long long)byte_v, line); exit(1); }\n\
+                     \x20   b->data[idx] = (uint8_t)byte_v; return 0;\n\
+                     }\n\\
                      MULK_UNUSED static inline MulkBytes mulk_bytes_slice(const MulkBytes* b, int64_t start, int64_t end, int line) {\n\
                      \x20   if (start < 0 || end < start || end > b->len) { fprintf(stderr, \"panic: Bytes slice %lld..%lld out of bounds (len=%lld) at line %d\\n\", (long long)start, (long long)end, (long long)b->len, line); exit(1); }\n\
                      \x20   MulkBytes out = mulk_bytes_new(); for (int64_t i = start; i < end; ++i) mulk_bytes_add_byte(&out, b->data[i]);\n\
@@ -6505,7 +6686,8 @@ impl CGen {
                 self.fn_typedef_buf.push_str(&format!(
                     "typedef struct {key} {{ _Atomic {ic} val; }} {key};\n\
                      MULK_UNUSED static inline {key} mulk_{m}_new({ic} v) {{ {key} a; atomic_init(&a.val, v); return a; }}\n\
-                     MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ return atomic_fetch_add(&a->val, d) + d; }}\n\
+                     MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ {ic} cur = atomic_load(&a->val); for (;;) {{ {ic} next; if (__builtin_add_overflow(cur, d, &next)) {{ fprintf(stderr, \"panic: signed integer overflow in Atomic.add\\n\"); exit(1); }} if (atomic_compare_exchange_weak(&a->val, &cur, next)) return next; }} }}\n\
+                     MULK_UNUSED static inline {ic} mulk_{m}_wrap_add({key}* a, {ic} d) {{ return atomic_fetch_add(&a->val, d) + d; }}\n\
                      MULK_UNUSED static inline bool mulk_{m}_cas({key}* a, {ic} expected, {ic} desired) {{ return atomic_compare_exchange_strong(&a->val, &expected, desired); }}\n\n"
                 ));
             }
@@ -6538,6 +6720,7 @@ impl CGen {
             .iter()
             .map(|v| EnumVariant {
                 name: v.name.clone(),
+                field_names: v.field_names.clone(),
                 fields: v
                     .fields
                     .iter()
@@ -6881,7 +7064,7 @@ impl CGen {
         if !captures.is_empty() {
             let mut env_def = format!("typedef struct {} {{\n", env_struct);
             for (cname, cty) in &captures {
-                env_def.push_str(&format!("    {} {};\n", cty.as_c(), cname));
+                env_def.push_str(&format!("    {} {};\n", cty.as_c(), c_safe_var(cname)));
             }
             env_def.push_str(&format!("}} {};\n", env_struct));
             self.fn_typedef_buf.push_str(&env_def);
@@ -6889,7 +7072,7 @@ impl CGen {
 
         let mut fn_sig_params = vec!["void* __raw_env".to_string()];
         for (pname, pty) in params.iter().zip(&ps) {
-            fn_sig_params.push(format!("{} {}", pty.as_c(), pname));
+            fn_sig_params.push(format!("{} {}", pty.as_c(), c_safe_var(pname)));
             self.var_types.insert(pname.clone(), pty.clone());
         }
         for (cname, cty) in &captures {
@@ -6912,11 +7095,12 @@ impl CGen {
                 env_struct, env_struct
             ));
             for (cname, cty) in &captures {
+                let c_cname = c_safe_var(cname);
                 self.out.push_str(&format!(
                     "    {} {} = __cenv->{};\n",
                     cty.as_c(),
-                    cname,
-                    cname
+                    c_cname,
+                    c_cname
                 ));
             }
         }
@@ -6950,7 +7134,7 @@ impl CGen {
         self.out.push_str("}\n\n");
 
         let fn_src = std::mem::replace(&mut self.out, saved_out);
-        self.fn_typedef_buf.push_str(&fn_src);
+        self.fn_thunks_buf.push_str(&fn_src);
         self.var_types = saved_vt;
         self.cur_return_ctype = saved_ret_ty;
         self.cur_throws_struct = saved_throws;
@@ -6967,8 +7151,9 @@ impl CGen {
                 env_struct, env_var, env_struct, env_struct
             ));
             for (cname, _) in &captures {
+                let c_cname = c_safe_var(cname);
                 self.indent(level);
-                self.out.push_str(&format!("{}->{} = {};\n", env_var, cname, cname));
+                self.out.push_str(&format!("{}->{} = {};\n", env_var, c_cname, c_cname));
             }
             format!(
                 "(({}){{ .call = {}, .env = (void*){} }})",
@@ -7029,6 +7214,9 @@ impl CGen {
             }
             ExprKind::Binary { left, right, .. } => {
                 self.expr_needs_stmt_prep(left) || self.expr_needs_stmt_prep(right)
+            }
+            ExprKind::RecordLit { fields, .. } => {
+                fields.iter().any(|(_, v)| self.expr_needs_stmt_prep(v))
             }
             ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => {
                 self.expr_needs_stmt_prep(inner)

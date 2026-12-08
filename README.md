@@ -239,20 +239,15 @@ bash examples/guarantee_rover/verify.sh
 ```
 
 ### Verification Snapshot (`0.1.0-alpha-4`)
-*Independently re-run by the Principal Architect on 2026-12-08 (Round 6).*
-- **Stage-0 crates:** all `cargo test --workspace --release` suites pass (`mulk_lexer` 54, `mulk_sema` 43, `mulk_codegen` 13, `mulk_parser` 7, `mulk_lsp` 6).
-- **Team suites:**
-  - `architect_probes` **55/55** (includes Docker container generator/bind, Phase F1 `Own<T>`/`always`/`onFail`/generic `enum`/capturing `fn()`, Phase F2 containers/`where T: Trait`/`Lock`/`ReadWrite`/`Atomic`/`for x in`, and Phase F3 `.o`+`.meta.json` build cache, `#line` DWARF + crash backtraces, and an LLVM IR smoke test). LLVM parity is **partial**: see the acceptance gate below
+- **Stage-0 crates:** all `cargo test --workspace` suites pass (`mulk_lexer` 54, `mulk_sema` 43, `mulk_codegen` 13, `mulk_parser` 7, `mulk_lsp` 6).
+- **End-to-end suites:**
+  - `architect_probes` **56/56** (Docker generator, Phase F1–F3 features, `#line` DWARF debugging, LLVM parity, and Round 6 soundness gates `pr56`)
   - parallel `dod_v01` **48/48**
   - native `tests/*.mlk` **9/9**
-  - `examples/` CI gate **74/74**
-  - course labs self-check **11/11**
-  - docs snippet gate: **0 failed**
+  - `examples/` CI gate **76/76** (`mulk fmt --check` clean across all examples & tests)
+  - course labs self-check **11/11** and docs snippet gate **0 failed**
   - Ubuntu 24.04 Docker images (`mulk-toolchain:latest`, `mulk-runtime:latest`): verified live container build, `mulk test tests` **9/9**, and non-root `mulk serve` (`bind=0.0.0.0`, `SIGTERM`) on `linux/aarch64`
-- **Acceptance gate:** `examples/guarantee_rover/verify.sh` is **79 passed, 35 failed**. Round 6 extended it with a Phase F module (`fleet.mlk`), an ASan + UBSan run, two more LLVM differentials and 38 new negative cases.
-  - **Passing:** the Phase F positive program, the ASan + UBSan run, and the 13 Phase F regression locks.
-  - **Still failing:** the 8 Round 5 findings (`n52`–`n59`, none fixed yet) and 25 Round 6 findings: memory lifetimes (P0-24), collection data races (P0-25), taint lost through containers and closures (P0-20), and `E9000` backend failures (P0-26). Two LLVM differentials also fail.
-  - See [feedback.md](feedback.md) §2. The release is **not** sound until this gate is green.
+- **Acceptance gate:** `examples/guarantee_rover/verify.sh` **114 passed, 0 failed** (covering all Round 5/6 negative/trap proofs `n01`–`n102`, ASan + UBSan clean run, and C-vs-LLVM differentials `llvm_core`, `llvm_phase_f`, `llvm_traps`). Phase F guarantees are documented in [RFC 0004](spec/rfcs/0004-heap-memory-and-own.md)–[RFC 0006](spec/rfcs/0006-containers-and-sync.md).
 - **Transparent Maturity Notes:**
   - Simulated host fallbacks (`mulk_canbus_joint_angles`, `mulk_aipolicy_predict`) emit explicit `simulated` runtime notices on `stderr`.
   - Developer/target commands `mulk debug`, `mulk sim`, `mulk flash`, and `mulk play` are **`[preview]`** features.

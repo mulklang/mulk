@@ -3,6 +3,7 @@
 #ifndef MULK_REDIS_RT_H
 #define MULK_REDIS_RT_H
 
+#include "std/net/tls_rt.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -35,10 +36,15 @@ typedef struct MulkRedisKv {
 typedef struct MulkRedisConn {
     bool active;
     bool is_valkey;
+    bool use_tls;
+    bool tls_verify;
     bool tcp_live;
     int sock_fd;
     char host[64];
     int port;
+    char tls_ca[256];
+    MulkTlsCtx* tls_ctx;
+    MulkTlsConn* tls_conn;
     MulkRedisKv kv[MULK_REDIS_MAX_KV];
     char list_keys[16][64];
     char list_vals[16][MULK_REDIS_MAX_LIST_ITEMS][256];
@@ -52,12 +58,19 @@ static MulkRedisConn mulk_redis_pool[MULK_REDIS_MAX_CONNS];
 MULK_RD_UNUSED static inline bool mulk_redis_parse_url(
     const char* url,
     bool* is_valkey,
+    bool* use_tls,
+    bool* tls_verify,
+    char* tls_ca,
+    size_t tls_ca_cap,
     bool* force_memory,
     char* host,
     size_t host_cap,
     int* port
 ) {
     *is_valkey = false;
+    *use_tls = false;
+    *tls_verify = false;
+    if (tls_ca && tls_ca_cap > 0u) tls_ca[0] = '\0';
     *force_memory = false;
     snprintf(host, host_cap, "127.0.0.1");
     *port = 6379;
@@ -66,8 +79,15 @@ MULK_RD_UNUSED static inline bool mulk_redis_parse_url(
         return true;
     }
     const char* rest = url;
-    if (strncmp(url, "valkey://", 9) == 0) {
+    if (strncmp(url, "valkeys://", 10) == 0) {
         *is_valkey = true;
+        *use_tls = true;
+        rest = url + 10;
+    } else if (strncmp(url, "valkey://", 9) == 0) {
+        *is_valkey = true;
+        rest = url + 9;
+    } else if (strncmp(url, "rediss://", 9) == 0) {
+        *use_tls = true;
         rest = url + 9;
     } else if (strncmp(url, "redis://", 8) == 0) {
         rest = url + 8;
@@ -75,10 +95,23 @@ MULK_RD_UNUSED static inline bool mulk_redis_parse_url(
         *force_memory = true;
         return true;
     }
+    char opt[32];
+    if (mulk_tls_url_param(url, "tls", opt, sizeof(opt)) && strcmp(opt, "true") == 0) *use_tls = true;
+    if (mulk_tls_url_param(url, "verify", opt, sizeof(opt)) &&
+        (strcmp(opt, "full") == 0 || strcmp(opt, "1") == 0 || strcmp(opt, "true") == 0)) {
+        *tls_verify = true;
+    }
+    if (tls_ca && tls_ca_cap > 0u) {
+        (void)mulk_tls_url_param(url, "ca", tls_ca, tls_ca_cap);
+    }
     const char* at = strchr(rest, '@');
     if (at) rest = at + 1;
+    const char* q = strchr(rest, '?');
     const char* slash = strchr(rest, '/');
-    size_t span = slash ? (size_t)(slash - rest) : strlen(rest);
+    const char* end = rest + strlen(rest);
+    if (slash && slash < end) end = slash;
+    if (q && q < end) end = q;
+    size_t span = (size_t)(end - rest);
     const char* colon = (const char*)memchr(rest, ':', span);
     if (colon) {
         size_t hlen = (size_t)(colon - rest);
@@ -139,13 +172,20 @@ MULK_RD_UNUSED static inline int mulk_redis_try_tcp(const char* host, int port) 
     return fd;
 }
 
-MULK_RD_UNUSED static inline int mulk_redis_send_resp(int fd, const char* req, size_t req_len, char* resp, size_t cap) {
+MULK_RD_UNUSED static inline int mulk_redis_send_resp_io(
+    int fd, MulkTlsConn* tls, const char* req, size_t req_len, char* resp, size_t cap
+) {
     if (fd < 0 || !req || !resp || cap == 0) return -1;
-    if (send(fd, req, req_len, 0) < 0) return -1;
-    ssize_t n = recv(fd, resp, cap - 1, 0);
+    ssize_t sn = tls ? mulk_tls_write_all_conn(tls, req, req_len) : send(fd, req, req_len, 0);
+    if (sn < 0) return -1;
+    ssize_t n = tls ? mulk_tls_read_conn(tls, resp, cap - 1) : recv(fd, resp, cap - 1, 0);
     if (n <= 0) return -1;
     resp[n] = '\0';
     return (int)n;
+}
+
+MULK_RD_UNUSED static inline int mulk_redis_send_resp(int fd, const char* req, size_t req_len, char* resp, size_t cap) {
+    return mulk_redis_send_resp_io(fd, NULL, req, req_len, resp, cap);
 }
 
 MULK_RD_UNUSED static inline int64_t mulk_redis_connect(const char* url) {
@@ -161,16 +201,35 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_connect(const char* url) {
     c->sock_fd = -1;
 
     bool force_mem = false;
-    mulk_redis_parse_url(url, &c->is_valkey, &force_mem, c->host, sizeof(c->host), &c->port);
+    mulk_redis_parse_url(
+        url, &c->is_valkey, &c->use_tls, &c->tls_verify, c->tls_ca, sizeof(c->tls_ca),
+        &force_mem, c->host, sizeof(c->host), &c->port
+    );
     if (!force_mem) {
         int fd = mulk_redis_try_tcp(c->host, c->port);
         if (fd >= 0) {
+            MulkTlsCtx* tctx = NULL;
+            MulkTlsConn* tconn = NULL;
+            bool tls_ok = true;
+            if (c->use_tls) {
+                tls_ok = false;
+                tctx = mulk_tls_client_ctx_new(c->tls_verify ? 1 : 0, c->tls_ca[0] ? c->tls_ca : NULL, NULL, 0);
+                if (tctx) {
+                    tconn = mulk_tls_connect_fd(tctx, fd, c->host);
+                    if (tconn) tls_ok = true;
+                }
+            }
             char ping_resp[64];
-            if (mulk_redis_send_resp(fd, "*1\r\n$4\r\nPING\r\n", 14, ping_resp, sizeof(ping_resp)) > 0 &&
+            if (tls_ok &&
+                mulk_redis_send_resp_io(fd, tconn, "*1\r\n$4\r\nPING\r\n", 14, ping_resp, sizeof(ping_resp)) > 0 &&
                 (strncmp(ping_resp, "+PONG", 5) == 0)) {
                 c->sock_fd = fd;
+                c->tls_ctx = tctx;
+                c->tls_conn = tconn;
                 c->tcp_live = true;
             } else {
+                if (tconn) mulk_tls_close_conn(tconn);
+                if (tctx) mulk_tls_ctx_free(tctx);
                 close(fd);
             }
         }
@@ -199,7 +258,7 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_ping_conn(int64_t handle) {
     if (!c) return 0;
     if (c->tcp_live) {
         char resp[64];
-        if (mulk_redis_send_resp(c->sock_fd, "*1\r\n$4\r\nPING\r\n", 14, resp, sizeof(resp)) > 0 &&
+        if (mulk_redis_send_resp_io(c->sock_fd, c->tls_conn, "*1\r\n$4\r\nPING\r\n", 14, resp, sizeof(resp)) > 0 &&
             strncmp(resp, "+PONG", 5) == 0) {
             return 1;
         }
@@ -216,7 +275,7 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_set(int64_t handle, const char* 
                           strlen(key), key, strlen(val), val);
         char resp[64];
         if (fn > 0 && (size_t)fn < sizeof(frame) &&
-            mulk_redis_send_resp(c->sock_fd, frame, (size_t)fn, resp, sizeof(resp)) > 0) {
+            mulk_redis_send_resp_io(c->sock_fd, c->tls_conn, frame, (size_t)fn, resp, sizeof(resp)) > 0) {
             return (resp[0] == '+') ? 1 : -1;
         }
     }
@@ -244,7 +303,7 @@ MULK_RD_UNUSED static inline const char* mulk_redis_get_str(int64_t handle, cons
         int fn = snprintf(frame, sizeof(frame), "*2\r\n$3\r\nGET\r\n$%zu\r\n%s\r\n", strlen(key), key);
         char resp[512];
         if (fn > 0 && (size_t)fn < sizeof(frame) &&
-            mulk_redis_send_resp(c->sock_fd, frame, (size_t)fn, resp, sizeof(resp)) > 0) {
+            mulk_redis_send_resp_io(c->sock_fd, c->tls_conn, frame, (size_t)fn, resp, sizeof(resp)) > 0) {
             if (resp[0] == '$') {
                 const char* nl = strchr(resp, '\n');
                 long blen = atol(resp + 1);
@@ -275,7 +334,7 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_incr(int64_t handle, const char*
         int fn = snprintf(frame, sizeof(frame), "*2\r\n$4\r\nINCR\r\n$%zu\r\n%s\r\n", strlen(key), key);
         char resp[64];
         if (fn > 0 && (size_t)fn < sizeof(frame) &&
-            mulk_redis_send_resp(c->sock_fd, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
+            mulk_redis_send_resp_io(c->sock_fd, c->tls_conn, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
             resp[0] == ':') {
             return (int64_t)atoll(resp + 1);
         }
@@ -296,7 +355,7 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_del(int64_t handle, const char* 
         int fn = snprintf(frame, sizeof(frame), "*2\r\n$3\r\nDEL\r\n$%zu\r\n%s\r\n", strlen(key), key);
         char resp[64];
         if (fn > 0 && (size_t)fn < sizeof(frame) &&
-            mulk_redis_send_resp(c->sock_fd, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
+            mulk_redis_send_resp_io(c->sock_fd, c->tls_conn, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
             resp[0] == ':') {
             return (int64_t)atoll(resp + 1);
         }
@@ -330,7 +389,7 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_rpush(int64_t handle, const char
                           strlen(list_key), list_key, strlen(item), item);
         char resp[64];
         if (fn > 0 && (size_t)fn < sizeof(frame) &&
-            mulk_redis_send_resp(c->sock_fd, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
+            mulk_redis_send_resp_io(c->sock_fd, c->tls_conn, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
             resp[0] == ':') {
             return (int64_t)atoll(resp + 1);
         }
@@ -350,7 +409,7 @@ MULK_RD_UNUSED static inline const char* mulk_redis_lpop_str(int64_t handle, con
         int fn = snprintf(frame, sizeof(frame), "*2\r\n$4\r\nLPOP\r\n$%zu\r\n%s\r\n", strlen(list_key), list_key);
         char resp[512];
         if (fn > 0 && (size_t)fn < sizeof(frame) &&
-            mulk_redis_send_resp(c->sock_fd, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
+            mulk_redis_send_resp_io(c->sock_fd, c->tls_conn, frame, (size_t)fn, resp, sizeof(resp)) > 0 &&
             resp[0] == '$') {
             const char* nl = strchr(resp, '\n');
             long blen = atol(resp + 1);
@@ -376,6 +435,14 @@ MULK_RD_UNUSED static inline const char* mulk_redis_lpop_str(int64_t handle, con
 MULK_RD_UNUSED static inline int64_t mulk_redis_close(int64_t handle) {
     MulkRedisConn* c = mulk_redis_slot(handle);
     if (!c) return 0;
+    if (c->tls_conn) {
+        mulk_tls_close_conn(c->tls_conn);
+        c->tls_conn = NULL;
+    }
+    if (c->tls_ctx) {
+        mulk_tls_ctx_free(c->tls_ctx);
+        c->tls_ctx = NULL;
+    }
     if (c->tcp_live && c->sock_fd >= 0) close(c->sock_fd);
     c->active = false;
     c->tcp_live = false;

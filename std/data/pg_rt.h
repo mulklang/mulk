@@ -4,6 +4,7 @@
 #define MULK_PG_RT_H
 
 #include "std/crypto/sha256_rt.h"
+#include "std/net/tls_rt.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,8 +40,13 @@ typedef struct MulkPgRow {
 typedef struct MulkPgConn {
     bool active;
     bool tcp_live;
+    bool tls_live;
     bool in_tx;
     int sock_fd;
+    int tls_mode;
+    char tls_ca[256];
+    MulkTlsCtx* tls_ctx;
+    MulkTlsConn* tls_conn;
     char host[64];
     int port;
     char db[48];
@@ -141,7 +147,8 @@ MULK_PG_UNUSED static inline bool mulk_pg_parse_url(
     return mulk_pg_parse_url_auth(url, force_memory, host, host_cap, port, db, db_cap, user, user_cap, ignored, sizeof(ignored));
 }
 
-static inline ssize_t mulk_pg_safe_send(int fd, const void* buf, size_t len) {
+static inline ssize_t mulk_pg_stream_send(int fd, MulkTlsConn* tls, const void* buf, size_t len) {
+    if (tls) return mulk_tls_write_all_conn(tls, buf, len);
 #ifdef MSG_NOSIGNAL
     return send(fd, buf, len, MSG_NOSIGNAL);
 #else
@@ -149,19 +156,27 @@ static inline ssize_t mulk_pg_safe_send(int fd, const void* buf, size_t len) {
 #endif
 }
 
-static inline bool mulk_pg_recv_exact(int fd, uint8_t* buf, size_t need) {
+static inline ssize_t mulk_pg_safe_send(int fd, const void* buf, size_t len) {
+    return mulk_pg_stream_send(fd, NULL, buf, len);
+}
+
+static inline bool mulk_pg_stream_recv_exact(int fd, MulkTlsConn* tls, uint8_t* buf, size_t need) {
     size_t got = 0;
     while (got < need) {
-        ssize_t n = recv(fd, buf + got, need - got, 0);
+        ssize_t n = tls ? mulk_tls_read_conn(tls, buf + got, need - got) : recv(fd, buf + got, need - got, 0);
         if (n <= 0) return false;
         got += (size_t)n;
     }
     return true;
 }
 
-static inline int mulk_pg_read_msg(int fd, uint8_t* tag, uint8_t* payload, size_t cap, size_t* out_len) {
+static inline bool mulk_pg_recv_exact(int fd, uint8_t* buf, size_t need) {
+    return mulk_pg_stream_recv_exact(fd, NULL, buf, need);
+}
+
+static inline int mulk_pg_read_msg_tls(int fd, MulkTlsConn* tls, uint8_t* tag, uint8_t* payload, size_t cap, size_t* out_len) {
     uint8_t hdr[5];
-    if (!mulk_pg_recv_exact(fd, hdr, 5)) return -1;
+    if (!mulk_pg_stream_recv_exact(fd, tls, hdr, 5)) return -1;
     *tag = hdr[0];
     uint32_t mlen = 0;
     memcpy(&mlen, hdr + 1, 4);
@@ -169,21 +184,24 @@ static inline int mulk_pg_read_msg(int fd, uint8_t* tag, uint8_t* payload, size_
     if (mlen < 4u) return -1;
     size_t plen = (size_t)(mlen - 4u);
     if (plen <= cap) {
-        if (plen > 0 && !mulk_pg_recv_exact(fd, payload, plen)) return -1;
+        if (plen > 0 && !mulk_pg_stream_recv_exact(fd, tls, payload, plen)) return -1;
         *out_len = plen;
         return 0;
     }
-    /* Read what fits and drain any excess bytes safely */
-    if (!mulk_pg_recv_exact(fd, payload, cap)) return -1;
+    if (!mulk_pg_stream_recv_exact(fd, tls, payload, cap)) return -1;
     size_t rem = plen - cap;
     uint8_t sink[256];
     while (rem > 0) {
         size_t chunk = rem > sizeof(sink) ? sizeof(sink) : rem;
-        if (!mulk_pg_recv_exact(fd, sink, chunk)) return -1;
+        if (!mulk_pg_stream_recv_exact(fd, tls, sink, chunk)) return -1;
         rem -= chunk;
     }
     *out_len = cap;
     return 0;
+}
+
+static inline int mulk_pg_read_msg(int fd, uint8_t* tag, uint8_t* payload, size_t cap, size_t* out_len) {
+    return mulk_pg_read_msg_tls(fd, NULL, tag, payload, cap, out_len);
 }
 
 static inline size_t mulk_pg_b64_encode(const uint8_t* in, size_t len, char* out, size_t cap) {
@@ -229,7 +247,9 @@ static inline void mulk_pg_pbkdf2_sha256(
     }
 }
 
-static inline bool mulk_pg_scram_sha256(int fd, const char* user, const char* pass, const uint8_t* init_payload, size_t init_len) {
+static inline bool mulk_pg_scram_sha256_tls(
+    int fd, MulkTlsConn* tls, const char* user, const char* pass, const uint8_t* init_payload, size_t init_len
+) {
     if (!pass || !*pass) return false;
     /* Confirm server offered SCRAM-SHA-256 */
     bool has_scram = false;
@@ -272,13 +292,13 @@ static inline bool mulk_pg_scram_sha256(int fd, const char* user, const char* pa
     uint32_t cf_net = htonl((uint32_t)cflen);
     memcpy(pkt + pos, &cf_net, 4); pos += 4u;
     memcpy(pkt + pos, client_first, cflen); pos += cflen;
-    if (mulk_pg_safe_send(fd, pkt, pos) <= 0) return false;
+    if (mulk_pg_stream_send(fd, tls, pkt, pos) <= 0) return false;
 
     /* Receive AuthenticationSASLContinue (auth_type == 11) */
     uint8_t tag = 0;
     uint8_t buf[512];
     size_t blen = 0;
-    if (mulk_pg_read_msg(fd, &tag, buf, sizeof(buf) - 1u, &blen) != 0 || tag != 'R' || blen < 5u) return false;
+    if (mulk_pg_read_msg_tls(fd, tls, &tag, buf, sizeof(buf) - 1u, &blen) != 0 || tag != 'R' || blen < 5u) return false;
     uint32_t atype = 0;
     memcpy(&atype, buf, 4);
     if (ntohl(atype) != 11u) return false;
@@ -338,12 +358,12 @@ static inline bool mulk_pg_scram_sha256(int fd, const char* user, const char* pa
     uint32_t fl_net = htonl((uint32_t)(4u + fin_len));
     memcpy(fpkt + 1, &fl_net, 4);
     memcpy(fpkt + 5, client_final, fin_len);
-    if (mulk_pg_safe_send(fd, fpkt, 5u + fin_len) <= 0) return false;
+    if (mulk_pg_stream_send(fd, tls, fpkt, 5u + fin_len) <= 0) return false;
 
     /* Expect AuthenticationSASLFinal (auth_type == 12) + verify ServerSignature */
     bool server_verified = false;
     for (int step = 0; step < 6; ++step) {
-        if (mulk_pg_read_msg(fd, &tag, buf, sizeof(buf) - 1u, &blen) != 0) return false;
+        if (mulk_pg_read_msg_tls(fd, tls, &tag, buf, sizeof(buf) - 1u, &blen) != 0) return false;
         if (tag == 'E') return false;
         if (tag == 'R' && blen >= 4u) {
             uint32_t rt = 0;
@@ -370,9 +390,37 @@ static inline bool mulk_pg_scram_sha256(int fd, const char* user, const char* pa
     return server_verified;
 }
 
-MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp_auth(
-    const char* host, int port, const char* user, const char* password, const char* db
+static inline bool mulk_pg_scram_sha256(
+    int fd, const char* user, const char* pass, const uint8_t* init_payload, size_t init_len
 ) {
+    return mulk_pg_scram_sha256_tls(fd, NULL, user, pass, init_payload, init_len);
+}
+
+MULK_PG_UNUSED static inline void mulk_pg_parse_tls_opts(
+    const char* url, int* out_mode, char* out_ca, size_t ca_cap
+) {
+    *out_mode = 0;
+    if (out_ca && ca_cap > 0u) out_ca[0] = '\0';
+    if (!url || strncmp(url, "memory://", 9) == 0) return;
+    char mode[32];
+    if (mulk_tls_url_param(url, "sslmode", mode, sizeof(mode))) {
+        if (strcmp(mode, "verify-full") == 0 || strcmp(mode, "verify-ca") == 0) *out_mode = 2;
+        else if (strcmp(mode, "require") == 0) *out_mode = 1;
+        else if (strcmp(mode, "disable") == 0) *out_mode = 0;
+    } else if (mulk_tls_url_param(url, "ssl", mode, sizeof(mode)) && strcmp(mode, "true") == 0) {
+        *out_mode = 1;
+    }
+    if (out_ca && ca_cap > 0u) {
+        (void)mulk_tls_url_param(url, "sslrootcert", out_ca, ca_cap);
+    }
+}
+
+MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp_auth_tls(
+    const char* host, int port, const char* user, const char* password, const char* db,
+    int tls_mode, const char* tls_ca, MulkTlsCtx** out_ctx, MulkTlsConn** out_conn
+) {
+    if (out_ctx) *out_ctx = NULL;
+    if (out_conn) *out_conn = NULL;
     struct sockaddr_in direct_v4;
     struct addrinfo direct_ai;
     struct addrinfo* res = NULL;
@@ -419,64 +467,102 @@ MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp_auth(
                 socklen_t slen = sizeof(so_err);
                 if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
                     if (flags >= 0) fcntl(s, F_SETFL, flags);
-                    /* Build PG v3 StartupMessage packet */
-                    uint8_t pkt[256];
-                    size_t pos = 8;
-                    const char* k1 = "user";
-                    memcpy(pkt + pos, k1, 5); pos += 5;
-                    size_t ul = strlen(user) + 1;
-                    memcpy(pkt + pos, user, ul); pos += ul;
-                    const char* k2 = "database";
-                    memcpy(pkt + pos, k2, 9); pos += 9;
-                    size_t dl = strlen(db) + 1;
-                    memcpy(pkt + pos, db, dl); pos += dl;
-                    pkt[pos++] = '\0';
-                    uint32_t net_len = htonl((uint32_t)pos);
-                    uint32_t proto = htonl(196608u); /* 3.0 */
-                    memcpy(pkt, &net_len, 4);
-                    memcpy(pkt + 4, &proto, 4);
-                    if (mulk_pg_safe_send(s, pkt, pos) > 0) {
-                        struct timeval rtv = {0, 200000};
-                        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-                        uint8_t tag = 0;
-                        uint8_t rbuf[512];
-                        size_t rlen = 0;
-                        if (mulk_pg_read_msg(s, &tag, rbuf, sizeof(rbuf), &rlen) == 0) {
-                            if (tag == 'Z') {
-                                fd = s;
-                                break;
-                            } else if (tag == 'R' && rlen >= 4u) {
-                                uint32_t auth_type = 0;
-                                memcpy(&auth_type, rbuf, 4);
-                                auth_type = ntohl(auth_type);
-                                if (auth_type == 0u) {
+                    struct timeval rtv = {0, 300000};
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+                    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+
+                    MulkTlsCtx* tctx = NULL;
+                    MulkTlsConn* tconn = NULL;
+                    bool tls_failed = false;
+                    if (tls_mode > 0) {
+                        uint8_t sslreq[8] = { 0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f };
+                        uint8_t reply = 0;
+                        if (mulk_pg_safe_send(s, sslreq, sizeof(sslreq)) != 8 ||
+                            !mulk_pg_recv_exact(s, &reply, 1) ||
+                            reply != 'S') {
+                            tls_failed = true;
+                        } else {
+                            tctx = mulk_tls_client_ctx_new(tls_mode >= 2, (tls_ca && tls_ca[0]) ? tls_ca : NULL, NULL, 0);
+                            tconn = tctx ? mulk_tls_connect_fd(tctx, s, host) : NULL;
+                            if (!tconn) {
+                                if (tctx) mulk_tls_ctx_free(tctx);
+                                tctx = NULL;
+                                tls_failed = true;
+                            }
+                        }
+                    }
+
+                    if (!tls_failed) {
+                        /* Build PG v3 StartupMessage packet */
+                        uint8_t pkt[256];
+                        size_t pos = 8;
+                        const char* k1 = "user";
+                        memcpy(pkt + pos, k1, 5); pos += 5;
+                        size_t ul = strlen(user) + 1;
+                        memcpy(pkt + pos, user, ul); pos += ul;
+                        const char* k2 = "database";
+                        memcpy(pkt + pos, k2, 9); pos += 9;
+                        size_t dl = strlen(db) + 1;
+                        memcpy(pkt + pos, db, dl); pos += dl;
+                        pkt[pos++] = '\0';
+                        uint32_t net_len = htonl((uint32_t)pos);
+                        uint32_t proto = htonl(196608u); /* 3.0 */
+                        memcpy(pkt, &net_len, 4);
+                        memcpy(pkt + 4, &proto, 4);
+                        if (mulk_pg_stream_send(s, tconn, pkt, pos) > 0) {
+                            uint8_t tag = 0;
+                            uint8_t rbuf[512];
+                            size_t rlen = 0;
+                            if (mulk_pg_read_msg_tls(s, tconn, &tag, rbuf, sizeof(rbuf), &rlen) == 0) {
+                                if (tag == 'Z') {
                                     fd = s;
+                                    if (out_ctx) *out_ctx = tctx;
+                                    if (out_conn) *out_conn = tconn;
                                     break;
-                                } else if (auth_type == 10u) {
-                                    if (mulk_pg_scram_sha256(s, user, password, rbuf, rlen)) {
+                                } else if (tag == 'R' && rlen >= 4u) {
+                                    uint32_t auth_type = 0;
+                                    memcpy(&auth_type, rbuf, 4);
+                                    auth_type = ntohl(auth_type);
+                                    if (auth_type == 0u) {
                                         fd = s;
+                                        if (out_ctx) *out_ctx = tctx;
+                                        if (out_conn) *out_conn = tconn;
                                         break;
-                                    }
-                                } else if (auth_type == 3u && password && *password) {
-                                    size_t pw_len = strlen(password) + 1u;
-                                    if (5u + pw_len <= 128u) {
-                                        uint8_t pp[128];
-                                        pp[0] = 'p';
-                                        uint32_t pl = htonl((uint32_t)(4u + pw_len));
-                                        memcpy(pp + 1, &pl, 4);
-                                        memcpy(pp + 5, password, pw_len);
-                                        if (mulk_pg_safe_send(s, pp, 5u + pw_len) > 0) {
-                                            for (int step = 0; step < 4; ++step) {
-                                                if (mulk_pg_read_msg(s, &tag, rbuf, sizeof(rbuf), &rlen) != 0 || tag == 'E') break;
-                                                if (tag == 'Z') { fd = s; break; }
+                                    } else if (auth_type == 10u) {
+                                        if (mulk_pg_scram_sha256_tls(s, tconn, user, password, rbuf, rlen)) {
+                                            fd = s;
+                                            if (out_ctx) *out_ctx = tctx;
+                                            if (out_conn) *out_conn = tconn;
+                                            break;
+                                        }
+                                    } else if (auth_type == 3u && password && *password) {
+                                        size_t pw_len = strlen(password) + 1u;
+                                        if (5u + pw_len <= 128u) {
+                                            uint8_t pp[128];
+                                            pp[0] = 'p';
+                                            uint32_t pl = htonl((uint32_t)(4u + pw_len));
+                                            memcpy(pp + 1, &pl, 4);
+                                            memcpy(pp + 5, password, pw_len);
+                                            if (mulk_pg_stream_send(s, tconn, pp, 5u + pw_len) > 0) {
+                                                for (int step = 0; step < 4; ++step) {
+                                                    if (mulk_pg_read_msg_tls(s, tconn, &tag, rbuf, sizeof(rbuf), &rlen) != 0 || tag == 'E') break;
+                                                    if (tag == 'Z') {
+                                                        fd = s;
+                                                        if (out_ctx) *out_ctx = tctx;
+                                                        if (out_conn) *out_conn = tconn;
+                                                        break;
+                                                    }
+                                                }
+                                                if (fd >= 0) break;
                                             }
-                                            if (fd >= 0) break;
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    if (tconn) mulk_tls_close_conn(tconn);
+                    if (tctx) mulk_tls_ctx_free(tctx);
                 }
             }
         }
@@ -484,6 +570,12 @@ MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp_auth(
     }
     if (used_gai && res) freeaddrinfo(res);
     return fd;
+}
+
+MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp_auth(
+    const char* host, int port, const char* user, const char* password, const char* db
+) {
+    return mulk_pg_try_startup_tcp_auth_tls(host, port, user, password, db, 0, NULL, NULL, NULL);
 }
 
 MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp(const char* host, int port, const char* user, const char* db) {
@@ -502,11 +594,16 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_connect(const char* url) {
     c->sock_fd = -1;
     bool force_mem = false;
     mulk_pg_parse_url_auth(url, &force_mem, c->host, sizeof(c->host), &c->port, c->db, sizeof(c->db), c->user, sizeof(c->user), c->password, sizeof(c->password));
+    mulk_pg_parse_tls_opts(url, &c->tls_mode, c->tls_ca, sizeof(c->tls_ca));
     if (!force_mem) {
-        int fd = mulk_pg_try_startup_tcp_auth(c->host, c->port, c->user, c->password, c->db);
+        int fd = mulk_pg_try_startup_tcp_auth_tls(
+            c->host, c->port, c->user, c->password, c->db,
+            c->tls_mode, c->tls_ca, &c->tls_ctx, &c->tls_conn
+        );
         if (fd >= 0) {
             c->sock_fd = fd;
             c->tcp_live = true;
+            c->tls_live = (c->tls_conn != NULL);
         }
     }
     return (int64_t)(slot + 1);
@@ -529,15 +626,20 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_connect_strict(const char* url) {
     c->sock_fd = -1;
     bool force_mem = false;
     mulk_pg_parse_url_auth(url, &force_mem, c->host, sizeof(c->host), &c->port, c->db, sizeof(c->db), c->user, sizeof(c->user), c->password, sizeof(c->password));
+    mulk_pg_parse_tls_opts(url, &c->tls_mode, c->tls_ca, sizeof(c->tls_ca));
     if (force_mem) {
         c->active = true;
         return (int64_t)(slot + 1);
     }
-    int fd = mulk_pg_try_startup_tcp_auth(c->host, c->port, c->user, c->password, c->db);
+    int fd = mulk_pg_try_startup_tcp_auth_tls(
+        c->host, c->port, c->user, c->password, c->db,
+        c->tls_mode, c->tls_ca, &c->tls_ctx, &c->tls_conn
+    );
     if (fd < 0) return -1;
     c->active = true;
     c->sock_fd = fd;
     c->tcp_live = true;
+    c->tls_live = (c->tls_conn != NULL);
     return (int64_t)(slot + 1);
 }
 
@@ -610,17 +712,19 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_query(int64_t handle, const char* s
         uint32_t net_len = htonl((uint32_t)(4u + slen));
         memcpy(msg + 1, &net_len, 4);
         memcpy(msg + 5, sql, slen);
-        if (mulk_pg_safe_send(c->sock_fd, msg, 5u + slen) <= 0) {
+        if (mulk_pg_stream_send(c->sock_fd, c->tls_conn, msg, 5u + slen) <= 0) {
+            if (c->tls_conn) { mulk_tls_close_conn(c->tls_conn); c->tls_conn = NULL; }
             close(c->sock_fd);
             c->sock_fd = -1;
             c->tcp_live = false;
+            c->tls_live = false;
             return -1;
         }
         uint8_t tag = 0;
         uint8_t rbuf[2048];
         size_t rlen = 0;
         for (int iter = 0; iter < 128; ++iter) {
-            if (mulk_pg_read_msg(c->sock_fd, &tag, rbuf, sizeof(rbuf), &rlen) != 0) return -1;
+            if (mulk_pg_read_msg_tls(c->sock_fd, c->tls_conn, &tag, rbuf, sizeof(rbuf), &rlen) != 0) return -1;
             if (tag == 'T') {
                 mulk_pg_parse_row_desc(c, rbuf, rlen);
             } else if (tag == 'D') {
@@ -681,17 +785,19 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_exec(int64_t handle, const char* sq
             uint32_t net_len = htonl((uint32_t)(4 + slen));
             memcpy(msg + 1, &net_len, 4);
             memcpy(msg + 5, sql, slen);
-            if (mulk_pg_safe_send(c->sock_fd, msg, 5 + slen) <= 0) {
+            if (mulk_pg_stream_send(c->sock_fd, c->tls_conn, msg, 5 + slen) <= 0) {
+                if (c->tls_conn) { mulk_tls_close_conn(c->tls_conn); c->tls_conn = NULL; }
                 close(c->sock_fd);
                 c->sock_fd = -1;
                 c->tcp_live = false;
+                c->tls_live = false;
                 return -1;
             }
             uint8_t tag = 0;
             uint8_t rbuf[512];
             size_t rlen = 0;
             for (int iter = 0; iter < 32; ++iter) {
-                if (mulk_pg_read_msg(c->sock_fd, &tag, rbuf, sizeof(rbuf), &rlen) != 0 || tag == 'E') return -1;
+                if (mulk_pg_read_msg_tls(c->sock_fd, c->tls_conn, &tag, rbuf, sizeof(rbuf), &rlen) != 0 || tag == 'E') return -1;
                 if (tag == 'Z') break;
             }
         }
@@ -755,18 +861,20 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_insert_ledger(int64_t handle, const
             uint32_t sy_len = htonl(4u);
             memcpy(wire + pos, &sy_len, 4); pos += 4u;
 
-            if (mulk_pg_safe_send(c->sock_fd, wire, pos) > 0) {
+            if (mulk_pg_stream_send(c->sock_fd, c->tls_conn, wire, pos) > 0) {
                 uint8_t tag = 0;
                 uint8_t rbuf[512];
                 size_t rl = 0;
                 for (int step = 0; step < 16; ++step) {
-                    if (mulk_pg_read_msg(c->sock_fd, &tag, rbuf, sizeof(rbuf), &rl) != 0) break;
+                    if (mulk_pg_read_msg_tls(c->sock_fd, c->tls_conn, &tag, rbuf, sizeof(rbuf), &rl) != 0) break;
                     if (tag == 'Z' || tag == 'E') break;
                 }
             } else {
+                if (c->tls_conn) { mulk_tls_close_conn(c->tls_conn); c->tls_conn = NULL; }
                 close(c->sock_fd);
                 c->sock_fd = -1;
                 c->tcp_live = false;
+                c->tls_live = false;
             }
         }
     }
@@ -788,11 +896,20 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_close(int64_t handle) {
     if (!c) return 0;
     if (c->tcp_live && c->sock_fd >= 0) {
         uint8_t term[5] = {'X', 0, 0, 0, 4};
-        (void)mulk_pg_safe_send(c->sock_fd, term, 5);
+        (void)mulk_pg_stream_send(c->sock_fd, c->tls_conn, term, 5);
+        if (c->tls_conn) {
+            mulk_tls_close_conn(c->tls_conn);
+            c->tls_conn = NULL;
+        }
         close(c->sock_fd);
+    }
+    if (c->tls_ctx) {
+        mulk_tls_ctx_free(c->tls_ctx);
+        c->tls_ctx = NULL;
     }
     c->active = false;
     c->tcp_live = false;
+    c->tls_live = false;
     c->sock_fd = -1;
     return 1;
 }

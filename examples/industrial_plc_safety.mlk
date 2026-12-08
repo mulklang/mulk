@@ -5,8 +5,8 @@ module examples.industrial_plc_safety
 import hal.{canBus, console}
 
 enum RelayState {
-    Closed,
-    OpenSafe,
+    Closed
+    OpenSafe
     EmergencyTrip
 }
 
@@ -15,11 +15,7 @@ func evaluateRelay(state: RelayState, peakGain: i64) -> i64
     allow: []
     requires: 100 > 0
 {
-    return match state {
-        RelayState.Closed => peakGain,
-        RelayState.OpenSafe => 0,
-        RelayState.EmergencyTrip => -999
-    }
+    return match state { RelayState.Closed => peakGain, RelayState.OpenSafe => 0, RelayState.EmergencyTrip => -999 }
 }
 
 task plcInterlock
@@ -32,12 +28,10 @@ task plcInterlock
     for ch in 0..<4 {
         sumGain = sumGain + channelGains[ch]
     }
-
     let arena: StaticArena<256> = staticArena(256)
     let logOff = arena.alloc(64)
     let cmd = evaluateRelay(RelayState.Closed, channelGains[3])
     let dampedTorque = (sumGain * 0.1.Nm).limit(between: -20.0.Nm, and: 20.0.Nm)
-
     send dampedTorque to canBus
     send cmd + logOff + arena.remaining() to console
 }

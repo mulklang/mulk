@@ -17,15 +17,12 @@ task meshGatewayTick
 {
     let primaryPort: i64? = none()
     let activePort = primaryPort ?? 443
-
     let head = ringNextIndex(3, 8)
     let sampledVel = mulk_shm_ring_self_test(0.50)
     let clamped = safeTorqueFallback(sampledVel, 18.0)
-
     let sealedFrame = sealTelemetry(clamped, secret 20260612)
     let quicPacket = mulk_quic_pack_packet(7, head, sealedTagU64(sealedFrame))
     sendEncryptedTelemetry(quicPacket)
-
     send quicPacket to console
     send activePort to console
 }

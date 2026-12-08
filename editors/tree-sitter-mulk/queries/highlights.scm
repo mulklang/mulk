@@ -40,6 +40,10 @@
   "impl",
   "throws",
   "fail",
+  "always",
+  "onFail",
+  "where",
+  "fn",
   "parallel",
   "race",
   "within",
@@ -67,3 +71,9 @@
 (record_decl name: (identifier) @type.definition)
 (enum_decl name: (identifier) @type.definition)
 (record_lit type: (identifier) @type)
+(cleanup_stmt) @keyword
+(type_params (identifier) @type)
+(where_clause (identifier) @type)
+
+((identifier) @type.builtin
+ (#match? @type.builtin "^(Own|List|Map|Set|TextBuf|Bytes|Lock|ReadWrite|Atomic|Option|Result|TempC|TempF|DeltaC|Kelvin|Muid|Uuid|StaticArena|Channel|Tensor)$"))

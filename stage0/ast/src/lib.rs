@@ -197,6 +197,7 @@ pub struct EnumDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumVariant {
     pub name: String,
+    pub field_names: Vec<Option<String>>,
     pub fields: Vec<TypeExpr>,
     pub span: Span,
 }

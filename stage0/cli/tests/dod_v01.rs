@@ -2207,20 +2207,18 @@ func computeSum(n: i64) -> i64 allow: [] {
 }
 
 task main allow: [console] {
-    let ch: Channel<i64, 8> = channel(8)
+    let ch1: Channel<i64, 8> = channel(8)
+    let ch2: Channel<i64, 8> = channel(8)
+    let ch3: Channel<i64, 8> = channel(8)
     parallel {
-        ch.send(10)
-        ch.send(20)
-        ch.send(30)
+        ch1.send(10)
+        ch2.send(20)
+        ch3.send(30)
     }
-    var sum = 0
-    while true {
-        if let v = ch.recv() {
-            sum = sum + v
-        } else {
-            break
-        }
-    }
+    let a = latest ch1.tryRecv() or 0
+    let b = latest ch2.tryRecv() or 0
+    let c = latest ch3.tryRecv() or 0
+    let sum = a + b + c
     send sum to console
     send computeSum(5) to console
 }

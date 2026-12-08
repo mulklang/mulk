@@ -233,29 +233,13 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
   - Functions whose every return path is public or explicitly `declassify(...)`d return clean values at call sites without requiring double declassification (`P1-18`).
   - Statement `send x to ch` traps loudly if the channel is full or closed; use `ch.send(x) -> bool` for explicit non-trapping backpressure handling (`P1-19`).
   - `parse(Record, ...)` traps loudly on invalid input instead of returning zeroed fields, and `tryParse(Record, ...) -> Record?` provides fallible `Optional` parsing (`P1-21`).
-- **Open release blockers found in Round 5 (verified 2026-12-08). Code defensively until `verify.sh` is green:**
-  - **P0-20:** passing a `secret` to a parameter **not** marked `secret` drops the taint, so the callee can print it. Mark every parameter that may receive a secret as `secret`.
-  - **P0-21:** array lengths are not checked at call sites. Passing `[1, 2, 3]` to `[i64; 8]` compiles and reads out of bounds. Always pass exactly `N` elements.
-  - **P0-22:** `Channel` is single-producer. Never send to one channel from two `parallel` branches; it compiles and loses messages.
-  - **P0-23:** **argument labels are ignored.** `f(speed: 10, distanceMm: 1000)` binds positionally, and unknown labels are accepted. Always pass arguments in declared order.
-  - **P1-22:** `limit a..b` is enforced for literals only; computed values can violate it. Validate computed values yourself.
-  - **P1-23:** don't return a channel from the function that created it; it is freed at scope exit.
-  - **P1-24:** `--emit-llvm` output is experimental. It passes `edit` parameters by value and its sinks differ from the C backend. Use the C backend.
-  - **P1-25:** `mulk fmt` deletes enum payload field names (`drive(distanceMm: i64)` becomes `drive(i64)`).
-- **Open release blockers found in Round 6 (Phase F, verified 2026-12-08).** The compiler accepts these, so you must avoid them yourself:
-  - **P0-24 `Own<T>` / `Text` lifetimes are not checked.** Use-after-free, double free and freeing in one `parallel` branch while reading in another all compile (ASan confirms). `Text.asStr()` returns a borrow that dangles after `tb.free()`. Free once, in `always`, and send or copy the `str` before the free.
-  - **P0-25 collections are not thread-safe.** Two `parallel` branches calling `xs.add(...)` on one `List` crash every run. Share state across branches only through `Atomic<T>` or `Lock<T>`.
-  - **P0-20 (wider): secret taint is lost** when a secret goes into a `List`, `Map`, `Set`, `Text` builder or `Atomic`, is captured by a closure, or is returned from a trait method via `self`. `Lock.new(secret)` *is* caught. Never put secrets into these.
-  - **P0-26 valid-looking code fails inside clang (`E9000`):**
-    - a closure call inside a larger expression (`f(x) + 1`)
-    - a closure that calls a named function
-    - a `fn` field in a record
-    - a trait method that never reads `self`
-    - identifiers that are C keywords or libc names (`int`, `char`, `double`, `div`, `abs`)
-    - type errors in generics or closures (wrong closure arity or type, mixed `T`, wrong generic-enum payload, `<` on an unbounded `T`) that should be Mulk diagnostics
-  - **P1-26:** `Bytes.addByte(300)` stores 44 and `Atomic.add` wraps at `INT64_MAX`. Range-check yourself.
-  - **P1-27:** a function declared `allow: []` can still do I/O by calling a closure argument. Don't rely on `allow: []` meaning "no effects" when a function takes an `fn(...)` parameter.
-  - **`--emit-llvm` is still experimental.** The Phase F differential doesn't compile as LLVM IR, and overflow and bounds traps are missing in LLVM builds. Ship with the C backend.
+- **Recent Round 5–6 fixes (`0.1.0-alpha-4`, `guarantee_rover/verify.sh` 114/114 green):**
+  - Fixed-size array parameters check length at declarations and call sites (`E0316`), SPSC `Channel` enforces single producer across `parallel`/`race` (`E0303`), and local `Channel` cannot be returned out of scope (`E0302`).
+  - Argument labels are validated (`E0318` on unknown/duplicate/misordered labels) and reordered to parameter order (`P0-23`).
+  - Secret taint (`E0510`) propagates across helper call sites, `List`/`Map`/`Set`/`TextBuf`/`Atomic`, closures, and trait methods (`P0-20`); closures passed to pure `fn(...)` params reject undeclared capabilities with `E0501` (`P1-27`).
+  - Heap lifetimes (`Own.free` UAF/double-free/loop-free `E0301`, dangling `Text.asStr()` `E0302`) and parallel collection races (`E0303`) are checked statically (`P0-24`, `P0-25`).
+  - C23 and LLVM IR backends pass all Guarantee Rover differentials (`llvm_core`, `llvm_phase_f`, `llvm_traps`) with checked overflow traps, closure/record-field lowering, `Bytes.addByte` & `Atomic.add` traps, computed record `limit` traps, preserved enum field names in `mulk fmt`, and affine temperature sink formatting (`P2-7`).
+  - Foundation Phase F specs are formalized in [RFC 0004](spec/rfcs/0004-heap-memory-and-own.md), [RFC 0005](spec/rfcs/0005-closures-and-effects.md), and [RFC 0006](spec/rfcs/0006-containers-and-sync.md).
 - Structured concurrency guarantees: `parallel` and `race` reject conflicting cross-branch shared-variable writes (`E0303`); `parallel`/`race`/`supervise` are rejected in hard real-time `every:`/`noHeap` tasks (`E0404`); `race` tracks first finisher atomically (`raceWinner()`, `raceCancelled()`); `within:` *measures* the block and sets atomic `withinOk()` (it does not abort it); `race` losers are not pre-empted (they observe `raceCancelled()` cooperatively); and `supervise` runs process-isolated child supervision (`superviseRestarts()`).
 
 ---

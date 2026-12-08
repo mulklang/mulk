@@ -291,6 +291,10 @@ impl Formatter {
                             if i > 0 {
                                 self.out.push_str(", ");
                             }
+                            if let Some(Some(fname)) = v.field_names.get(i) {
+                                self.out.push_str(fname);
+                                self.out.push_str(": ");
+                            }
                             self.format_type_expr(ty);
                         }
                         self.out.push(')');

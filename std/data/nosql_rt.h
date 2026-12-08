@@ -6,7 +6,10 @@
 #define MULK_NOSQL_RT_H
 
 #include "std/crypto/sha256_rt.h"
+#include "std/net/tls_rt.h"
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -88,7 +91,10 @@ typedef struct {
 typedef struct {
     int open;
     int tcp_live;
+    int tls_live;
     int sock_fd;
+    MulkTlsCtx* tls_ctx;
+    MulkTlsConn* tls_conn;
     char db_name[64];
     char index_cols[8][64];
     size_t index_count;
@@ -178,6 +184,101 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_verify_opmsg_hex(const char* 
     return 1;
 }
 
+static inline int mulk_mongo_connect_tcp_tls(
+    const char* uri, int* out_fd, MulkTlsCtx** out_ctx, MulkTlsConn** out_conn
+) {
+    *out_fd = -1;
+    *out_ctx = NULL;
+    *out_conn = NULL;
+    if (!uri || strncmp(uri, "memory://", 9) == 0) return 0;
+    const char* rest = strstr(uri, "://");
+    if (!rest) return 0;
+    int use_tls = (strncmp(uri, "mongodb+srv://", 14) == 0) ? 1 : 0;
+    char opt[32], ca_file[256];
+    if (mulk_tls_url_param(uri, "tls", opt, sizeof(opt)) && strcmp(opt, "true") == 0) use_tls = 1;
+    if (mulk_tls_url_param(uri, "ssl", opt, sizeof(opt)) && strcmp(opt, "true") == 0) use_tls = 1;
+    int verify_peer = 0;
+    if (mulk_tls_url_param(uri, "verify", opt, sizeof(opt)) && strcmp(opt, "full") == 0) verify_peer = 1;
+    if (mulk_tls_url_param(uri, "tlsAllowInvalidCertificates", opt, sizeof(opt)) && strcmp(opt, "true") == 0) verify_peer = 0;
+    ca_file[0] = '\0';
+    (void)mulk_tls_url_param(uri, "tlsCAFile", ca_file, sizeof(ca_file));
+    if (use_tls && !mulk_tls_available()) return 0;
+
+    rest += 3;
+    const char* at = strchr(rest, '@');
+    if (at) rest = at + 1;
+    const char* slash = strchr(rest, '/');
+    const char* q = strchr(rest, '?');
+    const char* end = rest + strlen(rest);
+    if (slash && slash < end) end = slash;
+    if (q && q < end) end = q;
+    const char* comma = (const char*)memchr(rest, ',', (size_t)(end - rest));
+    if (comma) end = comma;
+    size_t span = (size_t)(end - rest);
+    if (span == 0 || span >= 128u) return 0;
+
+    char host[128] = {0};
+    int port = 27017;
+    const char* colon = (const char*)memchr(rest, ':', span);
+    if (colon) {
+        size_t hl = (size_t)(colon - rest);
+        if (hl == 0 || hl >= sizeof(host)) return 0;
+        memcpy(host, rest, hl);
+        int p = atoi(colon + 1);
+        if (p > 0 && p <= 65535) port = p;
+    } else {
+        memcpy(host, rest, span);
+    }
+
+    char ps[16];
+    snprintf(ps, sizeof(ps), "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) return 0;
+    int fd = -1;
+    for (struct addrinfo* it = res; it; it = it->ai_next) {
+        int s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (s < 0) continue;
+        int flags = fcntl(s, F_GETFL, 0);
+        if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
+        int rc = connect(s, it->ai_addr, it->ai_addrlen);
+        if (rc == 0 || (rc < 0 && errno == EINPROGRESS)) {
+            struct pollfd pfd = { s, POLLOUT, 0 };
+            if (poll(&pfd, 1, 80) > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    if (flags >= 0) fcntl(s, F_SETFL, flags);
+                    fd = s;
+                    break;
+                }
+            }
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return 0;
+
+    if (use_tls) {
+        MulkTlsCtx* ctx = mulk_tls_client_ctx_new(verify_peer, ca_file[0] ? ca_file : NULL, NULL, 0);
+        MulkTlsConn* conn = ctx ? mulk_tls_connect_fd(ctx, fd, host) : NULL;
+        if (!conn) {
+            if (ctx) mulk_tls_ctx_free(ctx);
+            close(fd);
+            return -1;
+        }
+        *out_fd = fd;
+        *out_ctx = ctx;
+        *out_conn = conn;
+        return 2;
+    }
+    *out_fd = fd;
+    return 1;
+}
+
 MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_connect(const char* uri) {
     for (int i = 0; i < MULK_MONGO_MAX_CONNS; ++i) {
         if (!mulk_mongo_conns[i].open) {
@@ -194,6 +295,15 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_connect(const char* uri) {
                     char* qm = strchr(mulk_mongo_conns[i].db_name, '?');
                     if (qm) *qm = '\0';
                 }
+                int live = mulk_mongo_connect_tcp_tls(
+                    uri, &mulk_mongo_conns[i].sock_fd, &mulk_mongo_conns[i].tls_ctx, &mulk_mongo_conns[i].tls_conn
+                );
+                if (live < 0) {
+                    mulk_mongo_conns[i].open = 0;
+                    return -1;
+                }
+                if (live >= 1) mulk_mongo_conns[i].tcp_live = 1;
+                if (live == 2) mulk_mongo_conns[i].tls_live = 1;
             }
             return (int64_t)i;
         }
@@ -307,6 +417,14 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_create_index(
 
 MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_close(int64_t conn) {
     if (conn < 0 || conn >= MULK_MONGO_MAX_CONNS || !mulk_mongo_conns[conn].open) return -1;
+    if (mulk_mongo_conns[conn].tls_conn) {
+        mulk_tls_close_conn(mulk_mongo_conns[conn].tls_conn);
+        mulk_mongo_conns[conn].tls_conn = NULL;
+    }
+    if (mulk_mongo_conns[conn].tls_ctx) {
+        mulk_tls_ctx_free(mulk_mongo_conns[conn].tls_ctx);
+        mulk_mongo_conns[conn].tls_ctx = NULL;
+    }
     if (mulk_mongo_conns[conn].sock_fd >= 0) close(mulk_mongo_conns[conn].sock_fd);
     mulk_mongo_conns[conn].open = 0;
     return 0;

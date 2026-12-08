@@ -1280,14 +1280,22 @@ impl<'a> Parser<'a> {
             let (v_name, v_start) = self.expect_ident("expected enum variant name")?;
             let mut v_end = v_start;
             let mut fields = Vec::new();
+            let mut field_names = Vec::new();
             if self.eat(&TokenKind::LParen) {
                 while !self.check(&TokenKind::RParen) && !self.is_eof() {
-                    if matches!(&self.current().kind, TokenKind::Ident(_))
-                        && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::Colon))
-                    {
-                        self.advance();
-                        self.advance();
-                    }
+                    let fname = if let TokenKind::Ident(lbl) = &self.current().kind {
+                        if matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::Colon)) {
+                            let lbl = lbl.clone();
+                            self.advance();
+                            self.advance();
+                            Some(lbl)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    field_names.push(fname);
                     fields.push(self.parse_type_expr()?);
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -1297,6 +1305,7 @@ impl<'a> Parser<'a> {
             }
             variants.push(EnumVariant {
                 name: v_name,
+                field_names,
                 fields,
                 span: v_start.merge(v_end),
             });

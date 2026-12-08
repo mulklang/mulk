@@ -11,14 +11,11 @@ task balanceRobot
 {
     let defaultPose = 0.0.rad
     let deviceKey = "mulk-edge-root-key"
-    let measured  = read canBus.jointAngles()
-    let target    = latest aiPolicy.predict(on: npu0) or defaultPose
-
-    let torque    = (target - measured) * 42.0.NmPerRad
+    let measured = read canBus.jointAngles()
+    let target = latest aiPolicy.predict(on: npu0) or defaultPose
+    let torque = (target - measured) * 42.0.NmPerRad
     let safeForce = torque.limit(between: -40.0.Nm, and: 40.0.Nm)
-
     send safeForce to canBus
-
     let sealed = encrypt(safeForce, using: secret deviceKey)
     send sealed to radio
 }

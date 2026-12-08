@@ -500,25 +500,12 @@ task main
 * **Phase F3 Fast Builds, Real `.mlk` Debugging & LLVM Parity:**
   * **Cached Module Builds (`.mulk-cache/objects/` & `.mulk-cache/mods/`):** `mulk build` and `mulk run` cache content-hashed `.o` objects and per-module `.meta.json` build metadata, skipping C recompilation on unchanged builds (`--no-cache` bypasses the cache when needed).
   * **Real `.mlk` Line Numbers (`#line` / DWARF) & Crash Backtraces:** Generated C23 emits `#line <N> "<file.mlk>"` directives mapping DWARF debug info directly to `.mlk` lines; `--debug` / `-g` (used automatically by `mulk-dap`) compiles with `-g -DMULK_DEBUG=1` for `.mlk` source-line assertion messages and native signal backtraces.
-  * **LLVM IR backend (`--emit-ir` / `--emit-llvm`), experimental:** `MulkIR` and [llvm.rs](stage0/codegen/src/llvm.rs) lower records, `edit` parameters, enums, `List<T>`, `Map<K, V>`, `Atomic<T>`, `Lock<T>` and `parallel`, and the Guarantee Rover's `differential/llvm_core.mlk` gives the same output as the C backend. Parity is **not** complete yet (Round 6, P1-24):
-    * `differential/llvm_phase_f.mlk` (Own, generic enum with a record payload, `List<record>`, `Result<i64, str>`) emits IR that clang rejects.
-    * LLVM builds drop the checked-arithmetic and bounds traps (`spec/05`), so an overflow prints a wrapped number.
-    * `.mulkir` still lists types, signatures and locals, not function bodies.
-
-    Ship with the C backend.
-> **⚠ Known gaps in Phase F (`0.1.0-alpha-4`, Round 6; tracked in [feedback.md](feedback.md) §2 and Guarantee Rover cases `n65`–`n102`):**
-> - **P0-24, memory lifetimes are not checked.** `Own<T>` use-after-free, double free and cross-branch free all compile. `Text.asStr()` dangles after `free()`. Free exactly once, inside `always`.
-> - **P0-25, collections are not thread-safe.** Never mutate one `List`/`Map`/`Set` from two `parallel` branches. Use `Atomic<T>` or `Lock<T>`.
-> - **P0-20 (wider), taint through containers and closures.** Secrets stored in `List`/`Map`/`Set`/`Text`/`Atomic`, captured by a closure, or returned from a trait method lose their taint. (`Lock.new(secret)` is caught.)
-> - **P0-26, never fail inside clang.** These valid or ill-typed programs end in `E9000` instead of working or giving a Mulk diagnostic:
->   - a closure call inside an expression (`f(x) + 1`)
->   - a closure calling a named function
->   - `fn`-typed record fields
->   - trait methods that ignore `self`
->   - C-keyword or libc identifiers (`int`, `double`, `div`)
->   - generic and closure type errors
-> - **P1-26:** `Bytes.addByte(300)` truncates to 44, and `Atomic.add` wraps. **P1-27:** an `allow: []` function can perform I/O through a closure argument.
-> - A runtime trap (for example division by zero) ends the program without running `always` blocks.
+  * **LLVM IR backend (`--emit-ir` / `--emit-llvm`):** `MulkIR` and [llvm.rs](stage0/codegen/src/llvm.rs) lower records, `edit` parameters, enums, `Own<T>`, `always` deferred cleanups, boxed generic enum payloads (`Page<T>`, `Result<T, E>`), closures, `List<T>`, `Map<K, V>`, `Set<T>`, `Atomic<T>`, `Lock<T>`, `parallel`, checked signed overflow/division traps, and `[console]` sinks. Guarantee Rover differentials (`differential/llvm_core.mlk`, `llvm_phase_f.mlk`, `llvm_traps.mlk`) match C backend output (`verify.sh` 114/114).
+  * **Round 5/6 Soundness Closures (`0.1.0-alpha-4`, `pr56`):**
+    * `P0-24` / `P0-25`: Heap lifetimes (`Own.free` UAF/double-free/loop-free `E0301`, dangling `Text.asStr()` `E0302`, parallel `List`/`Own.free` data races `E0303`).
+    * `P0-20` / `P1-27`: Polymorphic callee taint, container/closure/trait `self` secret propagation (`E0510`), and pure-by-default closure capability checks (`E0501`).
+    * `P0-21` / `P0-22` / `P0-23` / `P0-26`: Call-site `[T; N]` array length checks (`E0316`), SPSC single-producer checks (`E0303`), labelled argument validation/reordering (`E0318`), closure/generic diagnostics (`E0308`/`E0318`), C-keyword mangling, runtime `limit`/`Bytes.addByte`/`Atomic.add` traps (`P1-22`, `P1-26`), local `Channel` return checks (`P1-23`), enum field-name formatting (`P1-25`), and RFCs [0004](spec/rfcs/0004-heap-memory-and-own.md)–[0006](spec/rfcs/0006-containers-and-sync.md) (`P1-28`).
+    * `P2-7`: Affine temperature types (`TempC`, `TempF`, `DeltaC`, `Kelvin`) display formatted units (`°C`, `°F`, `Δ°C`, `K`) on `console`.
 * **Native Unit Tests (`test "..."`):** Embed verified test blocks alongside code using `assert(cond)` and `assertEq(a, b)` and run them via `mulk test`.
 * **Nested comments:** `/* outer /* inner */ outer */` nest arbitrarily cleanly (unterminated comments trigger `[E0101]`).
 * **UTF-8 identifiers:** Non-ASCII letters are valid in identifiers.
@@ -621,13 +608,13 @@ Marking sensitive values `secret` activates compile-time taint tracking (`[E0510
 4. **Canonical Toolchain `std/` & `mulk.*` Resolution:** Imports beginning with `std.*` or `mulk.*` resolve **only** to the verified toolchain `std/` root (`$MULK_HOME/share/mulk/std` or compiler sysroot). Local `std/` directories cannot shadow `std.*`, and declaring `module std.*` / `module mulk.*` in user files is rejected (`[E0510]`).
 5. **Side-Channel Elimination & Zeroization:** Branching (`if secretFlag { ... }`), dynamic loop bounds, or table indexing (`sbox[secretByte]`) on `secret` data fails with **`[E0510]`**, and generated C zeroes secret stack buffers when leaving scope.
 
-> **Fixed (P0-19, re-verified Round 5):** `secret` record fields are tainted when read (direct, nested, via copy, whole-record, return and branch paths), so `send r.token to console` is rejected with `E0510`. **Open gap (P0-20):** passing a secret (binding or field) to a parameter that is *not* declared `secret` drops the taint, and the callee can print it. Until it is fixed, declare every parameter that receives a secret as `secret`. Guarantee Rover cases `n52`/`n53` track this.
+> **Verified (`P0-19` / `P0-20`, closed in `0.1.0-alpha-4`):** `secret` taint is tracked through record fields (direct, nested, via copy, whole-record, return, and branch paths), polymorphic callees (`E0510`), containers (`List`/`Map`/`Set`/`Text`/`Atomic`/`Lock`), closure captures, and trait `self` receivers (verified in Guarantee Rover `n52`, `n53`, `n72`–`n75`).
 
 ### 4.6 Intermediate Practice Labs & Guarantee Rover Proofs
 
-You can run the permanent 22-test positive + negative proof harness directly:
+You can run the permanent 114-test positive, negative, and differential proof harness directly:
 ```bash
-bash examples/guarantee_rover/verify.sh   # Verifies positive rover + n01..n20 refusal/trap tests (22 passed, 0 failed)
+bash examples/guarantee_rover/verify.sh   # Verifies positive rover, n01..n102 refusal/trap proofs, and LLVM differentials (114 passed, 0 failed)
 ```
 
 Test the compiler's compile-time proofs intentionally inside `/tmp` and inspect `--diag=json`:
@@ -779,8 +766,7 @@ Emit compiler IR and GPU shaders directly from `mulk build`:
 ```bash
 mkdir -p /tmp/mulk_ir
 # LLVM IR (.ll), MLIR linalg/tensor (.mlir), NVIDIA PTX (.ptx), SPIR-V compute (.spvasm)
-# NOTE (Round 5): --emit-llvm output is experimental. It currently passes `edit` parameters by value and
-# drops some sinks (feedback.md P1-24). The C backend is the reference; don't ship LLVM-built binaries yet.
+# LLVM IR parity for core + Phase F guarantees is verified against the C backend in guarantee_rover/verify.sh.
 ./stage0/target/debug/mulk build std/tensor/tensor.mlk \
   --emit-llvm --emit-mlir --emit-ptx --emit-spirv \
   -o /tmp/mulk_ir/tensor_demo

@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use mulk_ast::{
     Block, Diagnostic, EnumDecl, Expr, ExprKind, FuncDecl, Item, Module, RecordDecl, Severity,
     SourceFile, Span, Stmt, TaskDecl, TraitDecl, TypeExpr, format_module,
@@ -69,6 +71,105 @@ fn format_type(t: &TypeExpr) -> String {
         s.push('?');
     }
     s
+}
+
+fn strip_generic_base(ty: &str) -> &str {
+    ty.split('<').next().unwrap_or(ty).trim_end_matches('?').trim()
+}
+
+fn strip_prefix_generic<'a>(ty: &'a str, wrapper: &str) -> Option<&'a str> {
+    let trimmed = ty.trim().trim_end_matches('?');
+    let rest = trimmed.strip_prefix(wrapper)?.strip_prefix('<')?.strip_suffix('>')?;
+    Some(rest.trim())
+}
+
+fn find_var_type_in_block(doc: &DocState, block: &Block, name: &str) -> Option<String> {
+    for st in &block.stmts {
+        match st {
+            Stmt::Let { name: vname, ty, value, .. } if vname == name => {
+                if let Some(t) = ty {
+                    return Some(format_type(t));
+                }
+                return infer_expr_inlay(doc, value);
+            }
+            Stmt::If { then_block, else_block, .. } | Stmt::IfLet { then_block, else_block, .. } => {
+                if let Some(t) = find_var_type_in_block(doc, then_block, name) {
+                    return Some(t);
+                }
+                if let Some(eb) = else_block {
+                    if let Some(t) = find_var_type_in_block(doc, eb, name) {
+                        return Some(t);
+                    }
+                }
+            }
+            Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => {
+                if let Some(t) = find_var_type_in_block(doc, body, name) {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_receiver_type(doc: &DocState, name: &str) -> Option<String> {
+    for item in &doc.module.items {
+        match item {
+            Item::Func(f) => {
+                for p in &f.params {
+                    if p.name == name {
+                        return Some(format_type(&p.ty));
+                    }
+                }
+                if let Some(t) = find_var_type_in_block(doc, &f.body, name) {
+                    return Some(t);
+                }
+            }
+            Item::Task(t) => {
+                for p in &t.params {
+                    if p.name == name {
+                        return Some(format_type(&p.ty));
+                    }
+                }
+                if let Some(ty) = find_var_type_in_block(doc, &t.body, name) {
+                    return Some(ty);
+                }
+            }
+            Item::Test(t) => {
+                if let Some(ty) = find_var_type_in_block(doc, &t.body, name) {
+                    return Some(ty);
+                }
+            }
+            Item::Route(rt) => {
+                if let Some(ty) = find_var_type_in_block(doc, &rt.body, name) {
+                    return Some(ty);
+                }
+            }
+            Item::Impl(im) => {
+                if name == "self" {
+                    return Some(format_type(&im.target));
+                }
+                for m in &im.methods {
+                    for p in &m.params {
+                        if p.name == name {
+                            return Some(format_type(&p.ty));
+                        }
+                    }
+                    if let Some(ty) = find_var_type_in_block(doc, &m.body, name) {
+                        return Some(ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn line_prefix(text: &str, line0: usize, char0: usize) -> String {
@@ -241,7 +342,19 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
     }
 
-    // 3. Dot-triggered completion (unit literals, StaticArena methods, AST record fields)
+    // 2b. `memory:` policy completion
+    if trimmed.starts_with("memory:") {
+        for (pol, doc_s) in [
+            ("noHeap", "Deterministic stack/arena allocation only (`[E0401]` rejects `Own`/`List`/`Map`/`Set`/`Lock`)"),
+            ("arena", "Request-scoped bump arena reclaimed automatically at request/task end"),
+            ("heap", "Dynamic heap mode enabling `Own<T>`, `List<T>`, `Map<K, V>`, `Set<T>`, `TextBuf`, `Lock<T>`, `ReadWrite<T>`"),
+        ] {
+            push_comp_json(&mut items, pol, 12, "Mulk Memory Mode", doc_s, None, false);
+        }
+        return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+    }
+
+    // 3. Dot-triggered completion (unit literals, namespaces, receiver-typed methods, AST record fields)
     if let Some(before_dot) = prefix.strip_suffix('.') {
         let tok: String = before_dot
             .chars()
@@ -255,22 +368,231 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             let units = [
                 ("us", "Microseconds (`every: 500.us`)"),
                 ("ms", "Milliseconds (`every: 1.ms`)"),
+                ("ns", "Nanoseconds (`Duration`)"),
                 ("s", "Seconds (`Seconds`)"),
                 ("m", "Meters (`Meters`)"),
-                ("mps", "Meters per second (`m/s`)"),
+                ("km", "Kilometers (`Meters`)"),
+                ("mps", "Meters per second (`MetersPerSec`)"),
                 ("rad", "Radians (`Radians`)"),
                 ("Nm", "Newton-meters torque (`NewtonMeters`)"),
                 ("NmPerRad", "Rotational stiffness (`Nm/rad`)"),
-                ("kg", "Kilograms (`Mass`)"),
-                ("Hz", "Hertz frequency"),
+                ("kg", "Kilograms (`Kilograms`)"),
+                ("Hz", "Hertz frequency (`Hertz`)"),
+                ("kHz", "Kilohertz frequency (`Hertz`)"),
+                ("MHz", "Megahertz frequency (`Hertz`)"),
+                ("degC", "Affine Celsius temperature (`TempC` °C)"),
+                ("degF", "Affine Fahrenheit temperature (`TempF` °F)"),
+                ("DeltaC", "Relative Celsius temperature delta (`DeltaC` Δ°C)"),
+                ("K", "Absolute Kelvin temperature (`Kelvin` K)"),
             ];
             for (u, d) in units {
-                push_comp_json(&mut items, u, 11, "SI Unit Suffix", d, None, false);
+                push_comp_json(&mut items, u, 11, "Unit Suffix", d, None, false);
             }
             return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
         }
 
-        // Check record fields & arena methods matching variable `tok`
+        // Constructor namespaces (`Own.`, `List.`, `Map.`, `Set.`, `Text.`, `Bytes.`, `Lock.`, `ReadWrite.`, `Atomic.`, `Option.`, `Result.`)
+        match tok.as_str() {
+            "Own" => {
+                push_comp_json(&mut items, "new", 3, "Own.new(val: T) -> Own<T>", "Heap-allocate owned child pointer (free inside `always { ... }`)", Some("new(${1:val})"), true);
+                push_comp_json(&mut items, "free", 3, "Own.free(ptr: Own<T>)", "Explicitly release owned heap pointer (`E0301` guards UAF/double-free)", Some("free(${1:ptr})"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "List" => {
+                push_comp_json(&mut items, "new", 3, "List.new() -> List<T>", "Create dynamic growable vector (`memory: heap`)", Some("new()"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "Map" => {
+                push_comp_json(&mut items, "new", 3, "Map.new() -> Map<K, V>", "Create dynamic hash map (`memory: heap`)", Some("new()"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "Set" => {
+                push_comp_json(&mut items, "new", 3, "Set.new() -> Set<T>", "Create dynamic deduplicated set (`memory: heap`)", Some("new()"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "Text" => {
+                push_comp_json(&mut items, "new", 3, "Text.new() -> TextBuf", "Create mutable UTF-8 string builder (`memory: heap`)", Some("new()"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "Bytes" => {
+                push_comp_json(&mut items, "new", 3, "Bytes.new() -> Bytes", "Create mutable byte buffer (`addByte` validates `0..255`)", Some("new()"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "Lock" => {
+                push_comp_json(&mut items, "new", 3, "Lock.new(val: T) -> Lock<T>", "Create mutex-guarded shared value (allowed in `parallel`, rejected in `realtime`)", Some("new(${1:val})"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "ReadWrite" => {
+                push_comp_json(&mut items, "new", 3, "ReadWrite.new(val: T) -> ReadWrite<T>", "Create multi-reader / single-writer lock (`withRead` / `withWrite`)", Some("new(${1:val})"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            "Atomic" => {
+                push_comp_json(&mut items, "new", 3, "Atomic.new(val: T) -> Atomic<T>", "Create lock-free C11 atomic cell (safe in `noHeap` & `realtime`)", Some("new(${1:0})"), true);
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            _ => {}
+        }
+
+        // Receiver-type-aware method & field suggestions
+        let recv_ty = resolve_receiver_type(doc, &tok);
+        let base_ty = recv_ty.as_deref().map(strip_generic_base).unwrap_or("");
+        let inner_own = recv_ty
+            .as_deref()
+            .and_then(|t| strip_prefix_generic(t, "Own"))
+            .unwrap_or("");
+
+        if tok == "db" {
+            for (meth, sig, doc_s, ins) in [
+                ("only", "db.only(tables: [\"...\"])", "Least-privilege table capability whitelist `[E0603]`", "only(tables: [\"${1:orders}\"])"),
+                ("readOnly", "db.readOnly(tables: [\"...\"])", "Read-only table capability whitelist `[E0603]`", "readOnly(tables: [\"${1:orders}\"])"),
+                ("scoped", "db.scoped(to: orgId)", "Attach multi-tenant `@tenantScoped` filter `[E0602]`", "scoped(to: ${1:org})"),
+                ("from", "db.from(TableRecord)", "Begin typed query builder against `table record`", "from(${1:Orders})"),
+            ] {
+                push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+            }
+            return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+        }
+
+        if let Some(ty) = recv_ty.as_deref() {
+            if base_ty == "List" {
+                for (meth, sig, doc_s, ins) in [
+                    ("push", "push(item: T)", "Append element to `List<T>`", "push(${1:item})"),
+                    ("get", "get(idx: i64) -> T", "Bounds-checked element read (traps out of range)", "get(${1:0})"),
+                    ("set", "set(idx: i64, val: T)", "Bounds-checked element update", "set(${1:0}, ${2:val})"),
+                    ("remove", "remove(idx: i64) -> T", "Remove element at index", "remove(${1:0})"),
+                    ("len", "len() -> i64", "Number of elements in list", "len()"),
+                    ("isEmpty", "isEmpty() -> bool", "True if list has 0 elements", "isEmpty()"),
+                    ("clear", "clear()", "Remove all elements cleanly", "clear()"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "Map" {
+                for (meth, sig, doc_s, ins) in [
+                    ("set", "set(key: K, val: V)", "Insert or overwrite key/value entry", "set(${1:key}, ${2:val})"),
+                    ("get", "get(key: K) -> V?", "Look up optional value for key", "get(${1:key})"),
+                    ("contains", "contains(key: K) -> bool", "True if key exists in map", "contains(${1:key})"),
+                    ("remove", "remove(key: K) -> bool", "Remove key from map", "remove(${1:key})"),
+                    ("keys", "keys() -> List<K>", "List of keys in map", "keys()"),
+                    ("values", "values() -> List<V>", "List of values in map", "values()"),
+                    ("len", "len() -> i64", "Entry count", "len()"),
+                    ("isEmpty", "isEmpty() -> bool", "True if empty", "isEmpty()"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "Set" {
+                for (meth, sig, doc_s, ins) in [
+                    ("add", "add(val: T) -> bool", "Insert unique element into `Set<T>`", "add(${1:val})"),
+                    ("contains", "contains(val: T) -> bool", "Membership check", "contains(${1:val})"),
+                    ("remove", "remove(val: T) -> bool", "Remove element if present", "remove(${1:val})"),
+                    ("len", "len() -> i64", "Element count", "len()"),
+                    ("isEmpty", "isEmpty() -> bool", "True if empty", "isEmpty()"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "TextBuf" || ty == "Text" {
+                for (meth, sig, doc_s, ins) in [
+                    ("push", "push(s: str)", "Append UTF-8 slice to `TextBuf`", "push(${1:s})"),
+                    ("asStr", "asStr() -> str", "Borrow temporary `str` view (lifetime-checked `[E0302]`)", "asStr()"),
+                    ("len", "len() -> i64", "Byte length of text buffer", "len()"),
+                    ("isEmpty", "isEmpty() -> bool", "True if empty", "isEmpty()"),
+                    ("clear", "clear()", "Clear text buffer contents", "clear()"),
+                    ("toBytes", "toBytes() -> Bytes", "Copy UTF-8 bytes into `Bytes`", "toBytes()"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "Bytes" {
+                for (meth, sig, doc_s, ins) in [
+                    ("addByte", "addByte(b: i64)", "Append byte `0..255` (traps out of range)", "addByte(${1:0})"),
+                    ("get", "get(idx: i64) -> i64", "Read byte at bounds-checked index", "get(${1:0})"),
+                    ("len", "len() -> i64", "Byte count", "len()"),
+                    ("isEmpty", "isEmpty() -> bool", "True if empty", "isEmpty()"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "Lock" {
+                for (meth, sig, doc_s, ins) in [
+                    ("withLock", "withLock(fn(v: T) -> R) -> R", "Run closure while holding mutex (`parallel` safe)", "withLock(fn(${1:v}: ${2:i64}) -> ${3:i64} => ${4:v + 1})"),
+                    ("update", "update(fn(v: T) -> T)", "Atomically transform guarded value", "update(fn(${1:v}: ${2:i64}) -> ${2:i64} => ${3:v + 1})"),
+                    ("get", "get() -> T", "Read copy under lock", "get()"),
+                    ("set", "set(val: T)", "Write value under lock", "set(${1:val})"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "ReadWrite" {
+                for (meth, sig, doc_s, ins) in [
+                    ("withRead", "withRead(fn(v: T) -> R) -> R", "Run closure under shared read lock", "withRead(fn(${1:v}: ${2:i64}) -> ${3:i64} => ${4:v})"),
+                    ("withWrite", "withWrite(fn(v: T) -> T)", "Run closure under exclusive write lock", "withWrite(fn(${1:v}: ${2:i64}) -> ${2:i64} => ${3:v + 1})"),
+                    ("get", "get() -> T", "Read copy under read lock", "get()"),
+                    ("set", "set(val: T)", "Write value under write lock", "set(${1:val})"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "Atomic" {
+                for (meth, sig, doc_s, ins) in [
+                    ("add", "add(delta: T) -> T", "Lock-free atomic add (traps signed overflow)", "add(${1:1})"),
+                    ("swap", "swap(val: T) -> T", "Atomic exchange returning prior value", "swap(${1:val})"),
+                    ("compareExchange", "compareExchange(expected: T, next: T) -> bool", "CAS update returning true on match", "compareExchange(${1:expected}, ${2:next})"),
+                    ("get", "get() -> T", "Atomic acquire load", "get()"),
+                    ("set", "set(val: T)", "Atomic release store", "set(${1:val})"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            let target_rec = if !inner_own.is_empty() {
+                push_comp_json(&mut items, "free", 2, "free()", "Release owned heap box (`E0301` guards UAF/double-free)", Some("free()"), true);
+                push_comp_json(&mut items, "get", 2, &format!("get() -> {}", inner_own), "Borrow value inside `Own<T>`", Some("get()"), true);
+                strip_generic_base(inner_own)
+            } else {
+                base_ty
+            };
+            let mut matched_rec = false;
+            for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
+                if let Item::Record(r) = item {
+                    if r.name == target_rec {
+                        matched_rec = true;
+                        for f in &r.fields {
+                            push_comp_json(
+                                &mut items,
+                                &f.name,
+                                5,
+                                &format!("{}.{}", r.name, f.name),
+                                &format!("Record field `{}`: `{}`", f.name, format_type(&f.ty)),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                } else if let Item::Impl(im) = item {
+                    if format_type(&im.target) == target_rec {
+                        for m in &im.methods {
+                            if m.name != "new" {
+                                push_comp_json(&mut items, &m.name, 2, &format!("method {}()", m.name), "Method on type", None, false);
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_rec {
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+        }
+
+        // Fallback record fields + ORM / Channel / Arena methods when receiver type isn't narrowed
         for item in &doc.module.items {
             if let Item::Record(r) = item {
                 for f in &r.fields {
@@ -284,16 +606,6 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
                         false,
                     );
                 }
-            }
-        }
-        if tok == "db" {
-            for (meth, sig, doc_s, ins) in [
-                ("only", "db.only(tables: [\"...\"])", "Least-privilege table capability whitelist `[E0603]`", "only(tables: [\"${1:orders}\"])"),
-                ("readOnly", "db.readOnly(tables: [\"...\"])", "Read-only table capability whitelist `[E0603]`", "readOnly(tables: [\"${1:orders}\"])"),
-                ("scoped", "db.scoped(to: orgId)", "Attach multi-tenant `@tenantScoped` filter `[E0602]`", "scoped(to: ${1:org})"),
-                ("from", "db.from(TableRecord)", "Begin typed query builder against `table record`", "from(${1:Orders})"),
-            ] {
-                push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
             }
         }
         for (meth, sig, doc_s) in [
@@ -354,7 +666,18 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("Decimal", "High-precision decimal column type"),
             ("Money", "Integer minor-unit currency type"),
             ("Timestamp", "ISO/UTC timestamp column type"),
-            ("Bytes", "Binary BLOB / payload type"),
+            ("Bytes", "Binary byte buffer (`Bytes.new()` / BLOB)"),
+            ("TextBuf", "Growable heap UTF-8 string builder (`Text.new()`)"),
+            ("Own<Node>", "Heap-owned unique box freed explicitly in `always { ... }` (`[E0301]`)"),
+            ("List<i64>", "Growable generic dynamic list (`memory: heap`)"),
+            ("Map<str, i64>", "Generic hash map (`memory: heap`)"),
+            ("Set<str>", "Generic unique set (`memory: heap`)"),
+            ("Lock<i64>", "Mutex-protected shared state (`withLock` / `update`, safe in `parallel`)"),
+            ("ReadWrite<i64>", "Multiple-reader single-writer lock (`withRead` / `withWrite`)"),
+            ("Atomic<i64>", "Lock-free C11 atomic cell (safe in `noHeap` & `realtime`)"),
+            ("Option<i64>", "Optional `Some(T)` / `None` value"),
+            ("Result<i64, str>", "Fallible `Ok(T)` / `Err(E)` result"),
+            ("fn(i64) -> i64", "First-class capturing function/closure type"),
             ("bf16", "Brain float 16 NPU quantized scalar"),
             ("int8", "8-bit quantized NPU integer scalar"),
             ("int4", "4-bit packed NPU quantized integer scalar"),
@@ -368,6 +691,14 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("IsoDate", "mulk.schema ISO-8601 `YYYY-MM-DD` date validator"),
             ("SemVer", "mulk.schema Semantic Version `X.Y.Z` validator"),
             ("Port", "mulk.schema TCP/UDP port (`1..65535`)"),
+            ("TempC", "Affine Celsius temperature (°C on console; subtractive delta -> `DeltaC`)"),
+            ("TempF", "Affine Fahrenheit temperature (°F on console)"),
+            ("DeltaC", "Relative temperature difference (Δ°C on console)"),
+            ("Kelvin", "Absolute Kelvin temperature (K on console)"),
+            ("Duration", "Monotonic time duration (`us`, `ms`, `s`, `ns`)"),
+            ("Kilograms", "6D SI Mass (`kg`)"),
+            ("Hertz", "Frequency (`Hz`, `kHz`, `MHz`)"),
+            ("MetersPerSec", "Velocity (`mps`)"),
             ("Meters", "6D SI Length (`m`)"),
             ("Radians", "SI Angle (`rad`)"),
             ("NewtonMeters", "6D SI Torque (`N*m`)"),
@@ -431,7 +762,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
     let std_fns: &[CompItem<'_>] = &[
         CompItem { label: "loadDotEnv", kind: 3, detail: "loadDotEnv(path: str) -> i64", doc: "Read `.env` file (`allow: [fs, env]`) cleanly with OS env precedence.", insert: Some("loadDotEnv(\"${1:.env}\")"), is_snippet: true },
         CompItem { label: "envString", kind: 3, detail: "envString(key: str, fallback: str) -> str", doc: "Read env/dotenv string (`allow: [env]`).", insert: Some("envString(\"${1:KEY}\", \"${2:default}\")"), is_snippet: true },
-        CompItem { label: "redisConnect", kind: 3, detail: "redisConnect(url: str) -> i64", doc: "Connect to Redis/Valkey RESP3 (`redis://`, `valkey://`, or `memory://`).", insert: Some("redisConnect(\"${1:valkey://127.0.0.1:6379}\")"), is_snippet: true },
+        CompItem { label: "redisConnect", kind: 3, detail: "redisConnect(url: str) -> i64", doc: "Connect to Redis/Valkey (`redis://`, `rediss://` TLS 1.3, `valkeys://`, or `memory://`).", insert: Some("redisConnect(\"${1:rediss://127.0.0.1:6379?verify=full}\")"), is_snippet: true },
         CompItem { label: "redisSet", kind: 3, detail: "redisSet(conn: i64, key: str, value: str) -> i64", doc: "Store key/value in Redis/Valkey.", insert: None, is_snippet: false },
         CompItem { label: "redisGet", kind: 3, detail: "redisGet(conn: i64, key: str) -> str", doc: "Fetch string value from Redis/Valkey.", insert: None, is_snippet: false },
         CompItem { label: "redisIncr", kind: 3, detail: "redisIncr(conn: i64, key: str) -> i64", doc: "Atomically increment counter in Redis/Valkey.", insert: None, is_snippet: false },
@@ -445,7 +776,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "muidIsValid", kind: 3, detail: "muidIsValid(id: str) -> bool", doc: "Verify Crockford Base32 encoding and CRC-16-CCITT checksum.", insert: None, is_snippet: false },
         CompItem { label: "dbAutoMigrate", kind: 3, detail: "dbAutoMigrate(conn: i64, TableRecord) -> i64", doc: "Create table, constraints (`CHECK`/`FK`), indexes & `_mulk_outbox` on live SQLite3.", insert: Some("dbAutoMigrate(${1:db}, ${2:Orders})"), is_snippet: true },
         CompItem { label: "dbInsertRecord", kind: 3, detail: "dbInsertRecord(conn: i64, row: TableRecord) -> i64", doc: "Insert typed record via prepared `sqlite3_prepare_v2` / `bind_*`.", insert: Some("dbInsertRecord(${1:db}, ${2:row})"), is_snippet: true },
-        CompItem { label: "dbOpenSqlite", kind: 3, detail: "dbOpenSqlite(path: str) -> i64", doc: "Open real embedded SQLite3 DB (`libsqlite3` via POSIX `dlopen`, `\").memory:\"` supported).", insert: Some("dbOpenSqlite(\"${1::memory:}\")"), is_snippet: true },
+        CompItem { label: "dbOpenSqlite", kind: 3, detail: "dbOpenSqlite(path: str) -> i64", doc: "Open real embedded SQLite3 DB (`libsqlite3` via POSIX `dlopen`, `\":memory:\"` supported).", insert: Some("dbOpenSqlite(\"${1::memory:}\")"), is_snippet: true },
         CompItem { label: "dbClose", kind: 3, detail: "dbClose(conn: i64) -> i64", doc: "Finalize statements and close `mulk.db` connection.", insert: None, is_snippet: false },
         CompItem { label: "dbSavepoint", kind: 3, detail: "dbSavepoint(conn: i64, name: str) -> i64", doc: "Create nested SQLite/PG `SAVEPOINT`.", insert: Some("dbSavepoint(${1:db}, \"${2:sp0}\")"), is_snippet: true },
         CompItem { label: "dbRollbackTo", kind: 3, detail: "dbRollbackTo(conn: i64, name: str) -> i64", doc: "Roll back to named SQL `SAVEPOINT`.", insert: None, is_snippet: false },
@@ -459,7 +790,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "vecSearch", kind: 3, detail: "vecSearch(col: i64, queryCsv: str, topK: i64, filterKey: str, filterVal: str) -> str", doc: "Search top-K nearest vectors with optional pre-filtered metadata predicate.", insert: None, is_snippet: false },
         CompItem { label: "vecBestId", kind: 3, detail: "vecBestId(col: i64, queryCsv: str, filterKey: str, filterVal: str) -> str", doc: "Return ID of top-1 matching nearest embedding in VectorDB.", insert: None, is_snippet: false },
         CompItem { label: "vecSaveSnapshot", kind: 3, detail: "vecSaveSnapshot(col: i64, path: str) -> i64", doc: "Persist VectorDB collection to crash-safe binary `MVEC1` snapshot.", insert: None, is_snippet: false },
-        CompItem { label: "mongoConnect", kind: 3, detail: "mongoConnect(uri: str) -> i64", doc: "Connect zero-heap MongoDB document store (`OP_MSG`/BSON wire + collection CRUD).", insert: Some("mongoConnect(\"${1:mongodb://127.0.0.1:27017/app}\")"), is_snippet: true },
+        CompItem { label: "mongoConnect", kind: 3, detail: "mongoConnect(uri: str) -> i64", doc: "Connect zero-heap MongoDB (`mongodb+srv://` / `?tls=true` TLS 1.3 handshake + collection CRUD).", insert: Some("mongoConnect(\"${1:mongodb+srv://127.0.0.1:27017/app}\")"), is_snippet: true },
         CompItem { label: "mongoInsertOne", kind: 3, detail: "mongoInsertOne(conn: i64, col: str, id: str, docJson: str) -> i64", doc: "Insert BSON/JSON document into MongoDB collection (`-2` on duplicate `_id`).", insert: None, is_snippet: false },
         CompItem { label: "mongoFindOne", kind: 3, detail: "mongoFindOne(conn: i64, col: str, filterKey: str, filterVal: str) -> str", doc: "Query MongoDB collection by `_id` or JSON attribute filter.", insert: None, is_snippet: false },
         CompItem { label: "dynamoOpen", kind: 3, detail: "dynamoOpen(tableName: str, endpoint: str) -> i64", doc: "Open zero-heap DynamoDB PK/SK partition table + Change Streams.", insert: Some("dynamoOpen(\"${1:Orders}\", \"${2:local://dynamodb}\")"), is_snippet: true },
@@ -523,7 +854,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "webReactorOpen", kind: 3, detail: "webReactorOpen() -> i64", doc: "Open OS-adaptive kernel event reactor (`kqueue`, `io_uring`, or `epoll`).", insert: None, is_snippet: false },
         CompItem { label: "webReactorPoll", kind: 3, detail: "webReactorPoll(timeoutMs: i64) -> i64", doc: "Poll OS kernel reactor timer/IO readiness.", insert: None, is_snippet: false },
         CompItem { label: "webReactorBackend", kind: 3, detail: "webReactorBackend() -> str", doc: "Inspect active kernel reactor backend (`kqueue` / `io_uring` / `epoll`).", insert: None, is_snippet: false },
-        CompItem { label: "webServeLive", kind: 3, detail: "webServeLive(port: i64, maxConns: i64) -> i64", doc: "Start live multi-version HTTP/1.0..1.3 + HTTP/2 (`PRI *`/h2c) + HTTP/3 Alt-Svc + WS + SSE TCP listener.", insert: None, is_snippet: false },
+        CompItem { label: "webServeLive", kind: 3, detail: "webServeLive(port: i64, maxConns: i64) -> i64", doc: "Start multi-worker HTTP/1.1 keep-alive + HTTP/2 + WS + SSE + TLS 1.3 (`MULK_TLS_CERT`/`MULK_TLS_KEY`) server with `/healthz` & `/readyz`.", insert: None, is_snippet: false },
         CompItem { label: "webProtoRegister", kind: 3, detail: "webProtoRegister(alpn: str, label: str, major: i64, minor: i64) -> i64", doc: "Register future HTTP protocol version (`HTTP/4.0`, `h4`, etc.) into live ALPN/dispatch registry.", insert: Some("webProtoRegister(\"${1:h4}\", \"${2:HTTP/4.0}\", ${3:4}, ${4:0})"), is_snippet: true },
         CompItem { label: "webProtoNegotiate", kind: 3, detail: "webProtoNegotiate(offers: str) -> str", doc: "Negotiate highest-priority HTTP protocol from client offers (`h3`, `h2`, `http/1.2`, `h4`, etc.).", insert: None, is_snippet: false },
         CompItem { label: "webHttpDetectVersion", kind: 3, detail: "webHttpDetectVersion(rawPacket: str) -> str", doc: "Detect HTTP version (`HTTP/1.0`, `1.1`, `1.2`, `1.3`, `HTTP/2.0`, `HTTP/3.0`, `HTTP/4.0`) from wire bytes.", insert: None, is_snippet: false },
@@ -536,7 +867,13 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "route WS (WebSocket)", kind: 15, detail: "mulk.web RFC 6455 WebSocket route template", doc: "Declare capability-checked RFC 6455 WebSocket stream endpoint.", insert: Some("route WS \"${1:/v1/ws}\"\n    expose: [.http]\n    allow: [${2:net, console}]\n{\n    $0\n}"), is_snippet: true },
         CompItem { label: "route SSE (Server-Sent Events)", kind: 15, detail: "mulk.web SSE text/event-stream route template", doc: "Declare capability-checked Server-Sent Events stream endpoint.", insert: Some("route SSE \"${1:/v1/events}\"\n    expose: [.http]\n    allow: [${2:net, console}]\n{\n    $0\n}"), is_snippet: true },
         CompItem { label: "sql", kind: 3, detail: "sql(conn: i64, \"... \\(var) ...\") -> i64", doc: "Compile-time verified parameterized SQL lowered to zero-injection `?1, ?2` binds.", insert: Some("sql(${1:db}, \"SELECT id FROM ${2:orders} WHERE org_id = \\(${3:org})\")"), is_snippet: true },
-        CompItem { label: "pgConnect", kind: 3, detail: "pgConnect(url: str) -> i64", doc: "Connect PostgreSQL Wire v3 client (`postgres://...`).", insert: Some("pgConnect(\"${1:postgres://127.0.0.1:5432/db}\")"), is_snippet: true },
+        CompItem { label: "pgConnect", kind: 3, detail: "pgConnect(url: str) -> i64", doc: "Connect PostgreSQL Wire v3 (`postgres://...?sslmode=require|verify-full` over TLS 1.3).", insert: Some("pgConnect(\"${1:postgresql://127.0.0.1:5432/db?sslmode=verify-full}\")"), is_snippet: true },
+        CompItem { label: "always { ... }", kind: 15, detail: "Guaranteed scope cleanup", doc: "LIFO cleanup block that runs on every return or error path (`Own.free` / resource release).", insert: Some("always {\n    $0\n}"), is_snippet: true },
+        CompItem { label: "onFail { ... }", kind: 15, detail: "Error-only cleanup", doc: "Rollback/logging cleanup block executed only on error (`or fail`) exits.", insert: Some("onFail {\n    $0\n}"), is_snippet: true },
+        CompItem { label: "Own.new / always", kind: 15, detail: "Safe heap-owned allocation + always cleanup", doc: "Allocate `Own<T>` inside `memory: heap` and free deterministically in `always`.", insert: Some("let ${1:node}: Own<${2:Node}> = Own.new(${2:Node} { $0 })\nalways {\n    Own.free(${1:node})\n}"), is_snippet: true },
+        CompItem { label: "for item in collection", kind: 15, detail: "Iterate List<T> or Set<T>", doc: "Clean collection iteration (`memory: heap`).", insert: Some("for ${1:item} in ${2:items} {\n    $0\n}"), is_snippet: true },
+        CompItem { label: "Closure fn(...) => ...", kind: 15, detail: "Capturing lambda callback", doc: "Pure-by-default closure (`allow:` checked `[E0501]` + secret capture tracked `[E0510]`).", insert: Some("fn(${1:x}: ${2:i64}) -> ${3:i64} => ${4:x}"), is_snippet: true },
+        CompItem { label: "Generic func where", kind: 15, detail: "Generic function with trait bound", doc: "Constrained generic algorithm (`Order`, `Compare`, `Equal`, `Hash`, `Show`).", insert: Some("func ${1:minVal}<T>(a: T, b: T) -> T\n    where T: ${2:Order}\n    allow: []\n{\n    $0\n}"), is_snippet: true },
         CompItem { label: "queueOpen", kind: 3, detail: "queueOpen(name: str, redisConn: i64) -> i64", doc: "Open BullMQ queue backed by Redis/Valkey.", insert: Some("queueOpen(\"${1:jobs}\", ${2:rConn})"), is_snippet: true },
         CompItem { label: "queueAdd", kind: 3, detail: "queueAdd(queue: i64, jobName: str, payloadJson: str, priority: i64) -> i64", doc: "Enqueue a BullMQ job with priority.", insert: Some("queueAdd(${1:q}, \"${2:job}\", ${3:payload}, ${4:1})"), is_snippet: true },
         CompItem { label: "queueTakeNext", kind: 3, detail: "queueTakeNext(queue: i64) -> i64", doc: "Pop highest-priority waiting job ID from BullMQ queue.", insert: None, is_snippet: false },
@@ -603,10 +940,13 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
 
     for kw in [
         "module", "import", "let", "var", "read", "edit", "take", "secret", "every",
-        "memory", "allow", "requires", "ensures", "throws", "or", "fail", "if", "else",
-        "match", "for", "in", "while", "break", "continue", "test", "return", "send",
-        "to", "table", "trait", "impl", "parallel", "race", "within", "supervise", "encrypt",
-        "route", "endpoint", "durable", "Muid", "Uuid", "with", "on", "true", "false",
+        "memory", "allow", "requires", "ensures", "throws", "or", "fail", "always",
+        "onFail", "where", "if", "else", "match", "for", "in", "while", "break",
+        "continue", "test", "return", "send", "to", "table", "trait", "impl",
+        "parallel", "race", "within", "supervise", "encrypt", "route", "endpoint",
+        "durable", "Muid", "Uuid", "Own", "List", "Map", "Set", "TextBuf", "Lock",
+        "ReadWrite", "Atomic", "Option", "Result", "Some", "None", "Ok", "Err",
+        "noHeap", "heap", "arena", "with", "on", "true", "false",
     ] {
         push_comp_json(&mut items, kw, 14, "keyword", "Mulk language keyword", None, false);
     }
@@ -620,11 +960,11 @@ pub fn handle_hover(doc: &DocState, line0: usize, char0: usize) -> String {
         return "null".to_string();
     }
 
-    let md = lookup_ast_hover(&doc.module, &word)
+    let md = lookup_ast_hover(doc, &doc.module, &word)
         .or_else(|| {
             doc.imported
                 .iter()
-                .find_map(|(_, imp)| lookup_ast_hover(imp, &word))
+                .find_map(|(_, imp)| lookup_ast_hover(doc, imp, &word))
         })
         .or_else(|| builtin_hover_doc(&word).map(str::to_string));
     match md {
@@ -656,12 +996,25 @@ fn format_func_doc(f: &FuncDecl) -> String {
         .collect();
     let ret = f.return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
     let caps = f.allow.as_ref().map(|a| a.join(", ")).unwrap_or_else(|| "".to_string());
+    let gen = if f.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", f.type_params.join(", "))
+    };
+    let where_part = if f.trait_bounds.is_empty() {
+        String::new()
+    } else {
+        let bs: Vec<String> = f.trait_bounds.iter().map(|(tp, tr)| format!("{}: {}", tp, tr)).collect();
+        format!("\n    where {}", bs.join(", "))
+    };
     format!(
-        "```mulk\n{}func {}({}) -> {}\n```\n* **memory:** `{}` · **allow:** `[{}]`",
+        "```mulk\n{}func {}{}({}) -> {}{}\n```\n* **memory:** `{}` · **allow:** `[{}]`",
         if f.abi_stable { "@abi(stable)\n" } else { "" },
         f.name,
+        gen,
         ps.join(", "),
         ret,
+        where_part,
         f.memory.as_deref().unwrap_or("default"),
         caps
     )
@@ -704,7 +1057,7 @@ fn format_trait_doc(tr: &TraitDecl) -> String {
     format!("```mulk\ntrait {} {{\n{}\n}}\n```", tr.name, ms.join("\n"))
 }
 
-fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
+fn find_local_var_doc_in_block(doc: &DocState, block: &Block, name: &str) -> Option<String> {
     for st in &block.stmts {
         match st {
             Stmt::Let {
@@ -712,11 +1065,16 @@ fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
                 mutable,
                 is_secret,
                 ty,
+                value,
                 ..
             } if vname == name => {
                 let kind = if *mutable { "var" } else { "let" };
                 let sec = if *is_secret { "secret " } else { "" };
-                let t = ty.as_ref().map(format_type).unwrap_or_else(|| "inferred".to_string());
+                let t = ty
+                    .as_ref()
+                    .map(format_type)
+                    .or_else(|| infer_expr_inlay(doc, value))
+                    .unwrap_or_else(|| "inferred".to_string());
                 return Some(format!(
                     "```mulk\n{} {}{}: {}\n```\n{}",
                     kind,
@@ -726,25 +1084,25 @@ fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
                     if *is_secret {
                         "**Zero-Trust Secret:** Taint-tracked (`[E0510]`); auto-redacted by `MulkDbg` and `mulk.schema`."
                     } else {
-                        "Local stack binding."
+                        "Typed local binding."
                     }
                 ));
             }
             Stmt::If { then_block, else_block, .. } | Stmt::IfLet { then_block, else_block, .. } => {
-                if let Some(d) = find_local_var_doc_in_block(then_block, name) {
+                if let Some(d) = find_local_var_doc_in_block(doc, then_block, name) {
                     return Some(d);
                 }
                 if let Some(eb) = else_block {
-                    if let Some(d) = find_local_var_doc_in_block(eb, name) {
+                    if let Some(d) = find_local_var_doc_in_block(doc, eb, name) {
                         return Some(d);
                     }
                 }
             }
             Stmt::For { var, body, .. } | Stmt::ForEach { var, body, .. } => {
                 if var == name {
-                    return Some(format!("```mulk\nfor {} in ...\n```\nBounded loop index variable.", var));
+                    return Some(format!("```mulk\nfor {} in ...\n```\nLoop element / index variable.", var));
                 }
-                if let Some(d) = find_local_var_doc_in_block(body, name) {
+                if let Some(d) = find_local_var_doc_in_block(doc, body, name) {
                     return Some(d);
                 }
             }
@@ -752,7 +1110,7 @@ fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
             | Stmt::Structured { body, .. }
             | Stmt::Cleanup { body, .. }
             | Stmt::Block(body) => {
-                if let Some(d) = find_local_var_doc_in_block(body, name) {
+                if let Some(d) = find_local_var_doc_in_block(doc, body, name) {
                     return Some(d);
                 }
             }
@@ -762,7 +1120,7 @@ fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
     None
 }
 
-fn lookup_ast_hover(module: &Module, word: &str) -> Option<String> {
+fn lookup_ast_hover(doc: &DocState, module: &Module, word: &str) -> Option<String> {
     for item in &module.items {
         match item {
             Item::Func(f) if f.name == word => return Some(format_func_doc(f)),
@@ -777,13 +1135,13 @@ fn lookup_ast_hover(module: &Module, word: &str) -> Option<String> {
                         ));
                     }
                 }
-                if let Some(d) = find_local_var_doc_in_block(&f.body, word) {
+                if let Some(d) = find_local_var_doc_in_block(doc, &f.body, word) {
                     return Some(d);
                 }
             }
             Item::Task(t) if t.name == word => return Some(format_task_doc(t)),
             Item::Task(t) => {
-                if let Some(d) = find_local_var_doc_in_block(&t.body, word) {
+                if let Some(d) = find_local_var_doc_in_block(doc, &t.body, word) {
                     return Some(d);
                 }
             }
@@ -795,7 +1153,7 @@ fn lookup_ast_hover(module: &Module, word: &str) -> Option<String> {
                     if m.name == word {
                         return Some(format_func_doc(m));
                     }
-                    if let Some(d) = find_local_var_doc_in_block(&m.body, word) {
+                    if let Some(d) = find_local_var_doc_in_block(doc, &m.body, word) {
                         return Some(d);
                     }
                 }
@@ -804,12 +1162,12 @@ fn lookup_ast_hover(module: &Module, word: &str) -> Option<String> {
                 if t.name == word {
                     return Some(format!("Native test `{}`", t.name));
                 }
-                if let Some(d) = find_local_var_doc_in_block(&t.body, word) {
+                if let Some(d) = find_local_var_doc_in_block(doc, &t.body, word) {
                     return Some(d);
                 }
             }
             Item::Route(rt) => {
-                if let Some(d) = find_local_var_doc_in_block(&rt.body, word) {
+                if let Some(d) = find_local_var_doc_in_block(doc, &rt.body, word) {
                     return Some(d);
                 }
             }
@@ -881,6 +1239,20 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "monotonicNs" | "unixMs" => Some("**`std.time.clock` Precision Timing (`allow: [clock]`)**\n\nNanosecond monotonic clock (`monotonicNs`) and Unix epoch milliseconds (`unixMs`)."),
         "quantizeBf16Bits" | "dequantizeBf16" | "dotInt8Quad" | "dotInt4Packed" | "launchAcceleratorMatmul" => Some("**`std.tensor` Mixed-Precision Edge AI Kernels**\n\nBF16 conversion, INT8/INT4 quantized dot products, and NPU/GPU accelerator matmul dispatch."),
         "signJwtHs256" | "verifyBearerToken" => Some("**`std.net.auth` RFC 7519 HS256 JWT**\n\nSign and verify JSON Web Tokens using constant-time HMAC-SHA256 verification."),
+        "Own" => Some("**`Own<T>` Unique Heap Ownership (`RFC 0004`)**\n\nExplicitly owned heap box (`Own.new(val)` / `Own.free(p)`). Compiler enforces single-owner non-alias rules, use-after-free rejection (`[E0301]`), loop-free safety, and auto-deref (`p.field`). Free inside `always { ... }`."),
+        "always" => Some("**`always { ... }` Guaranteed LIFO Scope Cleanup**\n\nRuns deterministically on every exit path from the enclosing block (return, fallthrough, or error) in reverse declaration order."),
+        "onFail" => Some("**`onFail { ... }` Error-Path Cleanup**\n\nExecutes rollback/audit logic only when leaving a `throws`/`or fail` scope due to an error."),
+        "heap" => Some("**Explicit Dynamic Heap Mode (`memory: heap`)**\n\nEnables `Own<T>`, `List<T>`, `Map<K, V>`, `Set<T>`, `TextBuf`, `Lock<T>`, and `ReadWrite<T>` for server/cloud/CLI tasks."),
+        "arena" => Some("**Request-Scoped Bump Arena (`memory: arena`)**\n\nAllocates short-lived request/tick objects inside a scoped bump arena reset automatically on exit."),
+        "List" => Some("**`List<T>` Dynamic Vector (`memory: heap`, `RFC 0006`)**\n\nGrowable typed sequence (`List.new()`, `.push`, `.get`, `.set`, `.remove`, `.len`, `for item in list`) with runtime bounds traps and `[E0303]` parallel data-race protection."),
+        "Map" => Some("**`Map<K, V>` Hash Map (`memory: heap`, `RFC 0006`)**\n\nTyped hash map (`Map.new()`, `.set`, `.get`, `.contains`, `.remove`, `.keys`, `.values`, `.len`) preserving `[E0510]` secret taint on values."),
+        "Set" => Some("**`Set<T>` Unique Set (`memory: heap`, `RFC 0006`)**\n\nDeduplicated hash set (`Set.new()`, `.add`, `.contains`, `.remove`, `.len`, `for item in set`)."),
+        "TextBuf" | "Text" => Some("**`Text.new()` / `TextBuf` Growable String (`memory: heap`)**\n\nMutable UTF-8 builder (`.push`, `.asStr()`, `.clear`, `.toBytes()`). Dangling `.asStr()` views are caught cleanly (`[E0302]`)."),
+        "Lock" | "ReadWrite" | "Atomic" => Some("**Safe Shared State (`RFC 0006`)**\n\n`Lock<T>` (`withLock`/`update`), `ReadWrite<T>` (`withRead`/`withWrite`), and lock-free C11 `Atomic<T>` (`add`/`swap`/`compareExchange` allowed in `noHeap` & `realtime`)."),
+        "where" | "Order" | "Compare" | "Equal" | "Hash" | "Show" => Some("**Trait Bounds (`where T: Bound`)**\n\nCompile-time verified generic constraint (`[E0318]`). Built-in traits include `Order`, `Compare`, `Equal`, `Hash`, `Show`, plus user `trait` definitions."),
+        "Option" | "Result" | "Some" | "None" | "Ok" | "Err" => Some("**Boxed Generic Sum Types (`Option<T>`, `Result<T, E>`)**\n\nExhaustively pattern-matched with `match`, `if let`, or `latest ... or` (`[E0314]`)."),
+        "TempC" | "TempF" | "DeltaC" | "Kelvin" | "degC" | "degF" => Some("**Affine Temperature Units (`RFC 0002`, `P2-7`)**\n\nPrevents mixing absolute temperatures (`TempC` °C, `TempF` °F, `Kelvin` K) with relative differences (`DeltaC` Δ°C, `[E0311]`), and displays formatted units on `console`."),
+        "gpu0" => Some("**GPU Accelerator Capability (`allow: [gpu0]`)**\n\nAuthorizes kernel dispatch to `--emit-ptx` CUDA / `--emit-spirv` Vulkan compute targets."),
         _ => None,
     }
 }
@@ -1219,6 +1591,39 @@ pub fn handle_code_actions(doc: &DocState) -> String {
                         json_escape(&indent)
                     ));
                     break;
+                }
+            }
+        } else if d.severity == Severity::Error && (d.code == "E0401" || d.code == "E0404") {
+            let diag_line0 = d.span.line.saturating_sub(1).min(lines.len().saturating_sub(1));
+            let mut is_realtime = false;
+            for line_idx in (0..=diag_line0).rev() {
+                let t = lines[line_idx].trim_start();
+                if t.starts_with("every:") {
+                    is_realtime = true;
+                    break;
+                }
+                if t.starts_with("func ") || t.starts_with("task ") || t.starts_with("route ") {
+                    break;
+                }
+            }
+            if !is_realtime {
+                for line_idx in (0..=diag_line0).rev() {
+                    let line = lines[line_idx];
+                    if let Some(pos) = line.find("memory: noHeap") {
+                        actions.push(format!(
+                            "{{\"title\":\"Quick Fix: Switch enclosing header to `memory: heap` (allows Own/containers/Lock)\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"memory: heap\"}}]}}}}}}",
+                            json_escape(&doc.uri),
+                            line_idx,
+                            pos,
+                            line_idx,
+                            pos + "memory: noHeap".len()
+                        ));
+                        break;
+                    }
+                    let t = line.trim_start();
+                    if t.starts_with("func ") || t.starts_with("task ") {
+                        break;
+                    }
                 }
             }
         }
@@ -1580,6 +1985,12 @@ pub fn handle_code_lens(doc: &DocState) -> String {
                     "{{\"range\":{},\"command\":{{\"title\":\"Check\",\"command\":\"mulk.checkFile\"}}}}",
                     r
                 ));
+                if t.name == "main" {
+                    lenses.push(format!(
+                        "{{\"range\":{},\"command\":{{\"title\":\"Audit\",\"command\":\"mulk.auditFile\"}}}}",
+                        r
+                    ));
+                }
             }
             Item::Test(t) => {
                 let r = span_to_range_json(t.span);
@@ -1596,6 +2007,10 @@ pub fn handle_code_lens(doc: &DocState) -> String {
                 ));
                 lenses.push(format!(
                     "{{\"range\":{},\"command\":{{\"title\":\"Serve\",\"command\":\"mulk.webServe\"}}}}",
+                    r
+                ));
+                lenses.push(format!(
+                    "{{\"range\":{},\"command\":{{\"title\":\"Serve TLS 1.3\",\"command\":\"mulk.webServeTls\"}}}}",
                     r
                 ));
             }
@@ -1617,11 +2032,15 @@ fn infer_unit_type(unit: &str) -> &'static str {
         "rad" => "Radians",
         "Nm" => "NewtonMeters",
         "NmPerRad" => "NmPerRad",
-        "m" => "Meters",
-        "us" | "ms" | "s" => "Duration",
+        "m" | "km" => "Meters",
+        "ns" | "us" | "ms" | "s" => "Duration",
         "mps" => "MetersPerSec",
         "kg" => "Kilograms",
-        "Hz" => "Hertz",
+        "Hz" | "kHz" | "MHz" => "Hertz",
+        "degC" => "TempC",
+        "degF" => "TempF",
+        "DeltaC" => "DeltaC",
+        "K" => "Kelvin",
         _ => "Unit",
     }
 }
@@ -1662,11 +2081,113 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
                 .unwrap_or_else(|| "T".to_string());
             Some(format!("[{}; {}]", elem, items.len()))
         }
+        ExprKind::Closure { param_types, return_type, .. } => {
+            let ps: Vec<String> = param_types
+                .iter()
+                .map(|t| t.as_ref().map(format_type).unwrap_or_else(|| "T".to_string()))
+                .collect();
+            let ret = return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
+            Some(format!("fn({}) -> {}", ps.join(", "), ret))
+        }
+        ExprKind::Member { target, member } => {
+            if let ExprKind::Ident(var_name) = &target.kind {
+                if let Some(recv_ty) = resolve_receiver_type(doc, var_name) {
+                    let rec_name = strip_prefix_generic(&recv_ty, "Own")
+                        .map(strip_generic_base)
+                        .unwrap_or_else(|| strip_generic_base(&recv_ty));
+                    for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
+                        if let Item::Record(r) = item {
+                            if r.name == rec_name {
+                                for f in &r.fields {
+                                    if f.name == *member {
+                                        return Some(format_type(&f.ty));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
         ExprKind::Call { callee, args } => {
-            if let ExprKind::Ident(fn_name) = &callee.kind {
-                match fn_name.as_str() {
+            match &callee.kind {
+                ExprKind::Member { target, member } => {
+                    if let ExprKind::Ident(ns) = &target.kind {
+                        match (ns.as_str(), member.as_str()) {
+                            ("Own", "new") => {
+                                let inner = args
+                                    .first()
+                                    .and_then(|a| infer_expr_inlay(doc, &a.value))
+                                    .unwrap_or_else(|| "T".to_string());
+                                return Some(format!("Own<{}>", inner));
+                            }
+                            ("List", "new") => return Some("List<T>".to_string()),
+                            ("Map", "new") => return Some("Map<K, V>".to_string()),
+                            ("Set", "new") => return Some("Set<T>".to_string()),
+                            ("Text", "new") => return Some("TextBuf".to_string()),
+                            ("Bytes", "new") => return Some("Bytes".to_string()),
+                            ("Lock", "new") => {
+                                let inner = args
+                                    .first()
+                                    .and_then(|a| infer_expr_inlay(doc, &a.value))
+                                    .unwrap_or_else(|| "T".to_string());
+                                return Some(format!("Lock<{}>", inner));
+                            }
+                            ("ReadWrite", "new") => {
+                                let inner = args
+                                    .first()
+                                    .and_then(|a| infer_expr_inlay(doc, &a.value))
+                                    .unwrap_or_else(|| "T".to_string());
+                                return Some(format!("ReadWrite<{}>", inner));
+                            }
+                            ("Atomic", "new") => {
+                                let inner = args
+                                    .first()
+                                    .and_then(|a| infer_expr_inlay(doc, &a.value))
+                                    .unwrap_or_else(|| "i64".to_string());
+                                return Some(format!("Atomic<{}>", inner));
+                            }
+                            _ => {}
+                        }
+                    }
+                    None
+                }
+                ExprKind::Ident(fn_name) => match fn_name.as_str() {
                     "staticArena" => Some("StaticArena".to_string()),
                     "channel" => Some("Channel".to_string()),
+                    "Some" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| infer_expr_inlay(doc, &a.value))
+                            .unwrap_or_else(|| "T".to_string());
+                        Some(format!("Option<{}>", inner))
+                    }
+                    "None" => Some("Option<T>".to_string()),
+                    "Ok" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| infer_expr_inlay(doc, &a.value))
+                            .unwrap_or_else(|| "T".to_string());
+                        Some(format!("Result<{}, E>", inner))
+                    }
+                    "Err" => Some("Result<T, E>".to_string()),
+                    "tryParse" => {
+                        if let Some(arg0) = args.first() {
+                            if let ExprKind::Ident(rec) = &arg0.value.kind {
+                                return Some(format!("{}?", rec));
+                            }
+                        }
+                        None
+                    }
+                    "parse" => {
+                        if let Some(arg0) = args.first() {
+                            if let ExprKind::Ident(rec) = &arg0.value.kind {
+                                return Some(rec.clone());
+                            }
+                        }
+                        None
+                    }
                     "muidNew" | "muidFrom" | "muidMask" | "muidUnmask" | "muidNewUuidV7" => {
                         Some("Muid".to_string())
                     }
@@ -1689,9 +2210,8 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
                             .iter()
                             .find_map(|(_, m)| lookup_func_return_type(m, other))
                     }),
-                }
-            } else {
-                None
+                },
+                _ => None,
             }
         }
         _ => None,
@@ -1769,4 +2289,243 @@ pub fn handle_inlay_hints(doc: &DocState) -> String {
         }
     }
     format!("[{}]", hints.join(","))
+}
+
+pub fn handle_folding_ranges(doc: &DocState) -> String {
+    let mut ranges = Vec::new();
+    let mut stack: Vec<(usize, &'static str)> = Vec::new();
+    let mut comment_depth = 0usize;
+    let mut comment_start: Option<usize> = None;
+
+    for (line_idx, line) in doc.text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if !in_str && comment_depth == 0 && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                if comment_depth == 0 {
+                    comment_start = Some(line_idx);
+                }
+                comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if !in_str && comment_depth > 0 && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                comment_depth -= 1;
+                if comment_depth == 0 {
+                    if let Some(st) = comment_start.take() {
+                        if line_idx > st {
+                            ranges.push(format!("{{\"startLine\":{},\"endLine\":{},\"kind\":\"comment\"}}", st, line_idx));
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if comment_depth == 0 {
+                if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                    in_str = !in_str;
+                } else if !in_str {
+                    if bytes[i] == b'{' {
+                        stack.push((line_idx, "region"));
+                    } else if bytes[i] == b'}' {
+                        if let Some((st, kind)) = stack.pop() {
+                            if line_idx > st {
+                                ranges.push(format!("{{\"startLine\":{},\"endLine\":{},\"kind\":\"{}\"}}", st, line_idx, kind));
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    format!("[{}]", ranges.join(","))
+}
+
+fn collect_secret_and_decl_names(module: &Module) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+    let mut secrets = HashSet::new();
+    let mut funcs = HashSet::new();
+    let mut types = HashSet::new();
+    fn walk_block_secrets(b: &Block, secrets: &mut HashSet<String>) {
+        for st in &b.stmts {
+            match st {
+                Stmt::Let { name, is_secret, .. } => {
+                    if *is_secret {
+                        secrets.insert(name.clone());
+                    }
+                }
+                Stmt::If { then_block, else_block, .. } | Stmt::IfLet { then_block, else_block, .. } => {
+                    walk_block_secrets(then_block, secrets);
+                    if let Some(eb) = else_block {
+                        walk_block_secrets(eb, secrets);
+                    }
+                }
+                Stmt::For { body, .. }
+                | Stmt::ForEach { body, .. }
+                | Stmt::While { body, .. }
+                | Stmt::Structured { body, .. }
+                | Stmt::Cleanup { body, .. }
+                | Stmt::Block(body) => walk_block_secrets(body, secrets),
+                _ => {}
+            }
+        }
+    }
+    for item in &module.items {
+        match item {
+            Item::Func(f) => {
+                funcs.insert(f.name.clone());
+                for p in &f.params {
+                    if p.is_secret {
+                        secrets.insert(p.name.clone());
+                    }
+                }
+                walk_block_secrets(&f.body, &mut secrets);
+            }
+            Item::Task(t) => {
+                funcs.insert(t.name.clone());
+                for p in &t.params {
+                    if p.is_secret {
+                        secrets.insert(p.name.clone());
+                    }
+                }
+                walk_block_secrets(&t.body, &mut secrets);
+            }
+            Item::Test(t) => walk_block_secrets(&t.body, &mut secrets),
+            Item::Route(rt) => walk_block_secrets(&rt.body, &mut secrets),
+            Item::Record(r) => {
+                types.insert(r.name.clone());
+                for fld in &r.fields {
+                    if fld.is_secret {
+                        secrets.insert(fld.name.clone());
+                    }
+                }
+            }
+            Item::Enum(e) => {
+                types.insert(e.name.clone());
+            }
+            Item::Trait(tr) => {
+                types.insert(tr.name.clone());
+            }
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    funcs.insert(m.name.clone());
+                    for p in &m.params {
+                        if p.is_secret {
+                            secrets.insert(p.name.clone());
+                        }
+                    }
+                    walk_block_secrets(&m.body, &mut secrets);
+                }
+            }
+        }
+    }
+    (secrets, funcs, types)
+}
+
+pub fn handle_semantic_tokens(doc: &DocState) -> String {
+    // Legend tokenTypes: 0=namespace,1=type,2=struct,3=enum,4=interface,5=function,6=method,7=property,8=variable,9=parameter,10=keyword,11=modifier,12=number
+    // Legend tokenModifiers: bit0=declaration(1), bit1=readonly(2), bit2=secret(4), bit3=unit(8)
+    let (secrets, funcs, types) = collect_secret_and_decl_names(&doc.module);
+    let sf = SourceFile::new(0, &doc.uri, &doc.text);
+    let toks = tokenize(&sf).tokens;
+    let mut raw: Vec<(usize, usize, usize, u32, u32)> = Vec::new();
+
+    for (idx, t) in toks.iter().enumerate() {
+        let l0 = t.span.line.saturating_sub(1);
+        let c0 = t.span.col.saturating_sub(1);
+        let len = t.span.len.max(1);
+        match &t.kind {
+            TokenKind::At => {
+                if let Some(next) = toks.get(idx + 1) {
+                    if let TokenKind::Ident(_) = next.kind {
+                        raw.push((l0, c0, 1 + next.span.len.max(1), 11, 2));
+                    }
+                }
+            }
+            TokenKind::Int { unit: Some(_), .. } | TokenKind::Float { unit: Some(_), .. } => {
+                raw.push((l0, c0, len, 12, 8));
+            }
+            TokenKind::Ident(name) => {
+                let prev_is_at = idx > 0 && matches!(toks[idx - 1].kind, TokenKind::At);
+                if prev_is_at {
+                    continue;
+                }
+                if secrets.contains(name) {
+                    raw.push((l0, c0, len, 8, 4));
+                } else if types.contains(name)
+                    || matches!(
+                        name.as_str(),
+                        "Own" | "List" | "Map" | "Set" | "TextBuf" | "Bytes" | "Lock" | "ReadWrite"
+                            | "Atomic" | "Option" | "Result" | "TempC" | "TempF" | "DeltaC" | "Kelvin"
+                            | "Meters" | "Radians" | "NewtonMeters" | "Muid" | "Uuid" | "StaticArena" | "Channel"
+                    )
+                {
+                    raw.push((l0, c0, len, 1, 0));
+                } else if funcs.contains(name) {
+                    raw.push((l0, c0, len, 5, 0));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    raw.sort_by_key(|x| (x.0, x.1));
+    let mut data: Vec<usize> = Vec::with_capacity(raw.len() * 5);
+    let mut prev_line = 0usize;
+    let mut prev_col = 0usize;
+    for (line, col, len, tty, mods) in raw {
+        if line < prev_line || (line == prev_line && col < prev_col) {
+            continue;
+        }
+        let d_line = line - prev_line;
+        let d_col = if d_line == 0 { col - prev_col } else { col };
+        data.push(d_line);
+        data.push(d_col);
+        data.push(len);
+        data.push(tty as usize);
+        data.push(mods as usize);
+        prev_line = line;
+        prev_col = col;
+    }
+    let strs: Vec<String> = data.into_iter().map(|n| n.to_string()).collect();
+    format!("{{\"data\":[{}]}}", strs.join(","))
+}
+
+pub fn handle_workspace_symbols(docs: &HashMap<String, DocState>, query: &str) -> String {
+    let q = query.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (uri, doc) in docs {
+        for item in &doc.module.items {
+            let (name, kind, span) = match item {
+                Item::Func(f) => (f.name.clone(), 12u8, f.span),
+                Item::Task(t) => (t.name.clone(), 12u8, t.span),
+                Item::Record(r) => (r.name.clone(), 23u8, r.span),
+                Item::Enum(e) => (e.name.clone(), 10u8, e.span),
+                Item::Trait(tr) => (tr.name.clone(), 11u8, tr.span),
+                Item::Test(t) => (t.name.clone(), 12u8, t.span),
+                Item::Route(rt) => (format!("{} {}", rt.method, rt.path), 12u8, rt.span),
+                Item::Impl(im) => (format_type(&im.target), 5u8, im.span),
+            };
+            if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            let key = format!("{}:{}:{}", uri, name, span.line);
+            if seen.insert(key) {
+                out.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":{},\"location\":{{\"uri\":\"{}\",\"range\":{}}}}}",
+                    json_escape(&name),
+                    kind,
+                    json_escape(uri),
+                    span_to_range_json(span)
+                ));
+            }
+        }
+    }
+    format!("[{}]", out.join(","))
 }

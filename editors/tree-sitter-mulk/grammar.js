@@ -57,13 +57,18 @@ module.exports = grammar({
       repeat($.attribute),
       'func',
       field('name', $.identifier),
+      optional($.type_params),
       '(',
       optional(sep1($.parameter, ',')),
       ')',
       optional(seq('->', $.type_expr, optional(seq(choice('throws', 'or'), $.type_expr)))),
+      optional($.where_clause),
       repeat($.header_clause),
       $.block,
     ),
+
+    type_params: $ => seq('<', sep1($.identifier, ','), '>'),
+    where_clause: $ => seq('where', sep1(seq($.identifier, ':', $.identifier), ',')),
 
     test_decl: $ => seq(
       'test',
@@ -84,6 +89,7 @@ module.exports = grammar({
     trait_decl: $ => seq(
       'trait',
       field('name', $.identifier),
+      optional($.type_params),
       '{',
       repeat($.trait_method),
       '}',
@@ -131,6 +137,7 @@ module.exports = grammar({
       optional('table'),
       'record',
       field('name', $.identifier),
+      optional($.type_params),
       '{',
       repeat(choice($.record_ensure, $.record_field)),
       '}',
@@ -157,8 +164,9 @@ module.exports = grammar({
     enum_decl: $ => seq(
       'enum',
       field('name', $.identifier),
+      optional($.type_params),
       '{',
-      repeat(seq($.identifier, optional(seq('(', sep1($.type_expr, ','), ')')), optional(','))),
+      repeat(seq($.identifier, optional(seq('(', sep1(seq(optional(seq($.identifier, ':')), $.type_expr), ','), ')')), optional(','))),
       '}',
     ),
 
@@ -181,13 +189,28 @@ module.exports = grammar({
       $.send_stmt,
       $.return_stmt,
       $.for_stmt,
+      $.for_each_stmt,
       $.while_stmt,
       $.if_let_stmt,
       $.if_stmt,
+      $.cleanup_stmt,
       $.structured_stmt,
       'break',
       'continue',
       $._expression,
+    ),
+
+    cleanup_stmt: $ => seq(
+      choice('always', 'onFail'),
+      $.block,
+    ),
+
+    for_each_stmt: $ => seq(
+      'for',
+      field('var', $.identifier),
+      'in',
+      $._expression,
+      $.block,
     ),
 
     if_let_stmt: $ => seq(
@@ -241,6 +264,7 @@ module.exports = grammar({
       $.unary_expr,
       $.latest_expr,
       $.match_expr,
+      $.closure_expr,
       $.record_lit,
       $.call_expr,
       $.member_expr,
@@ -253,6 +277,15 @@ module.exports = grammar({
       $.string_literal,
       $.boolean_literal,
     ),
+
+    closure_expr: $ => prec.right(1, seq(
+      'fn',
+      '(',
+      optional(sep1($.parameter, ',')),
+      ')',
+      optional(seq('->', $.type_expr)),
+      choice(seq('=>', $._expression), $.block),
+    )),
 
     record_lit: $ => seq(
       field('type', $.identifier),

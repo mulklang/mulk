@@ -6,17 +6,16 @@ import mulk.schema.{check, parse}
 import hal.{canBus, console}
 
 enum PumpAlarm {
-    FlowNominal,
-    AirBubble,
+    FlowNominal
+    AirBubble
     OcclusionTrip
 }
 
 record DosePrescription {
-    patientId:  Int limit 1000..999999
-    rateMlHr:   Int limit 1..120
-    bolusMl:    Int limit 0..10
-
-    ensure rateMlHr <= 100 or bolusMl == 0
+    patientId: Int limit 1000..999999
+    rateMlHr: Int limit 1..120
+    bolusMl: Int limit 0..10
+    ensure rateMlHr <= 100 || bolusMl == 0
         error: "High continuous rate forbids concurrent bolus"
 }
 
@@ -24,11 +23,7 @@ func alarmDriveScale(alarm: PumpAlarm) -> f64
     memory: noHeap
     allow: []
 {
-    return match alarm {
-        PumpAlarm.FlowNominal => 1.0,
-        PumpAlarm.AirBubble => 0.0,
-        PumpAlarm.OcclusionTrip => 0.0
-    }
+    return match alarm { PumpAlarm.FlowNominal => 1.0, PumpAlarm.AirBubble => 0.0, PumpAlarm.OcclusionTrip => 0.0 }
 }
 
 task infusionControlTick
@@ -40,17 +35,14 @@ task infusionControlTick
     let rxJson = "{\"patientId\":40219,\"rateMlHr\":25,\"bolusMl\":2}"
     let rxValid = check(DosePrescription, from: rxJson)
     let rx = parse(DosePrescription, from: rxJson)
-
     let arena: StaticArena<128> = staticArena(128)
     let logSlot = arena.alloc(32)
     let drive = alarmDriveScale(PumpAlarm.FlowNominal)
-
     let pressureFeedback = [12, 14, 13]
     var avgPressure = 0
     for s in 0..<3 {
         avgPressure = avgPressure + pressureFeedback[s]
     }
-
     if rxValid {
         let pumpDrive = (rx.rateMlHr * 0.25.Nm * drive).limit(between: 0.0.Nm, and: 30.0.Nm)
         send pumpDrive to canBus

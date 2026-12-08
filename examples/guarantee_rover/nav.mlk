@@ -8,8 +8,8 @@ record Odometer {
 }
 
 enum Command {
-    drive(distanceMm: i64),
-    turn(milliDeg: i64),
+    drive(distanceMm: i64)
+    turn(milliDeg: i64)
     stop
 }
 
@@ -36,11 +36,7 @@ func commandCost(cmd: Command) -> i64
     memory: noHeap
     allow: []
 {
-    let cost = match cmd {
-        .drive(mm) => mm / 10,
-        .turn(md) => md / 100,
-        .stop => 0
-    }
+    let cost = match cmd { drive(mm) => mm / 10, turn(md) => md / 100, stop => 0 }
     return cost
 }
 

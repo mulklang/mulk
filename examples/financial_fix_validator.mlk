@@ -7,13 +7,12 @@ import std.crypto.{ctDiffU64, sealTelemetry}
 import hal.{net, console}
 
 record LimitOrderRequest {
-    orderId:     Uuid
-    symbol:      Text        limit 2..8
-    qty:         Int         limit 1..100000
-    priceCents:  Int         limit 1..10000000
+    orderId: Uuid
+    symbol: Text limit 2..8
+    qty: Int limit 1..100000
+    priceCents: Int limit 1..10000000
     traderToken: secret Text limit 16..64
-
-    ensure qty <= 10000 or priceCents <= 500000
+    ensure qty <= 10000 || priceCents <= 500000
         error: "Large block order exceeds per-order notional limit"
 }
 
@@ -23,7 +22,6 @@ task orderIngressGate
 {
     let schema = toJsonSchema(LimitOrderRequest)
     let orderJson = "{\"orderId\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"symbol\":\"NVDA\",\"qty\":250,\"priceCents\":14250,\"traderToken\":\"tok_desk_alpha_9911\"}"
-
     if check(LimitOrderRequest, from: orderJson, maxBytes: 2048, maxDepth: 4) {
         let order = parse(LimitOrderRequest, from: orderJson, maxBytes: 2048, maxDepth: 4)
         let secret expectedSig = 5511223344
@@ -34,7 +32,6 @@ task orderIngressGate
         send order.symbol to console
         send order.qty to console
     }
-
     // Verify secret token length failures never leak plaintext secret token
     let badOrder = "{\"orderId\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"symbol\":\"NVDA\",\"qty\":250,\"priceCents\":14250,\"traderToken\":\"bad\"}"
     if !check(LimitOrderRequest, from: badOrder) {

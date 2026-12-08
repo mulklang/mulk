@@ -149,9 +149,10 @@ fn module_display_name(m: &Module, idx: usize) -> String {
 }
 
 #[derive(Clone)]
-struct CapFnInfo {
+struct CapFnInfo<'a> {
     short_name: String,
     owner_name: String,
+    params: &'a [Param],
     declared_allow: HashSet<String>,
     direct_caps: HashMap<String, Span>,
     callees: Vec<(usize, Span)>,
@@ -164,7 +165,7 @@ struct CapProgramIndex<'a> {
     mod_has_c_imports: Vec<bool>,
     c_sym_set: HashSet<String>,
     known_caps_per_mod: Vec<HashSet<String>>,
-    fns: Vec<CapFnInfo>,
+    fns: Vec<CapFnInfo<'a>>,
     /// `(mod_idx, short_name)` -> list of FnIds
     by_mod_short: HashMap<(usize, String), Vec<usize>>,
     /// `(mod_idx, TypeName, method_name)` -> FnId
@@ -404,7 +405,7 @@ fn check_capabilities_program(
         .collect();
     let c_sym_set: HashSet<String> = c_symbols.iter().cloned().collect();
 
-    let mut fns: Vec<CapFnInfo> = Vec::new();
+    let mut fns: Vec<CapFnInfo<'_>> = Vec::new();
     let mut by_mod_short: HashMap<(usize, String), Vec<usize>> = HashMap::new();
     let mut by_mod_method: HashMap<(usize, String, String), usize> = HashMap::new();
     let mut by_short_global: HashMap<String, Vec<usize>> = HashMap::new();
@@ -419,6 +420,7 @@ fn check_capabilities_program(
                     fns.push(CapFnInfo {
                         short_name: f.name.clone(),
                         owner_name: f.name.clone(),
+                        params: &f.params,
                         declared_allow,
                         direct_caps: HashMap::new(),
                         callees: Vec::new(),
@@ -435,6 +437,7 @@ fn check_capabilities_program(
                         fns.push(CapFnInfo {
                             short_name: owner_name.clone(),
                             owner_name,
+                            params: &method.params,
                             declared_allow,
                             direct_caps: HashMap::new(),
                             callees: Vec::new(),
@@ -962,7 +965,8 @@ impl<'a> CapChecker<'a> {
                 }
                 let resolved = self.idx.resolve_callee(self.mod_idx, callee);
                 for cid in &resolved {
-                    let callee_name = &self.idx.fns[*cid].short_name;
+                    let callee_name = self.idx.fns[*cid].short_name.clone();
+                    let fn_params = self.idx.fns[*cid].params;
                     let mut reqs: Vec<(&String, &String)> = self.eff_req[*cid].iter().collect();
                     reqs.sort_by(|a, b| a.0.cmp(b.0));
                     for (cap, chain) in reqs {
@@ -983,6 +987,44 @@ impl<'a> CapChecker<'a> {
                                 )
                                 .with_hint(format!("add `{}` to `allow: [...]` on `{}`", cap, self.owner_name)),
                             );
+                        }
+                    }
+                    // Verify closure arguments passed to `fn(...)` parameters do not smuggle disallowed capabilities
+                    for (param, arg) in fn_params.iter().zip(args.iter()) {
+                        if param.ty.name == "Fn" {
+                            if let ExprKind::Closure { params: cparams, body, .. } = &arg.value.kind {
+                                let mut clos_locals = locals.clone();
+                                for cp in cparams {
+                                    clos_locals.insert(cp.clone());
+                                }
+                                let mut collector = CapBodyCollector {
+                                    idx: self.idx,
+                                    mod_idx: self.mod_idx,
+                                    direct_caps: HashMap::new(),
+                                    callees: Vec::new(),
+                                };
+                                collector.visit_block(body, &mut clos_locals);
+                                let mut needed: HashSet<String> =
+                                    collector.direct_caps.keys().cloned().collect();
+                                for (sub_cid, _) in collector.callees {
+                                    needed.extend(self.eff_req[sub_cid].keys().cloned());
+                                }
+                                let mut sorted_caps: Vec<String> = needed.into_iter().collect();
+                                sorted_caps.sort();
+                                for cap in sorted_caps {
+                                    self.push_diag(
+                                        Diagnostic::error(
+                                            "E0501",
+                                            format!(
+                                                "closure passed to `{}` parameter `{}` requires capability `{}`, which `fn(...)` (`allow: []`) does not permit",
+                                                callee_name, param.name, cap
+                                            ),
+                                            arg.value.span,
+                                        )
+                                        .with_hint("remove the capability-using call from the closure or restrict it to pure operations"),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1123,6 +1165,8 @@ struct SecretProgramContext<'a> {
     rec_secret_fields: HashMap<String, HashSet<String>>,
     rec_field_types: HashMap<(String, String), String>,
     fn_return_types: HashMap<(usize, String), String>,
+    fn_decls: HashMap<(usize, String), &'a FuncDecl>,
+    impl_method_secret_return: HashSet<(String, String)>,
     /// Functions whose return value is verified free of un-declassified secrets along every return path
     clean_return_funcs: HashSet<(usize, String)>,
 }
@@ -1196,6 +1240,31 @@ impl<'a> SecretProgramContext<'a> {
     }
 }
 
+fn seed_secret_params(
+    params: &[Param],
+    ctx: &SecretProgramContext<'_>,
+    declared_vars: &mut HashSet<String>,
+    st: &mut SecretState,
+) {
+    for p in params {
+        declared_vars.insert(p.name.clone());
+        if ctx.known_records.contains(&p.ty.name) {
+            st.var_types.insert(p.name.clone(), p.ty.name.clone());
+            if ctx.record_has_any_secret(&p.ty.name, &mut HashSet::new()) {
+                st.recs_with_secret.insert(p.name.clone());
+            }
+            if let Some(fs) = ctx.rec_secret_fields.get(&p.ty.name) {
+                for f in fs {
+                    st.fields.insert((p.name.clone(), f.clone()));
+                }
+            }
+        }
+        if p.is_secret {
+            st.vars.insert(p.name.clone());
+        }
+    }
+}
+
 fn check_secret_taint_program(
     module: &Module,
     imported: &[Module],
@@ -1221,6 +1290,7 @@ fn check_secret_taint_program(
     let mut rec_secret_fields: HashMap<String, HashSet<String>> = HashMap::new();
     let mut rec_field_types: HashMap<(String, String), String> = HashMap::new();
     let mut fn_return_types: HashMap<(usize, String), String> = HashMap::new();
+    let mut fn_decls: HashMap<(usize, String), &FuncDecl> = HashMap::new();
 
     for (midx, m) in modules.iter().enumerate() {
         let is_crypto_std = is_trusted_declassify_module(m, std_root.as_deref());
@@ -1270,6 +1340,7 @@ fn check_secret_taint_program(
                 Item::Func(f) => {
                     by_mod_short.insert((midx, f.name.clone()), midx);
                     defined_fn_fqns.insert((midx, f.name.clone()), midx);
+                    fn_decls.insert((midx, f.name.clone()), f);
                     if let Some(rt) = &f.return_type {
                         fn_return_types.insert((midx, f.name.clone()), rt.name.clone());
                     }
@@ -1306,31 +1377,6 @@ fn check_secret_taint_program(
         }
     }
 
-fn seed_secret_params(
-    params: &[Param],
-    ctx: &SecretProgramContext<'_>,
-    declared_vars: &mut HashSet<String>,
-    st: &mut SecretState,
-) {
-    for p in params {
-        declared_vars.insert(p.name.clone());
-        if ctx.known_records.contains(&p.ty.name) {
-            st.var_types.insert(p.name.clone(), p.ty.name.clone());
-            if ctx.record_has_any_secret(&p.ty.name, &mut HashSet::new()) {
-                st.recs_with_secret.insert(p.name.clone());
-            }
-            if let Some(fs) = ctx.rec_secret_fields.get(&p.ty.name) {
-                for f in fs {
-                    st.fields.insert((p.name.clone(), f.clone()));
-                }
-            }
-        }
-        if p.is_secret {
-            st.vars.insert(p.name.clone());
-        }
-    }
-}
-
     let mut ctx = SecretProgramContext {
         modules: modules.clone(),
         module_names,
@@ -1341,12 +1387,45 @@ fn seed_secret_params(
         rec_secret_fields,
         rec_field_types,
         fn_return_types,
+        fn_decls,
+        impl_method_secret_return: HashSet::new(),
         clean_return_funcs: HashSet::new(),
     };
 
-    // Pre-pass (3-iteration fixpoint): determine which functions clean all returned secrets
-    // via `declassify(...)` or public literals so callers can use the returned public value
-    // directly without redundant call-site declassification (P1-18).
+    let mut impl_secret_returns = HashSet::new();
+    for (midx, m) in modules.iter().enumerate() {
+        let is_crypto_std = is_trusted_declassify_module(m, std_root.as_deref());
+        for item in &m.items {
+            if let Item::Impl(im) = item {
+                for f in &im.methods {
+                    let mut st = SecretState::default();
+                    let mut declared_vars = HashSet::new();
+                    seed_secret_params(&f.params, &ctx, &mut declared_vars, &mut st);
+                    let mut scratch_diags = Vec::new();
+                    let mut checked_calls = HashSet::new();
+                    let mut checked_rets = HashMap::new();
+                    let mut checker = SecretChecker {
+                        ctx: &ctx,
+                        mod_idx: midx,
+                        file_tag: &None,
+                        in_trusted_crypto: is_crypto_std,
+                        diags: &mut scratch_diags,
+                        secret_table_cols: &secret_table_cols,
+                        declared_vars,
+                        returns_secret: false,
+                        checked_taint_calls: &mut checked_calls,
+                        taint_call_returns: &mut checked_rets,
+                    };
+                    checker.visit_block(&f.body, &mut st);
+                    if checker.returns_secret {
+                        impl_secret_returns.insert((im.target.name.clone(), f.name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    ctx.impl_method_secret_return = impl_secret_returns;
+
     for _pass in 0..3 {
         let mut discovered_clean = HashSet::new();
         for (midx, m) in modules.iter().enumerate() {
@@ -1363,12 +1442,12 @@ fn seed_secret_params(
                     let mut st = SecretState::default();
                     let mut declared_vars = HashSet::new();
                     seed_secret_params(&f.params, &ctx, &mut declared_vars, &mut st);
-                    // Also seed non-secret params so pass-through `id(x)` stays taint-sensitive
-                    // while explicit `declassify(...)` returns cleanly.
                     for p in &f.params {
                         st.vars.insert(p.name.clone());
                     }
                     let mut scratch_diags = Vec::new();
+                    let mut checked_calls = HashSet::new();
+                    let mut checked_rets = HashMap::new();
                     let mut checker = SecretChecker {
                         ctx: &ctx,
                         mod_idx: midx,
@@ -1378,6 +1457,8 @@ fn seed_secret_params(
                         secret_table_cols: &secret_table_cols,
                         declared_vars,
                         returns_secret: false,
+                        checked_taint_calls: &mut checked_calls,
+                        taint_call_returns: &mut checked_rets,
                     };
                     checker.visit_block(&f.body, &mut st);
                     if !checker.returns_secret {
@@ -1389,6 +1470,8 @@ fn seed_secret_params(
         ctx.clean_return_funcs = discovered_clean;
     }
 
+    let mut shared_taint_calls: HashSet<(usize, String, u64)> = HashSet::new();
+    let mut shared_taint_rets: HashMap<(usize, String, u64), bool> = HashMap::new();
     for (midx, m) in modules.iter().enumerate() {
         let file_tag = if midx != main_idx {
             m.source_file
@@ -1413,6 +1496,8 @@ fn seed_secret_params(
                         secret_table_cols: &secret_table_cols,
                         declared_vars,
                         returns_secret: false,
+                        checked_taint_calls: &mut shared_taint_calls,
+                        taint_call_returns: &mut shared_taint_rets,
                     };
                     checker.visit_block(&t.body, &mut st);
                 }
@@ -1429,6 +1514,8 @@ fn seed_secret_params(
                         secret_table_cols: &secret_table_cols,
                         declared_vars,
                         returns_secret: false,
+                        checked_taint_calls: &mut shared_taint_calls,
+                        taint_call_returns: &mut shared_taint_rets,
                     };
                     checker.visit_block(&f.body, &mut st);
                 }
@@ -1446,6 +1533,8 @@ fn seed_secret_params(
                             secret_table_cols: &secret_table_cols,
                             declared_vars,
                             returns_secret: false,
+                            checked_taint_calls: &mut shared_taint_calls,
+                            taint_call_returns: &mut shared_taint_rets,
                         };
                         checker.visit_block(&f.body, &mut st);
                     }
@@ -1461,6 +1550,8 @@ fn seed_secret_params(
                         secret_table_cols: &secret_table_cols,
                         declared_vars: HashSet::new(),
                         returns_secret: false,
+                        checked_taint_calls: &mut shared_taint_calls,
+                        taint_call_returns: &mut shared_taint_rets,
                     };
                     checker.visit_block(&t.body, &mut st);
                 }
@@ -1476,6 +1567,8 @@ fn seed_secret_params(
                         secret_table_cols: &secret_table_cols,
                         declared_vars: HashSet::new(),
                         returns_secret: false,
+                        checked_taint_calls: &mut shared_taint_calls,
+                        taint_call_returns: &mut shared_taint_rets,
                     };
                     checker.visit_block(&rt.body, &mut st);
                 }
@@ -1494,6 +1587,8 @@ struct SecretChecker<'a> {
     secret_table_cols: &'a HashSet<String>,
     declared_vars: HashSet<String>,
     returns_secret: bool,
+    checked_taint_calls: &'a mut HashSet<(usize, String, u64)>,
+    taint_call_returns: &'a mut HashMap<(usize, String, u64), bool>,
 }
 
 impl<'a> SecretChecker<'a> {
@@ -1700,9 +1795,12 @@ impl<'a> SecretChecker<'a> {
                 st.merge_outer_from(&loop_st, &outer);
             }
             Stmt::ForEach { var, iter, body, .. } => {
-                let _ = self.eval_expr_taint(iter, st);
+                let iter_tainted = self.eval_expr_taint(iter, st);
                 let mut loop_st = st.clone();
                 loop_st.clear_var(var);
+                if iter_tainted {
+                    loop_st.vars.insert(var.clone());
+                }
                 self.visit_block(body, &mut loop_st);
                 let outer = self.declared_vars.union(&st.outer_snapshot()).cloned().collect();
                 st.merge_outer_from(&loop_st, &outer);
@@ -1848,7 +1946,7 @@ impl<'a> SecretChecker<'a> {
         }
     }
 
-    fn eval_expr_taint(&mut self, expr: &Expr, st: &SecretState) -> bool {
+    fn eval_expr_taint(&mut self, expr: &Expr, st: &mut SecretState) -> bool {
         match &expr.kind {
             ExprKind::Ident(name) => st.vars.contains(name) || st.recs_with_secret.contains(name),
             ExprKind::Secret(inner) => {
@@ -2000,9 +2098,13 @@ impl<'a> SecretChecker<'a> {
                 }
 
                 let mut any_arg_tainted = false;
-                for arg in args {
+                let mut taint_mask: u64 = 0;
+                for (idx, arg) in args.iter().enumerate() {
                     if self.eval_expr_taint(&arg.value, st) {
                         any_arg_tainted = true;
+                        if idx < 64 {
+                            taint_mask |= 1u64 << idx;
+                        }
                         if is_sink {
                             self.push_diag(
                                 Diagnostic::error(
@@ -2019,16 +2121,80 @@ impl<'a> SecretChecker<'a> {
                     }
                 }
 
-                if is_key_material_output {
+                // Polymorphic call-site taint check: re-check callee body per (fn, secret-arg-mask) (`n52`, `n53`)
+                let mut polymorphic_return_secret: Option<bool> = None;
+                if let Some((m_idx, fname)) = resolved_fn.clone() {
+                    if taint_mask != 0 && !is_trusted_declassifier && !is_unshadowed_builtin_sealer {
+                        let key = (m_idx, fname.clone(), taint_mask);
+                        if let Some(&callee_decl) = self.ctx.fn_decls.get(&(m_idx, fname.clone())) {
+                            if self.checked_taint_calls.insert(key.clone()) {
+                                let mut callee_st = SecretState::default();
+                                let mut callee_decl_vars = HashSet::new();
+                                seed_secret_params(&callee_decl.params, self.ctx, &mut callee_decl_vars, &mut callee_st);
+                                for (pidx, p) in callee_decl.params.iter().enumerate() {
+                                    if pidx < 64 && (taint_mask & (1u64 << pidx)) != 0 {
+                                        callee_st.vars.insert(p.name.clone());
+                                    }
+                                }
+                                let callee_tag = if m_idx == self.mod_idx { self.file_tag.clone() } else { None };
+                                let mut sub_checker = SecretChecker {
+                                    ctx: self.ctx,
+                                    mod_idx: m_idx,
+                                    file_tag: &callee_tag,
+                                    in_trusted_crypto: false,
+                                    diags: self.diags,
+                                    secret_table_cols: self.secret_table_cols,
+                                    declared_vars: callee_decl_vars,
+                                    returns_secret: false,
+                                    checked_taint_calls: self.checked_taint_calls,
+                                    taint_call_returns: self.taint_call_returns,
+                                };
+                                sub_checker.visit_block(&callee_decl.body, &mut callee_st);
+                                let sub_ret = sub_checker.returns_secret;
+                                self.taint_call_returns.insert(key.clone(), sub_ret);
+                                polymorphic_return_secret = Some(sub_ret);
+                            } else if let Some(&cached) = self.taint_call_returns.get(&key) {
+                                polymorphic_return_secret = Some(cached);
+                            }
+                        }
+                    }
+                }
+
+                if any_arg_tainted {
+                    if let ExprKind::Member { target, member } = &callee.kind {
+                        if matches!(
+                            member.as_str(),
+                            "add" | "set" | "addLine" | "addInt" | "addByte" | "addStr" | "swap" | "compareExchange"
+                        ) {
+                            if let Some(root) = extract_root_ident(target) {
+                                st.vars.insert(root);
+                            }
+                        }
+                    }
+                }
+
+                let impl_returns_secret = if let ExprKind::Member { target, member } = &callee.kind {
+                    self.infer_record_type(target, st).is_some_and(|rec_ty| {
+                        self.ctx
+                            .impl_method_secret_return
+                            .contains(&(rec_ty, member.clone()))
+                    })
+                } else {
+                    false
+                };
+
+                if is_key_material_output || impl_returns_secret {
                     true
                 } else if is_trusted_declassifier || is_unshadowed_builtin_sealer {
-                    // Explicit `@declassifies` in trusted `std.crypto*`/`std.id` or unshadowed AEAD primitive
                     false
                 } else if resolved_fn
                     .as_ref()
                     .is_some_and(|k| self.ctx.clean_return_funcs.contains(k))
                 {
                     false
+                } else if let Some(ret_s) = polymorphic_return_secret {
+                    let _ = self.in_trusted_crypto;
+                    ret_s || any_arg_tainted
                 } else {
                     let _ = self.in_trusted_crypto;
                     self.eval_expr_taint(callee, st) || any_arg_tainted
@@ -2051,19 +2217,28 @@ impl<'a> SecretChecker<'a> {
                     for b in &arm.bindings {
                         arm_st.clear_var(b);
                     }
-                    if self.eval_expr_taint(&arm.body, &arm_st) {
+                    if self.eval_expr_taint(&arm.body, &mut arm_st) {
                         any = true;
                     }
                 }
                 any
             }
             ExprKind::Closure { params, body, .. } => {
+                let prev_ret = self.returns_secret;
+                self.returns_secret = false;
                 let mut sub = st.clone();
                 for p in params {
                     sub.clear_var(p);
                 }
                 self.visit_block(body, &mut sub);
-                false
+                if let Some(Stmt::Expr { expr: e, .. }) = body.stmts.last() {
+                    if self.eval_expr_taint(e, &mut sub) {
+                        self.returns_secret = true;
+                    }
+                }
+                let clo_secret = self.returns_secret;
+                self.returns_secret = prev_ret;
+                clo_secret
             }
             ExprKind::Block(body) => {
                 let mut sub = st.clone();

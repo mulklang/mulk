@@ -12,6 +12,14 @@ const docDiagnostics = vscode.languages.createDiagnosticCollection('mulk');
 let statusBar = null;
 const codeLensEmitter = vscode.EventEmitter ? new vscode.EventEmitter() : null;
 const inlayHintEmitter = vscode.EventEmitter ? new vscode.EventEmitter() : null;
+const semanticTokensEmitter = vscode.EventEmitter ? new vscode.EventEmitter() : null;
+const changeTimers = new Map();
+
+const SEMANTIC_TOKEN_TYPES = [
+  'namespace', 'type', 'struct', 'enum', 'interface', 'function',
+  'method', 'property', 'variable', 'parameter', 'keyword', 'modifier', 'number',
+];
+const SEMANTIC_TOKEN_MODIFIERS = ['declaration', 'readonly', 'secret', 'unit'];
 
 function resolveWorkspaceOrHomeBinary(configKey, binBase) {
   const cfg = vscode.workspace.getConfiguration('mulk').get(configKey);
@@ -219,6 +227,7 @@ function activate(context) {
   }
   if (codeLensEmitter) context.subscriptions.push(codeLensEmitter);
   if (inlayHintEmitter) context.subscriptions.push(inlayHintEmitter);
+  if (semanticTokensEmitter) context.subscriptions.push(semanticTokensEmitter);
 
   startLspProcess();
 
@@ -226,16 +235,32 @@ function activate(context) {
     syncDocToLsp(doc);
     if (codeLensEmitter) codeLensEmitter.fire();
     if (inlayHintEmitter) inlayHintEmitter.fire();
+    if (semanticTokensEmitter) semanticTokensEmitter.fire();
+  };
+
+  const scheduleSyncDoc = (doc) => {
+    if (!doc || doc.languageId !== 'mulk') return;
+    const key = doc.uri.toString();
+    if (changeTimers.has(key)) clearTimeout(changeTimers.get(key));
+    changeTimers.set(key, setTimeout(() => {
+      changeTimers.delete(key);
+      syncDoc(doc);
+    }, 120));
   };
 
   context.subscriptions.push(
     docDiagnostics,
     vscode.workspace.onDidOpenTextDocument(syncDoc),
-    vscode.workspace.onDidChangeTextDocument((e) => syncDoc(e.document)),
+    vscode.workspace.onDidChangeTextDocument((e) => scheduleSyncDoc(e.document)),
     vscode.workspace.onDidSaveTextDocument(syncDoc),
     vscode.workspace.onDidCloseTextDocument((doc) => {
+      const key = doc.uri.toString();
+      if (changeTimers.has(key)) {
+        clearTimeout(changeTimers.get(key));
+        changeTimers.delete(key);
+      }
       docDiagnostics.delete(doc.uri);
-      sendLsp({ jsonrpc: '2.0', method: 'textDocument/didClose', params: { textDocument: { uri: doc.uri.toString() } } });
+      sendLsp({ jsonrpc: '2.0', method: 'textDocument/didClose', params: { textDocument: { uri: key } } });
       updateStatusBar();
     }),
   );
@@ -484,6 +509,68 @@ function activate(context) {
     );
   }
 
+  // 11b. Code Folding Ranges Provider (blocks & nested /* ... */ comments)
+  if (vscode.languages.registerFoldingRangeProvider && vscode.FoldingRange) {
+    context.subscriptions.push(
+      vscode.languages.registerFoldingRangeProvider('mulk', {
+        async provideFoldingRanges(doc) {
+          const res = await sendRequest('textDocument/foldingRange', {
+            textDocument: { uri: doc.uri.toString() },
+          });
+          if (!Array.isArray(res)) return [];
+          return res.map((r) => new vscode.FoldingRange(
+            r.startLine,
+            r.endLine,
+            r.kind === 'comment' && vscode.FoldingRangeKind ? vscode.FoldingRangeKind.Comment : undefined,
+          ));
+        },
+      }),
+    );
+  }
+
+  // 11c. Workspace Symbol Search (`Cmd+T`)
+  if (vscode.languages.registerWorkspaceSymbolProvider && vscode.SymbolInformation) {
+    context.subscriptions.push(
+      vscode.languages.registerWorkspaceSymbolProvider({
+        async provideWorkspaceSymbols(query) {
+          const res = await sendRequest('workspace/symbol', { query: query || '' });
+          if (!Array.isArray(res)) return [];
+          return res
+            .filter((s) => s && s.location && s.location.uri && s.location.range)
+            .map((s) => new vscode.SymbolInformation(
+              s.name,
+              mapSymbolKind(s.kind),
+              '',
+              new vscode.Location(vscode.Uri.parse(s.location.uri), toVscodeRange(s.location.range)),
+            ));
+        },
+      }),
+    );
+  }
+
+  // 11d. Semantic Tokens Highlighting (secret taint, unit literals, @attributes, types)
+  if (vscode.languages.registerDocumentSemanticTokensProvider && vscode.SemanticTokensLegend && vscode.SemanticTokens) {
+    const legend = new vscode.SemanticTokensLegend(SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS);
+    context.subscriptions.push(
+      vscode.languages.registerDocumentSemanticTokensProvider(
+        'mulk',
+        {
+          onDidChangeSemanticTokens: semanticTokensEmitter ? semanticTokensEmitter.event : undefined,
+          async provideDocumentSemanticTokens(doc) {
+            const enabled = vscode.workspace.getConfiguration('mulk').get('lsp.semanticTokens', true);
+            if (!enabled) return new vscode.SemanticTokens(new Uint32Array(0));
+            const res = await sendRequest('textDocument/semanticTokens/full', {
+              textDocument: { uri: doc.uri.toString() },
+            });
+            const data = (res && Array.isArray(res.data)) ? res.data : [];
+            return new vscode.SemanticTokens(new Uint32Array(data));
+          },
+        },
+        legend,
+      ),
+    );
+  }
+
   // 12. MulkDbg DAP Adapter & Command Palette Actions
   if (vscode.debug && vscode.debug.registerDebugAdapterDescriptorFactory) {
     context.subscriptions.push(
@@ -551,7 +638,47 @@ function activate(context) {
       vscode.commands.registerCommand('mulk.webServe', () => {
         const ed = vscode.window.activeTextEditor;
         if (ed && ed.document.languageId === 'mulk') {
-          runMulkTerminalCommand(['serve', JSON.stringify(ed.document.uri.fsPath)]);
+          const cfg = vscode.workspace.getConfiguration('mulk');
+          const workers = cfg.get('serve.workers', 4);
+          const timeoutMs = cfg.get('serve.timeoutMs', 5000);
+          const logFmt = cfg.get('serve.logFormat', 'json');
+          const args = ['serve', JSON.stringify(ed.document.uri.fsPath), `--workers=${workers}`, `--timeout-ms=${timeoutMs}`];
+          if (logFmt === 'json') args.push('--log=json');
+          runMulkTerminalCommand(args);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.webServeTls', async () => {
+        const ed = vscode.window.activeTextEditor;
+        if (!ed || ed.document.languageId !== 'mulk') return;
+        const cfg = vscode.workspace.getConfiguration('mulk');
+        let cert = cfg.get('serve.tlsCert', '');
+        let key = cfg.get('serve.tlsKey', '');
+        if (!cert && vscode.window.showInputBox) {
+          cert = await vscode.window.showInputBox({ prompt: 'Path to TLS 1.3 PEM certificate (--tls-cert)', placeHolder: 'certs/cert.pem' }) || '';
+        }
+        if (!key && cert && vscode.window.showInputBox) {
+          key = await vscode.window.showInputBox({ prompt: 'Path to TLS 1.3 PEM private key (--tls-key)', placeHolder: 'certs/key.pem' }) || '';
+        }
+        const workers = cfg.get('serve.workers', 4);
+        const timeoutMs = cfg.get('serve.timeoutMs', 5000);
+        const logFmt = cfg.get('serve.logFormat', 'json');
+        const args = ['serve', JSON.stringify(ed.document.uri.fsPath), `--workers=${workers}`, `--timeout-ms=${timeoutMs}`];
+        if (logFmt === 'json') args.push('--log=json');
+        if (cert && key) {
+          args.push(`--tls-cert=${JSON.stringify(cert)}`, `--tls-key=${JSON.stringify(key)}`);
+        }
+        runMulkTerminalCommand(args);
+      }),
+      vscode.commands.registerCommand('mulk.buildLlvm', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', JSON.stringify(ed.document.uri.fsPath), '--emit-llvm', '--emit-ir']);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.dockerGen', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['docker', JSON.stringify(ed.document.uri.fsPath), '--compose']);
         }
       }),
       vscode.commands.registerCommand('mulk.fmtCheckFile', () => {
@@ -581,6 +708,8 @@ function activate(context) {
 }
 
 function deactivate() {
+  for (const t of changeTimers.values()) clearTimeout(t);
+  changeTimers.clear();
   for (const [, cb] of pendingReqs) cb(null);
   pendingReqs.clear();
   if (lspProc) {
