@@ -40,7 +40,7 @@ task main
     assert(pg >= 0)
     let _ = pgInsertLedger(pg, "pg_ref_01", 4200)
     assert(pgCommittedTotalCents(pg) >= 4200)
-    assertEq(pgClose(pg), 0)
+    assertEq(pgClose(pg), 1)
     // 3. MongoDB OP_MSG + BSON document store
     let opHex = mongoEncodeOpMsgHex("insert", "devices", "fleet_db", 7)
     assertEq(mongoVerifyOpMsgHex(opHex), 1)

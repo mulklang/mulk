@@ -1,0 +1,11 @@
+// expect-reject: E0319
+// Regression (Round 6): `or fail` outside a `throws(...)` function.
+module examples.guarantee_rover.negative.n96
+func f() -> i64 allow: [] {
+    var o: i64? = none()
+    let v = o or fail "x"
+    return v
+}
+task main allow: [] {
+    let _x = f()
+}

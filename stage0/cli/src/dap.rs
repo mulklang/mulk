@@ -28,12 +28,14 @@ fn stmt_line(st: &Stmt) -> usize {
         | Stmt::Send { span, .. }
         | Stmt::Return { span, .. }
         | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
         | Stmt::While { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span }
         | Stmt::If { span, .. }
         | Stmt::IfLet { span, .. }
         | Stmt::Structured { span, .. }
+        | Stmt::Cleanup { span, .. }
         | Stmt::Expr { span, .. } => span.line,
         Stmt::Block(b) => b.span.line,
     }
@@ -49,7 +51,12 @@ fn collect_stmt_lines(stmts: &[Stmt], out: &mut Vec<usize>) {
                     collect_stmt_lines(&eb.stmts, out);
                 }
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Structured { body, .. } | Stmt::Block(body) => {
+            Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => {
                 collect_stmt_lines(&body.stmts, out);
             }
             _ => {}
@@ -150,7 +157,12 @@ fn collect_vars(stmts: &[Stmt], out: &mut Vec<DebugVar>) {
                     collect_vars(&eb.stmts, out);
                 }
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Structured { body, .. } | Stmt::Block(body) => {
+            Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => {
                 collect_vars(&body.stmts, out);
             }
             _ => {}
@@ -408,19 +420,9 @@ pub fn run_dap_server<R: BufRead, W: Write>(
                         continue;
                     }
                     if let Some(p) = &program_path {
-                        if let Ok(bin) = crate::build_native(
+                        if let Ok(bin) = crate::build_native_debug(
                             p,
                             Some(".mulk-cache/mulk_dbg_target"),
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            false,
-                            None,
-                            None,
                         ) {
                             if let Ok(out) = std::process::Command::new(&bin).output() {
                                 let stdout_s = String::from_utf8_lossy(&out.stdout);

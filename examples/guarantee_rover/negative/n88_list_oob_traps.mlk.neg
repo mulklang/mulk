@@ -1,0 +1,10 @@
+// expect-runtime-fail
+// Regression (Round 6): List index out of bounds traps with a message.
+module examples.guarantee_rover.negative.n88
+import hal.{console}
+task main memory: heap allow: [console] {
+    let xs: List<i64> = List.new()
+    xs.add(1)
+    let i: i64 = 0 - 1
+    send xs[i] to console
+}

@@ -7,10 +7,12 @@
 #
 # Header directives (first line of each .mlk.neg):
 #   // expect-reject: E0xxx     build must fail and print that diagnostic code
-#   // expect-reject: any       build must fail with *a Mulk diagnostic* (`error[E...]`), not a C-compiler error
+#   // expect-reject: any       build must fail with *a Mulk diagnostic* (`error[E...]`), not a C-compiler error and not E9000 (ICE)
 #   // expect-output-excludes-line: TEXT   build+run must succeed and no output line may start with TEXT
 #   // expect-runtime-fail      build must succeed and the program must exit non-zero
 #   // expect-build-ok          build must succeed and the program must exit 0
+#   // expect-reject-or-output: LINE   either a Mulk diagnostic rejects it, or it runs and prints LINE (never silently wrong)
+#   // expect-reject-or-runtime-fail   either a Mulk diagnostic rejects it, or it builds and traps (non-zero exit); exit 0 fails
 # Lines starting with `// GAP` mark known compiler gaps; the script still reports them as FAIL until fixed.
 #
 # Usage (from the repo root):  bash examples/guarantee_rover/verify.sh [path/to/mulk]
@@ -52,6 +54,52 @@ if "$MULK" build "$EX/main.mlk" -o "$WORK/rover" >"$WORK/build.log" 2>&1; then
 else
   bad "rover-build" "see build log"; sed 's/^/        /' "$WORK/build.log" | tail -15
 fi
+# Round 5 positive checks: one-shot boot task (P1-17), arrays + channel lifetime, unit signatures.
+if [ -x "$WORK/rover" ]; then
+  out2="$(MULK_TICKS=3 "$WORK/rover" 2>&1)"
+  if [ "$(grep -cx 'boot once' <<<"$out2")" = 1 ]; then ok "one-shot boot task runs exactly once across 3 ticks (P1-17)"
+  else bad "boot-once" "boot task ran $(grep -cx 'boot once' <<<"$out2") times over 3 ticks"; fi
+  if grep -qx '\[console\] 57' <<<"$out2" && grep -qx '\[console\] 2021' <<<"$out2" && grep -qx '\[console\] 1.250' <<<"$out2"; then
+    ok "fixed-array params, channel backpressure and Seconds/Kilograms signatures (P1-16, P0-18, P0-17)"
+  else bad "round5-positive" "missing 57 / 2021 / 1.250 in rover output"; fi
+  # Round 6 (Phase F): one-shot `fleet` task across a module boundary.
+  if grep -qx '\[console\] 800' <<<"$out2" && grep -qx 'route=800' <<<"$out2" && grep -qx '\[console\] 1500' <<<"$out2" \
+     && grep -qx '\[console\] 12' <<<"$out2" && grep -qx '\[console\] 600' <<<"$out2" && grep -qx '\[console\] 2000025' <<<"$out2"; then
+    ok "Phase F: List/Map/Set/Text, Own<T>+always, closures, generic enum, Atomic/Lock in parallel (fleet)"
+  else bad "round6-fleet" "missing 800 / route=800 / 1500 / 12 / 600 / 2000025 in rover output"; fi
+  if [ "$(grep -cx 'leg checked' <<<"$out2")" = 2 ] && [ "$(grep -cx 'leg rejected' <<<"$out2")" = 1 ]; then
+    ok "always runs on success and failure, onFail only on failure"
+  else bad "always-onfail" "leg checked x$(grep -cx 'leg checked' <<<"$out2"), leg rejected x$(grep -cx 'leg rejected' <<<"$out2") (want 2 and 1)"; fi
+fi
+# Round 6: run the rover's generated C under AddressSanitizer + UBSan (heap, Own<T>, collections).
+if [ -f "$ROOT/.mulk-cache/main.c" ] && command -v clang >/dev/null; then
+  if clang -std=gnu17 -w -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -I "$ROOT/std" -I "$ROOT" \
+       "$ROOT/.mulk-cache/main.c" -o "$WORK/rover_asan" >"$WORK/asan_build.log" 2>&1; then
+    if MULK_TICKS=3 "$WORK/rover_asan" >"$WORK/asan.log" 2>&1 && ! grep -qE 'AddressSanitizer|runtime error' "$WORK/asan.log"; then
+      ok "rover is clean under ASan + UBSan"
+    else bad "asan-ubsan" "$(grep -m1 -E 'ERROR|runtime error' "$WORK/asan.log" | cut -c1-140)"; fi
+  else bad "asan-ubsan" "generated C does not build with sanitizers: $(grep -m1 error "$WORK/asan_build.log" | cut -c1-120)"; fi
+fi
+# Audit completeness (Phase D): every declassify() in the rover sources must appear in `mulk audit`.
+want_decl="$(cat "$EX"/*.mlk | sed 's|//.*$||' | grep -o 'declassify(' | wc -l | tr -d ' ')"
+got_decl="$("$MULK" audit --diag=json "$EX/main.mlk" 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("declassify_sites",[])))' 2>/dev/null)"
+if [ "$want_decl" = "$got_decl" ]; then ok "mulk audit lists all $want_decl declassify sites"
+else bad "audit-declassify" "sources have $want_decl declassify( calls, audit lists ${got_decl:-none}"; fi
+# Backend differential (Phase B): C backend and emitted LLVM IR must print identical output, for every file in differential/.
+mkdir -p "$WORK/diff"
+# Files that must trap use the `.mlk.diff` extension so `mulk test` and `mulk ci` skip them.
+for df in "$EX"/differential/*.mlk "$EX"/differential/*.mlk.diff; do
+  [ -f "$df" ] || continue
+  dn="$(basename "$(basename "$df" .diff)" .mlk)"; cp "$df" "$WORK/diff/$dn.mlk"
+  if ( cd "$WORK/diff" && "$MULK" build "$dn.mlk" --emit-llvm -o "$dn" >"$dn.blog" 2>&1 ) && command -v clang >/dev/null; then
+    "$WORK/diff/$dn" >"$WORK/diff/$dn.c.out" 2>&1
+    if clang -w -x ir "$WORK/diff/$dn.ll" -o "$WORK/diff/${dn}_llvm" >/dev/null 2>&1; then
+      "$WORK/diff/${dn}_llvm" >"$WORK/diff/$dn.l.out" 2>&1
+      if diff -q "$WORK/diff/$dn.c.out" "$WORK/diff/$dn.l.out" >/dev/null; then ok "C and LLVM backends agree on differential/$dn.mlk"
+      else bad "llvm-differential-$dn" "C vs LLVM output differs: $(diff "$WORK/diff/$dn.c.out" "$WORK/diff/$dn.l.out" | grep '^[<>]' | head -2 | tr '\n' ' ')"; fi
+    else bad "llvm-differential-$dn" "emitted LLVM IR does not compile with clang"; fi
+  else bad "llvm-differential-$dn" "--emit-llvm build failed"; fi
+done
 if "$MULK" test "$EX" >"$WORK/test.log" 2>&1; then
   ok "native test blocks (mulk test examples/guarantee_rover)"
 else
@@ -74,7 +122,7 @@ run_case() { # name, workdir, file
   ( cd "$wd" && "$MULK" build "$file" -o "$WORK/$name.bin" >"$log" 2>&1 ); ec=$?
   case "$head" in
     "// expect-reject: any")
-      if [ $ec -ne 0 ] && grep -qF "error[E" "$log"; then ok "$name rejected ($(grep -m1 -oE 'error\[E[0-9]+\]' "$log"))"
+      if [ $ec -ne 0 ] && grep -qF "error[E" "$log" && ! grep -q "E9000" "$log"; then ok "$name rejected ($(grep -m1 -oE 'error\[E[0-9]+\]' "$log"))"
       elif [ $ec -ne 0 ]; then bad "$name" "no Mulk diagnostic; failed later: $(grep -m1 -E 'error' "$log" | cut -c1-140)"
       else bad "$name" "ACCEPTED; expected a Mulk diagnostic"; fi ;;
     "// expect-output-excludes-line: "*)
@@ -84,6 +132,20 @@ run_case() { # name, workdir, file
       if grep -qF -x -e "$code" "$log.run" || grep -q "^$(printf '%s' "$code" | sed 's/[][\\.*^$]/\\&/g')" "$log.run"; then
         bad "$name" "forged line present: $code"
       else ok "$name output has no forged line"; fi ;;
+    "// expect-reject-or-output: "*)
+      code="${head#// expect-reject-or-output: }"
+      if [ $ec -ne 0 ]; then
+        if grep -qF "error[E" "$log" && ! grep -q "E9000" "$log"; then ok "$name rejected ($(grep -m1 -oE 'error\[E[0-9]+\]' "$log"))"; else bad "$name" "failed without a Mulk diagnostic"; fi; return; fi
+      ( cd "$wd" && MULK_TICKS=1 "$WORK/$name.bin" >"$log.run" 2>&1 )
+      if grep -qxF -- "$code" "$log.run"; then ok "$name prints the correct result ($code)"
+      else bad "$name" "accepted but SILENTLY WRONG: got '$(tail -1 "$log.run")', expected '$code' or a diagnostic"; fi ;;
+    "// expect-reject-or-runtime-fail")
+      if [ $ec -ne 0 ]; then
+        if grep -qF "error[E" "$log" && ! grep -q "E9000" "$log"; then ok "$name rejected ($(grep -m1 -oE 'error\[E[0-9]+\]' "$log"))"
+        else bad "$name" "failed without a Mulk diagnostic: $(grep -m1 -E 'error' "$log" | cut -c1-120)"; fi; return; fi
+      ( cd "$wd" && MULK_TICKS=1 perl -e 'alarm 20; exec @ARGV' "$WORK/$name.bin" >"$log.run" 2>&1 ); ec=$?
+      if [ $ec -ne 0 ]; then ok "$name traps at runtime ($(head -1 "$log.run" | cut -c1-80))"
+      else bad "$name" "ran to completion (exit 0): $(tail -1 "$log.run" | cut -c1-80)"; fi ;;
     "// expect-reject: "*)
       code="${head#// expect-reject: }"
       if [ $ec -ne 0 ] && grep -qF "$code" "$log"; then ok "$name rejected with $code"

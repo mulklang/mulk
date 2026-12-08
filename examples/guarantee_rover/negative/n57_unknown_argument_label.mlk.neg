@@ -1,0 +1,14 @@
+// expect-reject: any
+// GAP (Round 5, P0-23): a label that names no parameter is accepted silently.
+module neg.n57
+import hal.{console}
+func ratio(distanceMm: i64, speed: i64) -> i64
+    allow: []
+{
+    return distanceMm / speed
+}
+task main
+    allow: [console]
+{
+    send ratio(bogus: 1000, speed: 10) to console
+}

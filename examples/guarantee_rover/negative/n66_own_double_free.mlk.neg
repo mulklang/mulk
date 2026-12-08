@@ -1,0 +1,16 @@
+// expect-reject-or-runtime-fail
+// GAP (Round 6, P0-24): freeing an Own<T> twice lowers to two raw free() calls (ASan: attempting double-free).
+module examples.guarantee_rover.negative.n66
+import hal.{console}
+record Node { val: i64 }
+func f() -> i64 memory: heap allow: [] {
+    let p = Own.new(Node { val: 7 })
+    always {
+        Own.free(p)
+    }
+    Own.free(p)
+    return 1
+}
+task main memory: heap allow: [console] {
+    send f() to console
+}

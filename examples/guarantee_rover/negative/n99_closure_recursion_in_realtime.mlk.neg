@@ -1,0 +1,13 @@
+// expect-reject: E0403
+// Regression (Round 6): recursion through a closure is still recursion in an `every:` task.
+module examples.guarantee_rover.negative.n99
+import hal.{console}
+func loopy(f: fn(i64) -> i64, x: i64) -> i64 allow: [] {
+    return f(x)
+}
+func spin(x: i64) -> i64 allow: [] {
+    return loopy(fn(k: i64) -> i64 => spin(k), x)
+}
+task ctl every: 10.ms allow: [console] {
+    send spin(1) to console
+}

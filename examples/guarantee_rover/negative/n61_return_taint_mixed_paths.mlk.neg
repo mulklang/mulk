@@ -1,0 +1,18 @@
+// expect-reject: E0510
+// Regression (Round 5, P1-18): a callee with one declassified path and one raw-secret path stays tainted.
+module neg.n61
+import hal.{console}
+func maybe(secret pin: i64, debug: bool) -> i64
+    allow: []
+{
+    if debug {
+        return pin
+    }
+    return declassify(pin > 1000, "range verdict")
+}
+task main
+    allow: [console]
+{
+    let secret p: i64 = 4821
+    send maybe(p, true) to console
+}

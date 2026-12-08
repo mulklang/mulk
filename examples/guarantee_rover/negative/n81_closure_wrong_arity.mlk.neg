@@ -1,0 +1,10 @@
+// expect-reject: any
+// GAP (Round 6, P0-26): passing fn(i64, i64) where fn(i64) -> i64 is expected reaches clang.
+module examples.guarantee_rover.negative.n81
+import hal.{console}
+func applyTwice(f: fn(i64) -> i64, x: i64) -> i64 allow: [] {
+    return f(f(x))
+}
+task main allow: [console] {
+    send applyTwice(fn(a: i64, b: i64) -> i64 => a + b, 1) to console
+}

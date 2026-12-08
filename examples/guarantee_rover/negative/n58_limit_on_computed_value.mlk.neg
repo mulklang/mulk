@@ -1,0 +1,19 @@
+// expect-runtime-fail
+// GAP (Round 5, P1-22): `limit 1..2000` is checked for literals only; a computed 5000 is stored silently.
+// Construction and field writes of non-literal values must trap like narrowing does.
+module neg.n58
+import hal.{console}
+record Cfg {
+    rateHz: i64 limit 1..2000
+}
+func scale(c: Cfg, k: i64) -> Cfg
+    allow: []
+{
+    return Cfg { rateHz: c.rateHz * k }
+}
+task main
+    allow: [console]
+{
+    let c = scale(Cfg { rateHz: 100 }, 50)
+    send c.rateHz to console
+}

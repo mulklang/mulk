@@ -120,6 +120,10 @@ fn collect_used_symbols_in_block(block: &Block, used: &mut HashSet<String>, secr
                 collect_used_symbols_in_expr(end, used);
                 collect_used_symbols_in_block(body, used, secrets);
             }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_used_symbols_in_expr(iter, used);
+                collect_used_symbols_in_block(body, used, secrets);
+            }
             Stmt::While { cond, body, .. } => {
                 collect_used_symbols_in_expr(cond, used);
                 collect_used_symbols_in_block(body, used, secrets);
@@ -157,7 +161,7 @@ fn collect_used_symbols_in_block(block: &Block, used: &mut HashSet<String>, secr
                 }
                 collect_used_symbols_in_block(body, used, secrets);
             }
-            Stmt::Block(b) => {
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
                 collect_used_symbols_in_block(b, used, secrets);
             }
         }

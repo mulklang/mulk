@@ -1,0 +1,9 @@
+// expect-reject: E0401
+// Regression (Round 6): heap containers are rejected in an `every:` task.
+module examples.guarantee_rover.negative.n89
+import hal.{console}
+task ctl every: 10.ms allow: [console] {
+    let xs: List<i64> = List.new()
+    xs.add(1)
+    send xs.len() to console
+}

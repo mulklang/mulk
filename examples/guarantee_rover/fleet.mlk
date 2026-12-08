@@ -1,0 +1,195 @@
+// examples/guarantee_rover/fleet.mlk
+// Round 6: Phase F features end to end, across a module boundary.
+// Collections (List, Map, Set, Text), Own<T> with always-cleanup, always/onFail on a throws
+// function, capturing closures, a generic enum, a `where T: Order` bound, a trait impl,
+// and Atomic/Lock updates from two `parallel` branches.
+module examples.guarantee_rover.fleet
+
+import hal.{console}
+
+record Waypoint {
+    id: i64
+    costMm: i64
+}
+
+record Hop {
+    cost: i64
+    next: Own<Hop>?
+}
+
+enum Reading<T> {
+    Fresh(T)
+    Stale
+    Faulted(str)
+}
+
+trait Label {
+    func label(self: Self) -> str
+}
+
+impl Label for Waypoint {
+    func label(self: Waypoint) -> str
+        allow: []
+    {
+        if self.id > 0 {
+            return "waypoint"
+        }
+        return "origin"
+    }
+}
+
+// Generic with a trait bound: only types with an ordering may be passed.
+func maxOf<T>(a: T, b: T) -> T where T: Order
+    allow: []
+{
+    if a < b {
+        return b
+    }
+    return a
+}
+
+// List + for..in + a caller-supplied closure; the list is released on every exit path.
+func routeCost(scale: fn(i64) -> i64) -> i64
+    memory: heap
+    allow: []
+{
+    let route: List<Waypoint> = List.new()
+    always {
+        route.free()
+    }
+    route.add(Waypoint { id: 1, costMm: 100 })
+    route.add(Waypoint { id: 2, costMm: 250 })
+    route.add(Waypoint { id: 3, costMm: 50 })
+    var total: i64 = 0
+    for w in route {
+        // Workaround for P0-26: a closure call inside a larger expression fails in clang (n83).
+        let c = scale(w.costMm)
+        total = total + c
+    }
+    return total
+}
+
+func zoneLimit(zone: str) -> i64
+    memory: heap
+    allow: []
+{
+    let limits: Map<str, i64> = Map.new()
+    always {
+        limits.free()
+    }
+    limits.set("dock", 200)
+    limits.set("yard", 1500)
+    return limits.getOr(zone, 100)
+}
+
+func distinctZones() -> i64
+    memory: heap
+    allow: []
+{
+    let seen: Set<str> = Set.new()
+    always {
+        seen.free()
+    }
+    let _a = seen.add("dock")
+    let _b = seen.add("yard")
+    let _c = seen.add("dock")
+    return seen.len()
+}
+
+// Own<T> linked hops, freed exactly once by `always`.
+func hopChain() -> i64
+    memory: heap
+    allow: []
+{
+    let tail = Own.new(Hop { cost: 7, next: none() })
+    let head = Own.new(Hop { cost: 5, next: some(tail) })
+    always {
+        Own.free(head)
+        Own.free(tail)
+    }
+    var total = head.cost
+    if let n = head.next {
+        total = total + n.cost
+    }
+    return total
+}
+
+func readSensor(ok: bool) -> Reading<i64>
+    allow: []
+{
+    if ok {
+        return Reading.Fresh(42)
+    }
+    return Reading.Faulted("bus")
+}
+
+func readingValue(r: Reading<i64>) -> i64
+    allow: []
+{
+    var v: i64 = 0
+    match r { Reading.Fresh(x) => {
+        v = x
+    } Reading.Stale => {
+        v = 0
+    } Reading.Faulted(_msg) => {
+        v = -1
+    } }
+    return v
+}
+
+// always runs on success and failure; onFail runs only on failure.
+func legBudget(costMm: i64) -> i64 throws(str)
+    memory: arena
+    allow: [console]
+{
+    always {
+        send "leg checked" to console
+    }
+    onFail {
+        send "leg rejected" to console
+    }
+    var left: i64? = none()
+    if costMm <= 1000 {
+        left = some(1000 - costMm)
+    }
+    let v = left or fail "over budget"
+    return v
+}
+
+// Two parallel branches update shared state only through Atomic and Lock.
+func telemetryTally() -> i64
+    memory: heap
+    allow: []
+{
+    let hits: Atomic<i64> = Atomic.new(0)
+    let load: Lock<i64> = Lock.new(0)
+    parallel {
+        {
+            for i in 0..<1000 {
+                let _h = hits.add(1)
+            }
+            let _a = load.update(fn(c: i64) -> i64 => c + 10)
+        }
+        {
+            for i in 0..<1000 {
+                let _h = hits.add(1)
+            }
+            let _b = load.update(fn(c: i64) -> i64 => c + 15)
+        }
+    }
+    return hits.get() * 1000 + load.get()
+}
+
+// Text builder: the report is sent before the buffer is released.
+func reportRoute(total: i64)
+    memory: heap
+    allow: [console]
+{
+    let tb = Text.new()
+    always {
+        tb.free()
+    }
+    tb.add("route=")
+    tb.addInt(total)
+    send tb.asStr() to console
+}

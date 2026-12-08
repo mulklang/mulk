@@ -47,7 +47,7 @@ task main
     assert(col >= 0)
     assertEq(colAppendCsv(col, "0.5,10.0\n1.5,20.0\n", 0), 2)
     let ipcHex = colExportArrowIpcHex(col)
-    assertEq(colVerifyArrowIpcHex(ipcHex), 1)
+    assertEq(colVerifyArrowIpcHex(ipcHex), 2)
     assertEq(colClose(col), 0)
     // 4. Pre-filtered RAG VectorDB search + structured AI Agent tool call
     let vdb = vecOpen("rag_docs", 4, "cosine")

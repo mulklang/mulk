@@ -1,0 +1,16 @@
+// expect-reject: E0314
+// Regression (Round 6): match on a generic enum must be exhaustive.
+module examples.guarantee_rover.negative.n97
+import hal.{console}
+enum Page<T> {
+    Ready(T),
+    Empty,
+    Failed(str)
+}
+task main allow: [console] {
+    let p: Page<i64> = Page.Empty
+    match p {
+        Page.Ready(v) => { send v to console }
+        Page.Empty => { send 0 to console }
+    }
+}

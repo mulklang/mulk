@@ -174,6 +174,9 @@ fn emit_wat_block(
                 out.push(format!("{}  end", pad));
                 out.push(format!("{}end", pad));
             }
+            Stmt::ForEach { body, .. } => {
+                emit_wat_block(body, fns, locals, extra, out, indent + 0);
+            }
             Stmt::For {
                 var,
                 start,
@@ -208,7 +211,7 @@ fn emit_wat_block(
                 out.push(format!("{}  end", pad));
                 out.push(format!("{}end", pad));
             }
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } => {
+            Stmt::Block(b) | Stmt::Structured { body: b, .. } | Stmt::Cleanup { body: b, .. } => {
                 emit_wat_block(b, fns, locals, extra, out, indent);
             }
             Stmt::Expr { expr, .. } => {
@@ -538,6 +541,7 @@ impl<'a> WasmCodegen<'a> {
                 self.nest_depth -= 2;
                 self.code.extend_from_slice(&[0x0b, 0x0b]); // end loop, end block
             }
+            Stmt::ForEach { body, .. } => self.emit_block(body),
             Stmt::For {
                 var,
                 start,
@@ -596,7 +600,9 @@ impl<'a> WasmCodegen<'a> {
                     push_uleb(&mut self.code, rel);
                 }
             }
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } => self.emit_block(b),
+            Stmt::Block(b)
+            | Stmt::Structured { body: b, .. }
+            | Stmt::Cleanup { body: b, .. } => self.emit_block(b),
             Stmt::Expr { expr, .. } => {
                 if let ExprKind::Call { callee, .. } = &expr.kind {
                     if let ExprKind::Ident(n) = &callee.kind {

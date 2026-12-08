@@ -95,7 +95,10 @@ static inline double mulk_vec_score_pair(
     }
     if (c->metric == MULK_VEC_COSINE) {
         if (pt->norm <= 1e-12f || qnorm <= 1e-12f) return 0.0;
-        return dot / ((double)pt->norm * (double)qnorm);
+        double cos_sim = dot / ((double)pt->norm * (double)qnorm);
+        if (cos_sim > 1.0) cos_sim = 1.0;
+        if (cos_sim < -1.0) cos_sim = -1.0;
+        return cos_sim;
     }
     if (c->metric == MULK_VEC_DOT) {
         return dot;
@@ -350,11 +353,33 @@ MULK_VEC_UNUSED static inline int64_t mulk_vec_load_snapshot(int64_t col, const 
     for (uint32_t i = 0; i < hdr[2] && i < MULK_VEC_MAX_POINTS; ++i) {
         if (fread(&c->points[i], sizeof(MulkVecPoint), 1u, f) == 1u) {
             c->points[i].in_use = 1;
+            c->points[i].id[127] = '\0';
+            c->points[i].meta_json[255] = '\0';
+            c->points[i].norm = mulk_vec_calc_norm(c->points[i].vec, c->dims);
             c->count++;
         }
     }
     fclose(f);
     return (int64_t)c->count;
+}
+
+static inline void mulk_vec_json_escape(const char* in, char* out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (!in) {
+        out[0] = '\0';
+        return;
+    }
+    size_t w = 0u;
+    for (size_t i = 0u; in[i] && w + 3u < cap; ++i) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') {
+            out[w++] = '\\';
+            out[w++] = (char)c;
+        } else if (c >= 0x20u) {
+            out[w++] = (char)c;
+        }
+    }
+    out[w] = '\0';
 }
 
 MULK_VEC_UNUSED static inline const char* mulk_vec_http_search_json(
@@ -374,16 +399,23 @@ MULK_VEC_UNUSED static inline const char* mulk_vec_http_search_json(
     double scores[16];
     int cnt = mulk_vec_collect_top_k(col, qv, top_k, fk, fv, idxs, scores);
     MulkVecCollection* c = &mulk_vec_cols[col];
-    size_t pos = (size_t)snprintf(out, 2048u, "{\"status\":200,\"collection\":\"%s\",\"result\":[", c->name);
-    for (int i = 0; i < cnt && pos + 128u < 2048u; ++i) {
+    char esc_col[128];
+    mulk_vec_json_escape(c->name, esc_col, sizeof(esc_col));
+    int hdr_n = snprintf(out, 2048u, "{\"status\":200,\"collection\":\"%s\",\"result\":[", esc_col);
+    size_t pos = (hdr_n > 0 && (size_t)hdr_n < 2048u) ? (size_t)hdr_n : 0u;
+    for (int i = 0; i < cnt && pos + 8u < 2048u; ++i) {
+        char esc_id[256];
+        mulk_vec_json_escape(c->points[idxs[i]].id, esc_id, sizeof(esc_id));
+        const char* meta = c->points[idxs[i]].meta_json[0] ? c->points[idxs[i]].meta_json : "{}";
         int n = snprintf(
             out + pos, 2048u - pos,
             "%s{\"id\":\"%s\",\"score\":%.4f,\"payload\":%s}",
-            i > 0 ? "," : "", c->points[idxs[i]].id, scores[i], c->points[idxs[i]].meta_json
+            i > 0 ? "," : "", esc_id, scores[i], meta
         );
-        if (n > 0) pos += (size_t)n;
+        if (n <= 0 || pos + (size_t)n + 3u >= 2048u) break;
+        pos += (size_t)n;
     }
-    snprintf(out + pos, 2048u - pos, "]}");
+    if (pos + 3u <= 2048u) snprintf(out + pos, 2048u - pos, "]}");
     return out;
 }
 

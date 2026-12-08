@@ -33,6 +33,42 @@ func pgExec(conn: i64, sql: str) -> i64
     return mulk_pg_exec(conn, sql) + (net - net)
 }
 
+func pgQuery(conn: i64, sql: str) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_query(conn, sql) + (net - net)
+}
+
+func pgRowCount(conn: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_row_count(conn) + (net - net)
+}
+
+func pgColCount(conn: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_col_count(conn) + (net - net)
+}
+
+func pgCellStr(conn: i64, row: i64, col: i64) -> str
+    memory: noHeap
+    allow: [net]
+{
+    let dummy = net - net
+    return mulk_pg_cell_str(conn + (dummy * 0), row, col)
+}
+
+func pgCellI64(conn: i64, row: i64, col: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_cell_i64(conn, row, col) + (net - net)
+}
+
 func pgInsertLedger(conn: i64, refId: str, cents: i64) -> i64
     memory: noHeap
     allow: [net]

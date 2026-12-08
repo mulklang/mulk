@@ -466,6 +466,10 @@ fn check_block_db(
                 check_expr_db(end, tables, records, ctx, &local_rows, diags);
                 check_block_db(body, tables, records, ctx, &local_rows, diags);
             }
+            Stmt::ForEach { iter, body, .. } => {
+                check_expr_db(iter, tables, records, ctx, &local_rows, diags);
+                check_block_db(body, tables, records, ctx, &local_rows, diags);
+            }
             Stmt::While { cond, body, .. } => {
                 check_expr_db(cond, tables, records, ctx, &local_rows, diags);
                 check_block_db(body, tables, records, ctx, &local_rows, diags);
@@ -488,7 +492,7 @@ fn check_block_db(
                     check_block_db(eb, tables, records, ctx, &local_rows, diags);
                 }
             }
-            Stmt::Structured { body, .. } | Stmt::Block(body) => {
+            Stmt::Structured { body, .. } | Stmt::Cleanup { body, .. } | Stmt::Block(body) => {
                 check_block_db(body, tables, records, ctx, &local_rows, diags);
             }
             _ => {}

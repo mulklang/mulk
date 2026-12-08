@@ -38,38 +38,32 @@ struct ArrowArray {
     void* private_data;
 };
 
-MULK_ARR_UNUSED static int64_t mulk_arrow_static_i64_col[64];
-MULK_ARR_UNUSED static double mulk_arrow_static_f64_col[64];
-MULK_ARR_UNUSED static const void* mulk_arrow_static_bufs[2];
-MULK_ARR_UNUSED static struct ArrowArray mulk_arrow_static_arr;
-
 MULK_ARR_UNUSED static inline int64_t mulk_arrow_hydrate_sum_i64(int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
-    mulk_arrow_static_i64_col[0] = a0;
-    mulk_arrow_static_i64_col[1] = a1;
-    mulk_arrow_static_i64_col[2] = a2;
-    mulk_arrow_static_i64_col[3] = a3;
-    mulk_arrow_static_bufs[0] = NULL;
-    mulk_arrow_static_bufs[1] = mulk_arrow_static_i64_col;
-    mulk_arrow_static_arr.length = 4;
-    mulk_arrow_static_arr.null_count = 0;
-    mulk_arrow_static_arr.n_buffers = 2;
-    mulk_arrow_static_arr.buffers = mulk_arrow_static_bufs;
+    int64_t col[4] = { a0, a1, a2, a3 };
+    const void* bufs[2] = { NULL, col };
+    struct ArrowArray arr = { 0 };
+    arr.length = 4;
+    arr.null_count = 0;
+    arr.n_buffers = 2;
+    arr.buffers = bufs;
 
-    const int64_t* view = (const int64_t*)mulk_arrow_static_arr.buffers[1];
+    const int64_t* view = (const int64_t*)arr.buffers[1];
     int64_t total = 0;
-    for (int64_t i = 0; i < mulk_arrow_static_arr.length; ++i) {
+    for (int64_t i = 0; i < arr.length; ++i) {
         total += view[i];
     }
     return total;
 }
 
 MULK_ARR_UNUSED static inline double mulk_arrow_hydrate_dot_f64(double a0, double a1, double b0, double b1) {
-    mulk_arrow_static_f64_col[0] = a0;
-    mulk_arrow_static_f64_col[1] = a1;
-    mulk_arrow_static_f64_col[2] = b0;
-    mulk_arrow_static_f64_col[3] = b1;
-    return mulk_arrow_static_f64_col[0] * mulk_arrow_static_f64_col[2]
-         + mulk_arrow_static_f64_col[1] * mulk_arrow_static_f64_col[3];
+    double col[4] = { a0, a1, b0, b1 };
+    const void* bufs[2] = { NULL, col };
+    struct ArrowArray arr = { 0 };
+    arr.length = 4;
+    arr.n_buffers = 2;
+    arr.buffers = bufs;
+    const double* view = (const double*)arr.buffers[1];
+    return view[0] * view[2] + view[1] * view[3];
 }
 
 #endif

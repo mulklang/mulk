@@ -1,0 +1,15 @@
+// expect-reject: any
+// GAP (Round 6, P0-26): Page<i64>.Ready("text") reaches clang as a pointer-to-int conversion.
+module examples.guarantee_rover.negative.n80
+import hal.{console}
+enum Page<T> {
+    Ready(T),
+    Empty
+}
+task main allow: [console] {
+    let p: Page<i64> = Page.Ready("text")
+    match p {
+        Page.Ready(v) => { send v to console }
+        Page.Empty => { send 0 to console }
+    }
+}

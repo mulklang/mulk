@@ -1,33 +1,37 @@
 # `01` — Lexical Structure & One-Sight Syntax (`v0.1`)
 
-## 1. Source Encoding & Comments
+> **Status:** Normative (`0.1.0-alpha-4`) · **Related:** [RFC 0001](rfcs/0001-match-and-enum-syntax.md) · [spec/05](05-arithmetic-and-overflow.md)
 
-- All `.mlk` source files must be valid UTF-8.
-- Line comments start with `//` and run to `\n`.
-- Block comments start with `/*` and end with `*/`, and **nest arbitrarily** (`/* outer /* inner */ outer */`). Unterminated block comments report `[E0101]`.
+---
 
-## 2. Identifiers & Keywords
+## 1. Source Encoding, Comments & Lexical Errors
 
-- Identifiers start with `_` or a Unicode alphabetic character, followed by `_` or Unicode alphanumeric characters.
-- The 29 core keywords defined in `spec/00-constitutional-laws.md` are reserved in declaration and statement position.
-- Member names after `.` and named argument labels (`label: expr`) may reuse keyword spellings (e.g. `between: -40.0.Nm, and: 40.0.Nm`).
+| Construct | Rule | Diagnostic on Violation |
+|---|---|---|
+| **Encoding** | All `.mlk` files must be valid UTF-8 | `E0100` |
+| **Line comments** | `//` through end of line `\n` | — |
+| **Block comments** | `/* ... */` **nest arbitrarily** (`/* outer /* inner */ outer */`) | `E0101` (unterminated) |
+| **Strings** | Double-quoted UTF-8; valid escapes: `\n`, `\r`, `\t`, `\0`, `\\`, `\"` | `E0102` (unterminated), `E0103` (bad escape) |
+| **Single `&`** | Logical AND must be `&&` | `E0105` |
 
-## 3. Literals & Unit Suffixes
+## 2. Identifiers, Keywords & Literals
 
-- **Integers:** Decimal (`500`, `1_000`), hex (`0xFF_00`), binary (`0b1010`), octal (`0o755`).
-- **Floats:** Decimal with fractional part (`42.0`) and optional scientific exponent (`1.5e-3`).
-- **Unit-Suffixed Literals:** Any numeric literal immediately followed by `.` and an ASCII alphabetic unit identifier attaches a compile-time dimensional unit (`500.us`, `42.0.NmPerRad`, `-40.0.Nm`). Range operators (`0..<N`, `1..=10`) are never lexed as unit suffixes.
-- **Strings:** Double-quoted UTF-8 strings supporting `\n`, `\r`, `\t`, `\0`, `\\`, `\"`.
+- **Identifiers:** Start with `_` or a Unicode alphabetic character, followed by `_` or Unicode alphanumeric characters.
+- **Keywords:** The core keywords defined in `spec/00-constitutional-laws.md` are reserved in declaration and statement positions. Member names after `.` and named argument labels (`label: expr`) may reuse keyword spellings (e.g., `using: key`, `from: FrameA`, `to: FrameB`).
+- **Numeric literals:** Decimal (`500`, `1_000`), hex (`0xFF_00`), binary (`0b1010`), octal (`0o755`), and decimal floats with optional scientific exponent (`1.5e-3`). Malformed base-N literals report `[E0104]`. Typed literal out-of-range checks report `[E0308]` ([spec/05](05-arithmetic-and-overflow.md)).
+- **Unit suffixes:** Numeric literals immediately followed by `.` + unit suffix attach compile-time dimensional or affine units (`500.us`, `42.0.NmPerRad`, `25.0.degC`). Range operators (`0..<N`, `0..=N`) are never lexed as unit suffixes.
 
-## 4. EBNF Grammar (`v0.1` Core)
+## 3. Core Grammar (`v0.1`, Multi-Error Recovery `[E0200]`–`[E0210]`)
 
 ```ebnf
 Module      := ModuleDecl? ImportDecl* TopItem* ;
 ModuleDecl  := "module" DotPath ;
-ImportDecl  := "import" ( "c" StringLit | DotPath ( "." "{" IdentList "}" )? ) ;
+ImportDecl  := ( "@wcet" "(" "ns" ":" IntLit ")" )?
+               "import" ( "c" StringLit | DotPath ( "." "{" IdentList "}" )? ) ;
 DotPath     := Ident ( "." Ident )* ;
 
-TopItem     := TaskDecl | FuncDecl | RecordDecl | EnumDecl ;
+TopItem     := TaskDecl | FuncDecl | RecordDecl | TableDecl | EnumDecl
+             | TraitDecl | ImplDecl | TestDecl ;
 
 TaskDecl    := "task" Ident TaskHeader* Block ;
 TaskHeader  := "every" ":" Expr
@@ -36,10 +40,11 @@ TaskHeader  := "every" ":" Expr
              | "requires" ":"? Expr
              | "ensures" ":"? Expr ;
 
-FuncDecl    := "func" Ident "(" ParamList? ")" ( "->" TypeExpr )? FuncHeader* Block ;
+FuncDecl    := "func" Ident "(" ParamList? ")" ( "->" TypeExpr ( "throws" "(" TypeExpr ")" )? )?
+               FuncHeader* Block ;
 Param       := ( "read" | "edit" | "take" )? "secret"? Ident ":" TypeExpr ;
 
-RecordDecl  := "record" Ident "{" ( Ident ":" TypeExpr ","? )* "}" ;
+RecordDecl  := ( "@" Ident ( "(" ArgList ")" )? )* "record" Ident "{" FieldDecl* "}" ;
 EnumDecl    := "enum" Ident "{" ( Ident ( "(" TypeExprList ")" )? ","? )* "}" ;
 
 Block       := "{" Stmt* "}" ;
@@ -47,16 +52,26 @@ Stmt        := ( "let" | "var" ) "secret"? Ident ( ":" TypeExpr )? "=" Expr
              | "send" Expr "to" Expr
              | "return" Expr?
              | "for" Ident "in" Expr ( "..<" | "..=" ) Expr Block
+             | "while" Expr Block
+             | "break" | "continue"
+             | "if" "let" Ident "=" Expr Block ( "else" Block )?
              | "if" Expr Block ( "else" ( IfStmt | Block ) )?
+             | ( "parallel" | "race" | "supervise" ) Block
+             | "within" ":" Expr Block
              | Expr ( "=" Expr )? ;
 ```
 
-## 5. Operator Precedence (Lowest to Highest)
+## 4. Operator Precedence (Lowest to Highest)
 
-1. `||` (logical OR)
+1. `||` (logical OR) · `or fail` error propagation (`[E0319]` outside `throws`)
 2. `&&` (logical AND)
-3. `==`, `!=`, `<`, `<=`, `>`, `>=` (comparisons)
-4. `+`, `-` (additive)
-5. `*`, `/`, `%` (multiplicative)
-6. Prefix: `-`, `!`, `read`, `edit`, `take`, `secret`, `latest ... or ...`
+3. `==`, `!=`, `<`, `<=`, `>`, `>=` (comparisons; require identical types & dimensions)
+4. `+`, `-` (checked additive arithmetic; `[E0310]`/`[E0311]` on unit mismatch)
+5. `*`, `/`, `%` (checked multiplicative arithmetic; trap on `/ 0` and `INT64_MIN / -1`)
+6. Prefix: `-`, `!`, `read`, `edit`, `take`, `secret`, `latest ... or ...`, `match ... { ... }`
 7. Postfix: `.member`, `(args...)`, `[index]`
+
+## 5. Canonical Formatting (`mulk fmt`)
+
+- Every source file has a single canonical AST-driven formatting emitted by `mulk fmt` and checked in CI via `mulk fmt --check`.
+- `match` arms follow [RFC 0001](rfcs/0001-match-and-enum-syntax.md) (newline or comma arms in source, canonical formatting on `mulk fmt`).

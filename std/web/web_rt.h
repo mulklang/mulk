@@ -11,6 +11,8 @@
 #include "std/net/reactor_rt.h"
 #include "std/web/ws_sse_rt.h"
 #include "std/web/http_multi_rt.h"
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -192,12 +194,53 @@ MULK_WEB_UNUSED static inline int mulk_web_strncasecmp(const char* a, const char
     return 0;
 }
 
+static inline void mulk_web_json_escape(const char* in, char* out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (!in) {
+        out[0] = '\0';
+        return;
+    }
+    size_t w = 0u;
+    for (size_t i = 0u; in[i] && w + 3u < cap; ++i) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') {
+            out[w++] = '\\';
+            out[w++] = (char)c;
+        } else if (c == '\n') {
+            out[w++] = '\\';
+            out[w++] = 'n';
+        } else if (c == '\t') {
+            out[w++] = '\\';
+            out[w++] = 't';
+        } else if (c >= 0x20u) {
+            out[w++] = (char)c;
+        }
+    }
+    out[w] = '\0';
+}
+
+static inline const char* mulk_web_status_text(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 409: return "Conflict";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        default: return "OK";
+    }
+}
+
 /* Strict anti-smuggling HTTP/1.1 parser:
  * Returns 200 if framing is clean, 400 if smuggling attempt detected:
- * - Duplicate Content-Length
+ * - Duplicate Content-Length or invalid/negative Content-Length
  * - Simultaneous Content-Length + Transfer-Encoding
  * - obs-fold (line starting with space/tab)
- * - Whitespace before header colon (`Name : val`)
+ * - Whitespace before header colon (`Name : val`) or bare CR injection
  */
 MULK_WEB_UNUSED static inline int64_t mulk_web_validate_h1_request(const char* raw_req) {
     if (!raw_req || !raw_req[0]) return 400;
@@ -222,10 +265,15 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_validate_h1_request(const char* r
         size_t len = line_end - line_start;
         if (len == 0) break;
         const char* line = raw_req + line_start;
+        if (memchr(line, '\r', len) != NULL) return 400;
 
         if (line_no == 0) {
             /* Must look like METHOD /path HTTP/1.x */
-            if (!memchr(line, ' ', len)) return 400;
+            const char* sp1 = (const char*)memchr(line, ' ', len);
+            if (!sp1 || sp1 == line) return 400;
+            size_t rem = len - (size_t)(sp1 + 1 - line);
+            const char* sp2 = (const char*)memchr(sp1 + 1, ' ', rem);
+            if (!sp2 || sp2 == sp1 + 1) return 400;
             line_no++;
             continue;
         }
@@ -243,6 +291,14 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_validate_h1_request(const char* r
         if (name_len == 14 && mulk_web_strncasecmp(line, "Content-Length", 14) == 0) {
             seen_cl++;
             if (seen_cl > 1) return 400;
+            const char* v = colon + 1;
+            const char* vend = line + len;
+            while (v < vend && (*v == ' ' || *v == '\t')) v++;
+            if (v >= vend) return 400;
+            for (const char* p = v; p < vend; ++p) {
+                if (*p == ' ' || *p == '\t') continue;
+                if (*p < '0' || *p > '9') return 400;
+            }
         } else if (name_len == 17 && mulk_web_strncasecmp(line, "Transfer-Encoding", 17) == 0) {
             seen_te++;
         }
@@ -314,8 +370,8 @@ static inline int mulk_web_format_http_response(
 /* In-memory zero-socket dispatch executing strict parser -> router -> 7 strict security headers */
 MULK_WEB_UNUSED static inline const char* mulk_web_test_dispatch(const char* raw_req) {
     mulk_web_arena_reset();
-    char* out = mulk_web_resp_buf[mulk_web_resp_slot];
-    mulk_web_resp_slot = (mulk_web_resp_slot + 1) % 4;
+    size_t slot = __atomic_fetch_add(&mulk_web_resp_slot, 1u, __ATOMIC_RELAXED) % 4u;
+    char* out = mulk_web_resp_buf[slot];
     out[0] = '\0';
 
     if (mulk_web_validate_h1_request(raw_req) != 200) {
@@ -352,7 +408,7 @@ MULK_WEB_UNUSED static inline const char* mulk_web_test_dispatch(const char* raw
     }
 
     const int status = matched ? matched->status : 404;
-    const char* status_txt = (status == 200) ? "OK" : (status == 201 ? "Created" : "Not Found");
+    const char* status_txt = mulk_web_status_text(status);
     const char* body = matched ? matched->body : "{\"error\":\"not_found\"}";
 
     (void)mulk_web_format_http_response(out, 4096u, ver, status, status_txt, NULL, NULL, body, 0);
@@ -382,7 +438,7 @@ MULK_WEB_UNUSED static inline const char* mulk_web_dispatch_versioned(
         }
     }
     int status = matched ? matched->status : 404;
-    const char* status_txt = (status == 200) ? "OK" : (status == 201 ? "Created" : "Not Found");
+    const char* status_txt = mulk_web_status_text(status);
     const char* body = matched ? matched->body : "{\"error\":\"not_found\"}";
 
     if (strcmp(negotiated, "err") == 0) {
@@ -447,8 +503,8 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_verify_agent_rfc9421(
 }
 
 MULK_WEB_UNUSED static inline const char* mulk_web_moq_pack_object(const char* track, int64_t seq, const char* payload) {
-    char* out = mulk_web_resp_buf[mulk_web_resp_slot];
-    mulk_web_resp_slot = (mulk_web_resp_slot + 1) % 4;
+    size_t slot = __atomic_fetch_add(&mulk_web_resp_slot, 1u, __ATOMIC_RELAXED) % 4u;
+    char* out = mulk_web_resp_buf[slot];
     snprintf(out, 4096, "MOQT|track=%s|seq=%lld|len=%zu|data=%s",
         track ? track : "default", (long long)seq, payload ? strlen(payload) : 0, payload ? payload : "");
     return out;
@@ -607,19 +663,16 @@ static inline void mulk_web_exec_route_capture(
             snprintf(out_json, cap, "%s", mulk_route_capture_buf);
             return;
         }
+        char esc_method[64];
+        char esc_path[256];
         char esc[1200];
-        size_t w = 0;
-        for (size_t i = 0; mulk_route_capture_buf[i] && w + 3u < sizeof(esc); ++i) {
-            char c = mulk_route_capture_buf[i];
-            if (c == '"' || c == '\\') { esc[w++] = '\\'; esc[w++] = c; }
-            else if (c == '\n') { esc[w++] = '\\'; esc[w++] = 'n'; }
-            else if (c != '\r') { esc[w++] = c; }
-        }
-        esc[w] = '\0';
+        mulk_web_json_escape(method ? method : rt->method, esc_method, sizeof(esc_method));
+        mulk_web_json_escape(path ? path : rt->pattern, esc_path, sizeof(esc_path));
+        mulk_web_json_escape(mulk_route_capture_buf, esc, sizeof(esc));
         snprintf(
             out_json, cap,
             "{\"route\":\"%s %s\",\"result\":\"%s\",\"ok\":true}",
-            method ? method : rt->method, path ? path : rt->pattern, esc
+            esc_method, esc_path, esc
         );
         return;
     }
@@ -758,22 +811,36 @@ static inline MulkWebRoute* mulk_web_match_h2_headers(
     return best;
 }
 
+MULK_WEB_UNUSED static atomic_int mulk_web_stop_requested = 0;
+
+static void mulk_web_on_signal(int sig) {
+    (void)sig;
+    atomic_store_explicit(&mulk_web_stop_requested, 1, memory_order_release);
+}
+
 MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t max_conns) {
+    atomic_store_explicit(&mulk_web_stop_requested, 0, memory_order_release);
+    (void)signal(SIGTERM, mulk_web_on_signal);
+    (void)signal(SIGINT, mulk_web_on_signal);
     int64_t srv = mulk_ws_listen_local(port);
     if (srv < 0) return -1;
     int64_t actual_port = mulk_ws_bound_port(srv);
     const char* rx_backend = mulk_web_reactor_backend();
-    printf("MULK_SERVE_READY port=%lld reactor=%s\n", (long long)actual_port, rx_backend);
+    const char* bind_host = getenv("MULK_HTTP_HOST");
+    if (!bind_host || !bind_host[0]) bind_host = "127.0.0.1";
+    printf("MULK_SERVE_READY port=%lld bind=%s reactor=%s\n", (long long)actual_port, bind_host, rx_backend);
     fflush(stdout);
 
     int64_t handled = 0;
-    while (max_conns <= 0 || handled < max_conns) {
+    while (!atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire) &&
+           (max_conns <= 0 || handled < max_conns)) {
         (void)mulk_web_reactor_poll(5);
         struct pollfd pfd;
         pfd.fd = (int)srv;
         pfd.events = POLLIN;
         pfd.revents = 0;
         int pr = poll(&pfd, 1, 200);
+        if (atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire)) break;
         if (pr <= 0) {
             if (max_conns > 0 && handled >= max_conns) break;
             continue;
@@ -918,7 +985,11 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
                     if (ws_rt && ws_rt->handler) ws_rt->handler();
                     char reply[640];
                     if (incoming[0]) {
-                        snprintf(reply, sizeof(reply), "{\"ws\":\"ok\",\"path\":\"%s\",\"echo\":\"%s\"}", path, incoming);
+                        char esc_path[256];
+                        char esc_in[384];
+                        mulk_web_json_escape(path, esc_path, sizeof(esc_path));
+                        mulk_web_json_escape(incoming, esc_in, sizeof(esc_in));
+                        snprintf(reply, sizeof(reply), "{\"ws\":\"ok\",\"path\":\"%s\",\"echo\":\"%s\"}", esc_path, esc_in);
                     } else {
                         snprintf(reply, sizeof(reply), "%s", (ws_rt && ws_rt->body[0]) ? ws_rt->body : "{\"ws\":\"ok\"}");
                     }
@@ -976,7 +1047,7 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
             snprintf(body_buf, sizeof(body_buf), "{\"error\":\"not_found\"}");
         }
         int status = matched ? matched->status : 404;
-        const char* status_txt = (status == 200) ? "OK" : (status == 201 ? "Created" : "Not Found");
+        const char* status_txt = mulk_web_status_text(status);
         const char* receipt = (matched && matched->has_receipt)
                             ? mulk_web_scitt_receipt(matched->pattern, body_buf)
                             : "none";
@@ -986,7 +1057,10 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
         int rn_out = mulk_web_format_http_response(
             resp, sizeof(resp), wire_ver, status, status_txt, rx_backend, receipt, body_buf, 1
         );
-        if (rn_out > 0) (void)send(cli, resp, (size_t)rn_out, 0);
+        if (rn_out > 0) {
+            size_t send_len = ((size_t)rn_out < sizeof(resp)) ? (size_t)rn_out : (sizeof(resp) - 1u);
+            (void)send(cli, resp, send_len, 0);
+        }
         close(cli);
         handled++;
     }

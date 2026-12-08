@@ -1,0 +1,16 @@
+// expect-reject: any
+// GAP (Round 5, P0-21): a 3-element array passed to a `[i64; 8]` parameter compiles; the callee
+// reads past the caller's array (prints stack garbage). Lengths must match at the call site.
+module neg.n54
+import hal.{console}
+func total(read xs: [i64; 8]) -> i64
+    allow: []
+{
+    return xs[7]
+}
+task main
+    allow: [console]
+{
+    let w = [1, 2, 3]
+    send total(w) to console
+}

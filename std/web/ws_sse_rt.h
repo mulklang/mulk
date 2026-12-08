@@ -638,9 +638,17 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_listen_local(int64_t port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const char* host = getenv("MULK_HTTP_HOST");
+    if (host && (strcmp(host, "0.0.0.0") == 0 || strcmp(host, "*") == 0)) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (host && host[0]) {
+        in_addr_t parsed = inet_addr(host);
+        addr.sin_addr.s_addr = (parsed != INADDR_NONE) ? parsed : htonl(INADDR_LOOPBACK);
+    } else {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
     addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
         close(fd);
         return -1;
     }

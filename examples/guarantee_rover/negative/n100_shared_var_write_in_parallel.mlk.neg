@@ -1,0 +1,18 @@
+// expect-reject: E0303
+// Regression (Round 6): a plain `var` written in both parallel branches, even next to a Lock.
+module examples.guarantee_rover.negative.n100
+import hal.{console}
+task main memory: heap allow: [console] {
+    var shared: i64 = 0
+    let c: Lock<i64> = Lock.new(0)
+    parallel {
+        {
+            let _a = c.update(fn(x: i64) -> i64 => x + 1)
+            shared = shared + 1
+        }
+        {
+            shared = shared + 2
+        }
+    }
+    send shared to console
+}

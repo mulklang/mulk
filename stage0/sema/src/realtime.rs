@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 use mulk_ast::*;
 
 const HEAP_APIS: &[&str] = &["alloc", "malloc", "calloc", "realloc", "Box", "Vec", "heap", "newHeap"];
-const BLOCKING_LOCK_APIS: &[&str] = &["lock", "mutex", "condvar", "sleep", "wait", "blockOn", "join"];
+const BLOCKING_LOCK_APIS: &[&str] = &[
+    "lock", "mutex", "condvar", "sleep", "wait", "blockOn", "join",
+    "withLock", "withRead", "withWrite", "update",
+];
 const UNBOUNDED_SYSCALL_APIS: &[&str] = &[
     "openFile", "readFile", "writeFile", "dnsLookup", "tcpConnect", "accept", "exec", "spawn",
 ];
@@ -165,6 +168,17 @@ pub fn check_realtime_program_with_ffi_for_target(
     for item in &module.items {
         match item {
             Item::Task(t) => {
+                if let Some(mem) = &t.memory {
+                    if !matches!(mem.as_str(), "noHeap" | "arena" | "heap") {
+                        diags.push(
+                            Diagnostic::error(
+                                "E0408",
+                                format!("unknown memory policy `{}` in task `{}` (expected `noHeap`, `arena`, or `heap`)", mem, t.name),
+                                t.span,
+                            ),
+                        );
+                    }
+                }
                 let is_rt = t.every.is_some() || t.memory.as_deref() == Some("noHeap");
                 if is_rt {
                     let mut checker = RtChecker {
@@ -203,6 +217,17 @@ pub fn check_realtime_program_with_ffi_for_target(
                 }
             }
             Item::Func(f) => {
+                if let Some(mem) = &f.memory {
+                    if !matches!(mem.as_str(), "noHeap" | "arena" | "heap") {
+                        diags.push(
+                            Diagnostic::error(
+                                "E0408",
+                                format!("unknown memory policy `{}` in func `{}` (expected `noHeap`, `arena`, or `heap`)", mem, f.name),
+                                f.span,
+                            ),
+                        );
+                    }
+                }
                 if f.memory.as_deref() == Some("noHeap") {
                     let mut arena_vars = HashSet::new();
                     for p in &f.params {
@@ -344,6 +369,19 @@ impl<'a> RtChecker<'a> {
                     .saturating_add(e_cost)
                     .saturating_add(trips.saturating_mul(body_cost.saturating_add(self.profile.loop_iter_ns)))
             }
+            Stmt::ForEach { iter, body, span, .. } => {
+                let it_cost = self.verify_expr(iter, call_stack);
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0402",
+                        "dynamic collection `for ... in` loop forbidden in real-time / `noHeap` context",
+                        *span,
+                    )
+                    .with_hint("use constant bounded range `for i in 0..<N` or switch function/task to `memory: heap` or `memory: arena`"),
+                );
+                let b_cost = self.verify_block(body, call_stack);
+                30u64.saturating_add(it_cost).saturating_add(b_cost)
+            }
             Stmt::While { cond, body, span } => {
                 let c_cost = self.verify_expr(cond, call_stack);
                 self.diags.push(
@@ -389,21 +427,21 @@ impl<'a> RtChecker<'a> {
                 body,
                 span,
             } => {
-                if matches!(kind, ConcurrencyKind::Parallel | ConcurrencyKind::Race) {
+                if matches!(kind, ConcurrencyKind::Parallel | ConcurrencyKind::Race | ConcurrencyKind::Supervise) {
                     self.diags.push(
                         Diagnostic::error(
                             "E0404",
-                            "structured `parallel`/`race` concurrency is forbidden inside hard real-time `every:` / `noHeap` code",
+                            "structured `parallel`/`race`/`supervise` concurrency is forbidden inside hard real-time `every:` / `noHeap` code",
                             *span,
                         )
-                        .with_hint("move thread fan-out out of the deterministic control loop or use wait-free `latest ... or ...` / `Channel`"),
+                        .with_hint("move thread/worker fan-out out of the deterministic control loop or use wait-free `latest ... or ...` / `Channel`"),
                     );
                 }
                 let d_cost = deadline.as_ref().map_or(0, |d| self.verify_expr(d, call_stack));
                 let b_cost = self.verify_block(body, call_stack);
                 d_cost.saturating_add(b_cost).saturating_add(25)
             }
-            Stmt::Block(b) => self.verify_block(b, call_stack),
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => self.verify_block(b, call_stack),
             Stmt::Expr { expr, .. } => self.verify_expr(expr, call_stack),
         }
     }
@@ -485,6 +523,30 @@ impl<'a> RtChecker<'a> {
                         if member == "alloc"
                             && matches!(&target.kind, ExprKind::Ident(v) if self.arena_vars.contains(v))
                 );
+                let is_own_alloc = matches!(
+                    &callee.kind,
+                    ExprKind::Member { target, member }
+                        if member == "new"
+                            && matches!(&target.kind, ExprKind::Ident(v)
+                                if matches!(v.as_str(), "Own" | "List" | "Map" | "Set" | "Text" | "TextBuf" | "Bytes"))
+                );
+                if is_own_alloc {
+                    let tname = match &callee.kind {
+                        ExprKind::Member { target, .. } => match &target.kind {
+                            ExprKind::Ident(v) => v.as_str(),
+                            _ => "Own",
+                        },
+                        _ => "Own",
+                    };
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0401",
+                            format!("`{}.new(...)` heap allocation forbidden in `noHeap` / real-time context", tname),
+                            callee.span,
+                        )
+                        .with_hint("use stack variables, fixed arrays, or `StaticArena`, or switch function/task to `memory: heap` or `memory: arena`"),
+                    );
+                }
                 if let Some(name) = call_leaf_name(callee) {
                     if HEAP_APIS.contains(&name) && !is_arena_alloc {
                         self.diags.push(

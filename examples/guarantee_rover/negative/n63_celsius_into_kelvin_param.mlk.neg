@@ -1,0 +1,14 @@
+// expect-reject: E0311
+// Regression (Round 5, P1-15): an absolute Celsius point cannot be passed where Kelvin is expected.
+module neg.n63
+import hal.{console}
+func heat(k: Kelvin) -> Kelvin
+    allow: []
+{
+    return k
+}
+task main
+    allow: [console]
+{
+    send heat(25.0.degC) to console
+}

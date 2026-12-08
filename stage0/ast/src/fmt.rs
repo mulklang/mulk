@@ -276,7 +276,11 @@ impl Formatter {
             }
             Item::Enum(e) => {
                 self.flush_comments_before(e.span.offset, 0);
-                self.out.push_str(&format!("enum {} {{\n", e.name));
+                self.out.push_str(&format!("enum {}", e.name));
+                if !e.type_params.is_empty() {
+                    self.out.push_str(&format!("<{}>", e.type_params.join(", ")));
+                }
+                self.out.push_str(" {\n");
                 for v in &e.variants {
                     self.flush_comments_before(v.span.offset, 1);
                     self.push_indent(1);
@@ -461,6 +465,15 @@ impl Formatter {
             self.format_type_expr(th);
             self.out.push(')');
         }
+        if !f.trait_bounds.is_empty() {
+            self.out.push_str(" where ");
+            for (i, (tp, tr)) in f.trait_bounds.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(&format!("{}: {}", tp, tr));
+            }
+        }
         let has_headers = f.memory.is_some()
             || f.allow.is_some()
             || !f.requires.is_empty()
@@ -529,6 +542,29 @@ impl Formatter {
             }
             return;
         }
+        if ty.name == "Fn" && !ty.generics.is_empty() {
+            self.out.push_str("fn(");
+            let n_params = ty.generics.len() - 1;
+            for (i, g) in ty.generics[..n_params].iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                if let TypeArg::Type(t) = g {
+                    self.format_type_expr(t);
+                }
+            }
+            self.out.push(')');
+            if let Some(TypeArg::Type(ret)) = ty.generics.last() {
+                if ret.name != "void" {
+                    self.out.push_str(" -> ");
+                    self.format_type_expr(ret);
+                }
+            }
+            if ty.optional {
+                self.out.push('?');
+            }
+            return;
+        }
         self.out.push_str(&ty.name);
         if !ty.generics.is_empty() {
             self.out.push('<');
@@ -585,12 +621,14 @@ impl Formatter {
             | Stmt::Send { span, .. }
             | Stmt::Return { span, .. }
             | Stmt::For { span, .. }
+            | Stmt::ForEach { span, .. }
             | Stmt::While { span, .. }
             | Stmt::Break { span }
             | Stmt::Continue { span }
             | Stmt::If { span, .. }
             | Stmt::IfLet { span, .. }
             | Stmt::Structured { span, .. }
+            | Stmt::Cleanup { span, .. }
             | Stmt::Expr { span, .. } => span.offset,
             Stmt::Block(b) => b.span.offset,
         };
@@ -652,6 +690,12 @@ impl Formatter {
                 self.format_expr(start);
                 self.out.push_str(if *inclusive { "..=" } else { "..<" });
                 self.format_expr(end);
+                self.out.push(' ');
+                self.format_block(body, level, false);
+            }
+            Stmt::ForEach { var, iter, body, .. } => {
+                self.out.push_str(&format!("for {} in ", var));
+                self.format_expr(iter);
                 self.out.push(' ');
                 self.format_block(body, level, false);
             }
@@ -720,6 +764,13 @@ impl Formatter {
                     self.format_expr(d);
                 }
                 self.out.push(' ');
+                self.format_block(body, level, false);
+            }
+            Stmt::Cleanup { kind, body, .. } => {
+                self.out.push_str(match kind {
+                    CleanupKind::Always => "always ",
+                    CleanupKind::OnFail => "onFail ",
+                });
                 self.format_block(body, level, false);
             }
             Stmt::Block(b) => {
@@ -872,7 +923,41 @@ impl Formatter {
                 self.out.push('.');
                 self.out.push_str(name);
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure {
+                params,
+                param_types,
+                return_type,
+                is_fn_syntax,
+                body,
+            } => {
+                if *is_fn_syntax {
+                    self.out.push_str("fn(");
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(p);
+                        if let Some(Some(pty)) = param_types.get(i) {
+                            self.out.push_str(": ");
+                            self.format_type_expr(pty);
+                        }
+                    }
+                    self.out.push(')');
+                    if let Some(ret) = return_type {
+                        self.out.push_str(" -> ");
+                        self.format_type_expr(ret);
+                    }
+                    if body.stmts.len() == 1 {
+                        if let Stmt::Expr { expr, .. } = &body.stmts[0] {
+                            self.out.push_str(" => ");
+                            self.format_expr(expr);
+                            return;
+                        }
+                    }
+                    self.out.push(' ');
+                    self.push_brace_block(body, 1);
+                    return;
+                }
                 self.out.push('{');
                 if !params.is_empty() {
                     self.out.push(' ');

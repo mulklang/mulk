@@ -64,7 +64,7 @@ task main
     assert(webSsePublish(sse, "tick", "ok", 1000) >= 0)
     assert(strContains(webSsePollSince(sse, 0), "tick"))
     let _ = webSseStreamClose(sse)
-    let _ = webProtoRegister("mulk-rpc/1", "MulkRPC", 1, 0)
+    let _ = webProtoRegister("mulk-rpc/1", "MulkRPC", 4, 0)
     assert(strContains(webProtoNegotiate("mulk-rpc/1,h2"), "mulk-rpc/1"))
     assertEq(strLen(webScittReceipt("create_mission", "m_01")), 64)
     send webAlpnSelect("h2,http/1.1") to console

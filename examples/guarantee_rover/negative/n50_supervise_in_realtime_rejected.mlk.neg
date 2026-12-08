@@ -1,0 +1,15 @@
+// expect-reject: E0404
+// Regression (P1-4): supervise is forbidden inside hard real-time every:/noHeap tasks.
+module neg.n50
+
+import hal.{console}
+
+task ctrl
+    every: 500.us
+    memory: noHeap
+    allow: [console]
+{
+    supervise {
+        send 1 to console
+    }
+}

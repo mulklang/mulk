@@ -122,6 +122,7 @@ pub struct TaskDecl {
 pub struct FuncDecl {
     pub name: String,
     pub type_params: Vec<String>,
+    pub trait_bounds: Vec<(String, String)>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub throws: Option<TypeExpr>,
@@ -188,6 +189,7 @@ pub struct FieldDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
     pub name: String,
+    pub type_params: Vec<String>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
 }
@@ -234,6 +236,12 @@ pub enum ConcurrencyKind {
     Supervise,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupKind {
+    Always,
+    OnFail,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {
@@ -266,6 +274,12 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    ForEach {
+        var: String,
+        iter: Expr,
+        body: Block,
+        span: Span,
+    },
     While {
         cond: Expr,
         body: Block,
@@ -293,6 +307,11 @@ pub enum Stmt {
     Structured {
         kind: ConcurrencyKind,
         deadline: Option<Expr>,
+        body: Block,
+        span: Span,
+    },
+    Cleanup {
+        kind: CleanupKind,
         body: Block,
         span: Span,
     },
@@ -376,6 +395,9 @@ pub enum ExprKind {
     LeadingDot(String),
     Closure {
         params: Vec<String>,
+        param_types: Vec<Option<TypeExpr>>,
+        return_type: Option<TypeExpr>,
+        is_fn_syntax: bool,
         body: Box<Block>,
     },
     Block(Box<Block>),
@@ -508,7 +530,16 @@ fn dump_item(item: &Item, level: usize, out: &mut String) {
         }
         Item::Enum(e) => {
             indent(level, out);
-            out.push_str(&format!("EnumDecl `{}` ({} variants)\n", e.name, e.variants.len()));
+            if e.type_params.is_empty() {
+                out.push_str(&format!("EnumDecl `{}` ({} variants)\n", e.name, e.variants.len()));
+            } else {
+                out.push_str(&format!(
+                    "EnumDecl `{}<{}>` ({} variants)\n",
+                    e.name,
+                    e.type_params.join(", "),
+                    e.variants.len()
+                ));
+            }
         }
         Item::Trait(tr) => {
             indent(level, out);
@@ -601,6 +632,12 @@ fn dump_stmt(stmt: &Stmt, level: usize, out: &mut String) {
             out.push('\n');
             dump_block(body, level + 1, out);
         }
+        Stmt::ForEach { var, iter, body, .. } => {
+            out.push_str(&format!("ForEach {} in ", var));
+            dump_expr_inline(iter, out);
+            out.push('\n');
+            dump_block(body, level + 1, out);
+        }
         Stmt::While { cond, body, .. } => {
             out.push_str("While ");
             dump_expr_inline(cond, out);
@@ -664,6 +701,13 @@ fn dump_stmt(stmt: &Stmt, level: usize, out: &mut String) {
                 dump_expr_inline(d, out);
             }
             out.push('\n');
+            dump_block(body, level + 1, out);
+        }
+        Stmt::Cleanup { kind, body, .. } => {
+            out.push_str(match kind {
+                CleanupKind::Always => "Always\n",
+                CleanupKind::OnFail => "OnFail\n",
+            });
             dump_block(body, level + 1, out);
         }
         Stmt::Block(b) => {
@@ -835,7 +879,9 @@ pub fn si_unit_scale_offset(unit: &str) -> Option<(f64, f64)> {
         "MHz" => Some((1_000_000.0, 0.0)),
         "A" | "Amperes" => Some((1.0, 0.0)),
         "mA" => Some((0.001, 0.0)),
-        "K" | "Kelvin" => Some((1.0, 0.0)),
+        "K" | "Kelvin" | "DeltaC" | "DeltaCelsius" => Some((1.0, 0.0)),
+        "degC" | "TempC" => Some((1.0, 273.15)),
+        "degF" | "TempF" => Some((5.0 / 9.0, 255.3722222222222)),
         "rad" | "Radians" => Some((1.0, 0.0)),
         "deg" | "Degrees" => Some((std::f64::consts::PI / 180.0, 0.0)),
         "mPerS" | "mPerS2" | "radPerS" | "N" | "Newtons" | "Nm" | "NewtonMeters" | "NmPerRad"

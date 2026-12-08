@@ -1,0 +1,9 @@
+// expect-reject-or-runtime-fail
+// GAP (Round 6, P1-26): Bytes.addByte(300) silently stores 44; narrowing must trap or be rejected (spec/05).
+module examples.guarantee_rover.negative.n76
+import hal.{console}
+task main memory: heap allow: [console] {
+    let bs: Bytes = Bytes.new()
+    bs.addByte(300)
+    send bs[0] to console
+}

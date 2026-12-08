@@ -1,0 +1,12 @@
+// expect-build-ok
+// GAP (Round 6, P0-26): a valid program. A closure that calls a user function fails in clang (closure emitted before the prototype).
+module examples.guarantee_rover.negative.n84
+import hal.{console}
+func twice(x: i64) -> i64 allow: [] {
+    return x * 2
+}
+task main allow: [console] {
+    let f = fn(n: i64) -> i64 => twice(n)
+    let r = f(3)
+    assertEq(r, 6)
+}

@@ -1,0 +1,11 @@
+// expect-reject: E0318
+// Regression (Round 6): `where T: Order` rejects a record type with no ordering.
+module examples.guarantee_rover.negative.n94
+import hal.{console}
+record R { v: i64 }
+func lt<T>(a: T, b: T) -> bool where T: Order allow: [] {
+    return a < b
+}
+task main allow: [console] {
+    send lt(R { v: 1 }, R { v: 2 }) to console
+}

@@ -66,8 +66,13 @@ impl fmt::Display for Dim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnitType {
     Known(Dim),
+    Affine(Dim),
     Unknown,
     Unresolved,
+}
+
+pub fn is_affine_unit(unit: &str) -> bool {
+    matches!(unit, "degC" | "degF" | "TempC" | "TempF")
 }
 
 /// Lookup `(SI_Dim, scale_to_si_base, offset_to_si_base)` for a physical unit suffix or type name.
@@ -93,8 +98,14 @@ pub fn lookup_unit_spec(unit: &str) -> Option<(Dim, f64, f64)> {
         // Electric Current (base: Ampere)
         "A" | "Amperes" => Some((Dim::new(0, 0, 0, 1, 0, 0), 1.0, 0.0)),
         "mA" => Some((Dim::new(0, 0, 0, 1, 0, 0), 0.001, 0.0)),
-        // Temperature (base: Kelvin)
-        "K" | "Kelvin" => Some((Dim::new(0, 0, 0, 0, 1, 0), 1.0, 0.0)),
+        // Temperature (displacement: Kelvin / DeltaC; affine point: degC / TempC, degF / TempF)
+        "K" | "Kelvin" | "DeltaC" | "DeltaCelsius" => Some((Dim::new(0, 0, 0, 0, 1, 0), 1.0, 0.0)),
+        "degC" | "TempC" => Some((Dim::new(0, 0, 0, 0, 1, 0), 1.0, 273.15)),
+        "degF" | "TempF" => Some((
+            Dim::new(0, 0, 0, 0, 1, 0),
+            5.0 / 9.0,
+            255.3722222222222,
+        )),
         // Angle (base: radian)
         "rad" | "Radians" => Some((Dim::new(0, 0, 0, 0, 0, 1), 1.0, 0.0)),
         "deg" | "Degrees" => Some((
@@ -154,7 +165,11 @@ pub fn check_units_program(module: &Module, imported: &[Module], diags: &mut Vec
     let mut record_fields: HashMap<String, HashMap<String, (UnitType, String)>> = HashMap::new();
     let resolve_ut = |ty: &TypeExpr| -> (UnitType, String) {
         if let Some(d) = lookup_unit_dim(&ty.name) {
-            (UnitType::Known(d), ty.name.clone())
+            if is_affine_unit(&ty.name) {
+                (UnitType::Affine(d), ty.name.clone())
+            } else {
+                (UnitType::Known(d), ty.name.clone())
+            }
         } else if is_scalar_dimensionless_type(&ty.name) {
             (UnitType::Known(Dim::ZERO), ty.name.clone())
         } else {
@@ -229,15 +244,10 @@ pub fn check_units_program(module: &Module, imported: &[Module], diags: &mut Vec
                 let mut env = HashMap::new();
                 let mut var_records = HashMap::new();
                 for p in &f.params {
-                    if let Some(d) = lookup_unit_dim(&p.ty.name) {
-                        env.insert(p.name.clone(), UnitType::Known(d));
-                    } else if is_scalar_dimensionless_type(&p.ty.name) {
-                        env.insert(p.name.clone(), UnitType::Known(Dim::ZERO));
-                    } else {
-                        env.insert(p.name.clone(), UnitType::Unknown);
-                        if record_fields.contains_key(&p.ty.name) {
-                            var_records.insert(p.name.clone(), p.ty.name.clone());
-                        }
+                    let (ut, _) = resolve_ut(&p.ty);
+                    env.insert(p.name.clone(), ut);
+                    if ut == UnitType::Unknown && record_fields.contains_key(&p.ty.name) {
+                        var_records.insert(p.name.clone(), p.ty.name.clone());
                     }
                 }
                 let cur_ret = f.return_type.as_ref().map(&resolve_ut);
@@ -255,15 +265,10 @@ pub fn check_units_program(module: &Module, imported: &[Module], diags: &mut Vec
                     let mut env = HashMap::new();
                     let mut var_records = HashMap::new();
                     for p in &f.params {
-                        if let Some(d) = lookup_unit_dim(&p.ty.name) {
-                            env.insert(p.name.clone(), UnitType::Known(d));
-                        } else if is_scalar_dimensionless_type(&p.ty.name) {
-                            env.insert(p.name.clone(), UnitType::Known(Dim::ZERO));
-                        } else {
-                            env.insert(p.name.clone(), UnitType::Unknown);
-                            if record_fields.contains_key(&p.ty.name) {
-                                var_records.insert(p.name.clone(), p.ty.name.clone());
-                            }
+                        let (ut, _) = resolve_ut(&p.ty);
+                        env.insert(p.name.clone(), ut);
+                        if ut == UnitType::Unknown && record_fields.contains_key(&p.ty.name) {
+                            var_records.insert(p.name.clone(), p.ty.name.clone());
                         }
                     }
                     let cur_ret = f.return_type.as_ref().map(&resolve_ut);
@@ -360,21 +365,49 @@ impl<'a> UnitChecker<'a> {
                 }
                 let final_dim = if let Some(t) = ty {
                     if let Some(expected) = lookup_unit_dim(&t.name) {
-                        if let UnitType::Known(actual) = val_dim {
-                            if actual != expected {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        "E0310",
-                                        format!(
-                                            "unit mismatch in binding `{}`: expected `{}` ({}), found `{}`",
-                                            name, t.name, expected, actual
-                                        ),
-                                        value.span,
+                        let expected_ut = if is_affine_unit(&t.name) {
+                            UnitType::Affine(expected)
+                        } else {
+                            UnitType::Known(expected)
+                        };
+                        match (expected_ut, val_dim) {
+                            (UnitType::Affine(ed), UnitType::Affine(ad)) if ed == ad => {}
+                            (UnitType::Affine(ed), UnitType::Known(ad))
+                            | (UnitType::Known(ed), UnitType::Affine(ad)) if ed == ad => {
+                                self.diags.push(Diagnostic::error(
+                                    "E0311",
+                                    format!(
+                                        "affine unit mismatch in binding `{}`: cannot mix affine point and displacement `{}` without `toKelvin`/`toCelsius`",
+                                        name, t.name
                                     ),
-                                );
+                                    value.span,
+                                ));
                             }
+                            (UnitType::Known(ed), UnitType::Known(ad)) if ed != ad => {
+                                self.diags.push(Diagnostic::error(
+                                    "E0310",
+                                    format!(
+                                        "unit mismatch in binding `{}`: expected `{}` ({}), found `{}`",
+                                        name, t.name, expected, ad
+                                    ),
+                                    value.span,
+                                ));
+                            }
+                            (UnitType::Affine(ed), UnitType::Affine(ad))
+                            | (UnitType::Affine(ed), UnitType::Known(ad))
+                            | (UnitType::Known(ed), UnitType::Affine(ad)) if ed != ad => {
+                                self.diags.push(Diagnostic::error(
+                                    "E0310",
+                                    format!(
+                                        "unit mismatch in binding `{}`: expected `{}` ({}), found `{}`",
+                                        name, t.name, expected, ad
+                                    ),
+                                    value.span,
+                                ));
+                            }
+                            _ => {}
                         }
-                        UnitType::Known(expected)
+                        expected_ut
                     } else if is_scalar_dimensionless_type(&t.name) {
                         if let UnitType::Known(actual) = val_dim {
                             if actual != Dim::ZERO {
@@ -387,6 +420,15 @@ impl<'a> UnitChecker<'a> {
                                     value.span,
                                 ));
                             }
+                        } else if let UnitType::Affine(actual) = val_dim {
+                            self.diags.push(Diagnostic::error(
+                                "E0311",
+                                format!(
+                                    "unit mismatch in binding `{}`: expected dimensionless `{}`, found affine `{}`",
+                                    name, t.name, actual
+                                ),
+                                value.span,
+                            ));
                         }
                         UnitType::Known(Dim::ZERO)
                     } else {
@@ -400,14 +442,32 @@ impl<'a> UnitChecker<'a> {
             Stmt::Assign { target, value, .. } => {
                 let val_dim = self.eval_expr(value, env, var_records);
                 let target_dim = self.eval_expr(target, env, var_records);
-                if let (UnitType::Known(td), UnitType::Known(vd)) = (target_dim, val_dim) {
-                    if td != vd {
+                match (target_dim, val_dim) {
+                    (UnitType::Known(td), UnitType::Known(vd)) if td != vd => {
                         self.diags.push(Diagnostic::error(
                             "E0310",
                             format!("cannot assign `{}` value to variable of dimension `{}`", vd, td),
                             value.span,
                         ));
                     }
+                    (UnitType::Affine(td), UnitType::Known(vd))
+                    | (UnitType::Known(td), UnitType::Affine(vd)) if td == vd => {
+                        self.diags.push(Diagnostic::error(
+                            "E0311",
+                            "affine unit mismatch in assignment: convert via `toKelvin` or `toCelsius`",
+                            value.span,
+                        ));
+                    }
+                    (UnitType::Affine(td), UnitType::Affine(vd))
+                    | (UnitType::Affine(td), UnitType::Known(vd))
+                    | (UnitType::Known(td), UnitType::Affine(vd)) if td != vd => {
+                        self.diags.push(Diagnostic::error(
+                            "E0310",
+                            format!("cannot assign `{}` value to variable of dimension `{}`", vd, td),
+                            value.span,
+                        ));
+                    }
+                    _ => {}
                 }
             }
             Stmt::Send { value, target, .. } => {
@@ -417,21 +477,47 @@ impl<'a> UnitChecker<'a> {
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
                     let actual_ut = self.eval_expr(v, env, var_records);
-                    if let Some((UnitType::Known(ed), ref ename)) = self.cur_ret {
-                        if ed != Dim::ZERO {
-                            if let UnitType::Known(ad) = actual_ut {
-                                if ad != ed {
-                                    self.diags.push(Diagnostic::error(
-                                        "E0310",
-                                        format!(
-                                            "return unit mismatch: expected `{}` ({}), found `{}`",
-                                            ename, ed, ad
-                                        ),
-                                        v.span,
-                                    ));
-                                }
-                            }
+                    match (self.cur_ret.as_ref(), actual_ut) {
+                        (Some((UnitType::Known(ed), ename)), UnitType::Known(ad))
+                            if *ed != Dim::ZERO && ad != *ed =>
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "E0310",
+                                format!(
+                                    "return unit mismatch: expected `{}` ({}), found `{}`",
+                                    ename, ed, ad
+                                ),
+                                v.span,
+                            ));
                         }
+                        (Some((UnitType::Affine(ed), ename)), UnitType::Known(ad))
+                        | (Some((UnitType::Known(ed), ename)), UnitType::Affine(ad))
+                            if ad == *ed =>
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "E0311",
+                                format!(
+                                    "affine return mismatch: `{}` requires explicit `toKelvin`/`toCelsius` conversion",
+                                    ename
+                                ),
+                                v.span,
+                            ));
+                        }
+                        (Some((UnitType::Affine(ed), ename)), UnitType::Affine(ad))
+                        | (Some((UnitType::Affine(ed), ename)), UnitType::Known(ad))
+                        | (Some((UnitType::Known(ed), ename)), UnitType::Affine(ad))
+                            if ad != *ed =>
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "E0310",
+                                format!(
+                                    "return unit mismatch: expected `{}` ({}), found `{}`",
+                                    ename, ed, ad
+                                ),
+                                v.span,
+                            ));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -447,6 +533,15 @@ impl<'a> UnitChecker<'a> {
                 let mut loop_env = env.clone();
                 let mut loop_recs = var_records.clone();
                 loop_env.insert(var.clone(), UnitType::Known(Dim::ZERO));
+                self.visit_block(body, &mut loop_env, &mut loop_recs);
+            }
+            Stmt::ForEach {
+                var, iter, body, ..
+            } => {
+                let _ = self.eval_expr(iter, env, var_records);
+                let mut loop_env = env.clone();
+                let mut loop_recs = var_records.clone();
+                loop_env.insert(var.clone(), UnitType::Unknown);
                 self.visit_block(body, &mut loop_env, &mut loop_recs);
             }
             Stmt::While { cond, body, .. } => {
@@ -488,7 +583,7 @@ impl<'a> UnitChecker<'a> {
                 }
                 self.visit_block(body, env, var_records);
             }
-            Stmt::Block(b) => {
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
                 self.visit_block(b, env, var_records);
             }
             Stmt::Expr { expr, .. } => {
@@ -508,7 +603,11 @@ impl<'a> UnitChecker<'a> {
             ExprKind::Int { unit, .. } | ExprKind::Float { unit, .. } => match unit {
                 Some(u) => {
                     if let Some(d) = lookup_unit_dim(u) {
-                        UnitType::Known(d)
+                        if is_affine_unit(u) {
+                            UnitType::Affine(d)
+                        } else {
+                            UnitType::Known(d)
+                        }
                     } else {
                         self.diags.push(
                             Diagnostic::error(
@@ -516,7 +615,7 @@ impl<'a> UnitChecker<'a> {
                                 format!("unknown physical unit suffix `{}`", u),
                                 expr.span,
                             )
-                            .with_hint("examples of valid SI units: `us`, `ms`, `s`, `m`, `km`, `mm`, `rad`, `Nm`, `NmPerRad`"),
+                            .with_hint("examples of valid SI units: `us`, `ms`, `s`, `m`, `km`, `mm`, `rad`, `Nm`, `NmPerRad`, `degC`, `degF`, `K`"),
                         );
                         UnitType::Unknown
                     }
@@ -531,7 +630,103 @@ impl<'a> UnitChecker<'a> {
                 let l = self.eval_expr(left, env, var_records);
                 let r = self.eval_expr(right, env, var_records);
                 match op {
-                    BinaryOp::Add | BinaryOp::Sub => match (l, r) {
+                    BinaryOp::Add => match (l, r) {
+                        (UnitType::Affine(_), UnitType::Affine(_)) => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0311",
+                                    "affine unit error in `+`: cannot add two absolute temperatures; add a temperature delta (`DeltaC` / `K`) instead",
+                                    expr.span,
+                                )
+                                .with_hint("add a displacement such as `5.0.K` or `5.0.DeltaC` to a `degC`/`TempC` value"),
+                            );
+                            UnitType::Unknown
+                        }
+                        (UnitType::Affine(d), UnitType::Known(rd))
+                        | (UnitType::Known(rd), UnitType::Affine(d)) => {
+                            if d == rd {
+                                UnitType::Affine(d)
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0310",
+                                    format!("dimensional unit mismatch in `+`: cannot combine affine `{}` and `{}`", d, rd),
+                                    expr.span,
+                                ));
+                                UnitType::Unknown
+                            }
+                        }
+                        (UnitType::Known(ld), UnitType::Known(rd)) => {
+                            if ld != rd {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "dimensional unit mismatch in `{}`: cannot combine `{}` and `{}`",
+                                            op, ld, rd
+                                        ),
+                                        expr.span,
+                                    )
+                                    .with_hint("convert or transform values to matching SI units before adding/subtracting"),
+                                );
+                                UnitType::Unknown
+                            } else {
+                                UnitType::Known(ld)
+                            }
+                        }
+                        (UnitType::Known(d), UnitType::Unknown)
+                        | (UnitType::Unknown, UnitType::Known(d)) => {
+                            if d != Dim::ZERO {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "dimensional unit mismatch in `{}`: cannot combine `{}` with unknown dimension",
+                                            op, d
+                                        ),
+                                        expr.span,
+                                    )
+                                    .with_hint("annotate the operand with an explicit SI unit before adding/subtracting"),
+                                );
+                            }
+                            UnitType::Unknown
+                        }
+                        (UnitType::Known(_), UnitType::Unresolved)
+                        | (UnitType::Unresolved, UnitType::Known(_)) => UnitType::Unresolved,
+                        _ => UnitType::Unknown,
+                    },
+                    BinaryOp::Sub => match (l, r) {
+                        (UnitType::Affine(ld), UnitType::Affine(rd)) => {
+                            if ld == rd {
+                                UnitType::Known(ld)
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0310",
+                                    format!("dimensional unit mismatch in `-`: cannot subtract `{}` from `{}`", rd, ld),
+                                    expr.span,
+                                ));
+                                UnitType::Unknown
+                            }
+                        }
+                        (UnitType::Affine(ld), UnitType::Known(rd)) => {
+                            if ld == rd {
+                                UnitType::Affine(ld)
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0310",
+                                    format!("dimensional unit mismatch in `-`: cannot subtract `{}` from affine `{}`", rd, ld),
+                                    expr.span,
+                                ));
+                                UnitType::Unknown
+                            }
+                        }
+                        (UnitType::Known(_), UnitType::Affine(_)) => {
+                            self.diags.push(Diagnostic::error(
+                                "E0311",
+                                "affine unit error in `-`: cannot subtract an absolute temperature from a scalar or delta",
+                                expr.span,
+                            ));
+                            UnitType::Unknown
+                        }
                         (UnitType::Known(ld), UnitType::Known(rd)) => {
                             if ld != rd {
                                 self.diags.push(
@@ -577,8 +772,11 @@ impl<'a> UnitChecker<'a> {
                     | BinaryOp::Le
                     | BinaryOp::Gt
                     | BinaryOp::Ge => {
-                        if let (UnitType::Known(ld), UnitType::Known(rd)) = (l, r) {
-                            if ld != rd {
+                        match (l, r) {
+                            (UnitType::Known(ld), UnitType::Known(rd))
+                            | (UnitType::Affine(ld), UnitType::Affine(rd))
+                            | (UnitType::Affine(ld), UnitType::Known(rd))
+                            | (UnitType::Known(ld), UnitType::Affine(rd)) if ld != rd => {
                                 self.diags.push(Diagnostic::error(
                                     "E0310",
                                     format!(
@@ -588,10 +786,19 @@ impl<'a> UnitChecker<'a> {
                                     expr.span,
                                 ));
                             }
+                            _ => {}
                         }
                         UnitType::Known(Dim::ZERO)
                     }
                     BinaryOp::Mul => match (l, r) {
+                        (UnitType::Affine(_), _) | (_, UnitType::Affine(_)) => {
+                            self.diags.push(Diagnostic::error(
+                                "E0311",
+                                "affine unit error in `*`: cannot multiply an absolute temperature; convert via `toKelvin(t)` or subtract to get a delta first",
+                                expr.span,
+                            ));
+                            UnitType::Unknown
+                        }
                         (UnitType::Known(ld), UnitType::Known(rd)) => UnitType::Known(ld.mul(rd)),
                         (UnitType::Known(d), UnitType::Unknown)
                         | (UnitType::Unknown, UnitType::Known(d)) => {
@@ -614,6 +821,14 @@ impl<'a> UnitChecker<'a> {
                         _ => UnitType::Unknown,
                     },
                     BinaryOp::Div => match (l, r) {
+                        (UnitType::Affine(_), _) | (_, UnitType::Affine(_)) => {
+                            self.diags.push(Diagnostic::error(
+                                "E0311",
+                                "affine unit error in `/`: cannot divide an absolute temperature; convert via `toKelvin(t)` or subtract to get a delta first",
+                                expr.span,
+                            ));
+                            UnitType::Unknown
+                        }
                         (UnitType::Known(ld), UnitType::Known(rd)) => UnitType::Known(ld.div(rd)),
                         (UnitType::Known(d), UnitType::Unknown)
                         | (UnitType::Unknown, UnitType::Known(d)) => {
@@ -685,25 +900,57 @@ impl<'a> UnitChecker<'a> {
                     }
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if fn_name == "toKelvin" && arg_dims.len() == 1 {
+                        return UnitType::Known(Dim::new(0, 0, 0, 0, 1, 0));
+                    }
+                    if fn_name == "toCelsius" && arg_dims.len() == 1 {
+                        return UnitType::Known(Dim::ZERO);
+                    }
                     if let Some(expected_params) = self.func_params.get(fn_name) {
                         for ((_, actual_ut, arg_span), (expected_ut, expected_name)) in
                             arg_dims.iter().zip(expected_params.iter())
                         {
-                            if let UnitType::Known(ed) = *expected_ut {
-                                if ed != Dim::ZERO {
-                                    if let UnitType::Known(ad) = *actual_ut {
-                                        if ad != ed {
-                                            self.diags.push(Diagnostic::error(
-                                                "E0310",
-                                                format!(
-                                                    "unit mismatch in argument to `{}`: expected `{}` ({}), found `{}`",
-                                                    fn_name, expected_name, ed, ad
-                                                ),
-                                                *arg_span,
-                                            ));
-                                        }
-                                    }
+                            match (*expected_ut, *actual_ut) {
+                                (UnitType::Known(ed), UnitType::Known(ad))
+                                    if ed != Dim::ZERO && ad != ed =>
+                                {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "unit mismatch in argument to `{}`: expected `{}` ({}), found `{}`",
+                                            fn_name, expected_name, ed, ad
+                                        ),
+                                        *arg_span,
+                                    ));
                                 }
+                                (UnitType::Affine(ed), UnitType::Known(ad))
+                                | (UnitType::Known(ed), UnitType::Affine(ad))
+                                    if ed == ad =>
+                                {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0311",
+                                        format!(
+                                            "affine unit mismatch in argument to `{}`: expected `{}`, convert with `toKelvin`/`toCelsius`",
+                                            fn_name, expected_name
+                                        ),
+                                        *arg_span,
+                                    ));
+                                }
+                                (UnitType::Affine(ed), UnitType::Affine(ad))
+                                | (UnitType::Affine(ed), UnitType::Known(ad))
+                                | (UnitType::Known(ed), UnitType::Affine(ad))
+                                    if ad != ed =>
+                                {
+                                    self.diags.push(Diagnostic::error(
+                                        "E0310",
+                                        format!(
+                                            "unit mismatch in argument to `{}`: expected `{}` ({}), found `{}`",
+                                            fn_name, expected_name, ed, ad
+                                        ),
+                                        *arg_span,
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -797,7 +1044,7 @@ impl<'a> UnitChecker<'a> {
                 let _ = self.eval_expr(target, env, var_records);
                 UnitType::Unknown
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let mut child = env.clone();
                 let mut child_recs = var_records.clone();
                 for p in params {
@@ -1013,7 +1260,7 @@ impl<'a> FrameChecker<'a> {
                 }
                 self.visit_block(body, env);
             }
-            Stmt::Block(b) => {
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
                 self.visit_block(b, env);
             }
             Stmt::For {
@@ -1021,6 +1268,10 @@ impl<'a> FrameChecker<'a> {
             } => {
                 let _ = self.eval_expr(start, env);
                 let _ = self.eval_expr(end, env);
+                self.visit_block(body, env);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                let _ = self.eval_expr(iter, env);
                 self.visit_block(body, env);
             }
             Stmt::While { cond, body, .. } => {

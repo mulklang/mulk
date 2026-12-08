@@ -243,6 +243,10 @@ impl<'a> TensorChecker<'a> {
                 let _ = self.eval_expr(end, env);
                 self.visit_block(body, env);
             }
+            Stmt::ForEach { iter, body, .. } => {
+                let _ = self.eval_expr(iter, env);
+                self.visit_block(body, env);
+            }
             Stmt::While { cond, body, .. } => {
                 let _ = self.eval_expr(cond, env);
                 self.visit_block(body, env);
@@ -280,7 +284,7 @@ impl<'a> TensorChecker<'a> {
                 }
                 self.visit_block(body, env);
             }
-            Stmt::Block(b) => {
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
                 self.visit_block(b, env);
             }
             Stmt::Expr { expr, .. } => {

@@ -1,0 +1,10 @@
+// expect-reject: E0320
+// Regression (Round 6): `break` outside a loop.
+module examples.guarantee_rover.negative.n95
+func f() -> i64 allow: [] {
+    break
+    return 1
+}
+task main allow: [] {
+    let _x = f()
+}

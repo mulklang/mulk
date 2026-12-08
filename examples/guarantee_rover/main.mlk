@@ -2,12 +2,45 @@
 // Guarantee Rover: an end-to-end program that exercises every Round-2 compiler guarantee in one build.
 // Two periodic tasks (P1-1), cross-module capabilities (P0-1), units (P0-4), edit (P0-5),
 // payload enums (P1-2), secrets + real AEAD (P0-3), defined arithmetic (P0-7), native tests.
+// Round 5: one-shot `boot` task (P1-17), affine temperatures + unit signatures (thermal), schemas with
+// secret fields + tryParse (registry), fixed-array parameters + channel lifetime (buffers).
+// Round 6: Phase F (fleet): List/Map/Set/Text, Own<T> + always, always/onFail, closures, generic enums,
+// `where T: Order`, trait impls, Atomic/Lock across `parallel`; run once from the one-shot `fleet` task.
 module examples.guarantee_rover.main
 
 import examples.guarantee_rover.nav.{Odometer, Command, legLengthMeters, recordTrip, commandCost, safeRatio}
 import examples.guarantee_rover.link.{uplinkSealed, publishBatteryLevel}
 import examples.guarantee_rover.vault.{uplinkOdometer, roundTripMeters, ringIndex, clampedBoost}
+import examples.guarantee_rover.thermal.{motorTemp, headroomC, coolDown}
+import examples.guarantee_rover.registry.{beaconPort}
+import examples.guarantee_rover.buffers.{windowSum, shiftIn, pumpBurst}
+import examples.guarantee_rover.fleet.{maxOf, routeCost, zoneLimit, distinctZones, hopChain, readSensor, readingValue, legBudget, telemetryTally, reportRoute}
 import hal.{console, radio}
+
+// A task without `every:` runs exactly once at start-up, before the periodic tasks (P1-17, spec/04).
+task boot
+    allow: [console]
+{
+    send "boot once" to console
+    send motorTemp(25.0.degC, 15.0.DeltaC) to console
+    send coolDown(1.0.s, 2.5.kg) to console
+}
+
+task fleet
+    memory: heap
+    allow: [console]
+{
+    let factor: i64 = 2
+    let total = routeCost(fn(c: i64) -> i64 => c * factor)
+    send total to console
+    reportRoute(total)
+    send zoneLimit("yard") to console
+    send distinctZones() to console
+    send hopChain() to console
+    send legBudget(400) ?? -1 to console
+    send legBudget(5000) ?? -1 to console
+    send telemetryTally() to console
+}
 
 task control
     every: 10.ms
@@ -22,6 +55,10 @@ task control
     let plan = commandCost(Command.drive(1500)) + commandCost(Command.turn(9000)) + commandCost(Command.stop())
     send plan to console
     send safeRatio(10, 0) to console
+    var window = [3, 4, 5, 6, 7, 8, 9, 7]
+    shiftIn(edit window, 11)
+    send windowSum(window) to console
+    send pumpBurst(10) to console
 }
 
 task telemetry
@@ -80,4 +117,54 @@ test "explicit wrapping and saturating arithmetic (Round 3)"
 {
     assertEq(ringIndex(9223372036854775807, 1), -9223372036854775807 - 1)
     assertEq(clampedBoost(9223372036854775807, 5), 9223372036854775807)
+}
+
+test "affine temperatures and unit signatures (Round 5)"
+    allow: []
+{
+    assertEq(toCelsius(motorTemp(25.0.degC, 15.0.DeltaC)), 40.0)
+    assertEq(headroomC(90.0.degC, 40.0.degC), 50.0)
+    assertEq(coolDown(1.0.s, 2.5.kg), 1.25.s)
+}
+
+test "schema with secret field: tryParse accepts valid and rejects invalid (Round 5)"
+    allow: []
+{
+    let good = "{\"ownerEmail\":\"ops@rover.dev\",\"listenPort\":8443,\"rateHz\":1000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    let fastLow = "{\"ownerEmail\":\"ops@rover.dev\",\"listenPort\":80,\"rateHz\":1000,\"apiToken\":\"tok_0123456789abcdef\"}"
+    let shortToken = "{\"ownerEmail\":\"ops@rover.dev\",\"listenPort\":8443,\"rateHz\":10,\"apiToken\":\"short\"}"
+    assertEq(beaconPort(good), 8443)
+    assertEq(beaconPort(fastLow), -1)
+    assertEq(beaconPort(shortToken), -1)
+}
+
+test "fixed arrays and channel backpressure (Round 5)"
+    allow: []
+{
+    var w = [1, 1, 1, 1, 1, 1, 1, 1]
+    shiftIn(edit w, 9)
+    assertEq(windowSum(w), 16)
+    assertEq(w[7], 9)
+    assertEq(pumpBurst(10), 2021)
+    for i in 0..<100 {
+        assertEq(pumpBurst(0), 2001)
+    }
+}
+
+test "Phase F collections, Own, closures, generics and sync (Round 6)"
+    allow: []
+{
+    let offset: i64 = 1
+    assertEq(routeCost(fn(c: i64) -> i64 => c + offset), 403)
+    assertEq(zoneLimit("dock"), 200)
+    assertEq(zoneLimit("nowhere"), 100)
+    assertEq(distinctZones(), 2)
+    assertEq(hopChain(), 12)
+    assertEq(readingValue(readSensor(true)), 42)
+    assertEq(readingValue(readSensor(false)), -1)
+    assertEq(maxOf(3, 9), 9)
+    assertEq(maxOf(2.5, 1.5), 2.5)
+    for i in 0..<20 {
+        assertEq(telemetryTally(), 2000025)
+    }
 }

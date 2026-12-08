@@ -1,0 +1,23 @@
+// expect-reject: E0303
+// Regression (Round 5, P1-4): two parallel branches both borrowing `edit total` through a call.
+module neg.n64
+import hal.{console}
+func bump(edit x: i64)
+    allow: []
+{
+    x = x + 1
+}
+task main
+    allow: [console]
+{
+    var total: i64 = 0
+    parallel {
+        {
+            bump(edit total)
+        }
+        {
+            bump(edit total)
+        }
+    }
+    send total to console
+}

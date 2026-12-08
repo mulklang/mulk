@@ -1,0 +1,10 @@
+// expect-build-ok
+// GAP (Round 6, P0-26): a valid program. A closure call inside a larger expression (`f(x) + 1`) fails in clang.
+module examples.guarantee_rover.negative.n83
+import hal.{console}
+func plusOne(f: fn(i64) -> i64, x: i64) -> i64 allow: [] {
+    return f(x) + 1
+}
+task main allow: [console] {
+    assertEq(plusOne(fn(k: i64) -> i64 => k * 2, 5), 11)
+}

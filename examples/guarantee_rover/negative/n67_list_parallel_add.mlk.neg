@@ -1,0 +1,20 @@
+// expect-reject: E0303
+// GAP (Round 6, P0-25): two parallel branches mutate one List; accepted, and every stress run crashes (exit 133/134).
+module examples.guarantee_rover.negative.n67
+import hal.{console}
+task main memory: heap allow: [console] {
+    let xs: List<i64> = List.new()
+    parallel {
+        {
+            for i in 0..<20000 {
+                xs.add(i)
+            }
+        }
+        {
+            for i in 0..<20000 {
+                xs.add(i)
+            }
+        }
+    }
+    send xs.len() to console
+}

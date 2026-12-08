@@ -1,0 +1,16 @@
+// expect-reject: E0501
+// GAP (Round 6, P1-27): `pureApply` is declared `allow: []` but performs console I/O by calling a closure argument.
+// Function types must carry their capabilities (or the call must be rejected). Today it also hits P0-26 (n84) in clang.
+module examples.guarantee_rover.negative.n87
+import hal.{console}
+func shout(x: i64) -> i64 allow: [console] {
+    send x to console
+    return x
+}
+func pureApply(f: fn(i64) -> i64, x: i64) -> i64 allow: [] {
+    return f(x)
+}
+task main allow: [console] {
+    let r = pureApply(fn(n: i64) -> i64 => shout(n), 7)
+    assertEq(r, 7)
+}

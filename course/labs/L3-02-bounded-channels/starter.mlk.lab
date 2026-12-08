@@ -13,8 +13,8 @@
 // Requirements:
 //   - No thread fan-out (`parallel`/`race`) and no blocking (`wait`) in `noHeap` code.
 //   - Drain with a statically bounded `for` loop and the non-blocking `latest ch.tryRecv() or 0`.
-//   - A full channel must never lose data SILENTLY: `send x to ch` discards the result.
-//     Use `ch.send(x)`, which returns `false` when the channel is full, and count the drops.
+//   - A full channel must never lose data silently. `send x to ch` TRAPS when the channel is full,
+//     so for expected backpressure use `ch.send(x)`, which returns `false` when full, and count the drops.
 //   - Result encoding: dropped * 1000 + sum of the values that were delivered.
 module course.labs.bounded_channels
 

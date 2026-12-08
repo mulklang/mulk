@@ -241,6 +241,26 @@ impl<'a> OwnershipChecker<'a> {
                     }
                 }
             }
+            Stmt::ForEach { var, iter, body, .. } => {
+                self.visit_expr(iter, vars);
+                let outer_names: HashSet<String> = vars.keys().cloned().collect();
+                let mut loop_vars = vars.clone();
+                loop_vars.insert(
+                    var.clone(),
+                    VarState {
+                        mutable: false,
+                        moved_at: None,
+                    },
+                );
+                self.loop_outer_vars.push(outer_names);
+                self.visit_block(body, &mut loop_vars);
+                self.loop_outer_vars.pop();
+                for (name, st) in vars.iter_mut() {
+                    if let Some(m) = loop_vars.get(name).and_then(|s| s.moved_at) {
+                        st.moved_at = Some(m);
+                    }
+                }
+            }
             Stmt::While { cond, body, .. } => {
                 self.visit_expr(cond, vars);
                 let outer_names: HashSet<String> = vars.keys().cloned().collect();
@@ -307,14 +327,56 @@ impl<'a> OwnershipChecker<'a> {
                 }
             }
             Stmt::Structured {
-                deadline, body, ..
+                kind,
+                deadline,
+                body,
+                span,
             } => {
                 if let Some(d) = deadline {
                     self.visit_expr(d, vars);
                 }
+                if matches!(kind, ConcurrencyKind::Parallel | ConcurrencyKind::Race) && body.stmts.len() > 1 {
+                    let outer_names: std::collections::HashSet<String> = vars.keys().cloned().collect();
+                    let mut branch_reads: Vec<std::collections::HashSet<String>> = Vec::with_capacity(body.stmts.len());
+                    let mut branch_writes: Vec<std::collections::HashSet<String>> = Vec::with_capacity(body.stmts.len());
+                    for st in &body.stmts {
+                        let mut r = std::collections::HashSet::new();
+                        let mut w = std::collections::HashSet::new();
+                        let mut locals = std::collections::HashSet::new();
+                        collect_stmt_rw(st, &outer_names, &mut locals, &mut r, &mut w);
+                        branch_reads.push(r);
+                        branch_writes.push(w);
+                    }
+                    let mut reported = std::collections::HashSet::new();
+                    for i in 0..body.stmts.len() {
+                        for j in 0..body.stmts.len() {
+                            if i == j {
+                                continue;
+                            }
+                            for v in &branch_writes[i] {
+                                if (branch_writes[j].contains(v) || branch_reads[j].contains(v))
+                                    && reported.insert(v.clone())
+                                {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            "E0303",
+                                            format!(
+                                                "conflicting concurrent access to shared variable `{}` across `{}` branches",
+                                                v,
+                                                if *kind == ConcurrencyKind::Race { "race" } else { "parallel" }
+                                            ),
+                                            *span,
+                                        )
+                                        .with_hint("isolate mutations inside branch-local bindings or synchronize via a bounded `Channel` / `std.sync` ring"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 self.visit_block(body, vars);
             }
-            Stmt::Block(b) => {
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
                 self.visit_block(b, vars);
             }
             Stmt::Expr { expr, .. } => {
@@ -588,7 +650,7 @@ impl<'a> OwnershipChecker<'a> {
             | ExprKind::Bool(_)
             | ExprKind::String(_)
             | ExprKind::LeadingDot(_) => {}
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let mut closure_vars = vars.clone();
                 for p in params {
                     closure_vars.insert(
@@ -616,5 +678,174 @@ fn extract_ownership_root_ident(expr: &Expr) -> Option<String> {
         | ExprKind::Paren(target)
         | ExprKind::Ownership { expr: target, .. } => extract_ownership_root_ident(target),
         _ => None,
+    }
+}
+
+fn collect_expr_rw(
+    expr: &Expr,
+    outer: &std::collections::HashSet<String>,
+    locals: &std::collections::HashSet<String>,
+    reads: &mut std::collections::HashSet<String>,
+    writes: &mut std::collections::HashSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Ident(s) => {
+            if outer.contains(s) && !locals.contains(s) {
+                reads.insert(s.clone());
+            }
+        }
+        ExprKind::Ownership { mode, expr: inner } => {
+            if *mode == OwnershipMode::Edit || *mode == OwnershipMode::Take {
+                if let Some(root) = extract_ownership_root_ident(inner) {
+                    if outer.contains(&root) && !locals.contains(&root) {
+                        writes.insert(root);
+                    }
+                }
+            }
+            collect_expr_rw(inner, outer, locals, reads, writes);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Secret(inner)
+        | ExprKind::Paren(inner)
+        | ExprKind::Member { target: inner, .. }
+        | ExprKind::OptionalChain { target: inner, .. } => {
+            collect_expr_rw(inner, outer, locals, reads, writes);
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right }
+        | ExprKind::Latest { expr: left, fallback: right }
+        | ExprKind::Coalesce { opt: left, fallback: right }
+        | ExprKind::OrFail { expr: left, err: right } => {
+            collect_expr_rw(left, outer, locals, reads, writes);
+            collect_expr_rw(right, outer, locals, reads, writes);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_expr_rw(callee, outer, locals, reads, writes);
+            for a in args {
+                collect_expr_rw(&a.value, outer, locals, reads, writes);
+            }
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                collect_expr_rw(it, outer, locals, reads, writes);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_rw(v, outer, locals, reads, writes);
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_expr_rw(subject, outer, locals, reads, writes);
+            for arm in arms {
+                let mut child_locals = locals.clone();
+                for b in &arm.bindings {
+                    child_locals.insert(b.clone());
+                }
+                collect_expr_rw(&arm.body, outer, &child_locals, reads, writes);
+            }
+        }
+        ExprKind::Closure { params, body, .. } => {
+            let mut child_locals = locals.clone();
+            for p in params {
+                child_locals.insert(p.clone());
+            }
+            collect_block_rw(body, outer, &mut child_locals, reads, writes);
+        }
+        ExprKind::Block(body) => {
+            let mut child_locals = locals.clone();
+            collect_block_rw(body, outer, &mut child_locals, reads, writes);
+        }
+        ExprKind::Int { .. } | ExprKind::Float { .. } | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::LeadingDot(_) => {}
+    }
+}
+
+fn collect_block_rw(
+    block: &Block,
+    outer: &std::collections::HashSet<String>,
+    locals: &mut std::collections::HashSet<String>,
+    reads: &mut std::collections::HashSet<String>,
+    writes: &mut std::collections::HashSet<String>,
+) {
+    for st in &block.stmts {
+        collect_stmt_rw(st, outer, locals, reads, writes);
+    }
+}
+
+fn collect_stmt_rw(
+    stmt: &Stmt,
+    outer: &std::collections::HashSet<String>,
+    locals: &mut std::collections::HashSet<String>,
+    reads: &mut std::collections::HashSet<String>,
+    writes: &mut std::collections::HashSet<String>,
+) {
+    match stmt {
+        Stmt::Let { name, value, .. } => {
+            collect_expr_rw(value, outer, locals, reads, writes);
+            locals.insert(name.clone());
+        }
+        Stmt::Assign { target, value, .. } => {
+            collect_expr_rw(value, outer, locals, reads, writes);
+            if let Some(root) = extract_ownership_root_ident(target) {
+                if outer.contains(&root) && !locals.contains(&root) {
+                    writes.insert(root);
+                }
+            }
+        }
+        Stmt::Send { value, target, .. } => {
+            collect_expr_rw(value, outer, locals, reads, writes);
+            collect_expr_rw(target, outer, locals, reads, writes);
+        }
+        Stmt::Return { value: Some(v), .. } => collect_expr_rw(v, outer, locals, reads, writes),
+        Stmt::For { var, start, end, body, .. } => {
+            collect_expr_rw(start, outer, locals, reads, writes);
+            collect_expr_rw(end, outer, locals, reads, writes);
+            let mut child_locals = locals.clone();
+            child_locals.insert(var.clone());
+            collect_block_rw(body, outer, &mut child_locals, reads, writes);
+        }
+        Stmt::ForEach { var, iter, body, .. } => {
+            collect_expr_rw(iter, outer, locals, reads, writes);
+            let mut child_locals = locals.clone();
+            child_locals.insert(var.clone());
+            collect_block_rw(body, outer, &mut child_locals, reads, writes);
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_rw(cond, outer, locals, reads, writes);
+            let mut child_locals = locals.clone();
+            collect_block_rw(body, outer, &mut child_locals, reads, writes);
+        }
+        Stmt::If { cond, then_block, else_block, .. } => {
+            collect_expr_rw(cond, outer, locals, reads, writes);
+            let mut tl = locals.clone();
+            collect_block_rw(then_block, outer, &mut tl, reads, writes);
+            if let Some(eb) = else_block {
+                let mut el = locals.clone();
+                collect_block_rw(eb, outer, &mut el, reads, writes);
+            }
+        }
+        Stmt::IfLet { name, expr, then_block, else_block, .. } => {
+            collect_expr_rw(expr, outer, locals, reads, writes);
+            let mut tl = locals.clone();
+            tl.insert(name.clone());
+            collect_block_rw(then_block, outer, &mut tl, reads, writes);
+            if let Some(eb) = else_block {
+                let mut el = locals.clone();
+                collect_block_rw(eb, outer, &mut el, reads, writes);
+            }
+        }
+        Stmt::Structured { deadline, body, .. } => {
+            if let Some(d) = deadline {
+                collect_expr_rw(d, outer, locals, reads, writes);
+            }
+            let mut cl = locals.clone();
+            collect_block_rw(body, outer, &mut cl, reads, writes);
+        }
+        Stmt::Block(body) | Stmt::Cleanup { body, .. } => {
+            let mut cl = locals.clone();
+            collect_block_rw(body, outer, &mut cl, reads, writes);
+        }
+        Stmt::Expr { expr, .. } => collect_expr_rw(expr, outer, locals, reads, writes),
+        Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }

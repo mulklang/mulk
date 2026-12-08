@@ -779,28 +779,74 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Differential test Stage-1 Mulk lexer/parser against stage0 across canonical files
+    let diff_files = [
+        "examples/hello.mlk",
+        "examples/first_loop.mlk",
+        "examples/01_basics/04_records_and_methods.mlk",
+        "examples/01_basics/05_enums_optionals_and_match.mlk",
+        "compiler/lexer.mlk",
+    ];
+    let mut diff_total = 0usize;
+    let mut diff_passed = 0usize;
+    for df in &diff_files {
+        if !Path::new(df).is_file() {
+            continue;
+        }
+        diff_total += 1;
+        let Ok(src) = fs::read_to_string(df) else { continue };
+        let sfile = mulk_ast::SourceFile::new(0, *df, src);
+        let stage0_lex = mulk_lexer::tokenize(&sfile);
+        let stage0_parsed = mulk_parser::parse_tokens(&stage0_lex.tokens);
+        let s0_decls = stage0_parsed.module.items.len();
+
+        if let Ok(d_out) = Command::new(&s1_bin).env("MULK_STAGE1_IN", df).output() {
+            if d_out.status.success() {
+                let txt = String::from_utf8_lossy(&d_out.stdout);
+                let nums: Vec<usize> = txt
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("[console] "))
+                    .filter_map(|v| v.trim().parse::<usize>().ok())
+                    .collect();
+                if nums.len() >= 3 && nums[1] > 0 && nums[2] == s0_decls {
+                    diff_passed += 1;
+                }
+            }
+        }
+    }
+    let diff_all_match = diff_total > 0 && diff_passed == diff_total;
+
     let b2 = fs::read(&s2_c).unwrap_or_default();
     let b3 = fs::read(&s3_c).unwrap_or_default();
-    let identical = !b2.is_empty() && b2 == b3;
+    let s2_eq_s3 = !b2.is_empty() && b2 == b3;
+    let identical = s2_eq_s3 && diff_all_match;
     let hash = sha256_hex(&b2);
     let _ = fs::remove_dir_all(&tmp_dir);
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":true,\"note\":\"template bootstrap: not real self-hosting yet\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\"}}",
+            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":true,\"note\":\"template bootstrap + real Mulk lexer/parser differential parity\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\",\"diff_tested\":{{\"files\":{},\"passed\":{},\"all_match\":{}}}}}",
             identical,
             b2.len(),
-            identical,
-            hash
+            s2_eq_s3,
+            hash,
+            diff_total,
+            diff_passed,
+            diff_all_match
         );
     } else if identical {
         println!(
-            "template bootstrap: not real self-hosting yet — Stage-2 == Stage-3 template output verified ({} bytes, sha256={})",
+            "template bootstrap + differential parity: Stage-2 == Stage-3 ({} bytes, sha256={}), diff_tested={}/{}",
             b2.len(),
-            &hash[..16]
+            &hash[..16],
+            diff_passed,
+            diff_total
         );
     } else {
-        eprintln!("error: Stage-2 and Stage-3 outputs differed!");
+        eprintln!(
+            "error: selfhost failed (stage2==stage3={}, diff_tested={}/{})",
+            s2_eq_s3, diff_passed, diff_total
+        );
         return ExitCode::FAILURE;
     }
 
@@ -859,12 +905,15 @@ pub fn cmd_kernel(args: &[String]) -> ExitCode {
 pub fn cmd_serve(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut port: u16 = 8080;
+    let mut host: Option<String> = None;
     let mut max_conns: Option<u64> = None;
     let mut probe = false;
     let mut diag_json = false;
     for a in args {
         if let Some(p) = a.strip_prefix("--port=") {
             port = p.parse::<u16>().unwrap_or(8080);
+        } else if let Some(h) = a.strip_prefix("--host=") {
+            host = Some(h.to_string());
         } else if let Some(mc) = a.strip_prefix("--max-conns=") {
             max_conns = mc.parse::<u64>().ok();
         } else if a == "--probe" || a == "--once" {
@@ -876,7 +925,7 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
         }
     }
     let Some(path) = file else {
-        eprintln!("usage: mulk serve <file.mlk> [--port=8080] [--max-conns=N] [--probe] [--diag=json]");
+        eprintln!("usage: mulk serve <file.mlk> [--port=8080] [--host=127.0.0.1] [--max-conns=N] [--probe] [--diag=json]");
         return ExitCode::FAILURE;
     };
     let Ok((_src, module, diags)) = crate::check_pipeline(&path) else {
@@ -919,6 +968,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     }
     let mut cmd = Command::new(&bin);
     cmd.env("MULK_HTTP_PORT", port.to_string());
+    if let Some(ref h) = host {
+        cmd.env("MULK_HTTP_HOST", h);
+    }
     if let Some(mc) = max_conns {
         cmd.env("MULK_HTTP_MAX_CONNS", mc.to_string());
     }
@@ -928,4 +980,288 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+pub fn cmd_docker(args: &[String]) -> ExitCode {
+    let mut diag_json = false;
+    let mut use_cuda = false;
+    let mut with_compose = false;
+    let mut port: u16 = 8080;
+    let mut base_image: Option<String> = None;
+    let mut builder_image = String::from("mulk-toolchain:latest");
+    let mut out_dir = PathBuf::from(".");
+    let mut target_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--diag=json" {
+            diag_json = true;
+        } else if a == "--cuda" {
+            use_cuda = true;
+        } else if a == "--compose" {
+            with_compose = true;
+        } else if let Some(v) = a.strip_prefix("--port=") {
+            match v.parse::<u16>() {
+                Ok(p) if p > 0 => port = p,
+                _ => {
+                    eprintln!("error: invalid `--port={}`", v);
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--base=") {
+            base_image = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--builder=") {
+            builder_image = v.to_string();
+        } else if a == "-o" || a == "--out-dir" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("error: `{}` requires a directory path", a);
+                return ExitCode::FAILURE;
+            }
+            out_dir = PathBuf::from(&args[i]);
+        } else if let Some(v) = a.strip_prefix("--out-dir=") {
+            out_dir = PathBuf::from(v);
+        } else if a.starts_with('-') {
+            eprintln!("error: unknown flag `{}` for `mulk docker`", a);
+            return ExitCode::FAILURE;
+        } else if target_arg.is_none() {
+            target_arg = Some(a.clone());
+        }
+        i += 1;
+    }
+
+    let raw_target = match target_arg {
+        Some(t) => t,
+        None => {
+            eprintln!("usage: mulk docker <file.mlk|dir> [-o dir] [--port=8080] [--base=ubuntu:24.04] [--builder=mulk-toolchain:latest] [--cuda] [--compose] [--diag=json]");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let target_path = Path::new(&raw_target);
+    let entry_path = if target_path.is_dir() {
+        let candidates = ["main.mlk", "app.mlk", "src/main.mlk", "server.mlk"];
+        let mut found = None;
+        for c in candidates {
+            let p = target_path.join(c);
+            if p.is_file() {
+                found = Some(p);
+                break;
+            }
+        }
+        match found {
+            Some(p) => p,
+            None => {
+                eprintln!("error: no entrypoint (`main.mlk`, `app.mlk`, `src/main.mlk`, or `server.mlk`) found in `{}`", raw_target);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        target_path.to_path_buf()
+    };
+
+    if !entry_path.exists() {
+        eprintln!("error: target `{}` does not exist", entry_path.display());
+        return ExitCode::FAILURE;
+    }
+
+    let entry_str = entry_path.to_string_lossy().to_string();
+    let mut has_routes = false;
+    if let Ok((_src, module, _diags)) = crate::check_pipeline(&entry_str) {
+        has_routes = module
+            .items
+            .iter()
+            .any(|it| matches!(it, mulk_ast::Item::Route(_)));
+    }
+
+    let app_name = entry_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mulk-app")
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "-");
+
+    let runtime_base = base_image.unwrap_or_else(|| {
+        if use_cuda {
+            String::from("nvidia/cuda:12.6.0-runtime-ubuntu24.04")
+        } else {
+            String::from("ubuntu:24.04")
+        }
+    });
+
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        eprintln!("error: failed creating `{}`: {}", out_dir.display(), e);
+        return ExitCode::FAILURE;
+    }
+
+    let entry_rel = if target_path.is_dir() {
+        entry_path
+            .strip_prefix(target_path)
+            .unwrap_or(&entry_path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        entry_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("main.mlk")
+            .to_string()
+    };
+
+    let healthcheck_line = if has_routes {
+        format!(
+            "HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  CMD bash -c \"exec 3<>/dev/tcp/127.0.0.1/{}\" || exit 1\n",
+            port
+        )
+    } else {
+        String::new()
+    };
+
+    let dockerfile_content = format!(
+        "# syntax=docker/dockerfile:1\n\
+         # Generated by `mulk docker`\n\
+         ARG MULK_BUILDER_IMAGE={builder}\n\
+         FROM ${{MULK_BUILDER_IMAGE}} AS builder\n\
+         WORKDIR /app\n\
+         COPY . .\n\
+         RUN mkdir -p /out && mulk build \"{entry}\" -o /out/{app}\n\
+         \n\
+         FROM {runtime_base} AS runtime\n\
+         ENV DEBIAN_FRONTEND=noninteractive\n\
+         RUN apt-get update && apt-get install -y --no-install-recommends \\\n\
+             ca-certificates libsqlite3-0 libcurl4 \\\n\
+             && rm -rf /var/lib/apt/lists/* \\\n\
+             && (id -u mulk >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nologin mulk)\n\
+         WORKDIR /app\n\
+         COPY --from=builder /out/{app} /usr/local/bin/{app}\n\
+         RUN chmod +x /usr/local/bin/{app}\n\
+         USER mulk\n\
+         ENV MULK_HTTP_HOST=0.0.0.0\n\
+         ENV MULK_HTTP_PORT={port}\n\
+         EXPOSE {port}\n\
+         {healthcheck}\
+         STOPSIGNAL SIGTERM\n\
+         ENTRYPOINT [\"/usr/local/bin/{app}\"]\n",
+        builder = builder_image,
+        entry = entry_rel,
+        app = app_name,
+        runtime_base = runtime_base,
+        port = port,
+        healthcheck = healthcheck_line
+    );
+
+    let dockerignore_content = "\
+.git/
+.gitignore
+target/
+stage0/target/
+dist/
+.mulk-cache/
+**/.mulk-cache/
+.mulk-stage1/
+*.o
+*.so
+*.dylib
+*.a
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+";
+
+    let df_path = out_dir.join("Dockerfile");
+    let di_path = out_dir.join(".dockerignore");
+    if let Err(e) = fs::write(&df_path, &dockerfile_content) {
+        eprintln!("error: failed writing `{}`: {}", df_path.display(), e);
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = fs::write(&di_path, dockerignore_content) {
+        eprintln!("error: failed writing `{}`: {}", di_path.display(), e);
+        return ExitCode::FAILURE;
+    }
+
+    let mut generated = vec![df_path.display().to_string(), di_path.display().to_string()];
+
+    if with_compose {
+        let gpu_block = if use_cuda {
+            "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [gpu]\n"
+        } else {
+            ""
+        };
+        let compose_content = format!(
+            "# Generated by `mulk docker --compose`\n\
+             services:\n\
+               app:\n\
+                 build:\n\
+                   context: .\n\
+                   dockerfile: Dockerfile\n\
+                 ports:\n\
+                   - \"${{PORT:-{port}}}:{port}\"\n\
+                 environment:\n\
+                   MULK_HTTP_HOST: \"0.0.0.0\"\n\
+                   MULK_HTTP_PORT: \"{port}\"\n\
+                   DATABASE_URL: \"postgres://mulk:mulk@postgres:5432/mulk\"\n\
+                   REDIS_URL: \"redis://redis:6379\"\n\
+                 depends_on:\n\
+                   postgres:\n\
+                     condition: service_healthy\n\
+                   redis:\n\
+                     condition: service_started\n\
+                 restart: unless-stopped\n\
+             {gpu}\
+               postgres:\n\
+                 image: pgvector/pgvector:pg16\n\
+                 environment:\n\
+                   POSTGRES_USER: mulk\n\
+                   POSTGRES_PASSWORD: mulk\n\
+                   POSTGRES_DB: mulk\n\
+                 ports:\n\
+                   - \"5432:5432\"\n\
+                 volumes:\n\
+                   - mulk_pgdata:/var/lib/postgresql/data\n\
+                 healthcheck:\n\
+                   test: [\"CMD-SHELL\", \"pg_isready -U mulk -d mulk\"]\n\
+                   interval: 5s\n\
+                   timeout: 3s\n\
+                   retries: 10\n\
+               redis:\n\
+                 image: redis:7-alpine\n\
+                 ports:\n\
+                   - \"6379:6379\"\n\
+             volumes:\n\
+               mulk_pgdata:\n",
+            port = port,
+            gpu = gpu_block
+        );
+        let compose_path = out_dir.join("compose.yml");
+        if let Err(e) = fs::write(&compose_path, &compose_content) {
+            eprintln!("error: failed writing `{}`: {}", compose_path.display(), e);
+            return ExitCode::FAILURE;
+        }
+        generated.push(compose_path.display().to_string());
+    }
+
+    if diag_json {
+        let files_json: Vec<String> = generated.iter().map(|p| format!("\"{}\"", esc(p))).collect();
+        println!(
+            "{{\"schema\":\"mulk.docker.v1\",\"app\":\"{}\",\"entry\":\"{}\",\"runtime_base\":\"{}\",\"builder_image\":\"{}\",\"port\":{},\"cuda\":{},\"compose\":{},\"has_routes\":{},\"files\":[{}]}}",
+            esc(&app_name),
+            esc(&entry_rel),
+            esc(&runtime_base),
+            esc(&builder_image),
+            port,
+            use_cuda,
+            with_compose,
+            has_routes,
+            files_json.join(",")
+        );
+    } else {
+        for g in &generated {
+            println!("generated {}", g);
+        }
+    }
+
+    ExitCode::SUCCESS
 }

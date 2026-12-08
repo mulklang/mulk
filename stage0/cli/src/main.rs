@@ -14,9 +14,10 @@ use mulk_ast::{
     format_diagnostics_human, format_diagnostics_json, format_module,
 };
 use mulk_codegen::{
-    emit_c23_program, emit_capability_audit, emit_cyclonedx_sbom, emit_llvm_ir, emit_mlir,
-    emit_multi_bom_audit, emit_native_object, emit_ptx, emit_spirv, emit_standalone_elf64,
-    emit_wasm_wasip3, emit_wat_wasip3, resolve_target_triple,
+    emit_c23_program_with_source, emit_capability_audit, emit_cyclonedx_sbom, emit_llvm_ir,
+    emit_mlir, emit_multi_bom_audit, emit_native_object, emit_ptx, emit_spirv,
+    emit_standalone_elf64, emit_wasm_wasip3, emit_wat_wasip3, format_mulk_ir, lower_to_mulk_ir,
+    resolve_target_triple, verify_mulk_ir,
 };
 use mulk_lexer::tokenize;
 use mulk_parser::parse_tokens;
@@ -87,6 +88,7 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(&args[1..]),
         "bundle" => cmd_bundle(&args[1..]),
         "keygen" => cmd_keygen(&args[1..]),
+        "docker" => alpha6::cmd_docker(&args[1..]),
         other => {
             eprintln!("error: unknown command `{}`\n", other);
             print_help();
@@ -129,7 +131,8 @@ COMMANDS:
     mcp                         Start Model Context Protocol (MCP) JSON-RPC server on stdio
     quant <file.mlk> [options]  Quantize `Tensor` shapes (`--dtype=int8|fp16`) & report footprint
     kernel <file.mlk> [--diag=json] Emit & verify GPU/NPU compute kernels (MLIR/PTX/SPIR-V)
-    serve <file.mlk> [--port=8080] Compile and serve declared HTTP/web routes
+    serve <file.mlk> [--port=8080] [--host=0.0.0.0] Compile and serve declared HTTP/web routes
+    docker <file.mlk|dir> [opts] Generate multi-stage Ubuntu Dockerfile, .dockerignore & compose.yml
     probe [--diag=json]         Probe host GPU/NPU, SocketCAN-FD, JTAG/SWD (`probe-rs`) & RTT
     flash <file.mlk> [options]  [preview] Verify WCET & flash/dry-run bare-metal image (`--target=`, `--dry-run`)
     monitor <file.mlk> [opt]    Monitor real-time fieldbus/RTT frames (`--ticks=N`, `--diag=json`)
@@ -150,6 +153,7 @@ CHECK / BUILD / FMT OPTIONS:
     --release                   Emit optimized binary + CycloneDX SBOM, Multi-BOM, audit & provenance
     --debug                     Emit DWARF debug information (`-g`) for LLDB/GDB/DAP
     --sign-key=<file.key>       Sign `--release` provenance with an Ed25519 key
+    --emit-ir                   Verify and emit typed MulkIR (`.mulkir`) alongside build
     --emit-llvm                 Emit LLVM IR (`.ll`) alongside native build
     --emit-mlir                 Emit MLIR `linalg`/`tensor` IR (`.mlir`) alongside build
     --emit-ptx                  Emit NVIDIA PTX GPU kernel assembly (`.ptx`) alongside build
@@ -157,7 +161,9 @@ CHECK / BUILD / FMT OPTIONS:
     --emit-wasm                 Emit `wasm32-wasip3` binary & WAT (`.wasm` / `.wat`) alongside build
     --emit-native-obj           Emit direct ARM64/x86_64/RISC-V Mach-O/ELF `.o` without clang
     --emit-standalone-elf       Emit zero-linker static ET_EXEC ELF64 Linux binary (`.elf`)
-    --target=<triple>           Target triple (`x86_64-linux`, `aarch64-linux`, `thumbv8m`, `riscv64`, `wasm32-wasip3`)
+    --target=<triple>           Target triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `thumbv8m`, `riscv64`, `wasm32-wasip3`)
+    --linker=<tool>             Cross-compiler driver or linker (`aarch64-linux-gnu-gcc`, `zig`, `ld.lld`, etc.; env `MULK_LINKER`)
+    --sysroot=<dir>             Target sysroot directory for cross-linking (env `MULK_SYSROOT`)
     -o <path>                   Output binary path for `mulk build`
     --check                     Verify formatting without modifying files (`mulk fmt`)
     --stdout                    Print formatted output to stdout (`mulk fmt`)",
@@ -1059,7 +1065,9 @@ pub(crate) fn build_native(
         out_path,
         release,
         false,
+        false,
         diag_json,
+        false,
         emit_llvm,
         emit_mlir_flag,
         emit_ptx_flag,
@@ -1069,7 +1077,256 @@ pub(crate) fn build_native(
         emit_standalone_elf_flag,
         sign_key_path,
         target,
+        None,
+        None,
     )
+}
+
+pub(crate) fn build_native_debug(path: &str, out_path: Option<&str>) -> Result<PathBuf, ExitCode> {
+    build_native_inner(
+        path,
+        out_path,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+#[derive(Debug, Clone)]
+enum CrossLinkerSpec {
+    ClangTarget { bin: String, use_lld: bool },
+    TargetGcc { bin: String },
+    ZigCc { bin: String, zig_target: String },
+    RawLinker { bin: String },
+}
+
+fn triple_to_zig_target(triple: &str) -> Option<&'static str> {
+    match triple {
+        "x86_64-unknown-linux-gnu" => Some("x86_64-linux-gnu"),
+        "aarch64-unknown-linux-gnu" => Some("aarch64-linux-gnu"),
+        "riscv64-unknown-linux-gnu" => Some("riscv64-linux-gnu"),
+        "thumbv8m.main-none-eabi" => Some("thumb-freestanding-eabi"),
+        "riscv32-unknown-none-elf" => Some("riscv32-freestanding-none"),
+        "x86_64-apple-darwin" => Some("x86_64-macos-none"),
+        "arm64-apple-darwin" => Some("aarch64-macos-none"),
+        _ => None,
+    }
+}
+
+fn triple_gcc_candidates(triple: &str) -> &'static [&'static str] {
+    match triple {
+        "x86_64-unknown-linux-gnu" => &["x86_64-linux-gnu-gcc", "x86_64-unknown-linux-gnu-gcc"],
+        "aarch64-unknown-linux-gnu" => &["aarch64-linux-gnu-gcc", "aarch64-unknown-linux-gnu-gcc"],
+        "riscv64-unknown-linux-gnu" => &["riscv64-linux-gnu-gcc", "riscv64-unknown-linux-gnu-gcc"],
+        "thumbv8m.main-none-eabi" => &["arm-none-eabi-gcc"],
+        "riscv32-unknown-none-elf" => &["riscv32-unknown-elf-gcc", "riscv64-unknown-elf-gcc"],
+        _ => &[],
+    }
+}
+
+fn resolve_cross_linker(
+    triple: &str,
+    host_triple: &str,
+    cc: &str,
+    explicit_linker: Option<&str>,
+    sysroot: Option<&str>,
+) -> Option<CrossLinkerSpec> {
+    if let Some(explicit) = explicit_linker.filter(|s| !s.is_empty()) {
+        let base = Path::new(explicit)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(explicit)
+            .to_ascii_lowercase();
+        if base == "zig" || base.starts_with("zig-") {
+            let zt = triple_to_zig_target(triple).unwrap_or(triple).to_string();
+            return Some(CrossLinkerSpec::ZigCc {
+                bin: explicit.to_string(),
+                zig_target: zt,
+            });
+        }
+        if base.contains("clang") {
+            let use_lld = !triple.contains("apple-darwin")
+                && sysroot.is_some()
+                && probe_command("ld.lld", &["--version"]).is_some();
+            return Some(CrossLinkerSpec::ClangTarget {
+                bin: explicit.to_string(),
+                use_lld,
+            });
+        }
+        if base == "ld" || base == "lld" || base == "ld.lld" || base == "ld64.lld" || base.ends_with("-ld") {
+            return Some(CrossLinkerSpec::RawLinker {
+                bin: explicit.to_string(),
+            });
+        }
+        return Some(CrossLinkerSpec::TargetGcc {
+            bin: explicit.to_string(),
+        });
+    }
+
+    // Same-OS Apple Darwin cross-arch (e.g., arm64-apple-darwin <-> x86_64-apple-darwin)
+    if triple.contains("apple-darwin") && host_triple.contains("apple-darwin") {
+        return Some(CrossLinkerSpec::ClangTarget {
+            bin: cc.to_string(),
+            use_lld: false,
+        });
+    }
+
+    // Target-prefixed GCC cross-compilers
+    for &cand in triple_gcc_candidates(triple) {
+        if probe_command(cand, &["--version"]).is_some() {
+            return Some(CrossLinkerSpec::TargetGcc {
+                bin: cand.to_string(),
+            });
+        }
+    }
+
+    // Zig cross C compiler/linker (`zig cc -target ...`)
+    if probe_command("zig", &["version"]).is_some() {
+        if let Some(zt) = triple_to_zig_target(triple) {
+            return Some(CrossLinkerSpec::ZigCc {
+                bin: "zig".to_string(),
+                zig_target: zt.to_string(),
+            });
+        }
+    }
+
+    // Clang + lld + explicit sysroot
+    if sysroot.is_some() && probe_command("ld.lld", &["--version"]).is_some() {
+        return Some(CrossLinkerSpec::ClangTarget {
+            bin: cc.to_string(),
+            use_lld: true,
+        });
+    }
+
+    None
+}
+
+fn configure_common_c_flags(
+    cmd: &mut Command,
+    opt_flag: &str,
+    debug_info: bool,
+    search_roots: &[PathBuf],
+) {
+    cmd.arg("-std=c17").arg("-fwrapv").arg(opt_flag);
+    if debug_info {
+        cmd.arg("-g").arg("-DMULK_DEBUG=1");
+    }
+    if let Some(std_parent) = mulk_sema::imports::find_toolchain_std_root()
+        .and_then(|r| r.parent().map(|p| p.to_path_buf()))
+    {
+        cmd.arg(format!("-I{}", std_parent.display()));
+    }
+    for root in search_roots {
+        cmd.arg(format!("-I{}", root.display()));
+    }
+    cmd.arg("-I.");
+}
+
+fn compute_c_cache_key(
+    c_code: &str,
+    cc: &str,
+    opt_flag: &str,
+    debug_info: bool,
+    host_triple: &str,
+    effective_sysroot: Option<&str>,
+    search_roots: &[PathBuf],
+) -> String {
+    let std_parent = mulk_sema::imports::find_toolchain_std_root()
+        .and_then(|r| r.parent().map(|p| p.to_path_buf()));
+    let mut key_buf = format!(
+        "MULK_OBJ_CACHE_V1|{}|{}|{}|{}|{}|{}|{}",
+        env!("CARGO_PKG_VERSION"),
+        cc,
+        opt_flag,
+        debug_info,
+        host_triple,
+        effective_sysroot.unwrap_or(""),
+        std::env::var_os("MULK_C_NO_WERROR").is_some(),
+    );
+    for line in c_code.lines() {
+        if let Some(rest) = line.strip_prefix("#include \"") {
+            if let Some(hdr) = rest.strip_suffix('"') {
+                let mut candidates = Vec::new();
+                if let Some(ref sp) = std_parent {
+                    candidates.push(sp.join(hdr));
+                }
+                for root in search_roots {
+                    candidates.push(root.join(hdr));
+                }
+                candidates.push(PathBuf::from(hdr));
+                for cp in candidates {
+                    if let Ok(meta) = fs::metadata(&cp) {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        key_buf.push_str(&format!("|{}:{}:{}", hdr, meta.len(), mtime));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    key_buf.push('\n');
+    key_buf.push_str(c_code);
+    sha256_hex(key_buf.as_bytes())
+}
+
+fn write_cached_module_meta(
+    mod_dir: &Path,
+    imported_modules: &[Module],
+    main_module: &Module,
+    stem: &str,
+    source_path: &str,
+    cache_key: &str,
+    cached_obj: &Path,
+    opt_flag: &str,
+    debug_info: bool,
+    host_triple: &str,
+) {
+    let pid = std::process::id();
+    for (idx, m) in imported_modules
+        .iter()
+        .chain(std::iter::once(main_module))
+        .enumerate()
+    {
+        let mod_name = m
+            .path
+            .as_ref()
+            .map(|p| p.path.join("."))
+            .unwrap_or_else(|| format!("{}_{}", stem, idx));
+        let safe_name = mod_name.replace(['/', '\\', ':', ' '], "_");
+        let meta_path = mod_dir.join(format!("{}.meta.json", safe_name));
+        let tmp_meta = mod_dir.join(format!("{}.{}.meta.tmp", safe_name, pid));
+        let meta_json = format!(
+            "{{\"module\":\"{}\",\"source\":\"{}\",\"cache_key\":\"{}\",\"object\":\"{}\",\"opt\":\"{}\",\"debug\":{},\"target\":\"{}\"}}\n",
+            mod_name.replace('"', "\\\""),
+            source_path.replace('"', "\\\""),
+            cache_key,
+            cached_obj.display().to_string().replace('"', "\\\""),
+            opt_flag,
+            debug_info,
+            host_triple,
+        );
+        if fs::write(&tmp_meta, meta_json).is_ok() {
+            let _ = fs::rename(&tmp_meta, &meta_path);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1078,7 +1335,9 @@ fn build_native_inner(
     out_path: Option<&str>,
     release: bool,
     debug_info: bool,
+    no_cache: bool,
     diag_json: bool,
+    emit_ir: bool,
     emit_llvm: bool,
     emit_mlir_flag: bool,
     emit_ptx_flag: bool,
@@ -1088,6 +1347,8 @@ fn build_native_inner(
     emit_standalone_elf_flag: bool,
     sign_key_path: Option<&str>,
     target: Option<&str>,
+    linker_opt: Option<&str>,
+    sysroot_opt: Option<&str>,
 ) -> Result<PathBuf, ExitCode> {
     let (source, module, diags) = check_pipeline(path)?;
     let has_errors = diags.iter().any(|d| d.severity == Severity::Error);
@@ -1119,6 +1380,23 @@ fn build_native_inner(
         Some(o) => PathBuf::from(o),
         None => cache_dir.join(&stem),
     };
+
+    let mulk_ir = lower_to_mulk_ir(&module, &imported_modules, target);
+    if let Err(ir_errs) = verify_mulk_ir(&mulk_ir, &module, &imported_modules) {
+        eprintln!(
+            "error[E9000]: MulkIR pre-backend verifier failed for `{}`:\n  {}",
+            path,
+            ir_errs.join("\n  ")
+        );
+        return Err(ExitCode::FAILURE);
+    }
+    if emit_ir {
+        let ir_path = PathBuf::from(format!("{}.mulkir", bin_path.display()));
+        if let Err(e) = fs::write(&ir_path, format_mulk_ir(&mulk_ir)) {
+            eprintln!("error: failed to write `{}`: {}", ir_path.display(), e);
+            return Err(ExitCode::FAILURE);
+        }
+    }
 
     if emit_llvm {
         let ll_path = PathBuf::from(format!("{}.ll", bin_path.display()));
@@ -1193,8 +1471,10 @@ fn build_native_inner(
     }
 
     let c_path = cache_dir.join(format!("{}.c", stem));
-    let c_code = emit_c23_program(&module, &imported_modules);
-    if let Err(e) = fs::write(&c_path, c_code) {
+    let c_compile_path = cache_dir.join(format!("{}.{}.c", stem, std::process::id()));
+    let c_code = emit_c23_program_with_source(&module, &imported_modules, Some(path));
+    if let Err(e) = fs::write(&c_path, &c_code).and_then(|_| fs::write(&c_compile_path, &c_code)) {
+        let _ = fs::remove_file(&c_compile_path);
         eprintln!("error: failed to write `{}`: {}", c_path.display(), e);
         return Err(ExitCode::FAILURE);
     }
@@ -1208,7 +1488,12 @@ fn build_native_inner(
     let host_triple = resolve_target_triple(None);
     let requested_triple = target.map(|t| resolve_target_triple(Some(t)));
     let is_cross = requested_triple.is_some_and(|t| t != host_triple);
+    let env_linker = std::env::var("MULK_LINKER").ok();
+    let effective_linker = linker_opt.or(env_linker.as_deref());
+    let env_sysroot = std::env::var("MULK_SYSROOT").ok();
+    let effective_sysroot = sysroot_opt.or(env_sysroot.as_deref());
 
+    let mut compiler_label = cc.to_string();
     let status = if is_cross {
         let triple = requested_triple.unwrap();
         let wants_obj_only = emit_llvm
@@ -1216,56 +1501,212 @@ fn build_native_inner(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e == "o" || e == "obj");
-        if !wants_obj_only {
+        if wants_obj_only {
+            let ll_path = cache_dir.join(format!("{}.ll", stem));
+            let ll_code = emit_llvm_ir(&module, &imported_modules, target);
+            if let Err(e) = fs::write(&ll_path, ll_code) {
+                eprintln!("error: failed to write `{}`: {}", ll_path.display(), e);
+                return Err(ExitCode::FAILURE);
+            }
+            Command::new(cc)
+                .arg("-x")
+                .arg("ir")
+                .arg(opt_flag)
+                .arg("--target=".to_string() + triple)
+                .arg("-c")
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&bin_path)
+                .status()
+        } else if let Some(spec) = resolve_cross_linker(
+            triple,
+            host_triple,
+            cc,
+            effective_linker,
+            effective_sysroot,
+        ) {
+            match spec {
+                CrossLinkerSpec::ClangTarget { bin, use_lld } => {
+                    compiler_label = bin.clone();
+                    let mut cmd = Command::new(&bin);
+                    configure_common_c_flags(&mut cmd, opt_flag, debug_info, &search_roots);
+                    cmd.arg(format!("--target={}", triple));
+                    if let Some(sr) = effective_sysroot {
+                        cmd.arg(format!("--sysroot={}", sr));
+                    }
+                    if use_lld {
+                        cmd.arg("-fuse-ld=lld");
+                    }
+                    if !triple.contains("-none-") {
+                        cmd.arg("-lm").arg("-lpthread");
+                        if triple.contains("linux") {
+                            cmd.arg("-ldl");
+                        }
+                    }
+                    cmd.arg(&c_compile_path).arg("-o").arg(&bin_path).status()
+                }
+                CrossLinkerSpec::TargetGcc { bin } => {
+                    compiler_label = bin.clone();
+                    let mut cmd = Command::new(&bin);
+                    configure_common_c_flags(&mut cmd, opt_flag, debug_info, &search_roots);
+                    if let Some(sr) = effective_sysroot {
+                        cmd.arg(format!("--sysroot={}", sr));
+                    }
+                    if !triple.contains("-none-") {
+                        cmd.arg("-lm").arg("-lpthread");
+                        if triple.contains("linux") {
+                            cmd.arg("-ldl");
+                        }
+                    } else if effective_sysroot.is_none() {
+                        cmd.arg("-nostdlib");
+                    }
+                    cmd.arg(&c_compile_path).arg("-o").arg(&bin_path).status()
+                }
+                CrossLinkerSpec::ZigCc { bin, zig_target } => {
+                    compiler_label = format!("{} cc", bin);
+                    let mut cmd = Command::new(&bin);
+                    cmd.arg("cc").arg("-target").arg(&zig_target);
+                    configure_common_c_flags(&mut cmd, opt_flag, debug_info, &search_roots);
+                    if let Some(sr) = effective_sysroot {
+                        cmd.arg(format!("--sysroot={}", sr));
+                    }
+                    if !triple.contains("-none-") {
+                        cmd.arg("-lm").arg("-lpthread");
+                        if triple.contains("linux") {
+                            cmd.arg("-ldl");
+                        }
+                    }
+                    cmd.arg(&c_compile_path).arg("-o").arg(&bin_path).status()
+                }
+                CrossLinkerSpec::RawLinker { bin } => {
+                    let cross_obj = cache_dir.join(format!("{}.{}.o", stem, triple));
+                    let mut cobj = Command::new(cc);
+                    configure_common_c_flags(&mut cobj, opt_flag, debug_info, &search_roots);
+                    cobj.arg(format!("--target={}", triple))
+                        .arg("-c")
+                        .arg(&c_compile_path)
+                        .arg("-o")
+                        .arg(&cross_obj);
+                    match cobj.status() {
+                        Ok(s) if s.success() => {}
+                        Ok(s) => {
+                            eprintln!(
+                                "error[E9000]: failed to compile cross object `{}` (`{}` exited with {})",
+                                cross_obj.display(),
+                                cc,
+                                s
+                            );
+                            return Err(ExitCode::FAILURE);
+                        }
+                        Err(e) => {
+                            eprintln!("error: failed to invoke `{}`: {}", cc, e);
+                            return Err(ExitCode::FAILURE);
+                        }
+                    }
+                    compiler_label = bin.clone();
+                    let mut lcmd = Command::new(&bin);
+                    if let Some(sr) = effective_sysroot {
+                        lcmd.arg(format!("--sysroot={}", sr));
+                    }
+                    lcmd.arg(&cross_obj).arg("-o").arg(&bin_path).status()
+                }
+            }
+        } else {
             eprintln!(
-                "error: cross-target executable linking for `{}` requires a target linker/sysroot; host `{}` can only emit relocatable objects (`-o <name>.o`) or `--emit-standalone-elf`",
+                "error: cross-target executable linking for `{}` requires a target linker/sysroot (`--linker=<tool>`, `--sysroot=<dir>`, `<arch>-gcc`, or `zig`); host `{}` can emit relocatable objects (`-o <name>.o`) or `--emit-standalone-elf`",
                 triple, host_triple
             );
             return Err(ExitCode::FAILURE);
         }
-        let ll_path = cache_dir.join(format!("{}.ll", stem));
-        let ll_code = emit_llvm_ir(&module, &imported_modules, target);
-        if let Err(e) = fs::write(&ll_path, ll_code) {
-            eprintln!("error: failed to write `{}`: {}", ll_path.display(), e);
-            return Err(ExitCode::FAILURE);
-        }
-        Command::new(cc)
-            .arg("-x")
-            .arg("ir")
-            .arg(opt_flag)
-            .arg("--target=".to_string() + triple)
-            .arg("-c")
-            .arg(&ll_path)
-            .arg("-o")
-            .arg(&bin_path)
-            .status()
     } else {
-        let mut cc_cmd = Command::new(cc);
-        cc_cmd.arg("-std=c17").arg("-fwrapv").arg(opt_flag);
-        if debug_info {
-            cc_cmd.arg("-g");
+        let obj_dir = cache_dir.join("objects");
+        let mod_dir = cache_dir.join("mods");
+        let _ = fs::create_dir_all(&obj_dir);
+        let _ = fs::create_dir_all(&mod_dir);
+        let cache_key = compute_c_cache_key(
+            &c_code,
+            cc,
+            opt_flag,
+            debug_info,
+            host_triple,
+            effective_sysroot,
+            &search_roots,
+        );
+        let key16 = &cache_key[..16];
+        let cached_obj = obj_dir.join(format!("{}.{}.o", stem, key16));
+        let use_cache = !no_cache && std::env::var_os("MULK_NO_CACHE").is_none();
+
+        let obj_ready = if use_cache && cached_obj.exists() {
+            Ok(())
+        } else {
+            let tmp_obj = obj_dir.join(format!("{}.{}.tmp.{}.o", stem, key16, std::process::id()));
+            let mut c_obj_cmd = Command::new(cc);
+            configure_common_c_flags(&mut c_obj_cmd, opt_flag, debug_info, &search_roots);
+            if let Some(sr) = effective_sysroot {
+                c_obj_cmd.arg(format!("--sysroot={}", sr));
+            }
+            c_obj_cmd.arg("-Wall").arg("-Wextra");
+            if std::env::var_os("MULK_C_NO_WERROR").is_none() {
+                c_obj_cmd.arg("-Werror");
+            }
+            c_obj_cmd.arg("-c").arg(&c_compile_path).arg("-o").arg(&tmp_obj);
+            match c_obj_cmd.status() {
+                Ok(st) if st.success() => {
+                    let _ = fs::rename(&tmp_obj, &cached_obj);
+                    write_cached_module_meta(
+                        &mod_dir,
+                        &imported_modules,
+                        &module,
+                        &stem,
+                        path,
+                        &cache_key,
+                        &cached_obj,
+                        opt_flag,
+                        debug_info,
+                        host_triple,
+                    );
+                    Ok(())
+                }
+                res => res.map(|_| ()),
+            }
+        };
+
+        match obj_ready {
+            Ok(()) if cached_obj.exists() => {
+                let mut link_cmd = Command::new(cc);
+                link_cmd.arg(opt_flag);
+                if debug_info {
+                    link_cmd.arg("-g");
+                }
+                if let Some(sr) = effective_sysroot {
+                    link_cmd.arg(format!("--sysroot={}", sr));
+                }
+                link_cmd.arg(&cached_obj).arg("-lm").arg("-lpthread");
+                if cfg!(target_os = "linux") {
+                    link_cmd.arg("-ldl");
+                }
+                link_cmd.arg("-o").arg(&bin_path).status()
+            }
+            Ok(()) => {
+                let mut cc_cmd = Command::new(cc);
+                configure_common_c_flags(&mut cc_cmd, opt_flag, debug_info, &search_roots);
+                if let Some(sr) = effective_sysroot {
+                    cc_cmd.arg(format!("--sysroot={}", sr));
+                }
+                cc_cmd.arg("-Wall").arg("-Wextra");
+                if std::env::var_os("MULK_C_NO_WERROR").is_none() {
+                    cc_cmd.arg("-Werror");
+                }
+                cc_cmd.arg(&c_compile_path).arg("-lm").arg("-lpthread");
+                if cfg!(target_os = "linux") {
+                    cc_cmd.arg("-ldl");
+                }
+                cc_cmd.arg("-o").arg(&bin_path).status()
+            }
+            Err(e) => Err(e),
         }
-        if let Some(std_parent) = mulk_sema::imports::find_toolchain_std_root()
-            .and_then(|r| r.parent().map(|p| p.to_path_buf()))
-        {
-            cc_cmd.arg(format!("-I{}", std_parent.display()));
-        }
-        for root in &search_roots {
-            cc_cmd.arg(format!("-I{}", root.display()));
-        }
-        cc_cmd.arg("-I.");
-        cc_cmd.arg("-Wall").arg("-Wextra");
-        if std::env::var_os("MULK_C_NO_WERROR").is_none() {
-            cc_cmd.arg("-Werror");
-        }
-        cc_cmd
-            .arg(&c_path)
-            .arg("-lm")
-            .arg("-lpthread")
-            .arg("-o")
-            .arg(&bin_path)
-            .status()
     };
+    let _ = fs::remove_file(&c_compile_path);
 
     match status {
         Ok(st) if st.success() => {
@@ -1312,13 +1753,13 @@ fn build_native_inner(
             eprintln!(
                 "error[E9000]: internal compiler error: C backend failed to compile `{}` (`{}` exited with status {}) — please file a compiler bug report",
                 c_path.display(),
-                cc,
+                compiler_label,
                 st
             );
             Err(ExitCode::FAILURE)
         }
         Err(e) => {
-            eprintln!("error: failed to invoke `{}`: {}", cc, e);
+            eprintln!("error: failed to invoke `{}`: {}", compiler_label, e);
             Err(ExitCode::FAILURE)
         }
     }
@@ -1329,7 +1770,9 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     let mut out_path: Option<String> = None;
     let mut release = false;
     let mut debug_info = false;
+    let mut no_cache = false;
     let mut diag_json = false;
+    let mut emit_ir = false;
     let mut emit_llvm = false;
     let mut emit_mlir_flag = false;
     let mut emit_ptx_flag = false;
@@ -1339,13 +1782,17 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     let mut emit_standalone_elf_flag = false;
     let mut sign_key: Option<String> = None;
     let mut target: Option<String> = None;
+    let mut linker: Option<String> = None;
+    let mut sysroot: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--release" => release = true,
             "--debug" | "-g" => debug_info = true,
+            "--no-cache" => no_cache = true,
             "--diag=json" => diag_json = true,
+            "--emit-ir" => emit_ir = true,
             "--emit-llvm" => emit_llvm = true,
             "--emit-mlir" => emit_mlir_flag = true,
             "--emit-ptx" => emit_ptx_flag = true,
@@ -1358,6 +1805,12 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             }
             arg if arg.starts_with("--target=") => {
                 target = Some(arg["--target=".len()..].to_string());
+            }
+            arg if arg.starts_with("--linker=") => {
+                linker = Some(arg["--linker=".len()..].to_string());
+            }
+            arg if arg.starts_with("--sysroot=") => {
+                sysroot = Some(arg["--sysroot=".len()..].to_string());
             }
             "-o" => {
                 if i + 1 >= args.len() {
@@ -1386,7 +1839,9 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         out_path.as_deref(),
         release,
         debug_info,
+        no_cache,
         diag_json,
+        emit_ir,
         emit_llvm,
         emit_mlir_flag,
         emit_ptx_flag,
@@ -1396,6 +1851,8 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         emit_standalone_elf_flag,
         sign_key.as_deref(),
         target.as_deref(),
+        linker.as_deref(),
+        sysroot.as_deref(),
     ) {
         Ok(bin) => {
             let mut extras = Vec::new();
@@ -1404,6 +1861,9 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 extras.push(format!("{}.audit.json", bin.display()));
                 extras.push(format!("{}.multi-bom.json", bin.display()));
                 extras.push(format!("{}.provenance.json", bin.display()));
+            }
+            if emit_ir {
+                extras.push(format!("{}.mulkir", bin.display()));
             }
             if emit_llvm {
                 extras.push(format!("{}.ll", bin.display()));
@@ -1686,7 +2146,23 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else {
+    let mut debug_info = false;
+    let mut release = false;
+    let mut no_cache = false;
+    let mut file_path: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--debug" | "-g" => debug_info = true,
+            "--release" => release = true,
+            "--no-cache" => no_cache = true,
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{}` for `mulk run`", flag);
+                return ExitCode::FAILURE;
+            }
+            p => file_path = Some(p.to_string()),
+        }
+    }
+    let Some(path) = file_path.as_deref() else {
         eprintln!("error: missing `<file.mlk>` argument for `mulk run`");
         return ExitCode::FAILURE;
     };
@@ -1695,9 +2171,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "mulk_run".to_string());
     let run_out = format!(".mulk-cache/{}_run_{}", stem, std::process::id());
-    let bin = match build_native(
+    let bin = match build_native_inner(
         path,
         Some(&run_out),
+        release,
+        debug_info,
+        no_cache,
         false,
         false,
         false,
@@ -1706,6 +2185,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
         false,
         false,
         false,
+        false,
+        None,
+        None,
         None,
         None,
     ) {
@@ -2154,6 +2636,9 @@ fn cmd_audit(args: &[String]) -> ExitCode {
 
     let mut audit_json = "{}".to_string();
     let mut multi_bom_json = "{}".to_string();
+    let mut declassify_sites_json = "[]".to_string();
+    let mut ffi_calls_json = "[]".to_string();
+    let mut trusted_declassifiers_json = "[]".to_string();
     let mut errors_found = 0usize;
     if let Some(ref p) = scan_path {
         match check_pipeline(p) {
@@ -2162,6 +2647,14 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                 if errors_found > 0 && !diag_json {
                     eprint!("{}", format_diagnostics_human(&diags, &source));
                 }
+                let ws_root = find_workspace_root(p);
+                let s_roots = collect_search_roots(&ws_root);
+                let imported = resolve_module_imports(p, &s_roots, &module);
+                let (d_json, f_json, td_json) =
+                    collect_security_audit_details(p, &s_roots, &module, &imported);
+                declassify_sites_json = d_json;
+                ffi_calls_json = f_json;
+                trusted_declassifiers_json = td_json;
                 audit_json = emit_capability_audit(&module);
                 multi_bom_json = emit_multi_bom_audit(
                     Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("mulk_app"),
@@ -2176,12 +2669,15 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     let ok = manifest_ok && errors_found == 0;
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"audit\",\"ok\":{},\"manifest_ok\":{},\"manifest_note\":\"{}\",\"errors\":{},\"capability_audit\":{},\"multi_bom\":{},\"vex\":{}}}",
+            "{{\"tool\":\"mulk\",\"command\":\"audit\",\"ok\":{},\"manifest_ok\":{},\"manifest_note\":\"{}\",\"errors\":{},\"capability_audit\":{},\"declassify_sites\":{},\"ffi_calls\":{},\"trusted_declassifiers\":{},\"multi_bom\":{},\"vex\":{}}}",
             ok,
             manifest_ok,
             json_escape_str(&manifest_note),
             errors_found,
             audit_json.trim(),
+            declassify_sites_json,
+            ffi_calls_json,
+            trusted_declassifiers_json,
             multi_bom_json.trim(),
             vex_json.trim()
         );
@@ -2194,6 +2690,9 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         if let Some(ref p) = scan_path {
             println!("Audit module   : {} ({} error(s))", p, errors_found);
             println!("{}", audit_json.trim());
+            println!("Declassify     : {}", declassify_sites_json);
+            println!("FFI calls      : {}", ffi_calls_json);
+            println!("Std declass.   : {}", trusted_declassifiers_json);
             println!("Multi-BOM (CycloneDX 1.6 SBOM/CBOM/ML-BOM/HBOM):\n{}", multi_bom_json.trim());
         }
     }
@@ -2203,6 +2702,279 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn collect_audit_from_block(
+    block: &mulk_ast::Block,
+    file_path: &str,
+    caller: &str,
+    c_wcets: &std::collections::HashMap<String, u64>,
+    c_syms: &std::collections::HashSet<String>,
+    declassify_out: &mut Vec<String>,
+    ffi_out: &mut Vec<String>,
+) {
+    fn walk_expr(
+        expr: &mulk_ast::Expr,
+        file_path: &str,
+        caller: &str,
+        c_wcets: &std::collections::HashMap<String, u64>,
+        c_syms: &std::collections::HashSet<String>,
+        declassify_out: &mut Vec<String>,
+        ffi_out: &mut Vec<String>,
+    ) {
+        use mulk_ast::ExprKind;
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    if name == "declassify" {
+                        let reason = args
+                            .get(1)
+                            .and_then(|a| match &a.value.kind {
+                                ExprKind::String(s) => Some(s.as_str()),
+                                _ => None,
+                            })
+                            .unwrap_or("");
+                        declassify_out.push(format!(
+                            "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"caller\":\"{}\",\"reason\":\"{}\"}}",
+                            json_escape_str(file_path),
+                            expr.span.line,
+                            expr.span.col,
+                            json_escape_str(caller),
+                            json_escape_str(reason)
+                        ));
+                    } else if c_syms.contains(name) {
+                        let wcet_ns = c_wcets.get(name).copied().unwrap_or(0);
+                        ffi_out.push(format!(
+                            "{{\"symbol\":\"{}\",\"caller\":\"{}\",\"capability\":\"ffi\",\"wcet_ns\":{},\"file\":\"{}\",\"line\":{}}}",
+                            json_escape_str(name),
+                            json_escape_str(caller),
+                            wcet_ns,
+                            json_escape_str(file_path),
+                            expr.span.line
+                        ));
+                    }
+                }
+                walk_expr(callee, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                for a in args {
+                    walk_expr(&a.value, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                walk_expr(left, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(right, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Paren(inner)
+            | ExprKind::Ownership { expr: inner, .. }
+            | ExprKind::Secret(inner) => {
+                walk_expr(inner, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            ExprKind::Member { target, .. } | ExprKind::OptionalChain { target, .. } => {
+                walk_expr(target, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            ExprKind::Index { target, index } => {
+                walk_expr(target, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(index, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            ExprKind::Match { subject, arms } => {
+                walk_expr(subject, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                for arm in arms {
+                    walk_expr(&arm.body, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                }
+            }
+            ExprKind::Latest { expr, fallback } => {
+                walk_expr(expr, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(fallback, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            ExprKind::Coalesce { opt, fallback } => {
+                walk_expr(opt, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(fallback, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            ExprKind::RecordLit { fields, .. } => {
+                for (_, fex) in fields {
+                    walk_expr(fex, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                }
+            }
+            ExprKind::List(elems) => {
+                for el in elems {
+                    walk_expr(el, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Closure { body: b, .. } => {
+                collect_audit_from_block(b, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            _ => {}
+        }
+    }
+
+    for stmt in &block.stmts {
+        use mulk_ast::Stmt;
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::Expr { expr: value, .. } => {
+                walk_expr(value, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                walk_expr(target, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(value, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            Stmt::Send { value, target, .. } => {
+                walk_expr(value, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(target, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                walk_expr(v, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            Stmt::For { start, end, body, .. } => {
+                walk_expr(start, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(end, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                collect_audit_from_block(body, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                walk_expr(iter, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                collect_audit_from_block(body, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                collect_audit_from_block(body, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            Stmt::If { cond, then_block, else_block, .. } => {
+                walk_expr(cond, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                collect_audit_from_block(then_block, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                if let Some(eb) = else_block {
+                    collect_audit_from_block(eb, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                }
+            }
+            Stmt::IfLet { expr: e, then_block, else_block, .. } => {
+                walk_expr(e, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                collect_audit_from_block(then_block, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                if let Some(eb) = else_block {
+                    collect_audit_from_block(eb, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                }
+            }
+            Stmt::Block(b)
+            | Stmt::Structured { body: b, .. }
+            | Stmt::Cleanup { body: b, .. } => {
+                collect_audit_from_block(b, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_std_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                collect_std_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("mlk") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn collect_security_audit_details(
+    entry_path: &str,
+    search_roots: &[PathBuf],
+    module: &Module,
+    imported: &[Module],
+) -> (String, String, String) {
+    let (syms_vec, c_wcets) =
+        collect_c_header_symbols_and_wcets_for_modules(entry_path, search_roots, module, imported);
+    let c_syms: std::collections::HashSet<String> = syms_vec.into_iter().collect();
+    let mut declassify_items = Vec::new();
+    let mut ffi_items = Vec::new();
+
+    for m in std::iter::once(module).chain(imported.iter()) {
+        let mod_file = m
+            .source_file
+            .clone()
+            .unwrap_or_else(|| entry_path.to_string());
+        for item in &m.items {
+            match item {
+                Item::Func(f) => collect_audit_from_block(
+                    &f.body,
+                    &mod_file,
+                    &f.name,
+                    &c_wcets,
+                    &c_syms,
+                    &mut declassify_items,
+                    &mut ffi_items,
+                ),
+                Item::Task(t) => collect_audit_from_block(
+                    &t.body,
+                    &mod_file,
+                    &format!("task {}", t.name),
+                    &c_wcets,
+                    &c_syms,
+                    &mut declassify_items,
+                    &mut ffi_items,
+                ),
+                Item::Test(t) => collect_audit_from_block(
+                    &t.body,
+                    &mod_file,
+                    &format!("test \"{}\"", t.name),
+                    &c_wcets,
+                    &c_syms,
+                    &mut declassify_items,
+                    &mut ffi_items,
+                ),
+                Item::Route(r) => collect_audit_from_block(
+                    &r.body,
+                    &mod_file,
+                    &format!("{} {}", r.method, r.path),
+                    &c_wcets,
+                    &c_syms,
+                    &mut declassify_items,
+                    &mut ffi_items,
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    let mut trusted_items = Vec::new();
+    if let Some(std_root) = mulk_sema::imports::find_toolchain_std_root() {
+        let mut std_files = Vec::new();
+        collect_std_files(&std_root, &mut std_files);
+        std_files.sort();
+        for sf in std_files {
+            if let Ok(src) = fs::read_to_string(&sf) {
+                if !src.contains("@declassifies") {
+                    continue;
+                }
+                let fhash = sha256_hex(src.as_bytes());
+                let sfile = SourceFile::new(0, sf.to_string_lossy().as_ref(), src);
+                let parsed = parse_tokens(&tokenize(&sfile).tokens);
+                let mname = parsed
+                    .module
+                    .path
+                    .as_ref()
+                    .map(|p| p.path.join("."))
+                    .unwrap_or_default();
+                for item in &parsed.module.items {
+                    if let Item::Func(f) = item {
+                        if f.declassifies {
+                            trusted_items.push(format!(
+                                "{{\"module\":\"{}\",\"func\":\"{}\",\"file\":\"{}\",\"sha256\":\"{}\"}}",
+                                json_escape_str(&mname),
+                                json_escape_str(&f.name),
+                                json_escape_str(sf.to_string_lossy().as_ref()),
+                                fhash
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        format!("[{}]", declassify_items.join(",")),
+        format!("[{}]", ffi_items.join(",")),
+        format!("[{}]", trusted_items.join(",")),
+    )
 }
 
 fn cmd_doc(args: &[String]) -> ExitCode {

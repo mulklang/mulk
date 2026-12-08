@@ -53,10 +53,11 @@ Each module = lessons (existing runnable files) + outcomes + a lab + an assessme
 |---|---|---|---|
 | 2.1 Ownership | [01_ownership_read_edit_take](../examples/02_intermediate/01_ownership_read_edit_take.mlk), [spec/02](../spec/02-ownership-and-mem.md) | Choose `read`/`edit`/`take`; diagnose `E0301`–`E0304` | Ap/An |
 | 2.2 Contracts and errors | [02_contracts_and_bounds](../examples/02_intermediate/02_contracts_and_bounds.mlk) | Write `requires`/`ensures`; propagate errors with `throws` and `or fail` | Ap |
-| 2.3 Physical units and frames | [03_si_units_and_frames](../examples/02_intermediate/03_si_units_and_frames.mlk), [RFC 0002](../spec/rfcs/0002-affine-units.md) | Use dimensional algebra and frame transforms; explain why `degC` is not yet supported | Ap/U |
+| 2.3 Physical units and frames | [03_si_units_and_frames](../examples/02_intermediate/03_si_units_and_frames.mlk), [RFC 0002](../spec/rfcs/0002-affine-units.md) | Use dimensional algebra and frame transforms; use affine temperatures (`TempC + DeltaC`, `toKelvin`) and explain why `TempC + TempC` is rejected (`E0311`) | Ap/U |
 | 2.4 Generics and traits | [04_generics_and_traits](../examples/02_intermediate/04_generics_and_traits.mlk) | Write generic functions and trait impls | Ap |
 | 2.5 Capabilities and secrets | [05_secrets_and_aead](../examples/02_intermediate/05_secrets_and_aead.mlk), [spec/03](../spec/03-zero-trust-security.md) | Trace capabilities transitively; seal with `encrypt`; justify every `declassify` | An/E |
 | 2.6 Modules and imports | [Lab L2-04](labs/L2-04-modules-and-imports/starter.mlk.lab), [guarantee_rover](../examples/guarantee_rover/README.md) (`nav`, `link`, `vault`) | Split a program into modules; explain fail-closed imports (`E0290`, `E0306`) and reserved `std.*` namespaces | Ap/U |
+| 2.7 Memory, collections and closures (Phase F) | [guarantee_rover/fleet.mlk](../examples/guarantee_rover/fleet.mlk), [docs §3 Phase F](../docs.md) | Choose `memory: noHeap`/`arena`/`heap`; use `List`/`Map`/`Set`, `Own<T>` with `always`, `onFail`, closures, generic enums and `where` bounds; state the open gaps P0-24/25/26 ([SKILLS.md](../SKILLS.md) §6) and code around them | Ap/E |
 | **Lab L2** | [L2-01](labs/L2-01-ownership/starter.mlk.lab) ownership · [L2-02](labs/L2-02-units-and-frames/starter.mlk.lab) units and frames · [L2-03](labs/L2-03-secrets-and-aead/starter.mlk.lab) secrets and AEAD · then extend `guarantee_rover` with a new module and a matching `.mlk.neg` case | | Ap/C |
 
 ### L3: Mulk Professional Engineer
@@ -64,7 +65,7 @@ Each module = lessons (existing runnable files) + outcomes + a lab + an assessme
 | Module | Lessons | Outcomes | Bloom |
 |---|---|---|---|
 | 3.1 Hard real-time | [01_realtime_control_wcet](../examples/03_advanced/01_realtime_control_wcet.mlk), [spec/04](../spec/04-robotics-and-ai.md) | Meet an `every:` budget; resolve `E0401`–`E0407`; annotate FFI with `@wcet` ([RFC 0003](../spec/rfcs/0003-ffi-wcet-and-channels.md)) | Ap/An |
-| 3.2 Concurrency and channels | [02_channels_and_concurrency](../examples/03_advanced/02_channels_and_concurrency.mlk), [Lab L3-02](labs/L3-02-bounded-channels/starter.mlk.lab) | Use SPSC `Channel`, `parallel`, `latest … or`. `race`/`within`/`supervise`: awareness only, pending audit P1-4 | Ap |
+| 3.2 Concurrency and channels | [02_channels_and_concurrency](../examples/03_advanced/02_channels_and_concurrency.mlk), [Lab L3-02](labs/L3-02-bounded-channels/starter.mlk.lab) | Use SPSC `Channel`, `parallel`, `latest … or`, `race`, `within`, `supervise` (`E0303`/`E0404` enforced, TSan clean per P1-4) | Ap |
 | 3.3 Tensors and edge AI | [03_tensors_and_edge_ai](../examples/03_advanced/03_tensors_and_edge_ai.mlk) | Use static tensor shapes (`E0312`); know which NPU paths are simulated on host | Ap/U |
 | 3.4 Boundary schemas | [04_zero_heap_schemas](../examples/03_advanced/04_zero_heap_schemas.mlk), [Lab L3-03](labs/L3-03-boundary-schemas/starter.mlk.lab) | Parse, don't validate; emit JSON Schema; redact secrets | Ap |
 | 3.0 Lab | [L3-01](labs/L3-01-realtime-budget/starter.mlk.lab) meeting a 1 kHz budget (`E0402`, `E0403`, `E0407`) | Fix real-time violations without slowing the loop | Ap/An |
@@ -101,6 +102,6 @@ Each module = lessons (existing runnable files) + outcomes + a lab + an assessme
 | Lessons L1–L4 as runnable files | ✅ exist in `examples/01_basics` … `04_enterprise` (CI-checked) |
 | Seeded-error labs with answer keys and an auto-grader ([course/labs/](labs/README.md)): 11 labs across L1–L4, including multi-module and whole-project labs | ✅ v0.2 |
 | Labs L2-04 modules/imports, L3-02 channels, L3-03 schemas, L4-01 tenant isolation, L4-02 supply-chain project | ✅ (`grade.sh --selfcheck`: 11/11) |
-| Diagnostic-reading item bank (codes `E0100`–`E0702`, `E9000`) | ⏳ next |
-| Per-level `SKILLS.md` for agents (L1 basics, L3 real-time, L4 enterprise) | ⏳ planned |
+| Diagnostic-reading item bank (codes `E0100`–`E0702`, `DB01`–`DB02`, `E9000`) | ✅ [diagnostic-bank.md](diagnostic-bank.md) |
+| Per-level `SKILLS.md` guides for agents | ✅ [L1](skills/L1-basics.md) · [L2](skills/L2-engineer.md) · [L3](skills/L3-realtime.md) · [L4](skills/L4-enterprise.md) |
 | Instructor guide and grading rubrics | ⏳ planned |

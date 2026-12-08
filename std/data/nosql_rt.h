@@ -187,8 +187,9 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_connect(const char* uri) {
             mulk_mongo_conns[i].next_req_id = 1;
             snprintf(mulk_mongo_conns[i].db_name, 64, "mulk");
             if (uri && uri[0]) {
+                const char* scheme = strstr(uri, "://");
                 const char* slash = strrchr(uri, '/');
-                if (slash && slash[1] && slash > strstr(uri, "://") + 2) {
+                if (scheme && slash && slash[1] && slash > scheme + 2) {
                     snprintf(mulk_mongo_conns[i].db_name, 64, "%s", slash + 1);
                     char* qm = strchr(mulk_mongo_conns[i].db_name, '?');
                     if (qm) *qm = '\0';
@@ -360,7 +361,7 @@ MULK_NOSQL_UNUSED static inline const char* mulk_dynamo_sign_sigv4(
         date_yyyymmdd, date_yyyymmdd, region, chash
     );
 
-    char kinit[128];
+    char kinit[256];
     snprintf(kinit, sizeof(kinit), "AWS4%s", secret_key);
     uint8_t kdate[32], kreg[32], ksvc[32], ksign[32], sig[32];
     mulk_hmac_sha256((const uint8_t*)kinit, strlen(kinit), (const uint8_t*)date_yyyymmdd, strlen(date_yyyymmdd), kdate);

@@ -1,0 +1,18 @@
+// examples/guarantee_rover/differential/llvm_traps.mlk.diff  (extension keeps `mulk test`/`mulk ci` from running a program that must trap)
+// Round 6: checked arithmetic must trap in both backends (spec/05). The C backend prints a panic line and exits non-zero.
+module examples.guarantee_rover.differential.llvm_traps
+import hal.{console}
+
+func scale(x: i64) -> i64
+    allow: []
+{
+    return x * 4000000000
+}
+
+task main
+    allow: [console]
+{
+    send "before" to console
+    send scale(4000000000) to console
+    send "unreachable" to console
+}

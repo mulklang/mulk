@@ -1,0 +1,54 @@
+// examples/guarantee_rover/differential/llvm_core.mlk
+// Round 5: backend differential test. verify.sh builds this with the C backend AND compiles the
+// emitted LLVM IR (`--emit-llvm`) with clang; both binaries must print identical output.
+// Only core constructs the LLVM backend claims to support: records, `edit` params, enums + match,
+// bounded loops, checked arithmetic, `send` to console.
+module examples.guarantee_rover.differential.llvm_core
+
+import hal.{console}
+
+record Odo {
+    trips: i64
+    meters: f64
+}
+
+enum Cmd {
+    Drive(i64)
+    Turn(i64)
+    Stop
+}
+
+func cost(c: Cmd) -> i64
+    allow: []
+{
+    return match c { Drive(mm) => mm / 10, Turn(md) => md / 100, Stop => 0 }
+}
+
+func addTrip(edit o: Odo, m: f64)
+    allow: []
+{
+    o.trips = o.trips + 1
+    o.meters = o.meters + m
+}
+
+func triangle(n: i64) -> i64
+    allow: []
+{
+    var acc: i64 = 0
+    for i in 0..<n {
+        acc = acc + i
+    }
+    return acc
+}
+
+task main
+    allow: [console]
+{
+    var o = Odo { trips: 0, meters: 0.0 }
+    addTrip(edit o, 1.5)
+    addTrip(edit o, 2.25)
+    send o.trips to console
+    send o.meters to console
+    send cost(Cmd.Drive(5000)) + cost(Cmd.Turn(900)) + cost(Cmd.Stop) to console
+    send triangle(10) to console
+}

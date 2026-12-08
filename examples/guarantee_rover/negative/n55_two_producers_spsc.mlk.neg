@@ -1,0 +1,23 @@
+// expect-reject: any
+// GAP (Round 5, P0-22): `MulkChannel` is single-producer/single-consumer, but two `parallel` branches
+// may both send to it. Observed: 2/200 runs lose 30 of 60 messages (data race). Reject multi-producer use.
+module neg.n55
+import hal.{console}
+task main
+    allow: [console]
+{
+    let ch = channel(64)
+    parallel {
+        {
+            for i in 0..<30 {
+                let ok = ch.send(1)
+            }
+        }
+        {
+            for j in 0..<30 {
+                let ok2 = ch.send(1000)
+            }
+        }
+    }
+    send 1 to console
+}

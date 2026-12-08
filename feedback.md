@@ -7,7 +7,80 @@
 
 ---
 
-## 0. Current verdict (Round 3 — 2026-12-07)
+## 0. Current verdict (Round 6 — 2026-12-08)
+
+**Headline: Phase F added a lot of language, but none of the Round 5 blockers were fixed, and the new features open four new soundness holes.**
+
+Since Round 5 the team shipped Phase F1–F3:
+- `Own<T>` and memory policies
+- `always`/`onFail`, generic enums and closures
+- `List`/`Map`/`Set`/`Text`/`Bytes`
+- `Lock`/`ReadWrite`/`Atomic` and `where` bounds
+- a module object cache, `--debug` source lines, and more LLVM lowering
+
+Probes `pr52`–`pr55` cover the happy paths, and those paths work: the Phase F Guarantee Rover module runs correctly and is **clean under ASan + UBSan**.
+
+But this round's ~110 adversarial probes show that the guarantees Mulk advertises (memory safety, data-race freedom, secret taint, "never fail inside clang") **do not extend to the new constructs**:
+
+1. **P0-24 memory lifetimes are unchecked:**
+   - `Own<T>` use-after-free and double free compile; ASan confirms `heap-use-after-free` and `attempting double-free`.
+   - A cross-branch free also compiles.
+   - `Text.asStr()` dangles after `free()`.
+2. **P0-25 collections race:** two `parallel` branches calling `xs.add` on one `List` are accepted, and **20 of 20 runs crash**.
+3. **P0-20 widened:** taint is lost through `List`, `Map`, `Set`, `Text`, `Atomic`, closure captures and trait methods. `Lock.new(secret)` is caught, which shows the check exists but is applied inconsistently.
+4. **P0-26 principle 8 regressions.** These end in `E9000` inside clang:
+   - closure calls inside expressions
+   - closures that call named functions
+   - `fn` record fields
+   - trait methods that ignore `self`
+   - generic and closure type errors
+   - C-keyword and libc identifiers such as `int`, `double` and `div` (this one is pre-existing)
+
+**Process finding:** the Round 5 priority list (P0-20 → P0-21 → P0-23 → P0-22) was not touched. The team built Phase F on top of four open soundness blockers, and there is **no spec chapter or RFC for any Phase F syntax**, which breaks principle 7. The breadth freeze in §7 applies: **no new language surface until `verify.sh` is green.**
+
+**Guarantee Rover (extended with `fleet.mlk`, an ASan/UBSan gate, LLVM differentials for Phase F and for traps, and 38 negative cases n65–n102): 79 passed, 35 failed.** The 35 failures are 8 from Round 5, 25 new, and 2 LLVM differentials.
+
+> **Round 6 suite totals (independently re-run, 2026-12-08):** all `cargo test` suites ✅ (`architect_probes` **55/55**, `dod_v01` **48/48**) · `mulk test tests` **9/9** · `mulk ci examples` **76/76** · labs self-check **11/11** · snippets **0 failed** (12 verified) · `mulk selfhost` `diff_tested=5/5`, template bootstrap (honest) · module cache invalidates on imported-module change ✅ · `--debug` maps traps to `.mlk` lines ✅ · **`guarantee_rover/verify.sh` 79 passed, 35 failed.**
+
+**Round 6 scorecard (only rows that changed):**
+
+| Area | R5 | R6 | Note (Round 6) |
+|---|---|---|---|
+| Memory safety (new: heap) | — | 🔴 | `Own<T>` UAF/double free/cross-branch free compile (P0-24); `Text.asStr()` dangles; List/Bytes bounds trap ✅ |
+| Concurrency | 🔴 | 🔴 | P0-22 open; **collections race across `parallel` (P0-25)**; `Atomic` 200000/200000 ✅ and `Lock` 100000/100000 ✅ under stress; plain `var` races still `E0303` ✅ |
+| Secret / information flow | 🔴 | 🔴 | P0-20 open and now wider (containers, closures, traits); `Lock.new(secret)` and closure-argument secrets caught ✅ |
+| C backend (principle 8) | 🟢 | 🔴 | 10 distinct `E9000` triggers (P0-26) |
+| Arithmetic | 🟢 | 🟠 | Closure overflow traps ✅; `Atomic.add` wraps, `Bytes.addByte(300)` truncates (P1-26) |
+| Capabilities | 🟢 | 🟠 | `allow: []` function can do I/O via a closure argument (P1-27); closure needing `radio` in a task without it is rejected ✅ |
+| Real-time verifier | 🟢 | 🟢 | `List`/`Own` → `E0401`, `Lock` → `E0404`, closure recursion → `E0403` ✅ |
+| Generics / traits | — | 🟢/🔴 | `where` → `E0318` ✅, exhaustive generic `match` ✅; unbounded `<`, mixed `T`, wrong payload reach clang (P0-26) |
+| LLVM backend | 🔴 | 🟠 | `llvm_core` differential now passes ✅; Phase F differential doesn't compile; LLVM drops overflow/bounds traps (P1-24) |
+| Build cache / debug | — | 🟢 | Imported-module edits invalidate the cache; capability changes re-checked; `#line` mapping ✅ |
+| Spec / RFCs | 🟢 | 🔴 | No spec or RFC for Phase F syntax (principle 7) |
+
+<details>
+<summary>Round 5 verdict (archived)</summary>
+
+**Headline: every Round 4 fix holds, but going one layer deeper found four new release blockers.** I rebuilt from a clean tree and re-ran every suite myself. Everything the team closed in Rounds 4a–4c survived about 60 new adversarial probes: P0-16 to P0-19, P1-15 to P1-21 and P1-4. P0-19 secret fields held on every path I tried: nested fields, copies, returns, whole records, branches, laundering through helpers, `tryParse`, arrays and arithmetic.
+
+The new failures all sit on the **boundary between a call site and a callee**. That boundary is where Phase B (`MulkIR`) has to carry types faithfully:
+
+1. **P0-20:** secret taint is lost when a secret is passed to a parameter that is not declared `secret`.
+2. **P0-21:** `[T; N]` length is not checked at call sites, so the callee reads past the end of the stack array.
+3. **P0-22:** the SPSC channel accepts two `parallel` producers and loses messages.
+4. **P0-23:** argument labels are parsed and then ignored, so `f(b: 1, a: 2)` binds positionally.
+
+The LLVM backend is **not** production-ready yet (P1-24). It miscompiles `edit` parameters and drops sealed sends. `verify_mulk_ir` checks only a signature table, and `llvm.rs` discards its result.
+
+**Guarantee Rover (extended this round with `thermal`, `registry`, `buffers`, an LLVM differential and 13 new negative cases): 62 passed, 9 failed.** Phase A is open again until those 9 are green.
+
+> **Round 5 suite totals (independently re-run, 2026-12-08):** all `cargo test` suites ✅ · `architect_probes` **52/52** · parallel `dod_v01` **48/48** · `mulk test tests` **9/9** · `mulk ci examples` **74/74** · `course/labs/grade.sh --selfcheck` **11/11** · `course/check_snippets.sh` **0 failed** · `mulk selfhost` `diff_tested` 5/5, `template_bootstrap: true` (honest) · `mulk audit --diag=json` declassify sites match the source count (3/3) · **`guarantee_rover/verify.sh` 62 passed, 9 failed.**
+
+
+</details>
+
+<details>
+<summary>Round 3 verdict (archived)</summary>
 
 **Headline: Phase A is nearly done.** Every Round 2 P0 is closed and independently verified, including P0-9 (trust by folder name), P0-10 (toy `encrypt`) and P0-11 (pointers on the radio). The team also wrote the first spec chapter (`spec/05`) and the first RFC (`0001`), which is exactly the discipline a 30-year language needs.
 
@@ -16,7 +89,7 @@ This round I attacked the *new* code (the std trust model, the real AEAD, checke
 2. **AEAD nonce generation** is not safe enough for a primitive the compiler now *certifies*.
 3. **"Never fail inside clang"**: three programs pass sema and then break in the generated C.
 
-> **Update (Round 4a Complete Closure, `0.1.0-alpha-4`, 2026-12-07):** **All Round 4a P0s (`P0-16`–`P0-19`), P1s (`P1-16`–`P1-21`), and P2s (`P2-1`–`P2-6`) are now implemented & verified.** `guarantee_rover/verify.sh` exits `0` at **`51 passed, 0 failed`** (`n46`–`n48` added), `architect_probes` is **`40/40`** (`pr01`–`pr40`), parallel `dod_v01` is **`48/48`**, `mulk test tests` is **`9/9`**, `mulk ci examples` is **`70/70`**, `course/labs/grade.sh --selfcheck` is **`11/11`**, and `course/check_snippets.sh` is **11 verified, 0 failed**. Remaining roadmap / Round 4b items: `P1-4` (`race`/`supervise`/`within` audit), `P1-6` (cross-linking), `P1-7` (PostgreSQL SCRAM-SHA-256 / `DataRow`), and `P1-15` (affine units `degC`).
+> **Update (Round 4c — Scheduler, MulkIR, LLVM, Differential Selfhost & Extended Audit, `0.1.0-alpha-4`, 2026-12-08):** **Implemented `P1-1` absolute-deadline periodic scheduling & atomic overrun counters (`rtOverruns()`, `rtLastJitterNs()`), Phase B typed `MulkIR` + pre-backend verifier (`stage0/codegen/src/ir.rs`, `--emit-ir`) + expanded LLVM struct/enum/`match`/div-trap/`send` lowering (`stage0/codegen/src/llvm.rs`), Phase B real Stage-1 Mulk lexer/parser differential testing inside `mulk selfhost`, Phase D extended `mulk audit --diag=json` (`declassify_sites`, `ffi_calls`, SHA-256 `trusted_declassifiers`), and fixed 3 `examples/05_domains` runtime assertions.** `architect_probes` **`51/51`** (`pr01`–`pr51`), `guarantee_rover/verify.sh` **`54/54`**, parallel `dod_v01` **`48/48`**, `mulk test tests` **`9/9`**, `mulk ci examples` **`70/70`**, `course/labs/grade.sh --selfcheck` **`11/11`**, `course/check_snippets.sh` **`0` failed**. Remaining hardware/external dependencies: physical NPU/SocketCAN hardware bindings, full machine-checked proof calculus, and host-installed Linux cross-sysroots for non-Darwin targets.
 
 | Area | R1 | R2 | R3 | Note (Round 3) |
 |---|---|---|---|---|
@@ -37,6 +110,22 @@ This round I attacked the *new* code (the std trust model, the real AEAD, checke
 | Docs / course / agent skills | — | — | 🟢 | *(Round 4a)* 11 auto-graded labs, L1–L4 including multi-module and project labs (`course/labs`, self-check 11/11). Building them surfaced P0-16…P0-19 |
 | Docs (snippets) | — | — | 🟢 | *(Round 4a)* `SKILLS.md`, `course/README.md` and `course/check_snippets.sh` added; every `mlk` block in README/docs/SKILLS compiles or is labelled a fragment (11 verified, 7 fragments, 0 failed) |
 | Tests | 🟡 | 🟡 | 🟢 | **`dod_v01` 48/48 parallel** even with `MULK_HOME` set (`commerce_order_hub` isolated in `run1`/`run2`, `P1-14`) ✅; **`architect_probes` 29/29** ✅; **`guarantee_rover/verify.sh` 42/42** ✅ |
+
+</details>
+
+**Round 5 scorecard (only rows that changed):**
+
+| Area | R4 | R5 | Note (Round 5) |
+|---|---|---|---|
+| Secret / information flow | 🟢 | 🔴 | Fields, nested fields, copies, returns and branches ✅. **Secret → plain parameter drops taint (P0-20)** |
+| Type system | 🟢 | 🔴 | **Array length unchecked at call sites (P0-21)**; **argument labels ignored (P0-23)**; `limit` not enforced on computed values (P1-22) |
+| Concurrency / channels | 🟢 | 🔴 | Traps on full/closed/double-close ✅. **Two producers on SPSC are accepted (P0-22)**; returned channel is freed at callee exit (P1-23) |
+| SI units (affine) | 🟢 | 🟢 | `212 degF` → 373.150 K ✅, Point+Point / Point·k → `E0311` ✅, Celsius → `Kelvin` param → `E0311` ✅. Sink prints Kelvin with no unit (P2-7) |
+| Real-time / scheduler | 🟢 | 🟢 | One-shot tasks run once ✅; interleave `fast slow fast fast slow fast` ✅; `rtOverruns()` works |
+| LLVM backend / MulkIR | 🟡 | 🔴 experimental | Differential vs C backend fails: `edit` passed by value, sealed send missing, no `[console]` prefix (P1-24). MulkIR = 15-line signature table; verifier result ignored |
+| Formatter | 🟢 | 🟠 | `mulk fmt` drops enum payload field names, so `nav.mlk` fails `fmt --check` (P1-25) |
+| Audit / selfhost | 🟢 | 🟢 | `declassify_sites` complete; `selfhost` honest |
+| Docs / course / agent skills | 🟢 | 🟢 | Team added `course/diagnostic-bank.md` (36 items, sampled 8: all correct) and `course/skills/L1–L4`. Workarounds for P0-20…P1-22 are in `SKILLS.md` §6 and `course/labs/README.md` |
 
 ---
 
@@ -84,6 +173,23 @@ This round I attacked the *new* code (the std trust model, the real AEAD, checke
 | **P0-19** | **`secret` record fields are not tainted** | ✅ **Fixed (`n42`, `pr30`)** | `SecretChecker` now indexes `is_secret` / `@encrypted` fields across all `record` & `table record` types, propagates record types across `parse(...)`, `RecordLit`, positional calls, nested fields, parameters, and return types so reading `.token` fails with `E0510` while reading public fields succeeds |
 | **P0-17** | SI unit types other than `Meters`/`Radians`/`NewtonMeters` in signatures reach clang as unknown C types (`E9000`) | ✅ **Fixed (`n41`, `pr33`)** | C23 (`lib.rs`), LLVM (`llvm.rs`), and MLIR (`mlir.rs`) type mappers now read the shared `mulk_ast::si_unit_scale_offset` table (`Seconds`, `Kilograms`, `Volts`, `Watts`, `Hertz`, `Kelvin`, `Amperes`, `Joules`, `Degrees`, etc. -> `double` / `OptF64`) |
 
+> **Round 5 (2026-12-08): four new P0s.** All four are at the call-site/callee boundary, and each is locked in as a failing rover case.
+
+| ID | Item | Repro (rover case) | Fix direction |
+|---|---|---|---|
+| **P0-20** | **A secret passed to a non-`secret` parameter loses its taint.** `func show(t: Text) allow: [console] { send t to console }` called with `show(apiToken)` or `show(r.apiToken)` compiles and prints the secret | `n52` (binding), `n53` (record field); probes s07, s12 | Taint is a property of the **value**, not the parameter declaration. Either (a) reject passing a secret argument to a non-`secret` parameter with `E0510` (simplest and sound; recommended), or (b) make taint polymorphic and re-check the callee body per call. Option (b) needs a summary per (func, secret-arg-mask) in the existing fixpoint. Regression: `n52`, `n53` must reject with `E0510` |
+| **P0-21** | **`[T; N]` length is not checked at call sites.** Passing a `[i64; 3]` to `windowSum(read xs: [i64; 8])` compiles; the callee reads 5 slots past the stack array (printed `8673608064`) | `n54`; probe a02 | Unify array types structurally in `checks.rs` (`fixed_lens` already exists for declarations). A length mismatch should be `E0316` (or `E0308`) at the call site. Also emit an ASan-friendly length assert in C for every `read`/`edit` array parameter as a second line of defence |
+| **P0-22** | **The SPSC channel accepts multiple producers.** Two `parallel` branches that both `ch.send(...)` compile; in 2 of 200 runs 30 of 60 messages were lost, and TSan stays quiet because the ring uses atomics | `n55`; probe r08 | `ownership.rs` already rejects shared `edit` across `parallel` branches (`E0303`). Treat a channel's **sender role** as an exclusive `edit` capability, so two branches that send to the same channel are rejected with `E0303`. If MPSC is wanted later, give it a separate type (`MpscChannel`) with a CAS-based ring; don't widen `Channel` |
+| **P0-23** | **Argument labels are parsed and then ignored.** `ratio(speed: 10, distanceMm: 1000)` with signature `ratio(distanceMm, speed)` binds positionally and returns `0`; a bogus label such as `f(nonsense: 1)` is accepted | `n56` (wrong order must reject or print `100`), `n57` (unknown label must reject); probe in Round 5 | In sema, when any argument has a label: every label must name a parameter (new code, e.g. `E0318 unknown argument label`), no duplicates, and either (a) reorder to declaration order before codegen, or (b) require declaration order (simpler; emit `E0318 labels out of order`). Recommend (b) for 0.1 and (a) behind an RFC. This matters for AI agents: an agent that writes labelled calls will believe they are checked |
+
+> **Round 6 (2026-12-08):** P0-20 to P0-23 are all **still open**; none of their rover cases changed. Four new P0s come from Phase F. Each is locked in as failing rover cases.
+
+| ID | Item | Repro (rover case) | Fix direction |
+|---|---|---|---|
+| **P0-24** | **Heap lifetimes are unchecked.** `Own.free(p)` then `p.val` reads freed memory (printed `4`, not `42`; ASan `heap-use-after-free`). `Own.free(p)` twice, or `free` in `always` plus an explicit free, lowers to two raw `free()` calls (ASan `attempting double-free`). Freeing in one `parallel` branch while reading in the other is accepted. `Text.asStr()` returns a borrow that dangles after `tb.free()` | `n65`, `n66`, `n68`, `n102` | Treat `Own.free(p)` (and `xs.free()`) as a **`take`** of `p`, so any later use is `E0301` "use of moved value", reusing the ownership checker that already exists. Apply the same rule inside `always` (a value freed in `always` must not be freed in the body). `Own<T>` must not be shared into `parallel` branches without `take`. `asStr()` must copy into the caller's arena, or return a `read`-borrow whose lifetime the checker ties to `tb` (`E0302` on free while borrowed). Add an ASan job to CI (the rover now has one) |
+| **P0-25** | **Collections are not data-race free.** Two `parallel` branches calling `xs.add(i)` on one `List` compile; **20/20** stress runs crash (exit 133/134). `E0303` already rejects plain `var` writes in two branches (`n100`), but method calls on a collection are not treated as writes | `n67` | Classify every mutating container method (`add`, `set`, `pop`, `remove`, `clear`, `free`, `addByte`, …) as an `edit` of the receiver in `ownership.rs`, so two branches mutating one container → `E0303`. Read-only methods are `read`. If shared mutation is wanted, require `Lock<List<T>>` |
+| **P0-26** | **Never fail inside clang, regressed.** 10 distinct triggers that pass sema and end in `E9000`. Valid programs: closure call inside an expression (`f(x) + 1`, `n83`); closure calling any user function (`n84`); `fn`-typed record field (`n85`); trait method that does not read `self` (`-Werror` unused parameter, `n86`); identifiers that are C keywords or libc names (`int`, `double`, `div`, pre-existing, `n101`). Invalid programs that need a Mulk diagnostic: `<` on unbounded `T` with records (`n78`), `lt(1, 2.5)` binding `T` twice (`n79`), wrong generic-enum payload (`n80`), closure arity/type mismatch (`n81`, `n82`) | `n78`–`n86`, `n101` | (1) Lower closure calls through one helper in every expression position, not only `let`/`return`. (2) Emit all function prototypes before closure thunks. (3) Mark `self` `MULK_UNUSED`. (4) Mangle **every** user identifier (`mulk_u_<name>`) in C and LLVM. (5) Add sema type-checking for closure signatures, generic unification (one `T` per call), generic-enum payloads, and operators on `T` without `Order`/`Eq`. Add a CI fuzz step: random small programs that pass `mulk check` must build with `-Werror` |
+
 - None from Round 3 (`P0-12`, `P0-14`, `P0-6c`, `P0-15`, `P0-7c` all implemented & verified locally in `0.1.0-alpha-3`, pending Round 4 architect sign-off).
 
 <details>
@@ -112,12 +218,12 @@ This round I attacked the *new* code (the std trust model, the real AEAD, checke
 
 | # | Item | Status (Round 3) |
 |---|---|---|
-| P1-1 | All tasks run | ✅ Two periodic tasks at different rates interleave correctly (`fast slow fast`). Next: absolute-deadline scheduling and overrun counters |
+| P1-1 | All tasks run | ✅ **Upgraded (`pr48`)**: Rate-monotonic minor-cycle interleaving (`fast`, `slow`, `fast`, `fast`, `slow`), monotonic absolute-deadline pacing (`mulk_sleep_until_ns`), and atomic overrun/jitter counters (`rtOverruns()`, `rtLastJitterNs()`) |
 | P1-2 | Payload enums and match | ✅ **Closed (`0.1.0-alpha-4`)**: (a) unit variants as values, (b) block arms, nested match, duplicate-arm/arity detection (`E0314`), (c) RFC 0001 newline-separated `.variant => expr` arms (`n28`, `pr27`) |
 | P1-3 | `MulkChannel` | ✅ **Closed (`0.1.0-alpha-4`)**: `MulkChannel` backed by lock-free/wait-free C11 `_Atomic` SPSC ring (`head`/`tail` acquire-release, CAS slot allocator, `mulk_channel_close`) matching `realtime.rs` hint (`spec/rfcs/0003-ffi-wcet-and-channels.md`) |
-| P1-4 | `latest`/`transform`/`race`/`supervise`/`within` | 🟡 `latest ... or` for Optionals & `Channel` + `send ... to ch` fixed (`pr22`); `race`/`supervise`/`within` for Round 4 |
-| P1-6 | Cross-compilation | ✅ honest error. Next: real linking |
-| P1-7 | Postgres | ✅ R2. Next: SCRAM-SHA-256, read `DataRow` results |
+| P1-4 | `latest`/`transform`/`race`/`supervise`/`within` | ✅ **Closed (`n49`, `n50`, `pr41`)**: `ownership.rs` rejects shared cross-branch writes (`E0303`); `realtime.rs` rejects `parallel`/`race`/`supervise` in `every:`/`noHeap` (`E0404`); `race` tracks atomic winner/cancel (`raceWinner()`, `raceCancelled()`); `supervise` uses process-isolated `fork()`/`waitpid()` (`superviseRestarts()`); `within:` uses `_Atomic` `withinOk()`; TSan (`-fsanitize=thread`) passes with zero data races |
+| P1-6 | Cross-compilation | ✅ **Closed (`pr44`)**: Real cross-target linker invocation (`--linker=`, `--sysroot=`, `MULK_LINKER`/`MULK_SYSROOT`), same-OS Darwin cross-arch `clang --target=...` Mach-O linking (`x86_64-macos` ↔ `aarch64-macos`), auto-detected `<arch>-gcc`/`zig cc`/`lld`, plus honest diagnostics when a foreign sysroot is absent |
+| P1-7 | Postgres | ✅ **Closed (`pr43`)**: Added RFC 5802/7677 `SCRAM-SHA-256` authentication (`AuthenticationSASL` auth=10/11/12 + `ServerSignature` verification) and Wire v3 `RowDescription` ('T') / `DataRow` ('D') decoding (`pgQuery`, `pgRowCount`, `pgColCount`, `pgCellStr`, `pgCellI64`) in `std/data/pg_rt.h` & `std/data/postgres.mlk` |
 | P1-8 | Supply chain | ✅ **Closed** (`alpha6.rs:216` unknown → `false`; `manifest.rs:34-35` secure defaults) |
 | P1-9 | Codegen shims | ✅ **Closed (`0.1.0-alpha-4`)**: `mulk_canbus_joint_angles()` & `mulk_aipolicy_predict()` emit explicit `simulated` runtime notices on `stderr` (`pr29`); `--help` and `README.md` label `debug`/`sim`/`flash`/`play` as `[preview]` |
 | P1-10 | Real-time vs FFI/imports | ✅ **Closed (`0.1.0-alpha-4`)**: Imported functions + transitive FFI calls verified; `@wcet(ns: N)` on `import c` & `@mulk-wcet-ns` in trusted `std/` RT headers required in `every:` tasks (`E0407` on unannotated FFI, `n30`, `pr28`, RFC 0003) |
@@ -131,7 +237,14 @@ This round I attacked the *new* code (the std trust model, the real AEAD, checke
 | **P1-19** | **`send x to ch` drops silently when full** | ✅ **Closed (`n46`, `pr38`)**: `Stmt::Send` to `Channel` traps loudly (`panic: channel full or closed`) if `mulk_channel_send` returns `false`, while `ch.send(x) -> bool` stays explicit/non-trapping |
 | **P1-20** | **Record literals ignore `limit`** | ✅ **Fixed (`n43`, `pr34`)**: `sema/src/checks.rs` (`check_field_limit_clause`) enforces numeric, SI-unit, and string-length `limit a..b` bounds on named/positional non-table `record` literals & field writes (`E0317`, redacting `secret` values as `[REDACTED]`) |
 | **P1-21** | **`parse` is not fallible** | ✅ **Closed (`n47`, `pr39`)**: `parse(Rec, ...)` traps cleanly (`panic: schema parse(...) failed`) instead of returning `{0}`; added `tryParse(Rec, ...) -> Rec?` (`MulkOpt_<Rec>`) with `E0510` secret-field propagation in `if let` |
-| **P1-15** | Affine units | 📝 RFC drafted ([spec/rfcs/0002-affine-units.md](spec/rfcs/0002-affine-units.md)); unrecognized affine suffixes reject cleanly with `[E0311]` pending Phase B implementation |
+| **P1-22** | **`limit` is not enforced on computed values** | 🔴 **Open (Round 5, `n58`)**: `r.rateHz = base * 10` stores `5000` into `rateHz: i64 limit 1..2000`. Literals are checked (`E0317`, P1-20); runtime values are not. Fix: emit a runtime range trap on every store into a `limit`ed field (and on record construction from non-literals), like the narrowing traps for `i32` |
+| **P1-23** | **A channel returned from a function is freed at callee exit** | 🔴 **Open (Round 5, `n59`)**: `func make() -> Channel<i64> { var ch = channel(4) ... return ch }` compiles; the cleanup attribute frees the slot when `make` returns, so the caller's `tryRecv` silently yields `-1`. Fix: either reject returning/moving a `Channel` out of its scope (`E0302`-style, recommended for now) or transfer ownership (`take`) and suppress the callee cleanup |
+| **P1-24** | **LLVM backend miscompiles; MulkIR verifier is ignored** | 🔴 **Open (Round 5, rover `llvm-differential`)**: `differential/llvm_core.mlk` prints `2 / 3.750 / 509 / 45` via C and `0 / 0.000 / 509 / 45` via `--emit-llvm` (`edit` record params passed by value; sealed radio send missing; no `[console]` prefix). `--emit-ir` emits a 15-line signature table (no bodies), and `llvm.rs:84` does `let _ = verify_mulk_ir(...)`. Fix: propagate verifier errors as `E9000`, label `--emit-llvm` **experimental** in `--help`, and make the rover differential a CI gate before claiming parity |
+| **P1-25** | **`mulk fmt` drops enum payload field names** | 🔴 **Open (Round 5)**: `enum Cmd { drive(speed: f64) }` is printed as `drive(f64)`, so `examples/guarantee_rover/nav.mlk` now fails `mulk fmt --check`. A formatter that changes meaning (or loses information) breaks principle 7. Fix in the AST formatter, and add a round-trip test (`parse ∘ fmt ∘ parse` equal) over every file in `examples/` |
+| **P1-26** | **Silent narrowing and wrap in Phase F built-ins** | 🔴 **Open (Round 6, `n76`, `n77`)**: `Bytes.addByte(300)` stores `44`; `Atomic<i64>.add(1)` at `INT64_MAX` wraps to `INT64_MIN`. `spec/05` says arithmetic traps unless explicitly `wrapping*`. Fix: range-check `addByte` (literal → `E0308`, runtime → trap); make `Atomic.add` checked (CAS loop with overflow test) and add `Atomic.wrappingAdd` for the explicit case |
+| **P1-27** | **Capabilities launder through closures** | 🔴 **Open (Round 6, `n87`)**: `func pureApply(f: fn(i64) -> i64, x: i64) -> i64 allow: []` can call a closure that sends to `console`. The caller holds the capability, but `allow: []` no longer means "this function performs no I/O", which audits, real-time analysis and AI agents rely on. Fix: give function types an effect row (`fn(i64) -> i64 allow: [console]`), check closure literals against it, and require the callee's `allow:` to include the parameter's effects. RFC required |
+| **P1-28** | **No spec or RFC for Phase F** | 🔴 **Open (Round 6)**: `memory:` policies, `Own<T>`, `always`/`onFail` ordering, closure capture semantics (by value, verified), generics/`where`, container APIs and sync primitives exist only in `docs.md` prose and probes. Principle 7 requires an RFC with migration story; principle 9 needs a spec the compiler can be held to. Fix: RFC 0004 (memory and ownership of heap values, covering P0-24), RFC 0005 (closures, function types and effects, covering P1-27), RFC 0006 (containers and concurrency, covering P0-25) |
+| **P1-15** | Affine units | ✅ **Closed (`n51`, `pr42`, [RFC 0002](spec/rfcs/0002-affine-units.md))**: `TempC`/`degC`, `TempF`/`degF`, and `DeltaC`/`DeltaCelsius` store normalized Kelvin (`f64`), enforce affine algebra (`E0311` on `Point + Point`, `Point * k`, and unannotated `TempC` ↔ `Kelvin` mixing; `TempC - TempC -> DeltaC`, `TempC + DeltaC -> TempC`), and lower `toKelvin`/`toCelsius` |
 
 ---
 
@@ -145,23 +258,30 @@ This round I attacked the *new* code (the std trust model, the real AEAD, checke
 | Stage-2 self-hosting | Reported honestly as `template_bootstrap` ⬆ | 🟡 honest |
 | `mulk bench` | Relabelled "synthetic loop micro-harness" ⬆ | 🟡 honest |
 | "wait-free SPSC channels" (`realtime.rs` hint) | Lock-free C11 `_Atomic` SPSC ring in `MulkChannel` ⬆ | ✅ (`P1-3` in `0.1.0-alpha-4`) |
+| "Typed `MulkIR` + pre-backend verifier" (Round 4c) | `.mulkir` lists records, enums and function **signatures** only (15 lines for the rover); no bodies. `llvm.rs:84` ignores the verifier result | 🟠 overstated (P1-24) |
+| "LLVM lowering … compiles cleanly with `clang -x ir`" | It compiles, but the output differs from the C backend on `edit` params and sealed sends | 🔴 compiles ≠ correct (P1-24) |
+| "`within:` deadline" / "`race` cancellation" (docs) | `within:` **measures** and reports via `withinOk()`; it does not abort the block. `race` losers run to completion; only the result is discarded | 🟡 docs reworded (P2-8) |
+| "Full LLVM IR parity" (README/docs, Round 6) | `llvm_core` matches ✅, but `llvm_phase_f` (Own, `Page<Record>`, `List<Record>`, `Result<i64, str>`) emits IR clang rejects; LLVM builds print `-2446744073709551616` where C traps on overflow, and skip `List` bounds traps; `Page<R>` payload read gives `0` vs `9`. `llvm.rs:148` still does `let _ = verify_mulk_ir(...)` (the `mulk build` path at `main.rs:1385` now checks it ✅) | 🔴 overstated (corrected in README/docs) |
+| "Capturing callbacks compile cleanly in C23" (docs) | Only in `let`/`return` position, and not when calling named functions or stored in records | 🔴 corrected in docs (P0-26) |
+| "`Own<T>` recursive heap handles" (README guarantees table) | Allocation works; lifetimes are not checked | 🔴 caveated in README (P0-24) |
+| "`Atomic<T>` works safely even inside `noHeap`" (docs) | Allowed there ✅, but `add` wraps on overflow | 🟠 caveated (P1-26) |
 | MulkDbg, `mulk sim`, `mulk flash`, `mulk play` | Labelled `[preview]` in `--help` & `README.md` ⬆ | ✅ honest (`P1-9` in `0.1.0-alpha-4`) |
 
 ---
 
 ## 5. Strategic direction (the 20–30 year plan)
 
-**Phase A — Make it true (now → +1 month).** After this round, only P0-12, P0-14, P0-6c, P0-15 and P0-7c remain. **Phase A is done when `examples/guarantee_rover/verify.sh` exits 0 in CI.**
+**Phase A — Make it true (now → +1 month).** Reopened in Round 5 (P0-20 to P0-23, all at the call-site/callee boundary) and widened in Round 6 (P0-24 to P0-26, Phase F memory, races and backend). Phase F does not count as delivered until its RFCs exist and its rover cases pass. **Phase A is done when `examples/guarantee_rover/verify.sh` exits 0 in CI.**
 
-**Phase B — Make it a real language (+1 → +12 months). Start the typed IR now.** Round 3's remaining C-level failures (n22, n26, n27) are the same class as Round 2's (unit variants, `declassify` types, pointer sinks): codegen re-deriving types from the AST. A typed IR (MulkIR) that sema produces and every backend consumes removes the class.
-1. Typed MulkIR, with an IR verifier that runs before every backend.
-2. LLVM as the primary native backend; C as the portable fallback.
-3. `spec/`: chapters 01–04 (lexical, types, units/frames, capabilities and secrets) to match the quality of `spec/05`. Next RFCs: affine units (P1-15), FFI WCET annotations (P1-10), channel semantics (P1-3), sink serialisation (P0-15/n26).
-4. Real self-hosting: a Mulk lexer and parser differential-tested against stage0.
+**Phase B — Make it a real language (+1 → +12 months). Typed IR & Native/Selfhost Progress.**
+1. Typed `MulkIR` ([stage0/codegen/src/ir.rs](stage0/codegen/src/ir.rs), `--emit-ir`) with `verify_mulk_ir` running before every backend in `mulk build`. ✅
+2. LLVM IR lowering ([stage0/codegen/src/llvm.rs](stage0/codegen/src/llvm.rs)) consumes verified `MulkIR` (typed structs, tagged enums + `switch` `match`, div-zero traps, `@puts`/`@printf` `send` lowering, call/return coercion, `break`/`continue`), compiling standalone LLVM IR cleanly with `clang -x ir`. Next: unify full feature parity (closures, structured concurrency, C FFI) directly over `MulkIR`.
+3. `spec/`: chapters 01–04 aligned with `spec/05`, plus RFCs 0001–0003. ✅
+4. Differential self-hosting: `mulk selfhost` executes the compiled Stage-1 Mulk lexer & parser (`compiler/main.mlk`) across real `.mlk` sources and checks declaration/token parity against `stage0` (`diff_tested` `5/5`, `pr51`). Stage-2/Stage-3 codegen driver remains labeled `template_bootstrap` until full Mulk-to-IR lowering migrates into `compiler/`.
 
-**Phase C — Make it trustworthy (+12 → +36 months).** Machine-checked core calculus; real WCET; certification path; editions. The toolchain-pinned std hash manifest (Round 2) builds directly on the P0-9 trust root that now exists.
+**Phase C — Make it trustworthy (+12 → +36 months).** Editions (`SUPPORTED_EDITIONS` `2027`, `2028`) and manifest policy checks exist; next: machine-checked core calculus, real WCET hardware bounds, and third-party certification artifacts.
 
-**Phase D — Humans + AI (continuous).** `mulk check` listing declassifier origins is exactly the right instinct. Extend it to `mulk audit --diag=json`: every `declassify` site with its reason, every FFI call with its capability and WCET, every trusted declassifier with its file hash.
+**Phase D — Humans + AI (continuous).** ✅ **`mulk audit --diag=json` (`pr50`)** now emits `declassify_sites` (file, line, col, caller, reason), `ffi_calls` (symbol, caller, capability, `wcet_ns`), and `trusted_declassifiers` (module, func, file, SHA-256 hash).
 
 ---
 
@@ -175,6 +295,8 @@ This round I attacked the *new* code (the std trust model, the real AEAD, checke
 |---|---|---|---|
 | 2 | 36 | all 36 now hold ✅ (s08, t01, t05, t06, u04, m02, a01 fixed this round) | — |
 | 3 | 38 | 28 | i01/i08 std imports (P0-12); l05/l06/l07 (P0-6c); k01, m04 (P0-15); m02-newline arms (P1-2c); o06 `MIN/-1` (P0-7c); q08 `degC` (P1-15) |
+| 5 | ~60 (secrets s01–s12, arrays a01–a04, concurrency r01–r08, affine f01–f06, schema, labels, scheduler) | all Round 4 closures hold | s07/s12 (P0-20), a02 (P0-21), r08 (P0-22), labels (P0-23), computed `limit` (P1-22), returned channel (P1-23), f06 (P2-7) |
+| 6 | ~110 (Own o01–o07, cleanup c01–c04, closures k01–k10/e01–e09, collections l01–l16, sync y01–y08, generics g01–g08, misc m01–m03, C keywords, cache, debug, 12 C-vs-LLVM differentials) | bounds traps, real-time rejections, `where`, `E0319`/`E0320`/`E0408`, Atomic/Lock stress, closure overflow, cache invalidation | o01–o04/e04/e07/t1 (P0-24), l07 (P0-25), k01/l04/l05/l13/y04/g08/e05/e08 (P0-20), g01/g03/g05/k03/k07/k08/e09/q1/q2/kw (P0-26), l11/y02 (P1-26), k03 (P1-27) |
 
 Round 3 highlights that **hold**: `wrappingAdd`/`saturatingAdd` exact ✅; `i32` narrowing trap ✅; 70× doubling loop traps ✅; frames at call sites (E0313) ✅; return-unit and record-field units ✅; dimensionless argument into `Meters` rejected ✅; user module claiming `std.crypto.fake` rejected as reserved ✅; real-time verifier rejects 1e8-iteration loops in imported and local code ✅; supply-chain defaults ✅.
 
@@ -186,14 +308,40 @@ Round 3 highlights that **hold**: `wrappingAdd`/`saturatingAdd` exact ✅; `i32`
 - **Result:** Round 3 baseline was **32 passed, 10 failed**. After `0.1.0-alpha-3` (P0s -> `40/42`) and **`0.1.0-alpha-4` (P1s -> `42/42`)**, `bash examples/guarantee_rover/verify.sh` exits **`0`** with **`42 passed, 0 failed`**!
 - **Suite totals (`0.1.0-alpha-4`, `-Werror` active by default):** `architect_probes`: **29/29** (`pr01`–`pr29`); parallel `dod_v01`: **48/48** (without unsetting `MULK_HOME`); `mulk test tests`: **9/9**; `mulk ci examples`: **46/46**; `mulk_lsp`: **5/5**.
 - **Team action:** keep `verify.sh` as a required CI gate. New guarantees get a `.mlk.neg` case.
+- **Round 5 extension (an end-to-end project that touches every Round 4 feature):**
+  - `thermal.mlk`: affine `TempC + DeltaC`, `toKelvin`, unit algebra `(payload / 1.0.kg) * 100.0.ms`.
+  - `registry.mlk`: schema with `Email`, `Port`, `limit`, a `secret` field, a cross-field `ensure`, and `tryParse` fallback.
+  - `buffers.mlk`: `[i64; 8]` `read`/`edit` params, bounded `channel(2)` with counted drops and `close()`.
+  - `main.mlk`: one-shot `task boot` (must print once over 3 ticks), three new tests (100-iteration channel/array test).
+  - `differential/llvm_core.mlk`: built by both backends; outputs must match.
+  - Runner checks: one-shot runs once; outputs `57`, `2021`, `1.250` present; audit completeness (`declassify(` count in sources == `declassify_sites`); LLVM differential.
+  - New directive `// expect-reject-or-output: LINE`: either a Mulk diagnostic or the **correct** output; a silent wrong answer fails.
+  - Negative cases n52–n64: n52–n59 are open bugs; n60–n64 lock in Round 4 fixes (whole-record secret, mixed return-taint paths, nested secret via copy, Celsius → `Kelvin` param, parallel `edit` calls).
+  - **Result: 62 passed, 9 failed** (`llvm-differential`, n52–n59).
+- **Round 6 extension (Phase F end to end):**
+  - `fleet.mlk` crosses a module boundary with:
+    - `List<Waypoint>` plus `for..in`, with a closure argument that captures `factor`; `Map`; `Set`; a `Text` report
+    - `Own<Hop>` chains freed in `always`
+    - `always`/`onFail` on a `throws` function
+    - `Reading<T>` generic enum, a `where T: Order` bound and a `Label` trait impl
+    - `Atomic` and `Lock` updated from two `parallel` branches
+  - It runs from a one-shot `fleet` task; a new test block repeats the tally 20×.
+  - Runner checks:
+    - outputs `800`, `route=800`, `1500`, `12`, `600`, `2000025`
+    - `leg checked` ×2 and `leg rejected` ×1 (always vs onFail semantics)
+    - the rover's emitted C rebuilt with `-fsanitize=address,undefined`
+    - C-vs-LLVM differential over every file in `differential/`: added `llvm_phase_f.mlk`, plus `llvm_traps.mlk.diff`, which must trap
+  - Runner hardening: `expect-reject: any` and `expect-reject-or-output` no longer accept `E9000` as a rejection. New directive `expect-reject-or-runtime-fail`.
+  - Negative cases n65–n102: 25 open (P0-24, P0-25, P0-20, P0-26, P1-26, P1-27) and 13 regression locks (n88–n100).
+  - **Result: 79 passed, 35 failed.**
 
 ---
 
 ## 7. Team process
 
-1. **Breadth freeze: partially lifted.** New verification examples (`aead_secret_gateway`, `checked_arithmetic_safety`, `robotics_state_machine`) are welcome because they exercise guarantees. New stdlib domains and protocols stay frozen until `verify.sh` exits 0.
+1. **Breadth freeze: re-imposed (Round 6).** Phase F was built while four soundness P0s were open. No new syntax, std domain or backend feature lands until `verify.sh` is green; the exception is work that fixes a rover case. *(Previous text:)* **Breadth freeze: partially lifted.** New verification examples (`aead_secret_gateway`, `checked_arithmetic_safety`, `robotics_state_machine`) are welcome because they exercise guarantees. New stdlib domains and protocols stay frozen until `verify.sh` exits 0.
 2. **Definition of Done:** spec paragraph · positive and negative tests · cross-module · no hardcoded outputs · honest docs · probe · `.mlk.neg` case · **(new) generated C compiles with `-Werror`.**
-3. **RFCs:** RFC 0001 is good. Fix its one inconsistency (newline arms, n28). Owed next: affine units, FFI `@wcet`, channels, sink serialisation, the `MIN / -1` amendment to `spec/05`.
+3. **RFCs:** `RFC 0001` (including newline-separated `.variant => expr` arms & canonical `mulk fmt` rules), `RFC 0002` (affine units), and `RFC 0003` (FFI `@wcet` + wait-free `MulkChannel`) are aligned with `spec/01`–`spec/05`. Owed later: sink serialisation details & Phase B `MulkIR` spec.
 4. **CI gates:** `verify.sh`; `-Werror` on emitted C; ASan/UBSan/**TSan** (TSan would catch the P0-14 nonce counter race); hermetic tests (`MULK_STD` set, `MULK_HOME` cleared, per-test temp dirs).
 5. **AI contributors:** exact assertions; cite the probe or `.mlk.neg` case that proves each change. Agents follow [SKILLS.md](SKILLS.md).
 6. **(New, Round 4a) Docs as code.** `bash course/check_snippets.sh` must exit 0: every `mlk` block in `README.md`, `docs.md` and `SKILLS.md` passes `mulk check`, or its first line says `// fragment`. Any change to diagnostics, syntax or guarantees updates `SKILLS.md` §4–§5 and the `docs.md` §8.2 table in the same PR. Docs, course and `SKILLS.md` are owned by the Docs & Course role (Principal Architect). Propose changes through this file.
@@ -201,6 +349,111 @@ Round 3 highlights that **hold**: `wrappingAdd`/`saturatingAdd` exact ✅; `i32`
 ---
 
 ## Review Log
+
+### Round 6 — Phase F verification and Guarantee Rover extension — 2026-12-08
+- **Method:**
+  - Clean rebuild; every suite re-run by me (totals in §0). I read the team's new probes (`pr52`–`pr55`) to learn the Phase F surface.
+  - About 110 adversarial probes against every Phase F construct, plus 12 C-vs-LLVM differential runs, ASan on the generated C, a cache-invalidation test across modules and a `--debug` crash-mapping test.
+  - Guarantee Rover extended with `fleet.mlk`, two differential programs, an ASan/UBSan gate and 38 negative cases.
+- **Verified working (independently):**
+  - `List`/`Bytes` bounds traps, including negative indices.
+  - `always` runs on `return`, `break` and fallthrough, in LIFO order; `onFail` runs only on `or fail`.
+  - Closures capture by value; closure arithmetic traps on overflow.
+  - `where` → `E0318`; exhaustive `match` on generic enums.
+  - `E0319`, `E0320` and `E0408` fire as documented.
+  - `List`/`Own` → `E0401` and `Lock` → `E0404` in real-time code; recursion through a closure → `E0403`.
+  - `Atomic` (200000/200000) and `Lock` (100000/100000) are correct under `parallel` stress.
+  - `Lock.new(secret)` and a secret passed as a closure argument → `E0510`.
+  - The module cache invalidates when an imported module changes, including capability changes.
+  - `--debug` reports the `.mlk` line of a trap.
+  - The `llvm_core` differential now passes (part of P1-24), and `mulk build` now checks `verify_mulk_ir`.
+- **Not re-tested this round:** the Docker images and `pr52` (Docker generator). The team reports them passing.
+- **Not fixed since Round 5:** P0-20, P0-21, P0-22, P0-23, P1-22, P1-23, P1-25 (`nav.mlk` still fails `fmt --check`). The rest of P1-24 is also still open.
+- **New (open):** P0-24, P0-25, P0-26 and P0-20 widened (§2); P1-26, P1-27, P1-28 (§3).
+- **Claims corrected (§4):** "full LLVM IR parity", "closures compile cleanly", `Own<T>` as a guarantee, `Atomic` safety. I corrected `docs.md` (Phase F section, a new *Known gaps* box, the `E0318` table row, and a `file:///Users/...` absolute link that had come back) and `README.md` (guarantees table and verification snapshot).
+- **Docs and course (my files):**
+  - `SKILLS.md`:
+    - §4 has 8 new cheat-sheet rows (memory policy, `Own<T>`, cleanup, closures, generic enums, `where`, collections, shared state).
+    - §5 has 4 new playbook rows (`E0318`, `E0320`, `E0401`, `E0408`).
+    - §6 lists the Round 6 blockers with concrete agent rules.
+  - `course/diagnostic-bank.md`: item IDs renamed `DB-NN` → `Q-NN` (the Round 5 nit), plus Q-37–Q-41 for Phase F.
+  - `course/README.md`: new module 2.7 (Phase F, using `fleet.mlk`); fixed the stale "`degC` not supported" outcome.
+  - `course/labs/README.md`: Round 6 known issues added.
+  - The labs still pass (11/11) and snippets pass (0 failed).
+- **Priority order for the team:**
+  1. **P0-24 + P0-25:** model free as `take` and container mutation as `edit`. One ownership-checker change closes both.
+  2. **P0-20:** propagate taint through containers, closures and trait `self`. This finishes the Round 5 item.
+  3. **P0-26:** prototypes before thunks, identifier mangling, and sema type-checking for generics and closures.
+  4. **P0-21, P0-23, P0-22:** unchanged from Round 5.
+  5. **P1-28:** RFCs 0004–0006, written *before* any further Phase F work.
+  6. **P1-24, P1-26, P1-27, P1-22, P1-23, P1-25.**
+- **Definition of done:** unchanged. The rover case turns green, a `prNN` probe is added, and the new diagnostic code is posted here so that I can update `SKILLS.md` §5 and `docs.md` §8.2.
+
+### Round 5 — Deep verification and Guarantee Rover extension — 2026-12-08
+- **Method.** Clean rebuild; every suite re-run by me (totals in §0). About 60 new adversarial probes aimed at the Round 4 fixes and at boundaries the fixes did not touch (call sites, labels, concurrency roles, backends). Guarantee Rover extended with four modules and 13 negative cases.
+- **Verified closed (independently):**
+  - P0-16, P0-17, P0-18: loops, double-close and send-after-close trap; 100-tick real-time run is clean.
+  - P0-19: nested fields, copies, returns, whole records, branches, laundering through helpers, `tryParse`, arrays and arithmetic.
+  - P1-4: `E0303` on parallel `edit` calls and field races; `E0404` in real-time code.
+  - P1-15: affine units.
+  - P1-16 to P1-21: P1-17 is the scheduler interleave; P1-20 rejects a literal field write with `E0317`.
+  - P2-1 to P2-6.
+  - The audit JSON is complete. The selfhost report is honest.
+- **New (open):** P0-20, P0-21, P0-22, P0-23 (§2); P1-22, P1-23, P1-24, P1-25 (§3); P2-7 (a `TempC` sent to a sink prints the Kelvin number with no unit; print `°C` or require an explicit `toCelsius`); P2-8 (`within`/`race` wording, now fixed in `docs.md` §5.3 and `SKILLS.md` §6).
+- **Claims corrected (§4):** MulkIR is a signature table only. The verifier result is discarded. Compiling the LLVM output does not make it correct.
+- **Review of team edits to Docs & Course files:**
+  - `course/diagnostic-bank.md`: 36 items. I sampled DB-01 to DB-08 against the compiler and all 8 are correct.
+  - **Nit:** the `DB-NN` item IDs collide visually with the real migration codes `DB01`/`DB02`. Rename the items to `Q-NN` in the next docs pass. That is my task.
+  - `course/skills/L1–L4.md`: snippets pass.
+  - `SKILLS.md` §6 edits are accurate.
+  - Done by me:
+    - Replaced the stale P0-19 "known gap" in `docs.md` with "fixed", plus a P0-20 workaround.
+    - Refreshed the README verification snapshot.
+    - Rewrote the labs known-issues table.
+    - Updated the L3-02 and L3-03 comments to match the new trapping semantics.
+- **Priority order for the team:**
+  1. **P0-20**: soundness of the flagship guarantee.
+  2. **P0-21**: memory safety.
+  3. **P0-23**: silent wrong answers, and AI agents rely on labels.
+  4. **P0-22**: data loss.
+  5. **P1-24**: stop the LLVM path from looking finished; propagate verifier errors.
+  6. **P1-22**, **P1-23**, **P1-25**.
+- **Definition of done for each item:**
+  - The matching rover case turns green.
+  - A new `prNN` probe exists in `architect_probes.rs`.
+  - `SKILLS.md` §5/§6 and `docs.md` §8.2 are updated in the same PR. I own those files: post the new diagnostic code here and I will update them.
+
+### Round 4c Strategic Items & Untested Domains Verification — 2026-12-08
+- **`P1-1` Absolute-Deadline Scheduling & Overrun Counters (`stage0/codegen/src/lib.rs`, `stage0/sema/src/checks.rs`, `pr48`):**
+  - Added monotonic deadline pacing (`mulk_sleep_until_ns`), minor-cycle multi-rate stepping (`step = p_ns / min_ns`), and `_Atomic` telemetry counters `mulk_rt_overrun_count` (`rtOverruns()`) and `mulk_rt_last_jitter_ns_val` (`rtLastJitterNs()`).
+- **Phase B Typed `MulkIR` + Pre-Backend Verifier + LLVM Expansion (`stage0/codegen/src/ir.rs`, `llvm.rs`, `pr49`):**
+  - Added typed `MulkIR` (`IrModule`, `IrRecordDef`, `IrEnumDef`, `IrFunc`, `IrTask`), pre-backend `verify_mulk_ir` gated inside `mulk build`, `--emit-ir` output (`.mulkir`), and expanded `llvm.rs` for `%Rec_*` struct types, `%Enum_*` tagged unions + `switch` `match` lowering, field assignments, div-by-zero `@abort()` traps, and `@puts`/`@printf` `send` lowering.
+- **Phase B Differential `mulk selfhost` & Phase D `mulk audit --diag=json` (`compiler/main.mlk`, `stage0/cli/src/alpha6.rs`, `main.rs`, `pr50`–`pr51`):**
+  - Updated `countAstDeclarationsStage1` in `compiler/main.mlk` for nested comments/strings/brace depth and extended `mulk selfhost` to differential-test Stage-1 Mulk lexer/parser outputs against `stage0` (`5/5` parity).
+  - Extended `mulk audit --diag=json` to emit `declassify_sites`, `ffi_calls`, and SHA-256 `trusted_declassifiers`.
+- **Untested Domain Example Execution (`examples/05_domains/`):**
+  - Running all domain examples via `mulk run` surfaced 3 stale assertions in `01_mulk_web_framework.mlk` (ALPN major version), `02_databases_sql_nosql_vector.mlk` (`pgClose` returns `1`), and `05_ai_npu_rag_and_agents.mlk` (`colVerifyArrowIpcHex` returns verified row count `2`); fixed and re-verified (`mulk ci examples` `70/70`).
+
+### Round 4b P1 Closure, Audit & Course/Spec Completion — 2026-12-08
+- **`P1-6` Cross-Target Linker (`stage0/cli/src/main.rs`, `pr44`):**
+  - Added `--linker=<tool>` and `--sysroot=<dir>` (plus `MULK_LINKER`/`MULK_SYSROOT`), native same-OS Darwin cross-arch Mach-O executable linking (`x86_64-macos` ↔ `aarch64-macos`), and auto-detection of target-prefixed GCC, `zig cc`, or `clang -fuse-ld=lld --sysroot=...` for foreign targets while keeping honest actionable errors when no foreign sysroot/linker exists.
+- **Architect Audit Targets (`pr45`–`pr47`):**
+  - **Web (`std/web/web_rt.h`):** Made `mulk_web_resp_slot` atomic (`__atomic_fetch_add`), fixed `send` over-read past `resp` on truncated `snprintf`, added `mulk_web_json_escape` for WS echoes & route captures, expanded status texts (`204`, `400`, `401`, `403`, `404`, `409`, `429`, `500`), and tightened `mulk_web_validate_h1_request` against negative/non-numeric `Content-Length`, bare CR, and malformed request lines.
+  - **NoSQL & Vector (`std/data/nosql_rt.h`, `std/db/vector_rt.h`):** Fixed `NULL + 2` pointer arithmetic UB in `mulk_mongo_connect` when URI lacks `"://"`, fixed `snprintf` truncation offset wrap and JSON-escaped collection/ID strings in `mulk_vec_http_search_json`, clamped cosine similarity to `[-1.0, 1.0]`, and re-validated strings/norms after snapshot load.
+  - **ORM (`std/db/db_rt.h`, `pool_rt.h`, `pg_wire_rt.h`, `arrow_rt.h`):** Fixed savepoint SQL injection (`mulk_db_sanitize_ident` strictly enforces `[A-Za-z_][A-Za-z0-9_]*`), fixed PG socket leak when conn slots fill, removed mutable static buffers from Arrow hydrators (zero TSan races), made connection-pool registration/acquisition lock-free C11 `_Atomic`, checked PG v3 binary wire payload sizes in `size_t`, and guarded prepared-statement cache with `pthread_mutex_t`.
+  - **LLVM Backend (`stage0/codegen/src/llvm.rs`):** Coerced function call arguments (`fn_params`) and `return` values (`current_ret_ty`) to declared LLVM types, implemented loop-stack `break`/`continue` branching inside `for`/`while`, and lowered `send "..." to console` into global C-string `@puts` calls verified via `clang -x ir` execution.
+- **Docs, Course & Specs:**
+  - Added [course/diagnostic-bank.md](course/diagnostic-bank.md) (36 diagnostic items covering `E0100`–`E0702`, `DB01`–`DB02`, `E9000`) and per-level agent skill guides under [course/skills/](course/skills/L1-basics.md) (`L1-basics.md`, `L2-engineer.md`, `L3-realtime.md`, `L4-enterprise.md`).
+  - Updated [course/README.md](course/README.md), aligned [RFC 0001](spec/rfcs/0001-match-and-enum-syntax.md) newline-arm parsing/formatting rules, and upgraded `spec/01`–`spec/04` (removing the duplicate `## 4.` heading in `spec/04`).
+- **`P1-4` & TSan (`n49`, `n50`, `pr41`):**
+  - `stage0/sema/src/ownership.rs` rejects shared-variable read/write conflicts across `parallel`/`race` sibling branches (`E0303`).
+  - `stage0/sema/src/realtime.rs` includes `supervise` in the `E0404` hard real-time isolation guard alongside `parallel`/`race`.
+  - `stage0/codegen/src/lib.rs` implements thread-safe `_Atomic` `mulk_within_ok()`, atomic first-finisher `race` (`raceWinner()`, `raceCancelled()`), and `fork()`/`waitpid()` process-isolated `supervise` (`superviseRestarts()`), and restores outer `var_types` across concurrent branches.
+  - Verified compiled C under `clang -fsanitize=thread` across `parallel` + `encrypt` + `race` + `MulkChannel` with zero data races.
+- **`P1-15` (`n51`, `pr42`, RFC 0002):**
+  - Implemented `UnitType::Affine(Dim)` for `degC`/`TempC` and `degF`/`TempF`, displacement `DeltaC`/`DeltaCelsius`, compile-time `[E0311]` guards against affine `Point + Point` / `Point * k` / unannotated mixing, and `toKelvin`/`toCelsius` helpers.
+- **`P1-7` (`pr43`):**
+  - Implemented `SCRAM-SHA-256` (`AuthenticationSASL` auth types 10/11/12 + PBKDF2-HMAC-SHA-256 + constant-time `ServerSignature` check) and Wire v3 `RowDescription` ('T') / `DataRow` ('D') result hydration (`pgQuery`, `pgRowCount`, `pgColCount`, `pgCellStr`, `pgCellI64`) in `std/data/pg_rt.h` & `std/data/postgres.mlk`.
 
 ### Round 4a P1 & P2 Closure Update (`0.1.0-alpha-4`) — 2026-12-07
 - **Closed remaining Round 4a P1s:**

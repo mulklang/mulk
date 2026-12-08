@@ -1,0 +1,17 @@
+// expect-build-ok
+// GAP (Round 6, P0-26): a valid program. A trait method that does not read `self` fails -Werror (unused parameter).
+module examples.guarantee_rover.negative.n86
+import hal.{console}
+record Probe { id: i64 }
+trait Kind {
+    func kind(self: Self) -> i64
+}
+impl Kind for Probe {
+    func kind(self: Probe) -> i64 allow: [] {
+        return 7
+    }
+}
+task main allow: [console] {
+    let p = Probe { id: 1 }
+    assertEq(p.kind(), 7)
+}

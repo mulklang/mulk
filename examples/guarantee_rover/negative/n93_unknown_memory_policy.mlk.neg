@@ -1,0 +1,9 @@
+// expect-reject: E0408
+// Regression (Round 6): unknown memory policies are rejected.
+module examples.guarantee_rover.negative.n93
+func f() -> i64 memory: turbo allow: [] {
+    return 1
+}
+task main allow: [] {
+    let _x = f()
+}

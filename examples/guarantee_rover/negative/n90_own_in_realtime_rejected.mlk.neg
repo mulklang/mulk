@@ -1,0 +1,10 @@
+// expect-reject: E0401
+// Regression (Round 6): Own.new is rejected in an `every:` task.
+module examples.guarantee_rover.negative.n90
+import hal.{console}
+record Node { val: i64 }
+task ctl every: 10.ms allow: [console] {
+    let p = Own.new(Node { val: 1 })
+    send p.val to console
+    Own.free(p)
+}

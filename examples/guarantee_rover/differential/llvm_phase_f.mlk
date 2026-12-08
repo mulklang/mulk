@@ -1,0 +1,93 @@
+// examples/guarantee_rover/differential/llvm_phase_f.mlk
+// Round 6: Phase F constructs built by both backends; verify.sh diffs the outputs.
+module examples.guarantee_rover.differential.llvm_phase_f
+
+import hal.{console}
+
+record Node {
+    val: i64
+    next: Own<Node>?
+}
+
+record P {
+    x: i64
+    y: i64
+}
+
+enum Page<T> {
+    Ready(T)
+    Empty
+}
+
+func chain() -> i64
+    memory: heap
+    allow: []
+{
+    let tail = Own.new(Node { val: 20, next: none() })
+    let head = Own.new(Node { val: 10, next: some(tail) })
+    always {
+        Own.free(head)
+        Own.free(tail)
+    }
+    var total = head.val
+    if let n = head.next {
+        total = total + n.val
+    }
+    return total
+}
+
+func pageValue(p: Page<P>) -> i64
+    allow: []
+{
+    var v: i64 = 0
+    match p { Page.Ready(r) => {
+        v = r.x * 10 + r.y
+    } Page.Empty => {
+        v = -1
+    } }
+    return v
+}
+
+func points() -> i64
+    memory: heap
+    allow: []
+{
+    let xs: List<P> = List.new()
+    always {
+        xs.free()
+    }
+    xs.add(P { x: 1, y: 2 })
+    xs.add(P { x: 3, y: 4 })
+    var s: i64 = 0
+    for p in xs {
+        s = s + p.x * 10 + p.y
+    }
+    return s
+}
+
+func outcome(ok: bool) -> Result<i64, str>
+    allow: []
+{
+    if ok {
+        return Result.Ok(7)
+    }
+    return Result.Err("bad")
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    send chain() to console
+    send pageValue(Page.Ready(P { x: 4, y: 2 })) to console
+    send points() to console
+    match outcome(false) { Result.Ok(v) => {
+        send v to console
+    } Result.Err(e) => {
+        send e to console
+    } }
+    let base: i64 = 5
+    let addBase = fn(k: i64) -> i64 => k + base
+    let r = addBase(10)
+    send r to console
+}

@@ -1,0 +1,8 @@
+// expect-reject: E0404
+// Regression (Round 6): blocking Lock operations are rejected in an `every:` task.
+module examples.guarantee_rover.negative.n91
+import hal.{console}
+task ctl every: 10.ms allow: [console] {
+    let c: Lock<i64> = Lock.new(0)
+    send c.update(fn(x: i64) -> i64 => x + 1) to console
+}

@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use mulk_ast::*;
 
+use crate::ir::{lower_to_mulk_ir, verify_mulk_ir, IrModule, IrType};
+
 pub fn resolve_target_triple(target: Option<&str>) -> &'static str {
     match target {
         Some("x86_64-linux") | Some("x86_64-unknown-linux-gnu") => "x86_64-unknown-linux-gnu",
@@ -25,22 +27,115 @@ pub fn resolve_target_triple(target: Option<&str>) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LlType {
     I64,
     F64,
     I1,
+    Ptr,
+    Opt(Box<LlType>),
+    Fn(Vec<LlType>, Box<LlType>),
+    Struct(String),
+    Enum(String),
+    List(Box<LlType>),
+    Map(Box<LlType>, Box<LlType>),
+    Set(Box<LlType>),
+    TextBuf,
+    Bytes,
+    Lock(Box<LlType>),
+    ReadWrite(Box<LlType>),
+    Atomic(Box<LlType>),
     Void,
 }
 
 impl LlType {
-    fn as_ll(self) -> &'static str {
+    fn as_ll(&self) -> String {
         match self {
-            LlType::I64 => "i64",
-            LlType::F64 => "double",
-            LlType::I1 => "i1",
-            LlType::Void => "void",
+            LlType::I64 => "i64".to_string(),
+            LlType::F64 => "double".to_string(),
+            LlType::I1 => "i1".to_string(),
+            LlType::Ptr
+            | LlType::List(_)
+            | LlType::Map(_, _)
+            | LlType::Set(_)
+            | LlType::TextBuf
+            | LlType::Bytes
+            | LlType::Lock(_)
+            | LlType::ReadWrite(_)
+            | LlType::Atomic(_) => "ptr".to_string(),
+            LlType::Opt(_) => "%MulkOpt".to_string(),
+            LlType::Fn(_, _) => "%MulkFn".to_string(),
+            LlType::Struct(n) => format!("%Rec_{}", n),
+            LlType::Enum(n) => format!("%Enum_{}", n),
+            LlType::Void => "void".to_string(),
         }
+    }
+
+    fn zero_lit(&self) -> &'static str {
+        match self {
+            LlType::I64 => "0",
+            LlType::F64 => "0.0",
+            LlType::I1 => "false",
+            LlType::Ptr
+            | LlType::List(_)
+            | LlType::Map(_, _)
+            | LlType::Set(_)
+            | LlType::TextBuf
+            | LlType::Bytes
+            | LlType::Lock(_)
+            | LlType::ReadWrite(_)
+            | LlType::Atomic(_) => "null",
+            LlType::Opt(_) | LlType::Fn(_, _) | LlType::Struct(_) | LlType::Enum(_) => {
+                "zeroinitializer"
+            }
+            LlType::Void => "",
+        }
+    }
+
+    fn mangle_suffix(&self) -> String {
+        match self {
+            LlType::I64 => "i64".to_string(),
+            LlType::F64 => "f64".to_string(),
+            LlType::I1 => "bool".to_string(),
+            LlType::Ptr => "str".to_string(),
+            LlType::Opt(inner) => format!("opt_{}", inner.mangle_suffix()),
+            LlType::Fn(_, r) => format!("fn_{}", r.mangle_suffix()),
+            LlType::Struct(n) | LlType::Enum(n) => n.clone(),
+            LlType::List(e) => format!("list_{}", e.mangle_suffix()),
+            LlType::Map(k, v) => format!("map_{}_{}", k.mangle_suffix(), v.mangle_suffix()),
+            LlType::Set(e) => format!("set_{}", e.mangle_suffix()),
+            LlType::TextBuf => "textbuf".to_string(),
+            LlType::Bytes => "bytes".to_string(),
+            LlType::Lock(v) => format!("lock_{}", v.mangle_suffix()),
+            LlType::ReadWrite(v) => format!("rw_{}", v.mangle_suffix()),
+            LlType::Atomic(v) => format!("atom_{}", v.mangle_suffix()),
+            LlType::Void => "void".to_string(),
+        }
+    }
+}
+
+fn from_ir_type(t: &IrType) -> LlType {
+    match t {
+        IrType::I64 => LlType::I64,
+        IrType::F64 => LlType::F64,
+        IrType::Bool => LlType::I1,
+        IrType::Str => LlType::Ptr,
+        IrType::Void => LlType::Void,
+        IrType::Struct(n) => LlType::Struct(n.clone()),
+        IrType::Enum(n) => LlType::Enum(n.clone()),
+        IrType::List(e) => LlType::List(Box::new(from_ir_type(e))),
+        IrType::Map(k, v) => LlType::Map(Box::new(from_ir_type(k)), Box::new(from_ir_type(v))),
+        IrType::Set(e) => LlType::Set(Box::new(from_ir_type(e))),
+        IrType::TextBuf => LlType::TextBuf,
+        IrType::Bytes => LlType::Bytes,
+        IrType::Lock(v) => LlType::Lock(Box::new(from_ir_type(v))),
+        IrType::ReadWrite(v) => LlType::ReadWrite(Box::new(from_ir_type(v))),
+        IrType::Atomic(v) => LlType::Atomic(Box::new(from_ir_type(v))),
+        IrType::Closure(ps, r) => LlType::Fn(
+            ps.iter().map(from_ir_type).collect(),
+            Box::new(from_ir_type(r)),
+        ),
+        IrType::Opt(inner) => LlType::Opt(Box::new(from_ir_type(inner))),
     }
 }
 
@@ -49,23 +144,79 @@ pub fn emit_llvm_ir(
     imported_modules: &[Module],
     target: Option<&str>,
 ) -> String {
+    let ir = lower_to_mulk_ir(main_module, imported_modules, target);
+    let _ = verify_mulk_ir(&ir, main_module, imported_modules);
     let mut e = LlvmGen {
         out: String::new(),
+        globals: String::new(),
+        extra_defs: String::new(),
+        extra_fns: String::new(),
         tmp: 0,
         lbl: 0,
+        clo_id: 0,
+        par_id: 0,
         locals: HashMap::new(),
         fn_sigs: HashMap::new(),
+        fn_params: HashMap::new(),
+        fn_edit_flags: HashMap::new(),
+        records: HashMap::new(),
+        enums: HashMap::new(),
+        generic_enums: HashMap::new(),
+        enum_variants: HashMap::new(),
+        generic_funcs: HashMap::new(),
+        impl_methods: HashMap::new(),
+        mono_emitted: HashSet::new(),
+        active_tparam_subst: HashMap::new(),
+        loop_stack: Vec::new(),
+        current_ret_ty: LlType::Void,
+        needs_alloc: false,
+        needs_str_rt: false,
+        needs_list_rt: false,
+        needs_map_rt: false,
+        needs_set_rt: false,
+        needs_textbuf_rt: false,
+        needs_lock_rt: false,
+        needs_rw_rt: false,
+        needs_atom_rt: false,
+        needs_pthread: false,
     };
-    e.emit(main_module, imported_modules, resolve_target_triple(target));
+    e.emit(&ir, main_module, imported_modules);
     e.out
 }
 
 struct LlvmGen {
     out: String,
+    globals: String,
+    extra_defs: String,
+    extra_fns: String,
     tmp: usize,
     lbl: usize,
+    clo_id: usize,
+    par_id: usize,
     locals: HashMap<String, (String, LlType)>,
     fn_sigs: HashMap<String, LlType>,
+    fn_params: HashMap<String, Vec<LlType>>,
+    fn_edit_flags: HashMap<String, Vec<bool>>,
+    records: HashMap<String, Vec<(String, LlType)>>,
+    enums: HashMap<String, Vec<String>>,
+    generic_enums: HashMap<String, EnumDecl>,
+    enum_variants: HashMap<String, (String, usize, bool)>,
+    generic_funcs: HashMap<String, FuncDecl>,
+    impl_methods: HashMap<(String, String), FuncDecl>,
+    mono_emitted: HashSet<String>,
+    active_tparam_subst: HashMap<String, LlType>,
+    loop_stack: Vec<(String, String)>,
+    current_ret_ty: LlType,
+    needs_alloc: bool,
+    needs_str_rt: bool,
+    needs_list_rt: bool,
+    needs_map_rt: bool,
+    needs_set_rt: bool,
+    needs_textbuf_rt: bool,
+    needs_lock_rt: bool,
+    needs_rw_rt: bool,
+    needs_atom_rt: bool,
+    needs_pthread: bool,
 }
 
 impl LlvmGen {
@@ -79,40 +230,195 @@ impl LlvmGen {
         format!("{}_{}", prefix, self.lbl)
     }
 
-    fn emit(&mut self, main_module: &Module, imported_modules: &[Module], triple: &str) {
-        let mod_name = main_module
-            .path
-            .as_ref()
-            .map(|p| p.path.join("."))
-            .unwrap_or_else(|| "mulk_module".to_string());
+    fn emit(&mut self, ir: &IrModule, main_module: &Module, imported_modules: &[Module]) {
+        self.out.push_str(&format!("; ModuleID = '{}'\n", ir.name));
+        self.out
+            .push_str(&format!("target triple = \"{}\"\n\n", ir.target_triple));
 
-        self.out.push_str(&format!("; ModuleID = '{}'\n", mod_name));
-        self.out.push_str(&format!("target triple = \"{}\"\n\n", triple));
+        // Common MulkIR structural types in LLVM IR
+        self.out.push_str("%MulkOpt = type { i1, i64 }\n");
+        self.out.push_str("%MulkFn = type { ptr, ptr }\n");
+        self.out.push_str("%MulkList = type { ptr, i64, i64 }\n");
+        self.out
+            .push_str("%MulkMap = type { ptr, ptr, i64, i64 }\n");
+        self.out.push_str("%MulkSet = type { ptr, i64, i64 }\n");
+
+        // Emit MulkIR record struct and enum tagged-union types
+        let mut rec_names: Vec<&String> = ir.records.keys().collect();
+        rec_names.sort();
+        for rn in rec_names {
+            let rdef = &ir.records[rn];
+            let fields_ll: Vec<(String, LlType)> = rdef
+                .fields
+                .iter()
+                .map(|(fnm, fty)| (fnm.clone(), from_ir_type(fty)))
+                .collect();
+            let ft_strs: Vec<String> = fields_ll.iter().map(|(_, t)| t.as_ll()).collect();
+            self.out
+                .push_str(&format!("%Rec_{} = type {{ {} }}\n", rn, ft_strs.join(", ")));
+            self.records.insert(rn.clone(), fields_ll);
+        }
+
+        // Pre-seed generic & concrete enums
+        self.generic_enums.insert(
+            "Result".to_string(),
+            EnumDecl {
+                name: "Result".to_string(),
+                type_params: vec!["T".to_string(), "E".to_string()],
+                variants: vec![
+                    EnumVariant {
+                        name: "Ok".to_string(),
+                        fields: Vec::new(),
+                        span: main_module.span,
+                    },
+                    EnumVariant {
+                        name: "Err".to_string(),
+                        fields: Vec::new(),
+                        span: main_module.span,
+                    },
+                ],
+                span: main_module.span,
+            },
+        );
+        self.generic_enums.insert(
+            "Option".to_string(),
+            EnumDecl {
+                name: "Option".to_string(),
+                type_params: vec!["T".to_string()],
+                variants: vec![
+                    EnumVariant {
+                        name: "Some".to_string(),
+                        fields: Vec::new(),
+                        span: main_module.span,
+                    },
+                    EnumVariant {
+                        name: "None".to_string(),
+                        fields: Vec::new(),
+                        span: main_module.span,
+                    },
+                ],
+                span: main_module.span,
+            },
+        );
+
+        let mut enum_names: Vec<&String> = ir.enums.keys().collect();
+        enum_names.sort();
+        for en in enum_names {
+            let edef = &ir.enums[en];
+            self.out
+                .push_str(&format!("%Enum_{} = type {{ i64, i64 }}\n", en));
+            let mut vnames = Vec::new();
+            for (idx, (vn, pts)) in edef.variants.iter().enumerate() {
+                vnames.push(vn.clone());
+                self.enum_variants
+                    .insert(vn.clone(), (en.clone(), idx, !pts.is_empty()));
+            }
+            self.enums.insert(en.clone(), vnames);
+        }
+        for m in imported_modules.iter().chain(std::iter::once(main_module)) {
+            for item in &m.items {
+                match item {
+                    Item::Enum(e) if !e.type_params.is_empty() => {
+                        self.generic_enums.insert(e.name.clone(), e.clone());
+                    }
+                    Item::Func(f) if !f.type_params.is_empty() => {
+                        self.generic_funcs.insert(f.name.clone(), f.clone());
+                    }
+                    Item::Impl(im) => {
+                        for meth in &im.methods {
+                            self.impl_methods
+                                .insert((im.target.name.clone(), meth.name.clone()), meth.clone());
+                            let m_name = format!("{}_{}", im.target.name, meth.name);
+                            let pts: Vec<LlType> =
+                                meth.params.iter().map(|p| self.map_type_expr(&p.ty)).collect();
+                            let edits: Vec<bool> = meth
+                                .params
+                                .iter()
+                                .map(|p| p.mode == Some(OwnershipMode::Edit))
+                                .collect();
+                            let ret = meth
+                                .return_type
+                                .as_ref()
+                                .map(|t| self.map_type_expr(t))
+                                .unwrap_or(LlType::Void);
+                            self.fn_sigs.insert(m_name.clone(), ret);
+                            self.fn_params.insert(m_name.clone(), pts);
+                            self.fn_edit_flags.insert(m_name, edits);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let type_defs_insert_pos = self.out.len();
+        self.out.push('\n');
+
         self.out.push_str("declare i32 @puts(ptr)\n");
+        self.out.push_str("declare i32 @printf(ptr, ...)\n");
+        self.out.push_str("declare void @abort() noreturn\n");
         self.out.push_str("declare double @mulk_canbus_joint_angles()\n");
         self.out.push_str("declare double @mulk_aipolicy_predict(i64, double)\n");
-        self.out.push_str("declare void @mulk_aead_chacha_seal()\n\n");
+        self.out.push_str("declare void @mulk_aead_chacha_seal()\n");
+        let decls_insert_pos = self.out.len();
+
+        self.globals.push_str(
+            "@.console_pfx = private unnamed_addr constant [11 x i8] c\"[console] \\00\"\n",
+        );
+        self.globals.push_str(
+            "@.fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"\n",
+        );
+        self.globals.push_str(
+            "@.fmt_f64 = private unnamed_addr constant [16 x i8] c\"[console] %.3f\\0A\\00\"\n",
+        );
+        self.globals.push_str(
+            "@.str_true = private unnamed_addr constant [15 x i8] c\"[console] true\\00\"\n",
+        );
+        self.globals.push_str(
+            "@.str_false = private unnamed_addr constant [16 x i8] c\"[console] false\\00\"\n",
+        );
 
         for m in imported_modules.iter().chain(std::iter::once(main_module)) {
             for item in &m.items {
                 if let Item::Func(f) = item {
-                    let ret = f
-                        .return_type
-                        .as_ref()
-                        .map(|t| map_ll_type(&t.name))
-                        .unwrap_or(LlType::Void);
-                    self.fn_sigs.insert(f.name.clone(), ret);
+                    if f.type_params.is_empty() {
+                        let pts: Vec<LlType> =
+                            f.params.iter().map(|p| self.map_type_expr(&p.ty)).collect();
+                        let edits: Vec<bool> = f
+                            .params
+                            .iter()
+                            .map(|p| p.mode == Some(OwnershipMode::Edit))
+                            .collect();
+                        let ret = f
+                            .return_type
+                            .as_ref()
+                            .map(|t| self.map_type_expr(t))
+                            .unwrap_or(LlType::Void);
+                        self.fn_sigs.insert(f.name.clone(), ret);
+                        self.fn_params.insert(f.name.clone(), pts);
+                        self.fn_edit_flags.insert(f.name.clone(), edits);
+                    }
                 }
             }
         }
 
+        let bodies_start = self.out.len();
         let mut emitted_funcs = HashSet::new();
         for m in imported_modules.iter().chain(std::iter::once(main_module)) {
             for item in &m.items {
-                if let Item::Func(f) = item {
-                    if emitted_funcs.insert(f.name.clone()) {
-                        self.emit_func(f);
+                match item {
+                    Item::Func(f) if f.type_params.is_empty() && emitted_funcs.insert(f.name.clone()) => {
+                        let cname = f.name.clone();
+                        self.emit_func(f, &cname);
                     }
+                    Item::Impl(im) => {
+                        for meth in &im.methods {
+                            let mangled = format!("{}_{}", im.target.name, meth.name);
+                            if meth.type_params.is_empty() && emitted_funcs.insert(mangled.clone()) {
+                                self.emit_func(meth, &mangled);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -129,60 +435,723 @@ impl LlvmGen {
 
         self.out.push_str("define i32 @main() {\nentry:\n");
         if let Some(tname) = first_task {
-            self.out.push_str(&format!("  call void @mulk_task_{}()\n", tname));
+            self.out
+                .push_str(&format!("  call void @mulk_task_{}()\n", tname));
         }
         self.out.push_str("  ret i32 0\n}\n");
+
+        // Append extra closure/monomorphized/parallel/container helpers cleanly
+        let rt_helpers = self.build_runtime_helpers();
+        self.out.push_str(&self.extra_fns);
+        self.out.push_str(&rt_helpers);
+
+        let rt_decls = self.build_runtime_decls();
+        let extra_defs = std::mem::take(&mut self.extra_defs);
+        let mut header_patch = String::new();
+        if !self.globals.is_empty() {
+            header_patch.push('\n');
+            header_patch.push_str(&self.globals);
+            header_patch.push('\n');
+        }
+        self.out
+            .insert_str(bodies_start, &format!("{}{}", rt_decls, header_patch));
+        let _ = decls_insert_pos;
+        if !extra_defs.is_empty() {
+            self.out.insert_str(type_defs_insert_pos, &extra_defs);
+        }
     }
 
-    fn emit_func(&mut self, f: &FuncDecl) {
-        self.locals.clear();
+    fn build_runtime_decls(&self) -> String {
+        let mut d = String::new();
+        if self.needs_alloc
+            || self.needs_list_rt
+            || self.needs_map_rt
+            || self.needs_set_rt
+            || self.needs_textbuf_rt
+            || self.needs_lock_rt
+            || self.needs_rw_rt
+            || self.needs_atom_rt
+        {
+            d.push_str("declare ptr @calloc(i64, i64)\n");
+            d.push_str("declare ptr @realloc(ptr, i64)\n");
+            d.push_str("declare void @free(ptr)\n");
+        }
+        if self.needs_str_rt
+            || self.needs_list_rt
+            || self.needs_map_rt
+            || self.needs_set_rt
+            || self.needs_textbuf_rt
+        {
+            d.push_str("declare i32 @strcmp(ptr, ptr)\n");
+            d.push_str("declare i64 @strlen(ptr)\n");
+            d.push_str("declare ptr @memcpy(ptr, ptr, i64)\n");
+            d.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
+        }
+        if self.needs_pthread || self.needs_lock_rt || self.needs_rw_rt {
+            d.push_str("declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
+            d.push_str("declare i32 @pthread_join(ptr, ptr)\n");
+            d.push_str("declare i32 @pthread_mutex_init(ptr, ptr)\n");
+            d.push_str("declare i32 @pthread_mutex_lock(ptr)\n");
+            d.push_str("declare i32 @pthread_mutex_unlock(ptr)\n");
+            d.push_str("declare i32 @pthread_rwlock_init(ptr, ptr)\n");
+            d.push_str("declare i32 @pthread_rwlock_rdlock(ptr)\n");
+            d.push_str("declare i32 @pthread_rwlock_wrlock(ptr)\n");
+            d.push_str("declare i32 @pthread_rwlock_unlock(ptr)\n");
+        }
+        d
+    }
+
+    fn build_runtime_helpers(&self) -> String {
+        let mut h = String::new();
+        let need_eq = self.needs_list_rt || self.needs_map_rt || self.needs_set_rt;
+        if need_eq {
+            h.push_str(
+                r#"
+define internal i1 @__mulk_eq(i64 %a, i64 %b, i1 %is_str) {
+entry:
+  br i1 %is_str, label %s, label %n
+s:
+  %pa = inttoptr i64 %a to ptr
+  %pb = inttoptr i64 %b to ptr
+  %cmp = call i32 @strcmp(ptr %pa, ptr %pb)
+  %sr = icmp eq i32 %cmp, 0
+  ret i1 %sr
+n:
+  %ir = icmp eq i64 %a, %b
+  ret i1 %ir
+}
+"#,
+            );
+        }
+        if self.needs_list_rt {
+            h.push_str(
+                r#"
+define internal ptr @__mulk_list_new() {
+entry:
+  %p = call ptr @calloc(i64 1, i64 24)
+  ret ptr %p
+}
+
+define internal void @__mulk_list_add(ptr %l, i64 %v) {
+entry:
+  %len_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 1
+  %cap_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 2
+  %len = load i64, ptr %len_p
+  %cap = load i64, ptr %cap_p
+  %full = icmp sge i64 %len, %cap
+  br i1 %full, label %grow, label %write
+grow:
+  %is0 = icmp eq i64 %cap, 0
+  %dcap = mul i64 %cap, 2
+  %ncap = select i1 %is0, i64 8, i64 %dcap
+  %data_p0 = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 0
+  %old = load ptr, ptr %data_p0
+  %bytes = mul i64 %ncap, 8
+  %ndata = call ptr @realloc(ptr %old, i64 %bytes)
+  store ptr %ndata, ptr %data_p0
+  store i64 %ncap, ptr %cap_p
+  br label %write
+write:
+  %data_p1 = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 0
+  %data = load ptr, ptr %data_p1
+  %slot = getelementptr inbounds i64, ptr %data, i64 %len
+  store i64 %v, ptr %slot
+  %nlen = add i64 %len, 1
+  store i64 %nlen, ptr %len_p
+  ret void
+}
+
+define internal i64 @__mulk_list_get(ptr %l, i64 %idx) {
+entry:
+  %len_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 1
+  %len = load i64, ptr %len_p
+  %neg = icmp slt i64 %idx, 0
+  %oob = icmp sge i64 %idx, %len
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %trap, label %ok
+trap:
+  call void @abort()
+  unreachable
+ok:
+  %data_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 0
+  %data = load ptr, ptr %data_p
+  %slot = getelementptr inbounds i64, ptr %data, i64 %idx
+  %val = load i64, ptr %slot
+  ret i64 %val
+}
+
+define internal void @__mulk_list_set(ptr %l, i64 %idx, i64 %v) {
+entry:
+  %len_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 1
+  %len = load i64, ptr %len_p
+  %neg = icmp slt i64 %idx, 0
+  %oob = icmp sge i64 %idx, %len
+  %bad = or i1 %neg, %oob
+  br i1 %bad, label %trap, label %ok
+trap:
+  call void @abort()
+  unreachable
+ok:
+  %data_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 0
+  %data = load ptr, ptr %data_p
+  %slot = getelementptr inbounds i64, ptr %data, i64 %idx
+  store i64 %v, ptr %slot
+  ret void
+}
+
+define internal %MulkOpt @__mulk_list_pop(ptr %l) {
+entry:
+  %len_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 1
+  %len = load i64, ptr %len_p
+  %empty = icmp sle i64 %len, 0
+  br i1 %empty, label %none_bb, label %some_bb
+none_bb:
+  ret %MulkOpt zeroinitializer
+some_bb:
+  %nlen = sub i64 %len, 1
+  store i64 %nlen, ptr %len_p
+  %data_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 0
+  %data = load ptr, ptr %data_p
+  %slot = getelementptr inbounds i64, ptr %data, i64 %nlen
+  %val = load i64, ptr %slot
+  %o1 = insertvalue %MulkOpt zeroinitializer, i1 true, 0
+  %o2 = insertvalue %MulkOpt %o1, i64 %val, 1
+  ret %MulkOpt %o2
+}
+
+define internal i1 @__mulk_list_has(ptr %l, i64 %v, i1 %is_str) {
+entry:
+  %len_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 1
+  %len = load i64, ptr %len_p
+  %data_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 0
+  %data = load ptr, ptr %data_p
+  %ip = alloca i64
+  store i64 0, ptr %ip
+  br label %loop
+loop:
+  %i = load i64, ptr %ip
+  %cond = icmp slt i64 %i, %len
+  br i1 %cond, label %body, label %miss
+body:
+  %slot = getelementptr inbounds i64, ptr %data, i64 %i
+  %elem = load i64, ptr %slot
+  %eq = call i1 @__mulk_eq(i64 %elem, i64 %v, i1 %is_str)
+  br i1 %eq, label %hit, label %next
+hit:
+  ret i1 true
+next:
+  %ni = add i64 %i, 1
+  store i64 %ni, ptr %ip
+  br label %loop
+miss:
+  ret i1 false
+}
+
+define internal i64 @__mulk_list_len(ptr %l) {
+entry:
+  %len_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 1
+  %len = load i64, ptr %len_p
+  ret i64 %len
+}
+
+define internal void @__mulk_list_clear(ptr %l) {
+entry:
+  %len_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 1
+  store i64 0, ptr %len_p
+  ret void
+}
+
+define internal void @__mulk_list_free(ptr %l) {
+entry:
+  %data_p = getelementptr inbounds %MulkList, ptr %l, i32 0, i32 0
+  %data = load ptr, ptr %data_p
+  call void @free(ptr %data)
+  call void @free(ptr %l)
+  ret void
+}
+"#,
+            );
+        }
+        if self.needs_map_rt {
+            h.push_str(
+                r#"
+define internal ptr @__mulk_map_new() {
+entry:
+  %p = call ptr @calloc(i64 1, i64 32)
+  ret ptr %p
+}
+
+define internal i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str) {
+entry:
+  %len_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 2
+  %len = load i64, ptr %len_p
+  %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %keys = load ptr, ptr %kp_p
+  %ip = alloca i64
+  store i64 0, ptr %ip
+  br label %loop
+loop:
+  %i = load i64, ptr %ip
+  %cond = icmp slt i64 %i, %len
+  br i1 %cond, label %body, label %miss
+body:
+  %slot = getelementptr inbounds i64, ptr %keys, i64 %i
+  %ck = load i64, ptr %slot
+  %eq = call i1 @__mulk_eq(i64 %ck, i64 %k, i1 %is_str)
+  br i1 %eq, label %hit, label %next
+hit:
+  ret i64 %i
+next:
+  %ni = add i64 %i, 1
+  store i64 %ni, ptr %ip
+  br label %loop
+miss:
+  ret i64 -1
+}
+
+define internal void @__mulk_map_set(ptr %m, i64 %k, i64 %v, i1 %is_str) {
+entry:
+  %idx = call i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str)
+  %found = icmp sge i64 %idx, 0
+  br i1 %found, label %upd, label %ins
+upd:
+  %vp_p0 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %vals0 = load ptr, ptr %vp_p0
+  %vs0 = getelementptr inbounds i64, ptr %vals0, i64 %idx
+  store i64 %v, ptr %vs0
+  ret void
+ins:
+  %len_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 2
+  %cap_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 3
+  %len = load i64, ptr %len_p
+  %cap = load i64, ptr %cap_p
+  %full = icmp sge i64 %len, %cap
+  br i1 %full, label %grow, label %write
+grow:
+  %is0 = icmp eq i64 %cap, 0
+  %dcap = mul i64 %cap, 2
+  %ncap = select i1 %is0, i64 8, i64 %dcap
+  %bytes = mul i64 %ncap, 8
+  %kp_p0 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %vp_p1 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %ok = load ptr, ptr %kp_p0
+  %ov = load ptr, ptr %vp_p1
+  %nk = call ptr @realloc(ptr %ok, i64 %bytes)
+  %nv = call ptr @realloc(ptr %ov, i64 %bytes)
+  store ptr %nk, ptr %kp_p0
+  store ptr %nv, ptr %vp_p1
+  store i64 %ncap, ptr %cap_p
+  br label %write
+write:
+  %kp_p2 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %vp_p2 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %keys2 = load ptr, ptr %kp_p2
+  %vals2 = load ptr, ptr %vp_p2
+  %ks = getelementptr inbounds i64, ptr %keys2, i64 %len
+  %vs = getelementptr inbounds i64, ptr %vals2, i64 %len
+  store i64 %k, ptr %ks
+  store i64 %v, ptr %vs
+  %nlen = add i64 %len, 1
+  store i64 %nlen, ptr %len_p
+  ret void
+}
+
+define internal %MulkOpt @__mulk_map_get(ptr %m, i64 %k, i1 %is_str) {
+entry:
+  %idx = call i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str)
+  %miss = icmp slt i64 %idx, 0
+  br i1 %miss, label %none_bb, label %some_bb
+none_bb:
+  ret %MulkOpt zeroinitializer
+some_bb:
+  %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %vals = load ptr, ptr %vp_p
+  %vs = getelementptr inbounds i64, ptr %vals, i64 %idx
+  %val = load i64, ptr %vs
+  %o1 = insertvalue %MulkOpt zeroinitializer, i1 true, 0
+  %o2 = insertvalue %MulkOpt %o1, i64 %val, 1
+  ret %MulkOpt %o2
+}
+
+define internal i64 @__mulk_map_get_or(ptr %m, i64 %k, i64 %fb, i1 %is_str) {
+entry:
+  %o = call %MulkOpt @__mulk_map_get(ptr %m, i64 %k, i1 %is_str)
+  %hv = extractvalue %MulkOpt %o, 0
+  %ov = extractvalue %MulkOpt %o, 1
+  %res = select i1 %hv, i64 %ov, i64 %fb
+  ret i64 %res
+}
+
+define internal i1 @__mulk_map_has(ptr %m, i64 %k, i1 %is_str) {
+entry:
+  %idx = call i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str)
+  %r = icmp sge i64 %idx, 0
+  ret i1 %r
+}
+
+define internal i1 @__mulk_map_remove(ptr %m, i64 %k, i1 %is_str) {
+entry:
+  %idx = call i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str)
+  %miss = icmp slt i64 %idx, 0
+  br i1 %miss, label %no, label %yes
+no:
+  ret i1 false
+yes:
+  %len_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 2
+  %len = load i64, ptr %len_p
+  %nlen = sub i64 %len, 1
+  %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %keys = load ptr, ptr %kp_p
+  %vals = load ptr, ptr %vp_p
+  %lk_p = getelementptr inbounds i64, ptr %keys, i64 %nlen
+  %lv_p = getelementptr inbounds i64, ptr %vals, i64 %nlen
+  %lk = load i64, ptr %lk_p
+  %lv = load i64, ptr %lv_p
+  %dk_p = getelementptr inbounds i64, ptr %keys, i64 %idx
+  %dv_p = getelementptr inbounds i64, ptr %vals, i64 %idx
+  store i64 %lk, ptr %dk_p
+  store i64 %lv, ptr %dv_p
+  store i64 %nlen, ptr %len_p
+  ret i1 true
+}
+
+define internal i64 @__mulk_map_len(ptr %m) {
+entry:
+  %len_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 2
+  %len = load i64, ptr %len_p
+  ret i64 %len
+}
+
+define internal void @__mulk_map_free(ptr %m) {
+entry:
+  %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %keys = load ptr, ptr %kp_p
+  %vals = load ptr, ptr %vp_p
+  call void @free(ptr %keys)
+  call void @free(ptr %vals)
+  call void @free(ptr %m)
+  ret void
+}
+"#,
+            );
+        }
+        if self.needs_set_rt {
+            h.push_str(
+                r#"
+define internal i1 @__mulk_set_add(ptr %s, i64 %v, i1 %is_str) {
+entry:
+  %has = call i1 @__mulk_list_has(ptr %s, i64 %v, i1 %is_str)
+  br i1 %has, label %dup, label %add_bb
+dup:
+  ret i1 false
+add_bb:
+  call void @__mulk_list_add(ptr %s, i64 %v)
+  ret i1 true
+}
+"#,
+            );
+        }
+        if self.needs_lock_rt {
+            h.push_str(
+                r#"
+define internal ptr @__mulk_lock_new(i64 %init) {
+entry:
+  %p = call ptr @calloc(i64 1, i64 72)
+  call i32 @pthread_mutex_init(ptr %p, ptr null)
+  %vp = getelementptr inbounds i8, ptr %p, i64 64
+  store i64 %init, ptr %vp
+  ret ptr %p
+}
+
+define internal i64 @__mulk_lock_get(ptr %p) {
+entry:
+  call i32 @pthread_mutex_lock(ptr %p)
+  %vp = getelementptr inbounds i8, ptr %p, i64 64
+  %v = load i64, ptr %vp
+  call i32 @pthread_mutex_unlock(ptr %p)
+  ret i64 %v
+}
+
+define internal void @__mulk_lock_set(ptr %p, i64 %v) {
+entry:
+  call i32 @pthread_mutex_lock(ptr %p)
+  %vp = getelementptr inbounds i8, ptr %p, i64 64
+  store i64 %v, ptr %vp
+  call i32 @pthread_mutex_unlock(ptr %p)
+  ret void
+}
+"#,
+            );
+        }
+        if self.needs_atom_rt {
+            h.push_str(
+                r#"
+define internal ptr @__mulk_atom_new(i64 %init) {
+entry:
+  %p = call ptr @calloc(i64 1, i64 8)
+  store atomic i64 %init, ptr %p seq_cst, align 8
+  ret ptr %p
+}
+"#,
+            );
+        }
+        h
+    }
+
+    fn ensure_enum_instantiation(&mut self, base: &str, args_ty: &[LlType]) -> LlType {
+        if base == "Option" {
+            let inner = args_ty.first().cloned().unwrap_or(LlType::I64);
+            return LlType::Opt(Box::new(inner));
+        }
+        let sfx: Vec<String> = args_ty.iter().map(LlType::mangle_suffix).collect();
+        let mangled = if sfx.is_empty() {
+            base.to_string()
+        } else {
+            format!("{}_{}", base, sfx.join("_"))
+        };
+        if !self.enums.contains_key(&mangled) {
+            if let Some(ed) = self.generic_enums.get(base).cloned() {
+                self.extra_defs
+                    .push_str(&format!("%Enum_{} = type {{ i64, i64 }}\n", mangled));
+                let mut vnames = Vec::new();
+                for (idx, v) in ed.variants.iter().enumerate() {
+                    vnames.push(v.name.clone());
+                    self.enum_variants.insert(
+                        format!("{}.{}", mangled, v.name),
+                        (mangled.clone(), idx, !v.fields.is_empty()),
+                    );
+                    self.enum_variants.insert(
+                        v.name.clone(),
+                        (mangled.clone(), idx, !v.fields.is_empty()),
+                    );
+                }
+                self.enums.insert(mangled.clone(), vnames);
+            }
+        }
+        LlType::Enum(mangled)
+    }
+
+    fn map_type_expr(&mut self, ty: &TypeExpr) -> LlType {
+        if let Some(sub) = self.active_tparam_subst.get(&ty.name) {
+            return sub.clone();
+        }
+        if mulk_ast::si_unit_scale_offset(&ty.name).is_some() {
+            return LlType::F64;
+        }
+        let base = match ty.name.as_str() {
+            "List" => {
+                self.needs_list_rt = true;
+                self.needs_alloc = true;
+                let elem = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                LlType::List(Box::new(elem))
+            }
+            "Map" => {
+                self.needs_map_rt = true;
+                self.needs_alloc = true;
+                let k = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::Ptr);
+                let v = ty
+                    .generics
+                    .get(1)
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                LlType::Map(Box::new(k), Box::new(v))
+            }
+            "Set" => {
+                self.needs_set_rt = true;
+                self.needs_list_rt = true;
+                self.needs_alloc = true;
+                let elem = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                LlType::Set(Box::new(elem))
+            }
+            "TextBuf" => LlType::TextBuf,
+            "Bytes" => LlType::Bytes,
+            "Lock" => {
+                self.needs_lock_rt = true;
+                let inner = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                LlType::Lock(Box::new(inner))
+            }
+            "ReadWrite" => {
+                self.needs_rw_rt = true;
+                let inner = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                LlType::ReadWrite(Box::new(inner))
+            }
+            "Atomic" => {
+                self.needs_atom_rt = true;
+                let inner = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                LlType::Atomic(Box::new(inner))
+            }
+            "Fn" if !ty.generics.is_empty() => {
+                let n = ty.generics.len() - 1;
+                let ps = ty.generics[..n]
+                    .iter()
+                    .map(|g| match g {
+                        TypeArg::Type(t) => self.map_type_expr(t),
+                        _ => LlType::I64,
+                    })
+                    .collect();
+                let ret = ty
+                    .generics
+                    .last()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::Void);
+                LlType::Fn(ps, Box::new(ret))
+            }
+            "Option" => {
+                let inner = ty
+                    .generics
+                    .first()
+                    .and_then(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(LlType::I64);
+                return LlType::Opt(Box::new(inner));
+            }
+            n if self.generic_enums.contains_key(n) => {
+                let args: Vec<LlType> = ty
+                    .generics
+                    .iter()
+                    .filter_map(|g| match g {
+                        TypeArg::Type(t) => Some(self.map_type_expr(t)),
+                        _ => None,
+                    })
+                    .collect();
+                self.ensure_enum_instantiation(n, &args)
+            }
+            n if self.records.contains_key(n) => LlType::Struct(n.to_string()),
+            n if self.enums.contains_key(n) => LlType::Enum(n.to_string()),
+            "f16" | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters"
+            | "Seconds" | "Kilograms" | "Kelvin" | "TempC" | "TempF" | "DeltaC"
+            | "DeltaCelsius" => LlType::F64,
+            "bool" => LlType::I1,
+            "str" | "Text" => LlType::Ptr,
+            "Void" | "()" | "void" => LlType::Void,
+            _ => LlType::I64,
+        };
+        if ty.optional {
+            LlType::Opt(Box::new(base))
+        } else {
+            base
+        }
+    }
+
+    fn emit_func(&mut self, f: &FuncDecl, c_name: &str) {
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_tmp = self.tmp;
+        let saved_ret = self.current_ret_ty.clone();
         self.tmp = 0;
         let ret = f
             .return_type
             .as_ref()
-            .map(|t| map_ll_type(&t.name))
+            .map(|t| self.map_type_expr(t))
             .unwrap_or(LlType::Void);
+        self.current_ret_ty = ret.clone();
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|p| format!("{} %arg_{}", map_ll_type(&p.ty.name).as_ll(), p.name))
+            .map(|p| {
+                if p.mode == Some(OwnershipMode::Edit) {
+                    format!("ptr %arg_{}", p.name)
+                } else {
+                    format!("{} %arg_{}", self.map_type_expr(&p.ty).as_ll(), p.name)
+                }
+            })
             .collect();
         self.out.push_str(&format!(
             "define internal {} @{}({}) {{\nentry:\n",
             ret.as_ll(),
-            f.name,
+            c_name,
             params.join(", ")
         ));
 
         for p in &f.params {
-            let ty = map_ll_type(&p.ty.name);
-            let slot = format!("%slot_{}", p.name);
-            self.out
-                .push_str(&format!("  {} = alloca {}\n", slot, ty.as_ll()));
-            self.out.push_str(&format!(
-                "  store {} %arg_{}, ptr {}\n",
-                ty.as_ll(),
-                p.name,
-                slot
-            ));
-            self.locals.insert(p.name.clone(), (slot, ty));
+            let ty = self.map_type_expr(&p.ty);
+            if p.mode == Some(OwnershipMode::Edit) {
+                // `edit` parameters already receive a pointer to caller storage
+                self.locals.insert(p.name.clone(), (format!("%arg_{}", p.name), ty));
+            } else {
+                let slot = format!("%slot_{}", p.name);
+                self.out
+                    .push_str(&format!("  {} = alloca {}\n", slot, ty.as_ll()));
+                self.out.push_str(&format!(
+                    "  store {} %arg_{}, ptr {}\n",
+                    ty.as_ll(),
+                    p.name,
+                    slot
+                ));
+                self.locals.insert(p.name.clone(), (slot, ty));
+            }
         }
 
         let terminated = self.emit_block(&f.body);
         if !terminated {
-            match ret {
-                LlType::Void => self.out.push_str("  ret void\n"),
-                LlType::I64 => self.out.push_str("  ret i64 0\n"),
-                LlType::F64 => self.out.push_str("  ret double 0.0\n"),
-                LlType::I1 => self.out.push_str("  ret i1 false\n"),
+            if ret == LlType::Void {
+                self.out.push_str("  ret void\n");
+            } else {
+                self.out
+                    .push_str(&format!("  ret {} {}\n", ret.as_ll(), ret.zero_lit()));
             }
         }
         self.out.push_str("}\n\n");
+        self.locals = saved_locals;
+        self.tmp = saved_tmp;
+        self.current_ret_ty = saved_ret;
     }
 
     fn emit_task(&mut self, t: &TaskDecl) {
         self.locals.clear();
         self.tmp = 0;
+        self.current_ret_ty = LlType::Void;
         self.out
             .push_str(&format!("define internal void @mulk_task_{}() {{\nentry:\n", t.name));
         let terminated = self.emit_block(&t.body);
@@ -193,12 +1162,186 @@ impl LlvmGen {
     }
 
     fn emit_block(&mut self, block: &Block) -> bool {
+        let saved_locals = self.locals.clone();
         for stmt in &block.stmts {
             if self.emit_stmt(stmt) {
+                self.locals = saved_locals;
                 return true;
             }
         }
+        self.locals = saved_locals;
         false
+    }
+
+    fn pack_i64(&mut self, reg: &str, ty: &LlType) -> String {
+        match ty {
+            LlType::I64 => reg.to_string(),
+            LlType::F64 => {
+                let r = self.next_reg();
+                self.out.push_str(&format!("  {} = bitcast double {} to i64\n", r, reg));
+                r
+            }
+            LlType::I1 => {
+                let r = self.next_reg();
+                self.out.push_str(&format!("  {} = zext i1 {} to i64\n", r, reg));
+                r
+            }
+            LlType::Ptr
+            | LlType::List(_)
+            | LlType::Map(_, _)
+            | LlType::Set(_)
+            | LlType::TextBuf
+            | LlType::Bytes
+            | LlType::Lock(_)
+            | LlType::ReadWrite(_)
+            | LlType::Atomic(_) => {
+                let r = self.next_reg();
+                self.out.push_str(&format!("  {} = ptrtoint ptr {} to i64\n", r, reg));
+                r
+            }
+            _ => "0".to_string(),
+        }
+    }
+
+    fn unpack_i64(&mut self, reg: &str, to: &LlType) -> String {
+        match to {
+            LlType::I64 => reg.to_string(),
+            LlType::F64 => {
+                let r = self.next_reg();
+                self.out.push_str(&format!("  {} = bitcast i64 {} to double\n", r, reg));
+                r
+            }
+            LlType::I1 => {
+                let r = self.next_reg();
+                self.out.push_str(&format!("  {} = trunc i64 {} to i1\n", r, reg));
+                r
+            }
+            LlType::Ptr
+            | LlType::List(_)
+            | LlType::Map(_, _)
+            | LlType::Set(_)
+            | LlType::TextBuf
+            | LlType::Bytes
+            | LlType::Lock(_)
+            | LlType::ReadWrite(_)
+            | LlType::Atomic(_) => {
+                let r = self.next_reg();
+                self.out.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", r, reg));
+                r
+            }
+            _ => reg.to_string(),
+        }
+    }
+
+    fn emit_assert_fail_check(&mut self, cond_reg: &str) {
+        let ok_lbl = self.next_lbl("assert_ok");
+        let fail_lbl = self.next_lbl("assert_fail");
+        self.out.push_str(&format!(
+            "  br i1 {}, label %{}, label %{}\n{}:\n  call void @abort()\n  unreachable\n{}:\n",
+            cond_reg, ok_lbl, fail_lbl, fail_lbl, ok_lbl
+        ));
+    }
+
+    fn emit_parallel_block(&mut self, body: &Block) {
+        self.needs_pthread = true;
+        let id = self.par_id;
+        self.par_id += 1;
+        let mut caps: Vec<(String, LlType)> = self
+            .locals
+            .iter()
+            .map(|(k, (_, t))| (k.clone(), t.clone()))
+            .collect();
+        caps.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let ctx_ty = format!("%ParCtx_{}", id);
+        if caps.is_empty() {
+            self.extra_defs.push_str(&format!("{} = type {{ i64 }}\n", ctx_ty));
+        } else {
+            let fs = vec!["ptr"; caps.len()];
+            self.extra_defs
+                .push_str(&format!("{} = type {{ {} }}\n", ctx_ty, fs.join(", ")));
+        }
+
+        let ctx_slot = self.next_reg();
+        self.out.push_str(&format!("  {} = alloca {}\n", ctx_slot, ctx_ty));
+        for (idx, (vn, _)) in caps.iter().enumerate() {
+            let slot_ptr = self.locals[vn].0.clone();
+            let fp = self.next_reg();
+            self.out.push_str(&format!(
+                "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}\n",
+                fp, ctx_ty, ctx_slot, idx
+            ));
+            self.out.push_str(&format!("  store ptr {}, ptr {}\n", slot_ptr, fp));
+        }
+
+        let branch_count = body.stmts.len();
+        let saved_locals = self.locals.clone();
+        let saved_tmp = self.tmp;
+        let saved_ret = self.current_ret_ty.clone();
+        let saved_out = std::mem::take(&mut self.out);
+
+        for (bidx, branch) in body.stmts.iter().enumerate() {
+            self.out.clear();
+            self.locals.clear();
+            self.tmp = 0;
+            self.current_ret_ty = LlType::Void;
+            self.out.push_str(&format!(
+                "define internal ptr @__mulk_par_{}_{}(ptr %__raw) {{\nentry:\n",
+                id, bidx
+            ));
+            for (ci, (vn, ty)) in caps.iter().enumerate() {
+                let fp = self.next_reg();
+                let ptr_reg = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = getelementptr inbounds {}, ptr %__raw, i32 0, i32 {}\n",
+                    fp, ctx_ty, ci
+                ));
+                self.out
+                    .push_str(&format!("  {} = load ptr, ptr {}\n", ptr_reg, fp));
+                self.locals.insert(vn.clone(), (ptr_reg, ty.clone()));
+            }
+            let term = self.emit_stmt(branch);
+            if !term {
+                self.out.push_str("  ret ptr null\n");
+            }
+            self.out.push_str("}\n\n");
+            let bcode = std::mem::take(&mut self.out);
+            self.extra_fns.push_str(&bcode);
+        }
+
+        self.out = saved_out;
+        self.locals = saved_locals;
+        self.tmp = saved_tmp;
+        self.current_ret_ty = saved_ret;
+
+        let tids_slot = self.next_reg();
+        self.out
+            .push_str(&format!("  {} = alloca [{} x ptr]\n", tids_slot, branch_count));
+        for bidx in 0..branch_count {
+            let tid_p = self.next_reg();
+            self.out.push_str(&format!(
+                "  {} = getelementptr inbounds [{} x ptr], ptr {}, i32 0, i32 {}\n",
+                tid_p, branch_count, tids_slot, bidx
+            ));
+            let _ = self.next_reg();
+            self.out.push_str(&format!(
+                "  call i32 @pthread_create(ptr {}, ptr null, ptr @__mulk_par_{}_{}, ptr {})\n",
+                tid_p, id, bidx, ctx_slot
+            ));
+        }
+        for bidx in 0..branch_count {
+            let tid_p = self.next_reg();
+            let tid_v = self.next_reg();
+            self.out.push_str(&format!(
+                "  {} = getelementptr inbounds [{} x ptr], ptr {}, i32 0, i32 {}\n",
+                tid_p, branch_count, tids_slot, bidx
+            ));
+            self.out
+                .push_str(&format!("  {} = load ptr, ptr {}\n", tid_v, tid_p));
+            let _ = self.next_reg();
+            self.out
+                .push_str(&format!("  call i32 @pthread_join(ptr {}, ptr null)\n", tid_v));
+        }
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) -> bool {
@@ -209,12 +1352,12 @@ impl LlvmGen {
                 let (val_reg, inferred_ty) = self.emit_expr(value);
                 let final_ty = ty
                     .as_ref()
-                    .map(|t| map_ll_type(&t.name))
-                    .unwrap_or(inferred_ty);
+                    .map(|t| self.map_type_expr(t))
+                    .unwrap_or(inferred_ty.clone());
                 let slot = self.next_reg();
                 self.out
                     .push_str(&format!("  {} = alloca {}\n", slot, final_ty.as_ll()));
-                let coerced = self.coerce(&val_reg, inferred_ty, final_ty);
+                let coerced = self.coerce(&val_reg, &inferred_ty, &final_ty);
                 self.out.push_str(&format!(
                     "  store {} {}, ptr {}\n",
                     final_ty.as_ll(),
@@ -226,25 +1369,74 @@ impl LlvmGen {
             }
             Stmt::Assign { target, value, .. } => {
                 let (val_reg, val_ty) = self.emit_expr(value);
-                if let ExprKind::Ident(name) = &target.kind {
-                    if let Some((slot, slot_ty)) = self.locals.get(name).cloned() {
-                        let coerced = self.coerce(&val_reg, val_ty, slot_ty);
-                        self.out.push_str(&format!(
-                            "  store {} {}, ptr {}\n",
-                            slot_ty.as_ll(),
-                            coerced,
-                            slot
-                        ));
+                match &target.kind {
+                    ExprKind::Ident(name) => {
+                        if let Some((slot, slot_ty)) = self.locals.get(name).cloned() {
+                            let coerced = self.coerce(&val_reg, &val_ty, &slot_ty);
+                            self.out.push_str(&format!(
+                                "  store {} {}, ptr {}\n",
+                                slot_ty.as_ll(),
+                                coerced,
+                                slot
+                            ));
+                        }
                     }
+                    ExprKind::Member {
+                        target: obj,
+                        member,
+                    } => {
+                        if let ExprKind::Ident(var_name) = &obj.kind {
+                            if let Some((slot, LlType::Struct(rec_name))) =
+                                self.locals.get(var_name).cloned()
+                            {
+                                if let Some(fields) = self.records.get(&rec_name).cloned() {
+                                    if let Some((fidx, (_, fty))) = fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, (fnm, _))| fnm == member)
+                                    {
+                                        let fptr = self.next_reg();
+                                        self.out.push_str(&format!(
+                                            "  {} = getelementptr inbounds %Rec_{}, ptr {}, i32 0, i32 {}\n",
+                                            fptr, rec_name, slot, fidx
+                                        ));
+                                        let coerced = self.coerce(&val_reg, &val_ty, fty);
+                                        self.out.push_str(&format!(
+                                            "  store {} {}, ptr {}\n",
+                                            fty.as_ll(),
+                                            coerced,
+                                            fptr
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 false
             }
             Stmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    let (reg, ty) = self.emit_expr(v);
-                    self.out.push_str(&format!("  ret {} {}\n", ty.as_ll(), reg));
-                } else {
+                if self.current_ret_ty == LlType::Void {
+                    if let Some(v) = value {
+                        let _ = self.emit_expr(v);
+                    }
                     self.out.push_str("  ret void\n");
+                } else if let Some(v) = value {
+                    let (reg, ty) = self.emit_expr(v);
+                    let target_ty = self.current_ret_ty.clone();
+                    let coerced = self.coerce(&reg, &ty, &target_ty);
+                    self.out.push_str(&format!(
+                        "  ret {} {}\n",
+                        target_ty.as_ll(),
+                        coerced
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "  ret {} {}\n",
+                        self.current_ret_ty.as_ll(),
+                        self.current_ret_ty.zero_lit()
+                    ));
                 }
                 true
             }
@@ -255,7 +1447,7 @@ impl LlvmGen {
                 ..
             } => {
                 let (creg, cty) = self.emit_expr(cond);
-                let cbool = self.coerce(&creg, cty, LlType::I1);
+                let cbool = self.coerce(&creg, &cty, &LlType::I1);
                 let then_lbl = self.next_lbl("then");
                 let else_lbl = self.next_lbl("else");
                 let merge_lbl = self.next_lbl("merge");
@@ -295,8 +1487,216 @@ impl LlvmGen {
                 self.out.push_str(&format!("{}:\n", merge_lbl));
                 false
             }
-            Stmt::Send { value, .. } | Stmt::Expr { expr: value, .. } => {
+            Stmt::IfLet {
+                name,
+                expr,
+                then_block,
+                else_block,
+                ..
+            } => {
+                let (oreg, oty) = self.emit_expr(expr);
+                let inner_ty = match &oty {
+                    LlType::Opt(inner) => *inner.clone(),
+                    _ => LlType::I64,
+                };
+                let hv = self.next_reg();
+                let raw_v = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 0\n", hv, oreg));
+                self.out
+                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 1\n", raw_v, oreg));
+                let then_lbl = self.next_lbl("iflet_then");
+                let else_lbl = self.next_lbl("iflet_else");
+                let merge_lbl = self.next_lbl("iflet_end");
+                if else_block.is_some() {
+                    self.out.push_str(&format!(
+                        "  br i1 {}, label %{}, label %{}\n",
+                        hv, then_lbl, else_lbl
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "  br i1 {}, label %{}, label %{}\n",
+                        hv, then_lbl, merge_lbl
+                    ));
+                }
+                self.out.push_str(&format!("{}:\n", then_lbl));
+                let unp = self.unpack_i64(&raw_v, &inner_ty);
+                let bslot = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = alloca {}\n", bslot, inner_ty.as_ll()));
+                self.out.push_str(&format!(
+                    "  store {} {}, ptr {}\n",
+                    inner_ty.as_ll(),
+                    unp,
+                    bslot
+                ));
+                let saved_locals = self.locals.clone();
+                self.locals.insert(name.clone(), (bslot, inner_ty));
+                let t_term = self.emit_block(then_block);
+                self.locals = saved_locals;
+                if !t_term {
+                    self.out.push_str(&format!("  br label %{}\n", merge_lbl));
+                }
+                let e_term = if let Some(eb) = else_block {
+                    self.out.push_str(&format!("{}:\n", else_lbl));
+                    let et = self.emit_block(eb);
+                    if !et {
+                        self.out.push_str(&format!("  br label %{}\n", merge_lbl));
+                    }
+                    et
+                } else {
+                    false
+                };
+                if t_term && e_term && else_block.is_some() {
+                    return true;
+                }
+                self.out.push_str(&format!("{}:\n", merge_lbl));
+                false
+            }
+            Stmt::Send { value, target, .. } => {
+                if let ExprKind::Ident(tname) = &target.kind {
+                    if tname == "console" {
+                        let (r, ty) = self.emit_expr(value);
+                        match ty {
+                            LlType::Ptr => {
+                                let pfx = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  {} = getelementptr inbounds [11 x i8], ptr @.console_pfx, i64 0, i64 0\n",
+                                    pfx
+                                ));
+                                let _ = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  call i32 (ptr, ...) @printf(ptr {})\n",
+                                    pfx
+                                ));
+                                let _ = self.next_reg();
+                                self.out.push_str(&format!("  call i32 @puts(ptr {})\n", r));
+                            }
+                            LlType::I64 => {
+                                let gep = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  {} = getelementptr inbounds [16 x i8], ptr @.fmt_i64, i64 0, i64 0\n",
+                                    gep
+                                ));
+                                let _ = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  call i32 (ptr, ...) @printf(ptr {}, i64 {})\n",
+                                    gep, r
+                                ));
+                            }
+                            LlType::F64 => {
+                                let gep = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  {} = getelementptr inbounds [16 x i8], ptr @.fmt_f64, i64 0, i64 0\n",
+                                    gep
+                                ));
+                                let _ = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  call i32 (ptr, ...) @printf(ptr {}, double {})\n",
+                                    gep, r
+                                ));
+                            }
+                            LlType::I1 => {
+                                let t_ptr = self.next_reg();
+                                let f_ptr = self.next_reg();
+                                let sel = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  {} = getelementptr inbounds [15 x i8], ptr @.str_true, i64 0, i64 0\n",
+                                    t_ptr
+                                ));
+                                self.out.push_str(&format!(
+                                    "  {} = getelementptr inbounds [16 x i8], ptr @.str_false, i64 0, i64 0\n",
+                                    f_ptr
+                                ));
+                                self.out.push_str(&format!(
+                                    "  {} = select i1 {}, ptr {}, ptr {}\n",
+                                    sel, r, t_ptr, f_ptr
+                                ));
+                                let _ = self.next_reg();
+                                self.out
+                                    .push_str(&format!("  call i32 @puts(ptr {})\n", sel));
+                            }
+                            _ => {}
+                        }
+                        return false;
+                    }
+                }
                 let _ = self.emit_expr(value);
+                false
+            }
+            Stmt::Expr { expr: value, .. } => {
+                let _ = self.emit_expr(value);
+                false
+            }
+            Stmt::ForEach {
+                var, iter, body, ..
+            } => {
+                let (it_reg, it_ty) = self.emit_expr(iter);
+                let elem_ty = match it_ty {
+                    LlType::List(e) | LlType::Set(e) => *e,
+                    _ => LlType::I64,
+                };
+                self.needs_list_rt = true;
+                self.needs_alloc = true;
+                let len_reg = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = call i64 @__mulk_list_len(ptr {})\n",
+                    len_reg, it_reg
+                ));
+                let idx_slot = self.next_reg();
+                self.out.push_str(&format!("  {} = alloca i64\n", idx_slot));
+                self.out.push_str(&format!("  store i64 0, ptr {}\n", idx_slot));
+
+                let cond_lbl = self.next_lbl("fe_cond");
+                let body_lbl = self.next_lbl("fe_body");
+                let step_lbl = self.next_lbl("fe_step");
+                let end_lbl = self.next_lbl("fe_end");
+
+                self.out.push_str(&format!("  br label %{}\n{}:\n", cond_lbl, cond_lbl));
+                let cur_i = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = load i64, ptr {}\n", cur_i, idx_slot));
+                let cmp = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = icmp slt i64 {}, {}\n", cmp, cur_i, len_reg));
+                self.out.push_str(&format!(
+                    "  br i1 {}, label %{}, label %{}\n{}:\n",
+                    cmp, body_lbl, end_lbl, body_lbl
+                ));
+
+                let raw_el = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = call i64 @__mulk_list_get(ptr {}, i64 {})\n",
+                    raw_el, it_reg, cur_i
+                ));
+                let unp = self.unpack_i64(&raw_el, &elem_ty);
+                let vslot = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = alloca {}\n", vslot, elem_ty.as_ll()));
+                self.out.push_str(&format!(
+                    "  store {} {}, ptr {}\n",
+                    elem_ty.as_ll(),
+                    unp,
+                    vslot
+                ));
+                let saved_locals = self.locals.clone();
+                self.locals.insert(var.clone(), (vslot, elem_ty));
+                self.loop_stack.push((step_lbl.clone(), end_lbl.clone()));
+                let bterm = self.emit_block(body);
+                self.loop_stack.pop();
+                self.locals = saved_locals;
+                if !bterm {
+                    self.out.push_str(&format!("  br label %{}\n", step_lbl));
+                }
+                self.out.push_str(&format!("{}:\n", step_lbl));
+                let ci2 = self.next_reg();
+                let ni = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = load i64, ptr {}\n", ci2, idx_slot));
+                self.out
+                    .push_str(&format!("  {} = add i64 {}, 1\n", ni, ci2));
+                self.out
+                    .push_str(&format!("  store i64 {}, ptr {}\n  br label %{}\n{}:\n", ni, idx_slot, cond_lbl, end_lbl));
                 false
             }
             Stmt::For {
@@ -309,17 +1709,19 @@ impl LlvmGen {
             } => {
                 let (sreg, sty) = self.emit_expr(start);
                 let (ereg, ety) = self.emit_expr(end);
-                let s64 = self.coerce(&sreg, sty, LlType::I64);
-                let e64 = self.coerce(&ereg, ety, LlType::I64);
+                let s64 = self.coerce(&sreg, &sty, &LlType::I64);
+                let e64 = self.coerce(&ereg, &ety, &LlType::I64);
                 let idx_slot = self.next_reg();
                 self.out.push_str(&format!("  {} = alloca i64\n", idx_slot));
                 self.out
                     .push_str(&format!("  store i64 {}, ptr {}\n", s64, idx_slot));
+                let saved_locals = self.locals.clone();
                 self.locals
                     .insert(var.clone(), (idx_slot.clone(), LlType::I64));
 
                 let cond_lbl = self.next_lbl("for_cond");
                 let body_lbl = self.next_lbl("for_body");
+                let step_lbl = self.next_lbl("for_step");
                 let end_lbl = self.next_lbl("for_end");
 
                 self.out.push_str(&format!("  br label %{}\n", cond_lbl));
@@ -338,17 +1740,24 @@ impl LlvmGen {
                     cmp, body_lbl, end_lbl
                 ));
                 self.out.push_str(&format!("{}:\n", body_lbl));
-                if !self.emit_block(body) {
-                    let cur2 = self.next_reg();
-                    let next = self.next_reg();
-                    self.out
-                        .push_str(&format!("  {} = load i64, ptr {}\n", cur2, idx_slot));
-                    self.out
-                        .push_str(&format!("  {} = add i64 {}, 1\n", next, cur2));
-                    self.out
-                        .push_str(&format!("  store i64 {}, ptr {}\n", next, idx_slot));
-                    self.out.push_str(&format!("  br label %{}\n", cond_lbl));
+                self.loop_stack
+                    .push((step_lbl.clone(), end_lbl.clone()));
+                let body_term = self.emit_block(body);
+                self.loop_stack.pop();
+                self.locals = saved_locals;
+                if !body_term {
+                    self.out.push_str(&format!("  br label %{}\n", step_lbl));
                 }
+                self.out.push_str(&format!("{}:\n", step_lbl));
+                let cur2 = self.next_reg();
+                let next = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = load i64, ptr {}\n", cur2, idx_slot));
+                self.out
+                    .push_str(&format!("  {} = add i64 {}, 1\n", next, cur2));
+                self.out
+                    .push_str(&format!("  store i64 {}, ptr {}\n", next, idx_slot));
+                self.out.push_str(&format!("  br label %{}\n", cond_lbl));
                 self.out.push_str(&format!("{}:\n", end_lbl));
                 false
             }
@@ -359,48 +1768,230 @@ impl LlvmGen {
                 self.out.push_str(&format!("  br label %{}\n", cond_lbl));
                 self.out.push_str(&format!("{}:\n", cond_lbl));
                 let (creg, cty) = self.emit_expr(cond);
-                let cbool = match cty {
-                    LlType::I1 => creg,
-                    _ => {
-                        let cmp = self.next_reg();
-                        self.out.push_str(&format!("  {} = icmp ne {} {}, 0\n", cmp, cty.as_ll(), creg));
-                        cmp
-                    }
-                };
-                self.out.push_str(&format!("  br i1 {}, label %{}, label %{}\n", cbool, body_lbl, end_lbl));
+                let cbool = self.coerce(&creg, &cty, &LlType::I1);
+                self.out.push_str(&format!(
+                    "  br i1 {}, label %{}, label %{}\n",
+                    cbool, body_lbl, end_lbl
+                ));
                 self.out.push_str(&format!("{}:\n", body_lbl));
-                if !self.emit_block(body) {
+                self.loop_stack
+                    .push((cond_lbl.clone(), end_lbl.clone()));
+                let body_term = self.emit_block(body);
+                self.loop_stack.pop();
+                if !body_term {
                     self.out.push_str(&format!("  br label %{}\n", cond_lbl));
                 }
                 self.out.push_str(&format!("{}:\n", end_lbl));
                 false
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } => false,
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } => self.emit_block(b),
-            Stmt::IfLet {
-                then_block,
-                else_block,
-                ..
-            } => {
-                let t = self.emit_block(then_block);
-                let e = else_block.as_ref().is_some_and(|b| self.emit_block(b));
-                t && e
+            Stmt::Break { .. } => {
+                if let Some((_, break_lbl)) = self.loop_stack.last().cloned() {
+                    self.out.push_str(&format!("  br label %{}\n", break_lbl));
+                    return true;
+                }
+                false
+            }
+            Stmt::Continue { .. } => {
+                if let Some((cont_lbl, _)) = self.loop_stack.last().cloned() {
+                    self.out.push_str(&format!("  br label %{}\n", cont_lbl));
+                    return true;
+                }
+                false
+            }
+            Stmt::Structured { kind, body, .. } => {
+                if matches!(kind, ConcurrencyKind::Parallel | ConcurrencyKind::Race)
+                    && body.stmts.len() > 1
+                {
+                    self.emit_parallel_block(body);
+                    false
+                } else {
+                    self.emit_block(body)
+                }
+            }
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => self.emit_block(b),
+        }
+    }
+
+    fn resolve_enum_variant(&self, pat: &str) -> Option<(String, usize, bool)> {
+        let leaf = pat.rsplit('.').next().unwrap_or(pat);
+        if let Some((en, idx, has_pay)) = self.enum_variants.get(pat) {
+            return Some((en.clone(), *idx, *has_pay));
+        }
+        if let Some((en, idx, has_pay)) = self.enum_variants.get(leaf) {
+            return Some((en.clone(), *idx, *has_pay));
+        }
+        None
+    }
+
+    fn emit_closure(&mut self, params: &[String], param_types: &[Option<TypeExpr>], return_type: &Option<TypeExpr>, body: &Block) -> (String, LlType) {
+        self.needs_alloc = true;
+        let id = self.clo_id;
+        self.clo_id += 1;
+        let ps: Vec<LlType> = params
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                param_types
+                    .get(i)
+                    .and_then(|o| o.as_ref())
+                    .map(|t| self.map_type_expr(t))
+                    .unwrap_or(LlType::I64)
+            })
+            .collect();
+        let ret = return_type
+            .as_ref()
+            .map(|t| self.map_type_expr(t))
+            .unwrap_or(LlType::I64);
+
+        // Capture outer locals
+        let mut caps: Vec<(String, LlType)> = self
+            .locals
+            .iter()
+            .filter(|(k, _)| !params.contains(k))
+            .map(|(k, (_, t))| (k.clone(), t.clone()))
+            .collect();
+        caps.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let env_ty = format!("%CloEnv_{}", id);
+        let env_ptr = if caps.is_empty() {
+            "null".to_string()
+        } else {
+            let fts: Vec<String> = caps.iter().map(|(_, t)| t.as_ll()).collect();
+            self.extra_defs
+                .push_str(&format!("{} = type {{ {} }}\n", env_ty, fts.join(", ")));
+            let sz_ptr = self.next_reg();
+            let sz_i64 = self.next_reg();
+            let ep = self.next_reg();
+            self.out.push_str(&format!(
+                "  {} = getelementptr {}, ptr null, i32 1\n  {} = ptrtoint ptr {} to i64\n  {} = call ptr @calloc(i64 1, i64 {})\n",
+                sz_ptr, env_ty, sz_i64, sz_ptr, ep, sz_i64
+            ));
+            for (ci, (vn, vty)) in caps.iter().enumerate() {
+                let (vslot, _) = self.locals[vn].clone();
+                let loaded = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = load {}, ptr {}\n",
+                    loaded,
+                    vty.as_ll(),
+                    vslot
+                ));
+                let gp = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}\n  store {} {}, ptr {}\n",
+                    gp, env_ty, ep, ci, vty.as_ll(), loaded, gp
+                ));
+            }
+            ep
+        };
+
+        let saved_locals = std::mem::take(&mut self.locals);
+        let saved_tmp = self.tmp;
+        let saved_ret = self.current_ret_ty.clone();
+        let saved_out = std::mem::take(&mut self.out);
+        self.tmp = 0;
+        self.current_ret_ty = ret.clone();
+
+        let mut p_sig = vec!["ptr %__env".to_string()];
+        for (pn, pt) in params.iter().zip(&ps) {
+            p_sig.push(format!("{} %arg_{}", pt.as_ll(), pn));
+        }
+        self.out.push_str(&format!(
+            "define internal {} @__mulk_clo_{}({}) {{\nentry:\n",
+            ret.as_ll(),
+            id,
+            p_sig.join(", ")
+        ));
+        for (ci, (vn, vty)) in caps.iter().enumerate() {
+            let gp = self.next_reg();
+            self.out.push_str(&format!(
+                "  {} = getelementptr inbounds {}, ptr %__env, i32 0, i32 {}\n",
+                gp, env_ty, ci
+            ));
+            self.locals.insert(vn.clone(), (gp, vty.clone()));
+        }
+        for (pn, pt) in params.iter().zip(&ps) {
+            let slot = format!("%slot_{}", pn);
+            self.out.push_str(&format!(
+                "  {} = alloca {}\n  store {} %arg_{}, ptr {}\n",
+                slot,
+                pt.as_ll(),
+                pt.as_ll(),
+                pn,
+                slot
+            ));
+            self.locals.insert(pn.clone(), (slot, pt.clone()));
+        }
+        let mut term = false;
+        if ret != LlType::Void && body.stmts.len() == 1 {
+            if let Some(Stmt::Expr { expr: e, .. }) = body.stmts.last() {
+                let (rv, rt) = self.emit_expr(e);
+                let rc = self.coerce(&rv, &rt, &ret);
+                self.out
+                    .push_str(&format!("  ret {} {}\n", ret.as_ll(), rc));
+                term = true;
             }
         }
+        if !term {
+            term = self.emit_block(body);
+        }
+        if !term {
+            if ret == LlType::Void {
+                self.out.push_str("  ret void\n");
+            } else {
+                self.out
+                    .push_str(&format!("  ret {} {}\n", ret.as_ll(), ret.zero_lit()));
+            }
+        }
+        self.out.push_str("}\n\n");
+        let fn_txt = std::mem::take(&mut self.out);
+        self.extra_fns.push_str(&fn_txt);
+
+        self.out = saved_out;
+        self.locals = saved_locals;
+        self.tmp = saved_tmp;
+        self.current_ret_ty = saved_ret;
+
+        let t1 = self.next_reg();
+        let t2 = self.next_reg();
+        self.out.push_str(&format!(
+            "  {} = insertvalue %MulkFn zeroinitializer, ptr @__mulk_clo_{}, 0\n  {} = insertvalue %MulkFn {}, ptr {}, 1\n",
+            t1, id, t2, t1, env_ptr
+        ));
+        (t2, LlType::Fn(ps, Box::new(ret)))
     }
 
     fn emit_expr(&mut self, expr: &Expr) -> (String, LlType) {
         match &expr.kind {
             ExprKind::Int { raw, unit } => {
                 let clean = raw.replace('_', "");
-                if unit.is_some() {
-                    (format!("{}.0", clean), LlType::F64)
+                if let Some(u) = unit {
+                    let v: f64 = clean.parse().unwrap_or(0.0);
+                    let (scale, off) = mulk_ast::si_unit_scale_offset(u).unwrap_or((1.0, 0.0));
+                    (format!("{:.15e}", v * scale + off), LlType::F64)
                 } else {
                     (clean, LlType::I64)
                 }
             }
-            ExprKind::Float { raw, .. } => (raw.replace('_', ""), LlType::F64),
+            ExprKind::Float { raw, unit } => {
+                let clean = raw.replace('_', "");
+                if let Some(u) = unit {
+                    let v: f64 = clean.parse().unwrap_or(0.0);
+                    let (scale, off) = mulk_ast::si_unit_scale_offset(u).unwrap_or((1.0, 0.0));
+                    (format!("{:.15e}", v * scale + off), LlType::F64)
+                } else {
+                    (clean, LlType::F64)
+                }
+            }
             ExprKind::Bool(b) => (if *b { "true" } else { "false" }.to_string(), LlType::I1),
+            ExprKind::String(s) => {
+                let (sym, byte_len) = self.add_c_string(s);
+                let gep = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = getelementptr inbounds [{} x i8], ptr {}, i64 0, i64 0\n",
+                    gep, byte_len, sym
+                ));
+                (gep, LlType::Ptr)
+            }
             ExprKind::Ident(name) => {
                 if let Some((slot, ty)) = self.locals.get(name).cloned() {
                     let r = self.next_reg();
@@ -411,25 +2002,159 @@ impl LlvmGen {
                     ("0".to_string(), LlType::I64)
                 }
             }
+            ExprKind::LeadingDot(vname) => {
+                if let Some((en, idx, _)) = self.resolve_enum_variant(vname) {
+                    let t1 = self.next_reg();
+                    self.out.push_str(&format!(
+                        "  {} = insertvalue %Enum_{} zeroinitializer, i64 {}, 0\n",
+                        t1, en, idx
+                    ));
+                    (t1, LlType::Enum(en))
+                } else {
+                    ("0".to_string(), LlType::I64)
+                }
+            }
+            ExprKind::Member { target, member } => {
+                if let ExprKind::Ident(en) = &target.kind {
+                    if en == "Option" && member == "None" {
+                        return ("zeroinitializer".to_string(), LlType::Opt(Box::new(LlType::I64)));
+                    }
+                    if let Some(vlist) = self.enums.get(en) {
+                        if let Some(idx) = vlist.iter().position(|v| v == member) {
+                            let t1 = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = insertvalue %Enum_{} zeroinitializer, i64 {}, 0\n",
+                                t1, en, idx
+                            ));
+                            return (t1, LlType::Enum(en.clone()));
+                        }
+                    }
+                }
+                let (obj_reg, obj_ty) = self.emit_expr(target);
+                if let LlType::Struct(rec_name) = obj_ty {
+                    if let Some(fields) = self.records.get(&rec_name).cloned() {
+                        if let Some((idx, (_, fty))) = fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (fnm, _))| fnm == member)
+                        {
+                            let r = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = extractvalue %Rec_{} {}, {}\n",
+                                r, rec_name, obj_reg, idx
+                            ));
+                            return (r, fty.clone());
+                        }
+                    }
+                }
+                ("0".to_string(), LlType::I64)
+            }
+            ExprKind::Index { target, index } => {
+                let (tr, tt) = self.emit_expr(target);
+                let (ir, it) = self.emit_expr(index);
+                let i64_r = self.coerce(&ir, &it, &LlType::I64);
+                if let LlType::List(elem) = tt {
+                    self.needs_list_rt = true;
+                    self.needs_alloc = true;
+                    let raw = self.next_reg();
+                    self.out.push_str(&format!(
+                        "  {} = call i64 @__mulk_list_get(ptr {}, i64 {})\n",
+                        raw, tr, i64_r
+                    ));
+                    let v = self.unpack_i64(&raw, &elem);
+                    return (v, *elem);
+                }
+                ("0".to_string(), LlType::I64)
+            }
+            ExprKind::Coalesce { opt, fallback } => {
+                let (or, ot) = self.emit_expr(opt);
+                let (fr, ft) = self.emit_expr(fallback);
+                let elem_ty = match ot {
+                    LlType::Opt(inner) => *inner,
+                    _ => ft.clone(),
+                };
+                let hv = self.next_reg();
+                let ov_raw = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 0\n", hv, or));
+                self.out
+                    .push_str(&format!("  {} = extractvalue %MulkOpt {}, 1\n", ov_raw, or));
+                let ov = self.unpack_i64(&ov_raw, &elem_ty);
+                let fc = self.coerce(&fr, &ft, &elem_ty);
+                let res = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = select i1 {}, {} {}, {} {}\n",
+                    res,
+                    hv,
+                    elem_ty.as_ll(),
+                    ov,
+                    elem_ty.as_ll(),
+                    fc
+                ));
+                (res, elem_ty)
+            }
+            ExprKind::RecordLit { name, fields } => {
+                if let Some(def_fields) = self.records.get(name).cloned() {
+                    let mut cur = "zeroinitializer".to_string();
+                    for (fname, fexpr) in fields {
+                        let (fr, fty) = self.emit_expr(fexpr);
+                        if let Some((idx, (_, target_fty))) = def_fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (dfn, _))| dfn == fname)
+                        {
+                            let coerced = self.coerce(&fr, &fty, target_fty);
+                            let next = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = insertvalue %Rec_{} {}, {} {}, {}\n",
+                                next,
+                                name,
+                                cur,
+                                target_fty.as_ll(),
+                                coerced,
+                                idx
+                            ));
+                            cur = next;
+                        }
+                    }
+                    (cur, LlType::Struct(name.clone()))
+                } else {
+                    ("0".to_string(), LlType::I64)
+                }
+            }
+            ExprKind::Closure {
+                params,
+                param_types,
+                return_type,
+                body,
+                ..
+            } => self.emit_closure(params, param_types, return_type, body),
+            ExprKind::Block(body) => {
+                let _ = self.emit_block(body);
+                ("0".to_string(), LlType::I64)
+            }
             ExprKind::Paren(inner)
             | ExprKind::Ownership { expr: inner, .. }
             | ExprKind::Secret(inner) => self.emit_expr(inner),
             ExprKind::Unary { op, expr: inner } => {
                 let (r, ty) = self.emit_expr(inner);
                 let out_r = self.next_reg();
-                match (op, ty) {
+                match (op, &ty) {
                     (UnaryOp::Neg, LlType::F64) => {
-                        self.out.push_str(&format!("  {} = fneg double {}\n", out_r, r));
+                        self.out
+                            .push_str(&format!("  {} = fneg double {}\n", out_r, r));
                         (out_r, LlType::F64)
                     }
                     (UnaryOp::Neg, _) => {
-                        let r64 = self.coerce(&r, ty, LlType::I64);
-                        self.out.push_str(&format!("  {} = sub i64 0, {}\n", out_r, r64));
+                        let r64 = self.coerce(&r, &ty, &LlType::I64);
+                        self.out
+                            .push_str(&format!("  {} = sub i64 0, {}\n", out_r, r64));
                         (out_r, LlType::I64)
                     }
                     (UnaryOp::Not, _) => {
-                        let rb = self.coerce(&r, ty, LlType::I1);
-                        self.out.push_str(&format!("  {} = xor i1 {}, true\n", out_r, rb));
+                        let rb = self.coerce(&r, &ty, &LlType::I1);
+                        self.out
+                            .push_str(&format!("  {} = xor i1 {}, true\n", out_r, rb));
                         (out_r, LlType::I1)
                     }
                 }
@@ -448,9 +2173,23 @@ impl LlvmGen {
                         | BinaryOp::Gt
                         | BinaryOp::Ge
                 ) {
+                    if lt == LlType::Ptr && rt == LlType::Ptr && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                        self.needs_str_rt = true;
+                        let cmp = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = call i32 @strcmp(ptr {}, ptr {})\n",
+                            cmp, lr, rr
+                        ));
+                        let pred = if *op == BinaryOp::Eq { "eq" } else { "ne" };
+                        self.out.push_str(&format!(
+                            "  {} = icmp {} i32 {}, 0\n",
+                            out_r, pred, cmp
+                        ));
+                        return (out_r, LlType::I1);
+                    }
                     if is_float {
-                        let lf = self.coerce(&lr, lt, LlType::F64);
-                        let rf = self.coerce(&rr, rt, LlType::F64);
+                        let lf = self.coerce(&lr, &lt, &LlType::F64);
+                        let rf = self.coerce(&rr, &rt, &LlType::F64);
                         let pred = match op {
                             BinaryOp::Eq => "oeq",
                             BinaryOp::Ne => "one",
@@ -464,8 +2203,8 @@ impl LlvmGen {
                             out_r, pred, lf, rf
                         ));
                     } else {
-                        let li = self.coerce(&lr, lt, LlType::I64);
-                        let ri = self.coerce(&rr, rt, LlType::I64);
+                        let li = self.coerce(&lr, &lt, &LlType::I64);
+                        let ri = self.coerce(&rr, &rt, &LlType::I64);
                         let pred = match op {
                             BinaryOp::Eq => "eq",
                             BinaryOp::Ne => "ne",
@@ -483,8 +2222,8 @@ impl LlvmGen {
                 }
 
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    let lb = self.coerce(&lr, lt, LlType::I1);
-                    let rb = self.coerce(&rr, rt, LlType::I1);
+                    let lb = self.coerce(&lr, &lt, &LlType::I1);
+                    let rb = self.coerce(&rr, &rt, &LlType::I1);
                     let inst = if *op == BinaryOp::And { "and" } else { "or" };
                     self.out
                         .push_str(&format!("  {} = {} i1 {}, {}\n", out_r, inst, lb, rb));
@@ -492,8 +2231,19 @@ impl LlvmGen {
                 }
 
                 if is_float {
-                    let lf = self.coerce(&lr, lt, LlType::F64);
-                    let rf = self.coerce(&rr, rt, LlType::F64);
+                    let lf = self.coerce(&lr, &lt, &LlType::F64);
+                    let rf = self.coerce(&rr, &rt, &LlType::F64);
+                    if *op == BinaryOp::Div {
+                        let zero_cmp = self.next_reg();
+                        let trap_lbl = self.next_lbl("fdiv_trap");
+                        let ok_lbl = self.next_lbl("fdiv_ok");
+                        self.out
+                            .push_str(&format!("  {} = fcmp oeq double {}, 0.0\n", zero_cmp, rf));
+                        self.out.push_str(&format!(
+                            "  br i1 {}, label %{}, label %{}\n{}:\n  call void @abort()\n  unreachable\n{}:\n",
+                            zero_cmp, trap_lbl, ok_lbl, trap_lbl, ok_lbl
+                        ));
+                    }
                     let inst = match op {
                         BinaryOp::Add => "fadd",
                         BinaryOp::Sub => "fsub",
@@ -507,8 +2257,19 @@ impl LlvmGen {
                     ));
                     (out_r, LlType::F64)
                 } else {
-                    let li = self.coerce(&lr, lt, LlType::I64);
-                    let ri = self.coerce(&rr, rt, LlType::I64);
+                    let li = self.coerce(&lr, &lt, &LlType::I64);
+                    let ri = self.coerce(&rr, &rt, &LlType::I64);
+                    if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                        let zero_cmp = self.next_reg();
+                        let trap_lbl = self.next_lbl("idiv_trap");
+                        let ok_lbl = self.next_lbl("idiv_ok");
+                        self.out
+                            .push_str(&format!("  {} = icmp eq i64 {}, 0\n", zero_cmp, ri));
+                        self.out.push_str(&format!(
+                            "  br i1 {}, label %{}, label %{}\n{}:\n  call void @abort()\n  unreachable\n{}:\n",
+                            zero_cmp, trap_lbl, ok_lbl, trap_lbl, ok_lbl
+                        ));
+                    }
                     let inst = match op {
                         BinaryOp::Add => "add",
                         BinaryOp::Sub => "sub",
@@ -523,40 +2284,831 @@ impl LlvmGen {
                     (out_r, LlType::I64)
                 }
             }
-            ExprKind::Call { callee, args } => {
-                let mut arg_strs = Vec::new();
-                for a in args {
-                    let (r, ty) = self.emit_expr(&a.value);
-                    arg_strs.push(format!("{} {}", ty.as_ll(), r));
-                }
-                if let ExprKind::Ident(fn_name) = &callee.kind {
-                    if let Some(&ret_ty) = self.fn_sigs.get(fn_name) {
-                        if ret_ty == LlType::Void {
-                            self.out.push_str(&format!(
-                                "  call void @{}({})\n",
-                                fn_name,
-                                arg_strs.join(", ")
-                            ));
-                            return ("0".to_string(), LlType::I64);
-                        }
-                        let r = self.next_reg();
+            ExprKind::Match { subject, arms } => {
+                let (sub_reg, sub_ty) = self.emit_expr(subject);
+                let (tag_reg, payload_reg) = match &sub_ty {
+                    LlType::Enum(en) => {
+                        let tr = self.next_reg();
+                        let pr = self.next_reg();
                         self.out.push_str(&format!(
-                            "  {} = call {} @{}({})\n",
-                            r,
-                            ret_ty.as_ll(),
-                            fn_name,
-                            arg_strs.join(", ")
+                            "  {} = extractvalue %Enum_{} {}, 0\n  {} = extractvalue %Enum_{} {}, 1\n",
+                            tr, en, sub_reg, pr, en, sub_reg
                         ));
-                        return (r, ret_ty);
+                        (tr, pr)
+                    }
+                    LlType::Opt(_) => {
+                        let hv = self.next_reg();
+                        let pr = self.next_reg();
+                        let t64 = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = extractvalue %MulkOpt {}, 0\n  {} = extractvalue %MulkOpt {}, 1\n  {} = select i1 {}, i64 0, i64 1\n",
+                            hv, sub_reg, pr, sub_reg, t64, hv
+                        ));
+                        (t64, pr)
+                    }
+                    _ => (self.coerce(&sub_reg, &sub_ty, &LlType::I64), "0".to_string()),
+                };
+
+                let merge_lbl = self.next_lbl("match_end");
+                let res_slot = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = alloca i64\n  store i64 0, ptr {}\n",
+                    res_slot, res_slot
+                ));
+
+                let mut arm_lbls = Vec::with_capacity(arms.len());
+                let mut switch_cases = Vec::new();
+                let mut default_lbl = merge_lbl.clone();
+
+                for (i, arm) in arms.iter().enumerate() {
+                    let lbl = self.next_lbl(&format!("arm{}", i));
+                    if arm.pattern == "_" {
+                        default_lbl = lbl.clone();
+                    } else if let Some((_, idx, _)) = self.resolve_enum_variant(&arm.pattern) {
+                        switch_cases.push(format!("    i64 {}, label %{}", idx, lbl));
+                    } else if arm.pattern == "Some" || arm.pattern.ends_with(".Some") {
+                        switch_cases.push(format!("    i64 0, label %{}", lbl));
+                    } else if arm.pattern == "None" || arm.pattern.ends_with(".None") {
+                        switch_cases.push(format!("    i64 1, label %{}", lbl));
+                    } else if default_lbl == merge_lbl && i + 1 == arms.len() {
+                        default_lbl = lbl.clone();
+                    }
+                    arm_lbls.push(lbl);
+                }
+
+                self.out.push_str(&format!(
+                    "  switch i64 {}, label %{} [\n{}\n  ]\n",
+                    tag_reg,
+                    default_lbl,
+                    switch_cases.join("\n")
+                ));
+
+                let saved_locals = self.locals.clone();
+                let mut arm_ty = LlType::I64;
+                for (i, arm) in arms.iter().enumerate() {
+                    self.locals = saved_locals.clone();
+                    self.out.push_str(&format!("{}:\n", arm_lbls[i]));
+                    if let Some(bname) = arm.bindings.first() {
+                        let bslot = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = alloca i64\n  store i64 {}, ptr {}\n",
+                            bslot, payload_reg, bslot
+                        ));
+                        self.locals.insert(bname.clone(), (bslot, LlType::I64));
+                    }
+                    match &arm.body.kind {
+                        ExprKind::Block(b) => {
+                            let term = self.emit_block(b);
+                            if !term {
+                                self.out.push_str(&format!("  br label %{}\n", merge_lbl));
+                            }
+                        }
+                        _ => {
+                            let (vr, vt) = self.emit_expr(&arm.body);
+                            arm_ty = vt.clone();
+                            let v64 = self.pack_i64(&vr, &vt);
+                            self.out
+                                .push_str(&format!("  store i64 {}, ptr {}\n", v64, res_slot));
+                            self.out.push_str(&format!("  br label %{}\n", merge_lbl));
+                        }
                     }
                 }
-                ("0".to_string(), LlType::I64)
+                self.locals = saved_locals;
+
+                self.out.push_str(&format!("{}:\n", merge_lbl));
+                let out_val = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = load i64, ptr {}\n", out_val, res_slot));
+                if arm_ty == LlType::I64 {
+                    (out_val, LlType::I64)
+                } else {
+                    let unp = self.unpack_i64(&out_val, &arm_ty);
+                    (unp, arm_ty)
+                }
             }
+            ExprKind::Call { callee, args } => self.emit_call(callee, args),
             _ => ("0".to_string(), LlType::I64),
         }
     }
 
-    fn coerce(&mut self, reg: &str, from: LlType, to: LlType) -> String {
+    fn emit_call(&mut self, callee: &Expr, args: &[CallArg]) -> (String, LlType) {
+        // Qualified constructors & member calls
+        if let ExprKind::Member { target, member } = &callee.kind {
+            if let ExprKind::Ident(cls) = &target.kind {
+                if member == "new" {
+                    match cls.as_str() {
+                        "List" => {
+                            self.needs_list_rt = true;
+                            self.needs_alloc = true;
+                            let r = self.next_reg();
+                            self.out.push_str(&format!("  {} = call ptr @__mulk_list_new()\n", r));
+                            return (r, LlType::List(Box::new(LlType::I64)));
+                        }
+                        "Map" => {
+                            self.needs_map_rt = true;
+                            self.needs_alloc = true;
+                            let r = self.next_reg();
+                            self.out.push_str(&format!("  {} = call ptr @__mulk_map_new()\n", r));
+                            return (r, LlType::Map(Box::new(LlType::Ptr), Box::new(LlType::I64)));
+                        }
+                        "Set" => {
+                            self.needs_set_rt = true;
+                            self.needs_list_rt = true;
+                            self.needs_alloc = true;
+                            let r = self.next_reg();
+                            self.out.push_str(&format!("  {} = call ptr @__mulk_list_new()\n", r));
+                            return (r, LlType::Set(Box::new(LlType::I64)));
+                        }
+                        "Lock" if args.len() == 1 => {
+                            self.needs_lock_rt = true;
+                            self.needs_alloc = true;
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let r = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call ptr @__mulk_lock_new(i64 {})\n",
+                                r, p64
+                            ));
+                            return (r, LlType::Lock(Box::new(vt)));
+                        }
+                        "Atomic" if args.len() == 1 => {
+                            self.needs_atom_rt = true;
+                            self.needs_alloc = true;
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let v64 = self.coerce(&vr, &vt, &LlType::I64);
+                            let r = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call ptr @__mulk_atom_new(i64 {})\n",
+                                r, v64
+                            ));
+                            return (r, LlType::Atomic(Box::new(vt)));
+                        }
+                        _ => {}
+                    }
+                }
+                if self.generic_enums.contains_key(cls) {
+                    if cls == "Option" {
+                        if member == "Some" && args.len() == 1 {
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let t1 = self.next_reg();
+                            let t2 = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = insertvalue %MulkOpt zeroinitializer, i1 true, 0\n  {} = insertvalue %MulkOpt {}, i64 {}, 1\n",
+                                t1, t2, t1, p64
+                            ));
+                            return (t2, LlType::Opt(Box::new(vt)));
+                        }
+                        return ("zeroinitializer".to_string(), LlType::Opt(Box::new(LlType::I64)));
+                    }
+                    let arg_tys: Vec<LlType> = if let Some(a0) = args.first() {
+                        let (_r, t) = self.emit_expr(&a0.value);
+                        vec![t]
+                    } else {
+                        vec![LlType::I64]
+                    };
+                    if let LlType::Enum(mangled) = self.ensure_enum_instantiation(cls, &arg_tys) {
+                        if let Some(vlist) = self.enums.get(&mangled).cloned() {
+                            if let Some(idx) = vlist.iter().position(|v| v == member) {
+                                let payload = if let Some(a0) = args.first() {
+                                    let (pr, pt) = self.emit_expr(&a0.value);
+                                    self.pack_i64(&pr, &pt)
+                                } else {
+                                    "0".to_string()
+                                };
+                                let t1 = self.next_reg();
+                                let t2 = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  {} = insertvalue %Enum_{} zeroinitializer, i64 {}, 0\n  {} = insertvalue %Enum_{} {}, i64 {}, 1\n",
+                                    t1, mangled, idx, t2, mangled, t1, payload
+                                ));
+                                return (t2, LlType::Enum(mangled));
+                            }
+                        }
+                    }
+                }
+                if let Some(vlist) = self.enums.get(cls).cloned() {
+                    if let Some(idx) = vlist.iter().position(|v| v == member) {
+                        let payload = if let Some(a0) = args.first() {
+                            let (pr, pt) = self.emit_expr(&a0.value);
+                            self.pack_i64(&pr, &pt)
+                        } else {
+                            "0".to_string()
+                        };
+                        let t1 = self.next_reg();
+                        let t2 = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = insertvalue %Enum_{} zeroinitializer, i64 {}, 0\n  {} = insertvalue %Enum_{} {}, i64 {}, 1\n",
+                            t1, cls, idx, t2, cls, t1, payload
+                        ));
+                        return (t2, LlType::Enum(cls.clone()));
+                    }
+                }
+                // Static impl method e.g. `MotorDriver.maxErrorBudget()`
+                let impl_cname = format!("{}_{}", cls, member);
+                if let Some(ret_ty) = self.fn_sigs.get(&impl_cname).cloned() {
+                    return self.emit_direct_call(&impl_cname, ret_ty, args, None);
+                }
+            }
+
+            // Instance method calls on containers / sync / records
+            let (t_reg, t_ty) = self.emit_expr(target);
+            match t_ty {
+                LlType::Struct(ref rec_name) => {
+                    let impl_cname = format!("{}_{}", rec_name, member);
+                    if let Some(ret_ty) = self.fn_sigs.get(&impl_cname).cloned() {
+                        let has_self = self
+                            .impl_methods
+                            .get(&(rec_name.clone(), member.clone()))
+                            .is_some_and(|m| m.params.first().is_some_and(|p| p.name == "self"));
+                        let self_arg = if has_self {
+                            Some((t_reg, LlType::Struct(rec_name.clone())))
+                        } else {
+                            None
+                        };
+                        return self.emit_direct_call(&impl_cname, ret_ty, args, self_arg);
+                    }
+                }
+                LlType::List(elem) => {
+                    self.needs_list_rt = true;
+                    self.needs_alloc = true;
+                    let is_str = if *elem == LlType::Ptr { "true" } else { "false" };
+                    match member.as_str() {
+                        "add" if args.len() == 1 => {
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_list_add(ptr {}, i64 {})\n",
+                                t_reg, p64
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        "get" if args.len() == 1 => {
+                            let (ir, it) = self.emit_expr(&args[0].value);
+                            let i64_r = self.coerce(&ir, &it, &LlType::I64);
+                            let raw = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i64 @__mulk_list_get(ptr {}, i64 {})\n",
+                                raw, t_reg, i64_r
+                            ));
+                            let u = self.unpack_i64(&raw, &elem);
+                            return (u, *elem);
+                        }
+                        "set" if args.len() == 2 => {
+                            let (ir, it) = self.emit_expr(&args[0].value);
+                            let i64_r = self.coerce(&ir, &it, &LlType::I64);
+                            let (vr, vt) = self.emit_expr(&args[1].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_list_set(ptr {}, i64 {}, i64 {})\n",
+                                t_reg, i64_r, p64
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        "pop" if args.is_empty() => {
+                            let opt_r = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call %MulkOpt @__mulk_list_pop(ptr {})\n",
+                                opt_r, t_reg
+                            ));
+                            return (opt_r, LlType::Opt(elem));
+                        }
+                        "has" | "contains" if args.len() == 1 => {
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let b = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i1 @__mulk_list_has(ptr {}, i64 {}, i1 {})\n",
+                                b, t_reg, p64, is_str
+                            ));
+                            return (b, LlType::I1);
+                        }
+                        "len" if args.is_empty() => {
+                            let l = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i64 @__mulk_list_len(ptr {})\n",
+                                l, t_reg
+                            ));
+                            return (l, LlType::I64);
+                        }
+                        "clear" if args.is_empty() => {
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_list_clear(ptr {})\n",
+                                t_reg
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        "free" if args.is_empty() => {
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_list_free(ptr {})\n",
+                                t_reg
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        _ => {}
+                    }
+                }
+                LlType::Map(kt, vt) => {
+                    self.needs_map_rt = true;
+                    self.needs_alloc = true;
+                    let is_str = if *kt == LlType::Ptr { "true" } else { "false" };
+                    match member.as_str() {
+                        "set" if args.len() == 2 => {
+                            let (kr, kty) = self.emit_expr(&args[0].value);
+                            let (vr, vty) = self.emit_expr(&args[1].value);
+                            let k64 = self.pack_i64(&kr, &kty);
+                            let v64 = self.pack_i64(&vr, &vty);
+                            let ks = if kty == LlType::Ptr { "true" } else { is_str };
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_map_set(ptr {}, i64 {}, i64 {}, i1 {})\n",
+                                t_reg, k64, v64, ks
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        "get" if args.len() == 1 => {
+                            let (kr, kty) = self.emit_expr(&args[0].value);
+                            let k64 = self.pack_i64(&kr, &kty);
+                            let ks = if kty == LlType::Ptr { "true" } else { is_str };
+                            let opt_r = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call %MulkOpt @__mulk_map_get(ptr {}, i64 {}, i1 {})\n",
+                                opt_r, t_reg, k64, ks
+                            ));
+                            return (opt_r, LlType::Opt(vt));
+                        }
+                        "getOr" if args.len() == 2 => {
+                            let (kr, kty) = self.emit_expr(&args[0].value);
+                            let (fr, fty) = self.emit_expr(&args[1].value);
+                            let k64 = self.pack_i64(&kr, &kty);
+                            let f64 = self.pack_i64(&fr, &fty);
+                            let ks = if kty == LlType::Ptr { "true" } else { is_str };
+                            let raw = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i64 @__mulk_map_get_or(ptr {}, i64 {}, i64 {}, i1 {})\n",
+                                raw, t_reg, k64, f64, ks
+                            ));
+                            let u = self.unpack_i64(&raw, &vt);
+                            return (u, *vt);
+                        }
+                        "has" | "contains" if args.len() == 1 => {
+                            let (kr, kty) = self.emit_expr(&args[0].value);
+                            let k64 = self.pack_i64(&kr, &kty);
+                            let ks = if kty == LlType::Ptr { "true" } else { is_str };
+                            let b = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i1 @__mulk_map_has(ptr {}, i64 {}, i1 {})\n",
+                                b, t_reg, k64, ks
+                            ));
+                            return (b, LlType::I1);
+                        }
+                        "remove" if args.len() == 1 => {
+                            let (kr, kty) = self.emit_expr(&args[0].value);
+                            let k64 = self.pack_i64(&kr, &kty);
+                            let ks = if kty == LlType::Ptr { "true" } else { is_str };
+                            let b = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i1 @__mulk_map_remove(ptr {}, i64 {}, i1 {})\n",
+                                b, t_reg, k64, ks
+                            ));
+                            return (b, LlType::I1);
+                        }
+                        "len" if args.is_empty() => {
+                            let l = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i64 @__mulk_map_len(ptr {})\n",
+                                l, t_reg
+                            ));
+                            return (l, LlType::I64);
+                        }
+                        "free" if args.is_empty() => {
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_map_free(ptr {})\n",
+                                t_reg
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        _ => {}
+                    }
+                }
+                LlType::Set(elem) => {
+                    self.needs_set_rt = true;
+                    self.needs_list_rt = true;
+                    self.needs_alloc = true;
+                    let is_str = if *elem == LlType::Ptr { "true" } else { "false" };
+                    match member.as_str() {
+                        "add" if args.len() == 1 => {
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let sflag = if vt == LlType::Ptr { "true" } else { is_str };
+                            let b = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i1 @__mulk_set_add(ptr {}, i64 {}, i1 {})\n",
+                                b, t_reg, p64, sflag
+                            ));
+                            return (b, LlType::I1);
+                        }
+                        "has" | "contains" if args.len() == 1 => {
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let sflag = if vt == LlType::Ptr { "true" } else { is_str };
+                            let b = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i1 @__mulk_list_has(ptr {}, i64 {}, i1 {})\n",
+                                b, t_reg, p64, sflag
+                            ));
+                            return (b, LlType::I1);
+                        }
+                        "len" if args.is_empty() => {
+                            let l = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i64 @__mulk_list_len(ptr {})\n",
+                                l, t_reg
+                            ));
+                            return (l, LlType::I64);
+                        }
+                        "free" if args.is_empty() => {
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_list_free(ptr {})\n",
+                                t_reg
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        _ => {}
+                    }
+                }
+                LlType::Lock(inner) => {
+                    self.needs_lock_rt = true;
+                    self.needs_alloc = true;
+                    match member.as_str() {
+                        "get" if args.is_empty() => {
+                            let r = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = call i64 @__mulk_lock_get(ptr {})\n",
+                                r, t_reg
+                            ));
+                            let u = self.unpack_i64(&r, &inner);
+                            return (u, *inner);
+                        }
+                        "set" if args.len() == 1 => {
+                            let (vr, vt) = self.emit_expr(&args[0].value);
+                            let p64 = self.pack_i64(&vr, &vt);
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call void @__mulk_lock_set(ptr {}, i64 {})\n",
+                                t_reg, p64
+                            ));
+                            return ("0".to_string(), LlType::Void);
+                        }
+                        "withLock" | "update" if args.len() == 1 => {
+                            let (fn_val, fn_ty) = self.emit_expr(&args[0].value);
+                            let ret_ty = match &fn_ty {
+                                LlType::Fn(_, r) => *r.clone(),
+                                _ => *inner.clone(),
+                            };
+                            let fn_p = self.next_reg();
+                            let env_p = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = extractvalue %MulkFn {}, 0\n  {} = extractvalue %MulkFn {}, 1\n",
+                                fn_p, fn_val, env_p, fn_val
+                            ));
+                            let _ = self.next_reg();
+                            self.out
+                                .push_str(&format!("  call i32 @pthread_mutex_lock(ptr {})\n", t_reg));
+                            let vp = self.next_reg();
+                            let cur_i64 = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  {} = getelementptr inbounds i8, ptr {}, i64 64\n  {} = load i64, ptr {}\n",
+                                vp, t_reg, cur_i64, vp
+                            ));
+                            let cur = self.unpack_i64(&cur_i64, &inner);
+                            let call_res = if ret_ty == LlType::Void {
+                                self.out.push_str(&format!(
+                                    "  call void {}(ptr {}, {} {})\n",
+                                    fn_p, env_p, inner.as_ll(), cur
+                                ));
+                                "0".to_string()
+                            } else {
+                                let rr = self.next_reg();
+                                self.out.push_str(&format!(
+                                    "  {} = call {} {}(ptr {}, {} {})\n",
+                                    rr, ret_ty.as_ll(), fn_p, env_p, inner.as_ll(), cur
+                                ));
+                                if member == "update" {
+                                    let p64 = self.pack_i64(&rr, &ret_ty);
+                                    self.out.push_str(&format!("  store i64 {}, ptr {}\n", p64, vp));
+                                }
+                                rr
+                            };
+                            let _ = self.next_reg();
+                            self.out.push_str(&format!(
+                                "  call i32 @pthread_mutex_unlock(ptr {})\n",
+                                t_reg
+                            ));
+                            return (call_res, ret_ty);
+                        }
+                        _ => {}
+                    }
+                }
+                LlType::Atomic(_) => match member.as_str() {
+                    "get" | "load" if args.is_empty() => {
+                        let r = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = load atomic i64, ptr {} seq_cst, align 8\n",
+                            r, t_reg
+                        ));
+                        return (r, LlType::I64);
+                    }
+                    "set" | "store" if args.len() == 1 => {
+                        let (vr, vt) = self.emit_expr(&args[0].value);
+                        let v64 = self.coerce(&vr, &vt, &LlType::I64);
+                        self.out.push_str(&format!(
+                            "  store atomic i64 {}, ptr {} seq_cst, align 8\n",
+                            v64, t_reg
+                        ));
+                        return ("0".to_string(), LlType::Void);
+                    }
+                    "add" if args.len() == 1 => {
+                        let (vr, vt) = self.emit_expr(&args[0].value);
+                        let v64 = self.coerce(&vr, &vt, &LlType::I64);
+                        let r = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = atomicrmw add ptr {}, i64 {} seq_cst\n",
+                            r, t_reg, v64
+                        ));
+                        return (r, LlType::I64);
+                    }
+                    "swap" if args.len() == 1 => {
+                        let (vr, vt) = self.emit_expr(&args[0].value);
+                        let v64 = self.coerce(&vr, &vt, &LlType::I64);
+                        let r = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = atomicrmw xchg ptr {}, i64 {} seq_cst\n",
+                            r, t_reg, v64
+                        ));
+                        return (r, LlType::I64);
+                    }
+                    "compareExchange" if args.len() == 2 => {
+                        let (er, et) = self.emit_expr(&args[0].value);
+                        let (dr, dt) = self.emit_expr(&args[1].value);
+                        let e64 = self.coerce(&er, &et, &LlType::I64);
+                        let d64 = self.coerce(&dr, &dt, &LlType::I64);
+                        let res = self.next_reg();
+                        let ok = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = cmpxchg ptr {}, i64 {}, i64 {} seq_cst seq_cst\n  {} = extractvalue {{ i64, i1 }} {}, 1\n",
+                            res, t_reg, e64, d64, ok, res
+                        ));
+                        return (ok, LlType::I1);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        // Calling a closure variable e.g. `f(x)`
+        if let ExprKind::Ident(fn_name) = &callee.kind {
+            if let Some((slot, LlType::Fn(ps, rt))) = self.locals.get(fn_name).cloned() {
+                let fn_val = self.next_reg();
+                let fn_p = self.next_reg();
+                let env_p = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = load %MulkFn, ptr {}\n  {} = extractvalue %MulkFn {}, 0\n  {} = extractvalue %MulkFn {}, 1\n",
+                    fn_val, slot, fn_p, fn_val, env_p, fn_val
+                ));
+                let mut call_args = vec![format!("ptr {}", env_p)];
+                for (idx, a) in args.iter().enumerate() {
+                    let (ar, at) = self.emit_expr(&a.value);
+                    if let Some(target_ty) = ps.get(idx) {
+                        let cr = self.coerce(&ar, &at, target_ty);
+                        call_args.push(format!("{} {}", target_ty.as_ll(), cr));
+                    } else {
+                        call_args.push(format!("{} {}", at.as_ll(), ar));
+                    }
+                }
+                if *rt == LlType::Void {
+                    self.out
+                        .push_str(&format!("  call void {}({})\n", fn_p, call_args.join(", ")));
+                    return ("0".to_string(), LlType::Void);
+                }
+                let r = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = call {} {}({})\n",
+                    r,
+                    rt.as_ll(),
+                    fn_p,
+                    call_args.join(", ")
+                ));
+                return (r, *rt);
+            }
+
+            // Built-ins
+            if fn_name == "some" && args.len() == 1 {
+                let (vr, vt) = self.emit_expr(&args[0].value);
+                let p64 = self.pack_i64(&vr, &vt);
+                let t1 = self.next_reg();
+                let t2 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = insertvalue %MulkOpt zeroinitializer, i1 true, 0\n  {} = insertvalue %MulkOpt {}, i64 {}, 1\n",
+                    t1, t2, t1, p64
+                ));
+                return (t2, LlType::Opt(Box::new(vt)));
+            }
+            if fn_name == "none" && args.is_empty() {
+                return ("zeroinitializer".to_string(), LlType::Opt(Box::new(LlType::I64)));
+            }
+            if fn_name == "assert" && args.len() == 1 {
+                let (cr, ct) = self.emit_expr(&args[0].value);
+                let cbool = self.coerce(&cr, &ct, &LlType::I1);
+                self.emit_assert_fail_check(&cbool);
+                return ("0".to_string(), LlType::Void);
+            }
+            if fn_name == "assertEq" && args.len() == 2 {
+                let (ar, at) = self.emit_expr(&args[0].value);
+                let (br, bt) = self.emit_expr(&args[1].value);
+                let cmp = self.next_reg();
+                if at == LlType::Ptr && bt == LlType::Ptr {
+                    self.needs_str_rt = true;
+                    let c = self.next_reg();
+                    self.out
+                        .push_str(&format!("  {} = call i32 @strcmp(ptr {}, ptr {})\n  {} = icmp eq i32 {}, 0\n", c, ar, br, cmp, c));
+                } else if at == LlType::F64 || bt == LlType::F64 {
+                    let af = self.coerce(&ar, &at, &LlType::F64);
+                    let bf = self.coerce(&br, &bt, &LlType::F64);
+                    self.out
+                        .push_str(&format!("  {} = fcmp oeq double {}, {}\n", cmp, af, bf));
+                } else {
+                    let ai = self.coerce(&ar, &at, &LlType::I64);
+                    let bi = self.coerce(&br, &bt, &LlType::I64);
+                    self.out
+                        .push_str(&format!("  {} = icmp eq i64 {}, {}\n", cmp, ai, bi));
+                }
+                self.emit_assert_fail_check(&cmp);
+                return ("0".to_string(), LlType::Void);
+            }
+
+            // Polymorphic generic function instantiation on demand
+            if let Some(gf) = self.generic_funcs.get(fn_name).cloned() {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for a in args {
+                    evaluated.push(self.emit_expr(&a.value));
+                }
+                let mut subst = HashMap::new();
+                let mut sfx = Vec::new();
+                for tp in &gf.type_params {
+                    let cty = gf
+                        .params
+                        .iter()
+                        .zip(&evaluated)
+                        .find(|(p, _)| &p.ty.name == tp)
+                        .map(|(_, (_, t))| t.clone())
+                        .unwrap_or(LlType::I64);
+                    sfx.push(cty.mangle_suffix());
+                    subst.insert(tp.clone(), cty);
+                }
+                let mangled = format!("{}_mono_{}", fn_name, sfx.join("_"));
+                let prev_subst = std::mem::replace(&mut self.active_tparam_subst, subst);
+                let ret_ty = gf
+                    .return_type
+                    .as_ref()
+                    .map(|t| self.map_type_expr(t))
+                    .unwrap_or(LlType::Void);
+                let expected: Vec<LlType> =
+                    gf.params.iter().map(|p| self.map_type_expr(&p.ty)).collect();
+                if self.mono_emitted.insert(mangled.clone()) {
+                    let saved_out = std::mem::take(&mut self.out);
+                    self.emit_func(&gf, &mangled);
+                    let mono_code = std::mem::replace(&mut self.out, saved_out);
+                    self.extra_fns.push_str(&mono_code);
+                }
+                self.active_tparam_subst = prev_subst;
+
+                let mut arg_strs = Vec::with_capacity(evaluated.len());
+                for (idx, (r, ty)) in evaluated.into_iter().enumerate() {
+                    if let Some(target_ty) = expected.get(idx) {
+                        let cr = self.coerce(&r, &ty, target_ty);
+                        arg_strs.push(format!("{} {}", target_ty.as_ll(), cr));
+                    } else {
+                        arg_strs.push(format!("{} {}", ty.as_ll(), r));
+                    }
+                }
+                if ret_ty == LlType::Void {
+                    self.out.push_str(&format!(
+                        "  call void @{}({})\n",
+                        mangled,
+                        arg_strs.join(", ")
+                    ));
+                    return ("0".to_string(), LlType::Void);
+                }
+                let r = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = call {} @{}({})\n",
+                    r,
+                    ret_ty.as_ll(),
+                    mangled,
+                    arg_strs.join(", ")
+                ));
+                return (r, ret_ty);
+            }
+
+            if let Some(ret_ty) = self.fn_sigs.get(fn_name).cloned() {
+                return self.emit_direct_call(fn_name, ret_ty, args, None);
+            }
+        }
+        ("0".to_string(), LlType::I64)
+    }
+
+    fn emit_direct_call(
+        &mut self,
+        fn_name: &str,
+        ret_ty: LlType,
+        args: &[CallArg],
+        self_arg: Option<(String, LlType)>,
+    ) -> (String, LlType) {
+        let expected = self.fn_params.get(fn_name).cloned().unwrap_or_default();
+        let edit_flags = self.fn_edit_flags.get(fn_name).cloned().unwrap_or_default();
+        let mut arg_strs = Vec::with_capacity(args.len() + usize::from(self_arg.is_some()));
+        let mut param_offset = 0usize;
+        if let Some((sr, st)) = self_arg {
+            arg_strs.push(format!("{} {}", st.as_ll(), sr));
+            param_offset = 1;
+        }
+        for (idx, a) in args.iter().enumerate() {
+            let p_idx = idx + param_offset;
+            let is_edit = matches!(&a.value.kind, ExprKind::Ownership { mode: OwnershipMode::Edit, .. })
+                || edit_flags.get(p_idx).copied().unwrap_or(false);
+            if is_edit {
+                let inner_expr = match &a.value.kind {
+                    ExprKind::Ownership { expr, .. } => expr.as_ref(),
+                    _ => &a.value,
+                };
+                if let ExprKind::Ident(vn) = &inner_expr.kind {
+                    if let Some((slot, _)) = self.locals.get(vn).cloned() {
+                        arg_strs.push(format!("ptr {}", slot));
+                        continue;
+                    }
+                }
+            }
+            let (r, ty) = self.emit_expr(&a.value);
+            if let Some(target_ty) = expected.get(p_idx) {
+                let cr = self.coerce(&r, &ty, target_ty);
+                arg_strs.push(format!("{} {}", target_ty.as_ll(), cr));
+            } else {
+                arg_strs.push(format!("{} {}", ty.as_ll(), r));
+            }
+        }
+        if ret_ty == LlType::Void {
+            self.out.push_str(&format!(
+                "  call void @{}({})\n",
+                fn_name,
+                arg_strs.join(", ")
+            ));
+            return ("0".to_string(), LlType::Void);
+        }
+        let r = self.next_reg();
+        self.out.push_str(&format!(
+            "  {} = call {} @{}({})\n",
+            r,
+            ret_ty.as_ll(),
+            fn_name,
+            arg_strs.join(", ")
+        ));
+        (r, ret_ty)
+    }
+
+    fn add_c_string(&mut self, s: &str) -> (String, usize) {
+        let lbl = self.next_lbl("str");
+        let sym = format!("@.{}", lbl);
+        let mut esc = String::new();
+        let bytes = s.as_bytes();
+        for &b in bytes {
+            if b == b'\\' {
+                esc.push_str("\\5C");
+            } else if b == b'"' {
+                esc.push_str("\\22");
+            } else if b.is_ascii_graphic() || b == b' ' {
+                esc.push(b as char);
+            } else {
+                esc.push_str(&format!("\\{:02X}", b));
+            }
+        }
+        esc.push_str("\\00");
+        let n = bytes.len() + 1;
+        self.globals.push_str(&format!(
+            "{} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+            sym, n, esc
+        ));
+        (sym, n)
+    }
+
+    fn coerce(&mut self, reg: &str, from: &LlType, to: &LlType) -> String {
         if from == to {
             return reg.to_string();
         }
@@ -589,16 +3141,5 @@ impl LlvmGen {
             }
             _ => reg.to_string(),
         }
-    }
-}
-
-fn map_ll_type(name: &str) -> LlType {
-    if mulk_ast::si_unit_scale_offset(name).is_some() {
-        return LlType::F64;
-    }
-    match name {
-        "f16" | "f32" | "f64" | "Radians" | "NewtonMeters" | "NmPerRad" | "Meters" => LlType::F64,
-        "bool" => LlType::I1,
-        _ => LlType::I64,
     }
 }

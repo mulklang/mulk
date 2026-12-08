@@ -1,0 +1,9 @@
+// expect-reject-or-output: [console] 12
+// GAP (Round 6, P0-26): a record with a fn-typed field passes sema, then clang reports an undeclared identifier.
+module examples.guarantee_rover.negative.n85
+import hal.{console}
+record Op { f: fn(i64) -> i64 }
+task main allow: [console] {
+    let o = Op { f: fn(k: i64) -> i64 => k * 3 }
+    send o.f(4) to console
+}

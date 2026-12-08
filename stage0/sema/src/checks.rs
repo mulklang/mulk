@@ -17,6 +17,7 @@ pub fn check_program_contracts_and_safety(
     let mut enums: HashMap<String, Vec<String>> = HashMap::new();
     let mut enum_decls: HashMap<String, &EnumDecl> = HashMap::new();
     let mut traits: HashMap<String, &TraitDecl> = HashMap::new();
+    let mut trait_impls: HashSet<(String, String)> = HashSet::new();
     let mut records: HashMap<String, &RecordDecl> = HashMap::new();
     let mut func_sigs: HashMap<String, &FuncDecl> = HashMap::new();
     let mut impl_methods: HashMap<(String, String), &FuncDecl> = HashMap::new();
@@ -39,12 +40,23 @@ pub fn check_program_contracts_and_safety(
         "muidNew", "muidNewTyped", "muidNewFor", "muidNewUuidV7", "muidFrom",
         "muidMask", "muidUnmask", "muidIsValid", "muidTimestampMs", "muidSeedDeterministic",
         "step", "waitSignal", "sse", "fleet",
+        "withinOk", "raceWinner", "raceCancelled", "superviseRestarts",
+        "rtOverruns", "rtLastJitterNs",
+        "toKelvin", "toCelsius",
+        "Own", "Option", "Result", "Some", "None", "Ok", "Err",
+        "List", "Map", "Set", "Text", "TextBuf", "Bytes", "Lock", "ReadWrite", "Atomic",
     ]
     .into_iter()
     .map(str::to_string)
     .collect();
 
     let mut has_c_imports = false;
+    enums
+        .entry("Option".to_string())
+        .or_insert_with(|| vec!["Some".to_string(), "None".to_string()]);
+    enums
+        .entry("Result".to_string())
+        .or_insert_with(|| vec!["Ok".to_string(), "Err".to_string()]);
     for m in imported.iter().chain(std::iter::once(module)) {
         for imp in &m.imports {
             if imp.c_header.is_some() {
@@ -85,6 +97,9 @@ pub fn check_program_contracts_and_safety(
                     known_globals.insert(t.name.clone());
                 }
                 Item::Impl(im) => {
+                    if let Some(tr_name) = &im.trait_name {
+                        trait_impls.insert((tr_name.clone(), im.target.name.clone()));
+                    }
                     for method in &im.methods {
                         known_globals.insert(method.name.clone());
                         impl_methods.insert((im.target.name.clone(), method.name.clone()), method);
@@ -102,6 +117,7 @@ pub fn check_program_contracts_and_safety(
         enums,
         enum_decls,
         traits,
+        trait_impls,
         records,
         func_sigs,
         impl_methods,
@@ -177,6 +193,7 @@ struct SafetyChecker<'a> {
     enums: HashMap<String, Vec<String>>,
     enum_decls: HashMap<String, &'a EnumDecl>,
     traits: HashMap<String, &'a TraitDecl>,
+    trait_impls: HashSet<(String, String)>,
     records: HashMap<String, &'a RecordDecl>,
     func_sigs: HashMap<String, &'a FuncDecl>,
     impl_methods: HashMap<(String, String), &'a FuncDecl>,
@@ -457,7 +474,8 @@ impl<'a> SafetyChecker<'a> {
             ty.name.as_str(),
             "Radians" | "NewtonMeters" | "NmPerRad" | "Microseconds" | "Milliseconds"
                 | "Seconds" | "Meters" | "Kilometers" | "Millimeters" | "Degrees"
-                | "Nanoseconds" | "Hertz"
+                | "Nanoseconds" | "Hertz" | "Kelvin" | "TempC" | "TempF" | "DeltaC"
+                | "DeltaCelsius" | "Volts" | "Amperes" | "Watts" | "Joules" | "Newtons"
         ) {
             return SimpleType::Float;
         }
@@ -861,6 +879,16 @@ impl<'a> SafetyChecker<'a> {
                 self.check_block(body, &mut child);
                 self.loop_depth -= 1;
             }
+            Stmt::ForEach {
+                var, iter, body, ..
+            } => {
+                self.check_expr(iter, env);
+                let mut child = env.clone();
+                child.vars.insert(var.clone());
+                self.loop_depth += 1;
+                self.check_block(body, &mut child);
+                self.loop_depth -= 1;
+            }
             Stmt::While { cond, body, .. } => {
                 self.check_expr(cond, env);
                 let cond_ty = self.infer_simple_expr_type(cond, env);
@@ -934,7 +962,7 @@ impl<'a> SafetyChecker<'a> {
                 let mut child = env.clone();
                 self.check_block(body, &mut child);
             }
-            Stmt::Block(b) => {
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
                 let mut child = env.clone();
                 self.check_block(b, &mut child);
             }
@@ -1182,6 +1210,61 @@ impl<'a> SafetyChecker<'a> {
                                         ));
                                     }
                                     self.check_int_literal_range(&param.ty.name, &arg.value);
+                                }
+                                for (tp, tr_name) in &callee_fn.trait_bounds {
+                                    let bound_known = matches!(
+                                        tr_name.as_str(),
+                                        "Order" | "Compare" | "Equal" | "Hash" | "Show"
+                                    ) || self.traits.contains_key(tr_name);
+                                    if !bound_known {
+                                        self.diags.push(Diagnostic::error(
+                                            "E0318",
+                                            format!("unknown trait `{}` in `where {} : {}` bound of `{}`", tr_name, tp, tr_name, fn_name),
+                                            expr.span,
+                                        ));
+                                        continue;
+                                    }
+                                    for (param, arg) in callee_fn.params.iter().zip(args.iter()) {
+                                        let matches_tp = param.ty.name == *tp;
+                                        if matches_tp {
+                                            let arg_simple = self.infer_simple_expr_type(&arg.value, env);
+                                            if matches!(arg_simple, SimpleType::External | SimpleType::Error) {
+                                                continue;
+                                            }
+                                            let concrete = match &arg_simple {
+                                                SimpleType::Record(r) | SimpleType::Enum(r) => Some(r.clone()),
+                                                _ => match &arg.value.kind {
+                                                    ExprKind::RecordLit { name, .. } => Some(name.clone()),
+                                                    ExprKind::Ident(vn) => env.var_type_names.get(vn).cloned(),
+                                                    _ => None,
+                                                },
+                                            };
+                                            let is_primitive_ok = matches!(
+                                                tr_name.as_str(),
+                                                "Order" | "Compare" | "Equal" | "Hash" | "Show"
+                                            ) && matches!(
+                                                arg_simple,
+                                                SimpleType::Int | SimpleType::Float | SimpleType::Str | SimpleType::Bool
+                                            );
+                                            let impl_ok = concrete
+                                                .as_ref()
+                                                .is_some_and(|rn| self.trait_impls.contains(&(tr_name.clone(), rn.clone())));
+                                            if !is_primitive_ok && !impl_ok {
+                                                let ty_label = concrete.unwrap_or_else(|| format!("{:?}", arg_simple));
+                                                self.diags.push(
+                                                    Diagnostic::error(
+                                                        "E0318",
+                                                        format!(
+                                                            "type `{}` does not implement trait `{}` required by `where {}: {}` on `{}`",
+                                                            ty_label, tr_name, tp, tr_name, fn_name
+                                                        ),
+                                                        arg.value.span,
+                                                    )
+                                                    .with_hint(format!("implement `impl {} for {} {{ ... }}`", tr_name, ty_label)),
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if !callee_fn.requires.is_empty() && callee_fn.params.len() == args.len() {
@@ -1563,7 +1646,7 @@ impl<'a> SafetyChecker<'a> {
                 let mut child = env.clone();
                 self.check_block(body, &mut child);
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let mut child = env.clone();
                 for p in params {
                     child.vars.insert(p.clone());

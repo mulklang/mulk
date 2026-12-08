@@ -1,0 +1,10 @@
+// expect-reject-or-runtime-fail
+// GAP (Round 6, P0-24): reading an Own<T> after Own.free compiles and reads freed heap (ASan: heap-use-after-free).
+module examples.guarantee_rover.negative.n65
+import hal.{console}
+record Node { val: i64 }
+task main memory: heap allow: [console] {
+    let p = Own.new(Node { val: 42 })
+    Own.free(p)
+    send p.val to console
+}

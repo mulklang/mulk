@@ -1,0 +1,9 @@
+// expect-reject-or-runtime-fail
+// GAP (Round 6, P1-26): Atomic<i64>.add wraps silently at INT64_MAX; spec/05 says arithmetic traps.
+module examples.guarantee_rover.negative.n77
+import hal.{console}
+task main allow: [console] {
+    let a: Atomic<i64> = Atomic.new(9223372036854775807)
+    let _p = a.add(1)
+    send a.get() to console
+}

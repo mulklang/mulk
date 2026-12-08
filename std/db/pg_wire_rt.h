@@ -3,6 +3,7 @@
 #ifndef MULK_PG_WIRE_RT_H
 #define MULK_PG_WIRE_RT_H
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@ typedef struct {
 } MulkPgPreparedEntry;
 
 MULK_PGW_UNUSED static MulkPgPreparedEntry mulk_pgw_prep_cache[32];
+MULK_PGW_UNUSED static pthread_mutex_t mulk_pgw_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 
 MULK_PGW_UNUSED static inline void mulk_pgw_be32(uint8_t* dst, uint32_t v) {
     dst[0] = (uint8_t)((v >> 24) & 0xFFu);
@@ -41,8 +43,9 @@ MULK_PGW_UNUSED static inline size_t mulk_pgw_encode_parse(
     if (!buf || !stmt_name || !sql) return 0;
     size_t sl = strlen(stmt_name) + 1u;
     size_t ql = strlen(sql) + 1u;
-    uint32_t payload = (uint32_t)(4u + sl + ql + 2u + param_count * 4u);
-    if ((size_t)payload + 1u > cap) return 0;
+    size_t total_payload = 4u + sl + ql + 2u + (size_t)param_count * 4u;
+    if (total_payload > 0xFFFFFFFFu || total_payload + 1u > cap) return 0;
+    uint32_t payload = (uint32_t)total_payload;
     buf[0] = (uint8_t)'P';
     mulk_pgw_be32(buf + 1, payload);
     size_t off = 5u;
@@ -65,8 +68,9 @@ MULK_PGW_UNUSED static inline size_t mulk_pgw_encode_bind_i64_str(
     size_t pl = strlen(portal) + 1u;
     size_t sl = strlen(stmt_name) + 1u;
     size_t p0_len = strlen(p0_str);
-    uint32_t payload = (uint32_t)(4u + pl + sl + 2u + 4u + 2u + (4u + p0_len) + (4u + 8u) + 2u + 2u);
-    if ((size_t)payload + 1u > cap) return 0;
+    size_t total_payload = 4u + pl + sl + 2u + 4u + 2u + (4u + p0_len) + (4u + 8u) + 2u + 2u;
+    if (total_payload > 0xFFFFFFFFu || total_payload + 1u > cap) return 0;
+    uint32_t payload = (uint32_t)total_payload;
     buf[0] = (uint8_t)'B';
     mulk_pgw_be32(buf + 1, payload);
     size_t off = 5u;
@@ -94,17 +98,23 @@ MULK_PGW_UNUSED static inline int64_t mulk_pgw_cache_lookup_or_insert(const char
         h ^= *p;
         h *= 1099511628211ULL;
     }
+    pthread_mutex_lock(&mulk_pgw_cache_mu);
     for (int i = 0; i < 32; ++i) {
-        if (mulk_pgw_prep_cache[i].in_use && mulk_pgw_prep_cache[i].sql_hash == h) return (int64_t)i;
+        if (mulk_pgw_prep_cache[i].in_use && mulk_pgw_prep_cache[i].sql_hash == h) {
+            pthread_mutex_unlock(&mulk_pgw_cache_mu);
+            return (int64_t)i;
+        }
     }
     for (int i = 0; i < 32; ++i) {
         if (!mulk_pgw_prep_cache[i].in_use) {
             mulk_pgw_prep_cache[i].in_use = 1;
             mulk_pgw_prep_cache[i].sql_hash = h;
             snprintf(mulk_pgw_prep_cache[i].stmt_name, 32, "mulk_st_%d", i);
+            pthread_mutex_unlock(&mulk_pgw_cache_mu);
             return (int64_t)i;
         }
     }
+    pthread_mutex_unlock(&mulk_pgw_cache_mu);
     return 0;
 }
 

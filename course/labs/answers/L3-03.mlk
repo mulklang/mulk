@@ -16,7 +16,7 @@
 //   - `acceptedPort(json)` returns the port of a VALID registration and -1 otherwise.
 //     `parse` on invalid input does not fail; always `check(...)` first.
 //   - The default port in `fallbackRegistration` must be a real TCP port (8443).
-//   - Never send `apiToken` to any sink. (The compiler does not yet catch this for record fields; see the labs README.)
+//   - Never send `apiToken` to any sink (the compiler rejects it with E0510 since the P0-19 fix).
 module course.labs.boundary_schemas
 
 import mulk.schema.{Email, Port, check, parse}

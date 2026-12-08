@@ -1,0 +1,12 @@
+// expect-reject: E0311
+// Regression (P1-15 / RFC 0002): adding two absolute affine temperatures is dimensionally invalid.
+module neg.n51
+
+import hal.{console}
+
+task main
+    allow: [console]
+{
+    let bad = 20.0.degC + 25.0.degC
+    send bad to console
+}

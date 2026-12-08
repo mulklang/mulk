@@ -1,0 +1,19 @@
+// expect-reject: E0303
+// Regression (P1-4): concurrent write/read of shared outer variable across parallel branches is rejected statically.
+module neg.n49
+
+import hal.{console}
+
+task main
+    allow: [console]
+{
+    var total: i64 = 0
+    parallel {
+        {
+            total = total + 1
+        }
+        {
+            send total to console
+        }
+    }
+}

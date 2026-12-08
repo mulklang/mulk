@@ -690,6 +690,12 @@ impl<'a> CapBodyCollector<'a> {
                 loop_locals.insert(var.clone());
                 self.visit_block(body, &mut loop_locals);
             }
+            Stmt::ForEach { var, iter, body, .. } => {
+                self.visit_expr(iter, locals);
+                let mut loop_locals = locals.clone();
+                loop_locals.insert(var.clone());
+                self.visit_block(body, &mut loop_locals);
+            }
             Stmt::While { cond, body, .. } => {
                 self.visit_expr(cond, locals);
                 let mut loop_locals = locals.clone();
@@ -718,7 +724,7 @@ impl<'a> CapBodyCollector<'a> {
                 }
                 self.visit_block(body, locals);
             }
-            Stmt::Block(b) => self.visit_block(b, locals),
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => self.visit_block(b, locals),
             Stmt::Expr { expr, .. } => self.visit_expr(expr, locals),
         }
     }
@@ -779,7 +785,7 @@ impl<'a> CapBodyCollector<'a> {
                     self.visit_expr(&arm.body, &mut arm_locals);
                 }
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let mut closure_locals = locals.clone();
                 for p in params {
                     closure_locals.insert(p.clone());
@@ -853,6 +859,12 @@ impl<'a> CapChecker<'a> {
                 loop_locals.insert(var.clone());
                 self.visit_block(body, &mut loop_locals);
             }
+            Stmt::ForEach { var, iter, body, .. } => {
+                self.visit_expr(iter, locals);
+                let mut loop_locals = locals.clone();
+                loop_locals.insert(var.clone());
+                self.visit_block(body, &mut loop_locals);
+            }
             Stmt::While { cond, body, .. } => {
                 self.visit_expr(cond, locals);
                 let mut loop_locals = locals.clone();
@@ -881,7 +893,7 @@ impl<'a> CapChecker<'a> {
                 }
                 self.visit_block(body, locals);
             }
-            Stmt::Block(b) => {
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
                 self.visit_block(b, locals);
             }
             Stmt::Expr { expr, .. } => {
@@ -997,7 +1009,7 @@ impl<'a> CapChecker<'a> {
                     self.visit_expr(&arm.body, &mut arm_locals);
                 }
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let mut closure_locals = locals.clone();
                 for p in params {
                     closure_locals.insert(p.clone());
@@ -1687,6 +1699,14 @@ impl<'a> SecretChecker<'a> {
                 let outer = self.declared_vars.union(&st.outer_snapshot()).cloned().collect();
                 st.merge_outer_from(&loop_st, &outer);
             }
+            Stmt::ForEach { var, iter, body, .. } => {
+                let _ = self.eval_expr_taint(iter, st);
+                let mut loop_st = st.clone();
+                loop_st.clear_var(var);
+                self.visit_block(body, &mut loop_st);
+                let outer = self.declared_vars.union(&st.outer_snapshot()).cloned().collect();
+                st.merge_outer_from(&loop_st, &outer);
+            }
             Stmt::While { cond, body, .. } => {
                 if self.eval_expr_taint(cond, st) {
                     self.push_diag(
@@ -1769,7 +1789,7 @@ impl<'a> SecretChecker<'a> {
                 }
                 self.visit_block(body, st);
             }
-            Stmt::Block(b) => self.visit_block(b, st),
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => self.visit_block(b, st),
             Stmt::Expr { expr, .. } => {
                 let _ = self.eval_expr_taint(expr, st);
             }
@@ -2037,7 +2057,7 @@ impl<'a> SecretChecker<'a> {
                 }
                 any
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let mut sub = st.clone();
                 for p in params {
                     sub.clear_var(p);

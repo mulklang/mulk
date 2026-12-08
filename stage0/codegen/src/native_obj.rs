@@ -343,6 +343,7 @@ impl<'a> Arm64Lowering<'a> {
                 }
                 false
             }
+            Stmt::ForEach { .. } => false,
             Stmt::For {
                 var,
                 start,
@@ -406,7 +407,7 @@ impl<'a> Arm64Lowering<'a> {
                 false
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => false,
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } => {
+            Stmt::Block(b) | Stmt::Structured { body: b, .. } | Stmt::Cleanup { body: b, .. } => {
                 for st in &b.stmts {
                     if self.lower_stmt(st, temp_base) {
                         return true;
@@ -706,6 +707,7 @@ impl<'a> X86_64Lowering<'a> {
                 }
                 false
             }
+            Stmt::ForEach { .. } => false,
             Stmt::For {
                 var,
                 start,
@@ -773,7 +775,7 @@ impl<'a> X86_64Lowering<'a> {
                 false
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => false,
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } => {
+            Stmt::Block(b) | Stmt::Structured { body: b, .. } | Stmt::Cleanup { body: b, .. } => {
                 for st in &b.stmts {
                     if self.lower_stmt(st, temp_base) {
                         return true;
@@ -1123,6 +1125,7 @@ impl<'a> RiscV64Lowering<'a> {
                 }
                 false
             }
+            Stmt::ForEach { .. } => false,
             Stmt::For {
                 var,
                 start,
@@ -1186,7 +1189,7 @@ impl<'a> RiscV64Lowering<'a> {
                 false
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => false,
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } => {
+            Stmt::Block(b) | Stmt::Structured { body: b, .. } | Stmt::Cleanup { body: b, .. } => {
                 for st in &b.stmts {
                     if self.lower_stmt(st, temp_base) {
                         return true;
@@ -1568,6 +1571,7 @@ fn encode_module_machine_code(
                     declassifies: false,
                     name: tname,
                     type_params: Vec::new(),
+                    trait_bounds: Vec::new(),
                     params: Vec::new(),
                     return_type: None,
                     throws: None,

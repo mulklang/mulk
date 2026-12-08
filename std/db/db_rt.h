@@ -14,6 +14,7 @@
 #include "std/db/pool_rt.h"
 #include "std/crypto/pq_aead_rt.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -34,11 +35,13 @@ typedef struct {
 } MulkDbConn;
 
 MULK_DB_UNUSED static MulkDbConn mulk_db_conns[16];
+MULK_DB_UNUSED static pthread_mutex_t mulk_db_conn_mu = PTHREAD_MUTEX_INITIALIZER;
 
 MULK_DB_UNUSED static inline int64_t mulk_db_open_sqlite(const char* path) {
     int64_t sq3 = mulk_sq3_open(path);
     int64_t kv = mulk_sqlite_open(path);
     if (sq3 < 0 && kv < 0) return -1;
+    pthread_mutex_lock(&mulk_db_conn_mu);
     for (int i = 0; i < 16; ++i) {
         if (!mulk_db_conns[i].in_use) {
             mulk_db_conns[i].in_use = 1;
@@ -46,9 +49,11 @@ MULK_DB_UNUSED static inline int64_t mulk_db_open_sqlite(const char* path) {
             mulk_db_conns[i].driver_handle = kv;
             mulk_db_conns[i].sq3_handle = sq3;
             mulk_db_conns[i].tx_depth = 0;
+            pthread_mutex_unlock(&mulk_db_conn_mu);
             return (int64_t)i;
         }
     }
+    pthread_mutex_unlock(&mulk_db_conn_mu);
     if (sq3 >= 0) mulk_sq3_close(sq3);
     if (kv >= 0) mulk_sqlite_close(kv);
     return -1;
@@ -57,6 +62,7 @@ MULK_DB_UNUSED static inline int64_t mulk_db_open_sqlite(const char* path) {
 MULK_DB_UNUSED static inline int64_t mulk_db_open_postgres(const char* dsn) {
     int64_t h = mulk_pg_connect(dsn);
     if (h < 0) return -1;
+    pthread_mutex_lock(&mulk_db_conn_mu);
     for (int i = 0; i < 16; ++i) {
         if (!mulk_db_conns[i].in_use) {
             mulk_db_conns[i].in_use = 1;
@@ -64,14 +70,22 @@ MULK_DB_UNUSED static inline int64_t mulk_db_open_postgres(const char* dsn) {
             mulk_db_conns[i].driver_handle = h;
             mulk_db_conns[i].sq3_handle = -1;
             mulk_db_conns[i].tx_depth = 0;
+            pthread_mutex_unlock(&mulk_db_conn_mu);
             return (int64_t)i;
         }
     }
+    pthread_mutex_unlock(&mulk_db_conn_mu);
+    mulk_pg_close(h);
     return -1;
 }
 
 MULK_DB_UNUSED static inline int64_t mulk_db_close(int64_t conn) {
-    if (conn < 0 || conn >= 16 || !mulk_db_conns[conn].in_use) return -1;
+    if (conn < 0 || conn >= 16) return -1;
+    pthread_mutex_lock(&mulk_db_conn_mu);
+    if (!mulk_db_conns[conn].in_use) {
+        pthread_mutex_unlock(&mulk_db_conn_mu);
+        return -1;
+    }
     if (mulk_db_conns[conn].kind == 0) {
         if (mulk_db_conns[conn].sq3_handle >= 0) mulk_sq3_close(mulk_db_conns[conn].sq3_handle);
         if (mulk_db_conns[conn].driver_handle >= 0) mulk_sqlite_close(mulk_db_conns[conn].driver_handle);
@@ -79,6 +93,7 @@ MULK_DB_UNUSED static inline int64_t mulk_db_close(int64_t conn) {
         mulk_pg_close(mulk_db_conns[conn].driver_handle);
     }
     memset(&mulk_db_conns[conn], 0, sizeof(MulkDbConn));
+    pthread_mutex_unlock(&mulk_db_conn_mu);
     return 0;
 }
 
@@ -239,26 +254,41 @@ MULK_DB_UNUSED static inline int64_t mulk_db_tx_rollback(int64_t conn) {
     return mulk_db_exec(conn, "ROLLBACK");
 }
 
+/* Safe SQL identifier sanitization ([A-Za-z_][A-Za-z0-9_]*) preventing injection in SAVEPOINT names */
+MULK_DB_UNUSED static inline int mulk_db_sanitize_ident(const char* in, char* out, size_t cap) {
+    if (!in || !in[0] || !out || cap < 2u) return 0;
+    size_t w = 0u;
+    for (size_t i = 0u; in[i] && w + 1u < cap; ++i) {
+        unsigned char c = (unsigned char)in[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c == '_') || (i > 0u && c >= '0' && c <= '9');
+        if (!ok) return 0;
+        out[w++] = (char)c;
+    }
+    if (in[w] != '\0') return 0;
+    out[w] = '\0';
+    return w > 0u;
+}
+
 MULK_DB_UNUSED static inline int64_t mulk_db_savepoint(int64_t conn, const char* name) {
-    char buf[128];
     char safe[64];
-    mulk_db_escape_param(name ? name : "sp0", safe, sizeof(safe));
+    if (!mulk_db_sanitize_ident(name ? name : "sp0", safe, sizeof(safe))) return -1;
+    char buf[128];
     snprintf(buf, sizeof(buf), "SAVEPOINT %s", safe);
     return mulk_db_exec(conn, buf);
 }
 
 MULK_DB_UNUSED static inline int64_t mulk_db_release_savepoint(int64_t conn, const char* name) {
-    char buf[128];
     char safe[64];
-    mulk_db_escape_param(name ? name : "sp0", safe, sizeof(safe));
+    if (!mulk_db_sanitize_ident(name ? name : "sp0", safe, sizeof(safe))) return -1;
+    char buf[128];
     snprintf(buf, sizeof(buf), "RELEASE SAVEPOINT %s", safe);
     return mulk_db_exec(conn, buf);
 }
 
 MULK_DB_UNUSED static inline int64_t mulk_db_rollback_to(int64_t conn, const char* name) {
-    char buf[128];
     char safe[64];
-    mulk_db_escape_param(name ? name : "sp0", safe, sizeof(safe));
+    if (!mulk_db_sanitize_ident(name ? name : "sp0", safe, sizeof(safe))) return -1;
+    char buf[128];
     snprintf(buf, sizeof(buf), "ROLLBACK TO SAVEPOINT %s", safe);
     return mulk_db_exec(conn, buf);
 }
@@ -273,6 +303,8 @@ MULK_DB_UNUSED static inline double mulk_db_vector_cosine_dist4(
     double nb = sqrt(b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3);
     if (na == 0.0 || nb == 0.0) return 1.0;
     double cos_sim = dot / (na * nb);
+    if (cos_sim > 1.0) cos_sim = 1.0;
+    if (cos_sim < -1.0) cos_sim = -1.0;
     return 1.0 - cos_sim;
 }
 

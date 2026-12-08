@@ -987,11 +987,23 @@ impl<'a> Parser<'a> {
 
         let mut allow = None;
         let mut memory = None;
+        let mut trait_bounds = Vec::new();
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
 
         while !self.check(&TokenKind::LBrace) && !self.is_eof() {
-            if self.eat_kw(Keyword::Allow) {
+            if matches!(&self.current().kind, TokenKind::Ident(s) if s == "where") {
+                self.advance();
+                while !self.check(&TokenKind::LBrace) && !self.is_eof() {
+                    let (tp, _) = self.expect_ident("expected type parameter name after `where`")?;
+                    self.expect(&TokenKind::Colon, "expected `:` after type parameter in `where` rule")?;
+                    let (tr, _) = self.expect_ident("expected trait name after `:` in `where` rule")?;
+                    trait_bounds.push((tp, tr));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            } else if self.eat_kw(Keyword::Allow) {
                 self.expect(&TokenKind::Colon, "expected `:` after `allow`")?;
                 allow = Some(self.parse_allow_list()?);
             } else if self.eat_kw(Keyword::Memory) {
@@ -1020,6 +1032,7 @@ impl<'a> Parser<'a> {
         Some(FuncDecl {
             name,
             type_params,
+            trait_bounds,
             params,
             return_type,
             throws,
@@ -1260,6 +1273,7 @@ impl<'a> Parser<'a> {
     fn parse_enum_decl(&mut self) -> Option<EnumDecl> {
         let start = self.advance().span; // `enum`
         let (name, _) = self.expect_ident("expected enum name")?;
+        let type_params = self.parse_type_params()?;
         self.expect(&TokenKind::LBrace, "expected `{` after enum name")?;
         let mut variants = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_eof() {
@@ -1291,6 +1305,7 @@ impl<'a> Parser<'a> {
         let end = self.expect(&TokenKind::RBrace, "expected `}` after enum variants")?;
         Some(EnumDecl {
             name,
+            type_params,
             variants,
             span: start.merge(end),
         })
@@ -1448,6 +1463,41 @@ impl<'a> Parser<'a> {
             });
         }
         let (name, start) = self.expect_ident("expected type name")?;
+        if name == "fn" && self.eat(&TokenKind::LParen) {
+            let mut fn_args = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.is_eof() {
+                fn_args.push(TypeArg::Type(self.parse_type_expr()?));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let mut end = self.expect(&TokenKind::RParen, "expected `)` closing function type parameters")?;
+            let ret_ty = if self.eat(&TokenKind::Arrow) {
+                let r = self.parse_type_expr()?;
+                end = r.span;
+                r
+            } else {
+                TypeExpr {
+                    name: "void".to_string(),
+                    generics: Vec::new(),
+                    optional: false,
+                    span: end,
+                }
+            };
+            fn_args.push(TypeArg::Type(ret_ty));
+            let optional = if self.eat(&TokenKind::Question) {
+                end = self.tokens[self.pos.saturating_sub(1)].span;
+                true
+            } else {
+                false
+            };
+            return Some(TypeExpr {
+                name: "Fn".to_string(),
+                generics: fn_args,
+                optional,
+                span: start.merge(end),
+            });
+        }
         let mut end = start;
         let mut generics = Vec::new();
         if self.eat(&TokenKind::Lt) {
@@ -1638,6 +1688,19 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
+            let cleanup_kind = match s.as_str() {
+                "always" => Some(CleanupKind::Always),
+                "onFail" => Some(CleanupKind::OnFail),
+                _ => None,
+            };
+            if let Some(ck) = cleanup_kind {
+                if self.peek_next().map(|t| &t.kind) == Some(&TokenKind::LBrace) {
+                    let start = self.advance().span;
+                    let body = self.parse_block()?;
+                    let span = start.merge(body.span);
+                    return Some(Stmt::Cleanup { kind: ck, body, span });
+                }
+            }
         }
 
         let expr = self.parse_expr()?;
@@ -1721,6 +1784,16 @@ impl<'a> Parser<'a> {
             "expected `in` after loop variable",
         )?;
         let range_start = self.parse_header_expr()?;
+        if self.check(&TokenKind::LBrace) {
+            let body = self.parse_block()?;
+            let span = start.merge(body.span);
+            return Some(Stmt::ForEach {
+                var,
+                iter: range_start,
+                body,
+                span,
+            });
+        }
         let inclusive = if self.eat(&TokenKind::DotDotLt) {
             false
         } else if self.eat(&TokenKind::DotDotEq) {
@@ -2119,6 +2192,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::Match) => self.parse_match_expr(),
             TokenKind::Ident(name) => {
+                if name == "fn" && self.peek_next().map(|t| &t.kind) == Some(&TokenKind::LParen) {
+                    return self.parse_fn_closure();
+                }
                 self.advance();
                 let is_record_lit = name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                     && self.check(&TokenKind::LBrace)
@@ -2290,7 +2366,65 @@ impl<'a> Parser<'a> {
         Some(Expr {
             kind: ExprKind::Closure {
                 params,
+                param_types: Vec::new(),
+                return_type: None,
+                is_fn_syntax: false,
                 body: Box::new(Block { stmts, span: sp }),
+            },
+            span: sp,
+        })
+    }
+
+    fn parse_fn_closure(&mut self) -> Option<Expr> {
+        let start = self.advance().span; // `fn`
+        self.expect(&TokenKind::LParen, "expected `(` after `fn`")?;
+        let mut params = Vec::new();
+        let mut param_types = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.is_eof() {
+            if self.eat_kw(Keyword::Edit) || self.eat_kw(Keyword::Read) || self.eat_kw(Keyword::Take) {
+                // optional ownership mode
+            }
+            let (pname, _) = self.expect_ident("expected closure parameter name")?;
+            let pty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+            params.push(pname);
+            param_types.push(pty);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "expected `)` closing closure parameters")?;
+        let return_type = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        let (body, end) = if self.eat(&TokenKind::FatArrow) {
+            let expr = self.parse_expr()?;
+            let sp = expr.span;
+            (
+                Block {
+                    stmts: vec![Stmt::Expr { expr, span: sp }],
+                    span: sp,
+                },
+                sp,
+            )
+        } else {
+            let blk = self.parse_block()?;
+            let sp = blk.span;
+            (blk, sp)
+        };
+        let sp = start.merge(end);
+        Some(Expr {
+            kind: ExprKind::Closure {
+                params,
+                param_types,
+                return_type,
+                is_fn_syntax: true,
+                body: Box::new(body),
             },
             span: sp,
         })
@@ -2384,12 +2518,14 @@ impl StmtSpan for Stmt {
             | Stmt::Send { span, .. }
             | Stmt::Return { span, .. }
             | Stmt::For { span, .. }
+            | Stmt::ForEach { span, .. }
             | Stmt::While { span, .. }
             | Stmt::Break { span }
             | Stmt::Continue { span }
             | Stmt::If { span, .. }
             | Stmt::IfLet { span, .. }
             | Stmt::Structured { span, .. }
+            | Stmt::Cleanup { span, .. }
             | Stmt::Expr { span, .. } => *span,
             Stmt::Block(b) => b.span,
         }

@@ -1,0 +1,45 @@
+// examples/guarantee_rover/buffers.mlk
+// Round 5: fixed-size array parameters (P1-16) and channel backpressure / lifetime (P0-18, P1-19).
+module examples.guarantee_rover.buffers
+
+func windowSum(read xs: [i64; 8]) -> i64
+    memory: noHeap
+    allow: []
+{
+    var s: i64 = 0
+    for i in 0..<8 {
+        s = s + xs[i]
+    }
+    return s
+}
+
+func shiftIn(edit xs: [i64; 8], v: i64)
+    memory: noHeap
+    allow: []
+{
+    for i in 0..<7 {
+        xs[i] = xs[i + 1]
+    }
+    xs[7] = v
+}
+
+// Pushes 4 readings into a capacity-2 channel. Returns dropped * 1000 + sum delivered.
+// The channel is freed at scope exit, so calling this every tick never exhausts the 64 runtime slots.
+func pumpBurst(base: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    let ch = channel(2)
+    var dropped: i64 = 0
+    for i in 0..<4 {
+        if !ch.send(base + i) {
+            dropped = dropped + 1
+        }
+    }
+    var total: i64 = 0
+    for k in 0..<4 {
+        total = total + (latest ch.tryRecv() or 0)
+    }
+    ch.close()
+    return dropped * 1000 + total
+}

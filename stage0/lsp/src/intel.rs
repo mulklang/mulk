@@ -740,7 +740,7 @@ fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
                     }
                 }
             }
-            Stmt::For { var, body, .. } => {
+            Stmt::For { var, body, .. } | Stmt::ForEach { var, body, .. } => {
                 if var == name {
                     return Some(format!("```mulk\nfor {} in ...\n```\nBounded loop index variable.", var));
                 }
@@ -748,7 +748,10 @@ fn find_local_var_doc_in_block(block: &Block, name: &str) -> Option<String> {
                     return Some(d);
                 }
             }
-            Stmt::While { body, .. } | Stmt::Structured { body, .. } | Stmt::Block(body) => {
+            Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => {
                 if let Some(d) = find_local_var_doc_in_block(body, name) {
                     return Some(d);
                 }
@@ -920,7 +923,12 @@ fn find_var_span_in_block(block: &Block, word: &str) -> Option<Span> {
                     }
                 }
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Structured { body, .. } | Stmt::Block(body) => {
+            Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => {
                 if let Some(s) = find_var_span_in_block(body, word) {
                     return Some(s);
                 }
@@ -1734,8 +1742,10 @@ fn collect_block_inlay_hints(doc: &DocState, block: &Block, out: &mut Vec<String
                 }
             }
             Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
             | Stmt::While { body, .. }
             | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
             | Stmt::Block(body) => collect_block_inlay_hints(doc, body, out),
             _ => {}
         }

@@ -1,0 +1,16 @@
+// expect-build-ok
+// GAP (Round 6, P0-26, pre-existing): `int`, `char`, `float`, `double` (C keywords) and `div`, `abs`, `log` (libc names)
+// are valid Mulk identifiers but are emitted unmangled, so clang fails. Every user identifier needs a reserved-word-safe mangling in the C (and LLVM) backend.
+module examples.guarantee_rover.negative.n101
+import hal.{console}
+func double(x: i64) -> i64 allow: [] {
+    return x * 2
+}
+func div(a: i64, b: i64) -> i64 allow: [] {
+    return a / b
+}
+task main allow: [console] {
+    let int: i64 = 3
+    assertEq(double(int), 6)
+    assertEq(div(9, int), 3)
+}

@@ -1,0 +1,16 @@
+// expect-reject: any
+// GAP (Round 6, P0-24/P0-25): one branch frees an Own<T> while the other reads it.
+module examples.guarantee_rover.negative.n68
+import hal.{console}
+record Node { val: i64 }
+task main memory: heap allow: [console] {
+    let p = Own.new(Node { val: 42 })
+    parallel {
+        {
+            Own.free(p)
+        }
+        {
+            send p.val to console
+        }
+    }
+}

@@ -1,0 +1,54 @@
+# Local Ubuntu Linux development & cloud stack for Mulk
+# Usage:
+#   docker compose -f docker/compose.yml up -d postgres redis
+#   docker compose -f docker/compose.yml run --rm dev bash
+
+services:
+  dev:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: toolchain
+    working_dir: /workspace
+    volumes:
+      - ..:/workspace
+    environment:
+      MULK_HOME: /usr/local
+      MULK_HTTP_HOST: "0.0.0.0"
+      MULK_HTTP_PORT: "8080"
+      DATABASE_URL: "postgres://mulk:mulk@postgres:5432/mulk"
+      REDIS_URL: "redis://redis:6379"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    stdin_open: true
+    tty: true
+    command: ["bash"]
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: mulk
+      POSTGRES_PASSWORD: mulk
+      POSTGRES_DB: mulk
+    ports:
+      - "5432:5432"
+    volumes:
+      - mulk_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mulk -d mulk"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+volumes:
+  mulk_pgdata:

@@ -109,14 +109,14 @@ From the repository root (`/Users/mac/Desktop/mulk`):
 # 1. Build the unified CLI (`mulk`) and language server (`mulk-lsp`)
 cargo build --manifest-path stage0/Cargo.toml --workspace
 
-# 2. Run workspace tests (unit tests, LSP, 48 dod_v01 end-to-end suites, and 29 architect probes)
+# 2. Run workspace tests (unit tests, LSP, 48 dod_v01 end-to-end suites, and 53 architect probes)
 cargo test --manifest-path stage0/Cargo.toml --lib
 cargo test --manifest-path stage0/Cargo.toml -p mulk_lsp
 cargo test --manifest-path stage0/Cargo.toml --test architect_probes -- --test-threads=1
 cargo test --manifest-path stage0/Cargo.toml --test dod_v01 -- --test-threads=1
 
 # 3. Check your host OS, compiler, accelerator, and robotics tooling
-mulk --version   # mulk 0.1.0-alpha-2
+mulk --version   # mulk 0.1.0-alpha-4
 ./stage0/target/debug/mulk doctor
 
 # 4. Audit zero-trust policy and cryptographic dependency lockfile
@@ -136,6 +136,21 @@ source ~/.zshrc   # or restart your terminal
 # Uninstall cleanly (removes ~/.mulk, cache, binaries, and shell PATH lines)
 mulk uninstall --dry-run
 mulk uninstall
+```
+
+### 1.2c Docker & Ubuntu 24.04 Container Workflows ([docker/README.md](docker/README.md))
+
+```bash
+# Build Ubuntu 24.04 toolchain & non-root runtime images (x86_64 or arm64 Graviton/Cobalt)
+docker build --target toolchain -t mulk-toolchain:latest .
+docker build --target runtime   -t mulk-runtime:latest .
+
+# Generate a production multi-stage Dockerfile, .dockerignore, and Compose stack for any service
+mulk docker examples/orm_web_fullstack.mlk --port=8080 --compose -o /tmp/my_app_container
+
+# Run your Ubuntu dev container with PostgreSQL + Redis
+docker compose -f docker/compose.yml up -d postgres redis
+docker compose -f docker/compose.yml run --rm dev mulk serve examples/05_domains/01_mulk_web_framework.mlk --host=0.0.0.0 --port=8080
 ```
 
 ### 1.3 Run and Test All 70 Built-In Example Files, Multi-Module Demos, Guarantee Rover & Native Test Suites
@@ -414,6 +429,96 @@ func decideSupervisorAction(missed: u32, maxAllowed: u32) -> u8
 * **Bounded Loops & General `while` Loops:** `for i in 0..<10 { ... }` (exclusive) or `for i in 1..=10 { ... }` (inclusive) are verified statically bounded inside `memory: noHeap` / `every:` real-time tasks. General `while cond { ... }` with `break` and `continue` (`[E0320]` if outside a loop) is available in standard functions/tasks (`[E0402]` rejects unbounded `while` inside hard real-time tasks).
 * **Record Literals & `impl` Methods:** Construct records positionally or with named record literals (`TelemetrySample { seq: 1, value: 42 }`, validated via `[E0309]`) and invoke instance or static methods via `impl Type { func scaled(read self: Type, factor: i64) -> i64 ... }` (`[E0306]`/`[E0307]`).
 * **Polymorphic Generics (`<T>`):** Generic functions (`clampGeneric<T>`) are automatically monomorphized (`clampGeneric__mono_<type>`) for every concrete call type (`i64`, `f64`, etc.) inside C23 codegen (`examples/modern_systems_showcase.mlk`).
+* **Phase F1 Core Memory, Cleanup, Generic Enums & Callbacks:**
+  * **Header Memory Policy (`memory: noHeap | arena | heap`):** `noHeap` keeps hard real-time strict zero-heap proofs (`[E0401]`); `memory: arena` and `memory: heap` unlock recursive owned records (`Own<T>`) and capturing closures (`[E0408]` rejects invalid policy names).
+  * **Recursive Owned Handles (`Own<T>` / `Own<T>?`):** `Own.new(val)`, `Own.free(ptr)`, `.get()`, and automatic `ptr.field` dereferencing allow recursive linked structures and trees cleanly.
+  * **Plain-English Scope Cleanup (`always { ... }` & `onFail { ... }`):** `always` blocks execute in LIFO order on every block exit (`return`, `break`, `continue`, normal fallthrough); `onFail` blocks execute in LIFO order on `or fail` exits inside `throws(...)` functions.
+  * **Generic Enums & Built-in `Option<T>` / `Result<T, E>`:** Any `enum Name<T, ...>` specializes per concrete type argument, alongside built-in generic `Option<T>` and `Result<T, E>`.
+  * **Capturing Callbacks (`fn(A) -> B`):** Closure types `fn(i64) -> i64` and capturing literals `fn(x: i64) => x + base` (captured **by value** at creation) compile to C23 in the forms below. Until P0-26 is fixed, call a closure only as `let y = f(x)` or `return f(x)`; see *Known gaps* after Phase F3:
+  ```mlk
+  module docs.f1_foundation
+  import hal.{console}
+
+  record Node { val: i64, next: Own<Node>? }
+  enum Page<T> { Ready(T), Empty }
+
+  func runStep(f: fn(i64) -> i64, x: i64) -> i64 throws(str)
+      memory: heap
+      allow: [console]
+  {
+      let n = Own.new(Node { val: x, next: none() })
+      always { Own.free(n) }
+      onFail { send "failed" to console }
+      let p: Page<i64> = Page.Ready(f(n.val))
+      match p {
+          Page.Ready(v) => { return v }
+          Page.Empty => { return 0 }
+      }
+      return 0
+  }
+
+  task main memory: heap allow: [console] {
+      let base = 5
+      let res = runStep(fn(k: i64) => k + base, 10) ?? -1
+      send res to console
+  }
+  ```
+* **Phase F2 Everyday Containers, Sync Primitives & `where` Trait Bounds:**
+  * **Containers (`memory: heap | arena`):** `List<T>` (`add`, `pop`, `get`, `set`, `xs[i]`, `has`, `len`, `clear`, `free`), `Map<K, V>` (`set`, `get` returning `V?`, `getOr`, `has`, `remove`, `len`, `free`), `Set<T>` (`add`, `has`, `remove`, `len`, `free`), growable `Text.new()` / `TextBuf` (`add`, `addLine`, `addInt`, `asStr`, `len`, `free`), `Bytes` (`addByte`, `addStr`, `get`, `b[i]`, `slice`, `len`, `free`), and `for item in collection` iteration (rejected inside `memory: noHeap` via `[E0401]` / `[E0402]`).
+  * **Plain-English Trait Bounds (`where T: Trait`):** Constrain generic functions with readable clauses like `func minOf<T>(a: T, b: T) -> T where T: Order` or custom traits (`where T: Show`), checked statically at every call site (`[E0318]`).
+  * **Safe Shared State:** `Lock<T>` (`update`, `withLock`, `get`, `set`) and `ReadWrite<T>` (`withRead`, `withWrite`, `get`, `set`) for heap/concurrent tasks (blocked inside `noHeap` with `[E0404]`), alongside lock-free `Atomic<T>` (`add`, `swap`, `compareExchange`, `get`/`load`, `set`/`store`), which is allowed inside `memory: noHeap` real-time code. Note: `Atomic.add` currently **wraps** on overflow instead of trapping (P1-26).
+
+```mlk
+module docs.f2_containers_sync
+import hal.{console}
+
+func pickSmaller<T>(a: T, b: T) -> T where T: Order allow: [] {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let items: List<i64> = List.new()
+    items.add(pickSmaller(12, 5))
+    items.add(20)
+    var sum: i64 = 0
+    for x in items {
+        sum = sum + x
+    }
+    items.free()
+
+    let hits: Atomic<i64> = Atomic.new(0)
+    let _prev = hits.add(sum)
+    send hits.get() to console
+}
+```
+* **Phase F3 Fast Builds, Real `.mlk` Debugging & LLVM Parity:**
+  * **Cached Module Builds (`.mulk-cache/objects/` & `.mulk-cache/mods/`):** `mulk build` and `mulk run` cache content-hashed `.o` objects and per-module `.meta.json` build metadata, skipping C recompilation on unchanged builds (`--no-cache` bypasses the cache when needed).
+  * **Real `.mlk` Line Numbers (`#line` / DWARF) & Crash Backtraces:** Generated C23 emits `#line <N> "<file.mlk>"` directives mapping DWARF debug info directly to `.mlk` lines; `--debug` / `-g` (used automatically by `mulk-dap`) compiles with `-g -DMULK_DEBUG=1` for `.mlk` source-line assertion messages and native signal backtraces.
+  * **LLVM IR backend (`--emit-ir` / `--emit-llvm`), experimental:** `MulkIR` and [llvm.rs](stage0/codegen/src/llvm.rs) lower records, `edit` parameters, enums, `List<T>`, `Map<K, V>`, `Atomic<T>`, `Lock<T>` and `parallel`, and the Guarantee Rover's `differential/llvm_core.mlk` gives the same output as the C backend. Parity is **not** complete yet (Round 6, P1-24):
+    * `differential/llvm_phase_f.mlk` (Own, generic enum with a record payload, `List<record>`, `Result<i64, str>`) emits IR that clang rejects.
+    * LLVM builds drop the checked-arithmetic and bounds traps (`spec/05`), so an overflow prints a wrapped number.
+    * `.mulkir` still lists types, signatures and locals, not function bodies.
+
+    Ship with the C backend.
+> **⚠ Known gaps in Phase F (`0.1.0-alpha-4`, Round 6; tracked in [feedback.md](feedback.md) §2 and Guarantee Rover cases `n65`–`n102`):**
+> - **P0-24, memory lifetimes are not checked.** `Own<T>` use-after-free, double free and cross-branch free all compile. `Text.asStr()` dangles after `free()`. Free exactly once, inside `always`.
+> - **P0-25, collections are not thread-safe.** Never mutate one `List`/`Map`/`Set` from two `parallel` branches. Use `Atomic<T>` or `Lock<T>`.
+> - **P0-20 (wider), taint through containers and closures.** Secrets stored in `List`/`Map`/`Set`/`Text`/`Atomic`, captured by a closure, or returned from a trait method lose their taint. (`Lock.new(secret)` is caught.)
+> - **P0-26, never fail inside clang.** These valid or ill-typed programs end in `E9000` instead of working or giving a Mulk diagnostic:
+>   - a closure call inside an expression (`f(x) + 1`)
+>   - a closure calling a named function
+>   - `fn`-typed record fields
+>   - trait methods that ignore `self`
+>   - C-keyword or libc identifiers (`int`, `double`, `div`)
+>   - generic and closure type errors
+> - **P1-26:** `Bytes.addByte(300)` truncates to 44, and `Atomic.add` wraps. **P1-27:** an `allow: []` function can perform I/O through a closure argument.
+> - A runtime trap (for example division by zero) ends the program without running `always` blocks.
 * **Native Unit Tests (`test "..."`):** Embed verified test blocks alongside code using `assert(cond)` and `assertEq(a, b)` and run them via `mulk test`.
 * **Nested comments:** `/* outer /* inner */ outer */` nest arbitrarily cleanly (unterminated comments trigger `[E0101]`).
 * **UTF-8 identifiers:** Non-ASCII letters are valid in identifiers.
@@ -516,7 +621,7 @@ Marking sensitive values `secret` activates compile-time taint tracking (`[E0510
 4. **Canonical Toolchain `std/` & `mulk.*` Resolution:** Imports beginning with `std.*` or `mulk.*` resolve **only** to the verified toolchain `std/` root (`$MULK_HOME/share/mulk/std` or compiler sysroot). Local `std/` directories cannot shadow `std.*`, and declaring `module std.*` / `module mulk.*` in user files is rejected (`[E0510]`).
 5. **Side-Channel Elimination & Zeroization:** Branching (`if secretFlag { ... }`), dynamic loop bounds, or table indexing (`sbox[secretByte]`) on `secret` data fails with **`[E0510]`**, and generated C zeroes secret stack buffers when leaving scope.
 
-> **⚠ Known gap (`0.1.0-alpha-4`, feedback.md P0-19):** taint is tracked for `secret` *bindings and parameters* only. A `secret` **record field** (`token: secret Text`) is not yet tainted when read, so `send r.token to console` compiles and prints it. Until the fix lands, never send secret fields to sinks. Guarantee Rover case `n42` tracks this.
+> **Fixed (P0-19, re-verified Round 5):** `secret` record fields are tainted when read (direct, nested, via copy, whole-record, return and branch paths), so `send r.token to console` is rejected with `E0510`. **Open gap (P0-20):** passing a secret (binding or field) to a parameter that is *not* declared `secret` drops the taint, and the callee can print it. Until it is fixed, declare every parameter that receives a secret as `secret`. Guarantee Rover cases `n52`/`n53` track this.
 
 ### 4.6 Intermediate Practice Labs & Guarantee Rover Proofs
 
@@ -674,6 +779,8 @@ Emit compiler IR and GPU shaders directly from `mulk build`:
 ```bash
 mkdir -p /tmp/mulk_ir
 # LLVM IR (.ll), MLIR linalg/tensor (.mlir), NVIDIA PTX (.ptx), SPIR-V compute (.spvasm)
+# NOTE (Round 5): --emit-llvm output is experimental. It currently passes `edit` parameters by value and
+# drops some sinks (feedback.md P1-24). The C backend is the reference; don't ship LLVM-built binaries yet.
 ./stage0/target/debug/mulk build std/tensor/tensor.mlk \
   --emit-llvm --emit-mlir --emit-ptx --emit-spirv \
   -o /tmp/mulk_ir/tensor_demo
@@ -683,7 +790,7 @@ rm -rf /tmp/mulk_ir
 
 ### 5.3 Colorless Structured Concurrency & Target-Calibrated WCET
 
-Write clean lexical concurrency (`examples/alpha3_concurrency_traits.mlk`, `examples/modern_systems_showcase.mlk`) with zero `async`/`await` coloring — lowering `parallel`, `race`, and `supervise` onto real OS threads (`pthread_create` / `pthread_join`) with captured stack context structs; `MulkChannel` is a lock-free C11 `_Atomic` SPSC ring (RFC 0003). `race`/`supervise`/`within` are pending architect audit (feedback.md P1-4), so do not build safety logic on them yet:
+Write clean lexical concurrency (`examples/alpha3_concurrency_traits.mlk`, `examples/modern_systems_showcase.mlk`) with zero `async`/`await` coloring — lowering `parallel`, `race` (with atomic winner tracking & `raceWinner()` / `raceCancelled()`), `supervise` (process-isolated `fork()`/`waitpid()` child supervision with restart tracking via `superviseRestarts()`), and `within:` (`_Atomic` deadline tracking via `withinOk()`), while `sema` statically rejects cross-branch shared-variable data races (`[E0303]`) and `MulkChannel` provides a lock-free C11 `_Atomic` SPSC ring (RFC 0003):
 
 ```mlk
 // fragment: statements inside a task body (not a complete program)
@@ -702,7 +809,12 @@ supervise {
 }
 ```
 
-* **Real-Time Isolation Guard (`[E0404]`):** Inside `every:` or `memory: noHeap` deterministic tasks, `parallel` and `race` are rejected at compile time because thread fan-out introduces scheduler jitter; wait-free `latest ... or ...` and bounded `Channel<T, limit: N>` remain allowed.
+* **Exact semantics (verified Round 5, `0.1.0-alpha-4`):**
+  * `within:` **measures** the block against its deadline and records the verdict in `withinOk()`. It does not abort the block.
+  * `race` records the first finisher in `raceWinner()`. Losing branches are not pre-empted; they observe `raceCancelled()` cooperatively.
+  * `Channel` is **single-producer / single-consumer**. Never send to one channel from two `parallel` branches: the compiler doesn't reject it yet, and it loses messages (feedback.md P0-22).
+  * Don't return a channel from the function that created it. It is freed at scope exit (P1-23).
+* **Real-Time Isolation Guard (`[E0404]`):** Inside `every:` or `memory: noHeap` deterministic tasks, `parallel`, `race`, and `supervise` are rejected at compile time because thread/worker fan-out introduces scheduler jitter; wait-free `latest ... or ...` and bounded `Channel<T, limit: N>` remain allowed.
 * **Target-Calibrated WCET Verification (`--target=`):** Validate static `WCET_est` against hardware-specific nanosecond tables (`arm64-apple-darwin`, `aarch64-linux` Jetson Orin, `x86_64-linux`, `riscv32`, `thumbv8m`):
   ```bash
   ./stage0/target/debug/mulk check --target=aarch64-linux examples/alpha4_fieldbus_npu.mlk
@@ -1121,7 +1233,8 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `mulk kernel <file.mlk> [--diag=json]` | Emit & verify GPU/NPU compute kernels (`MLIR`/`PTX`/`SPIR-V`) |
 | `mulk db <diff\|migrate\|rollback\|verify\|pull\|seed>` | Snapshot column/index schema diff (`ALTER TABLE ADD COLUMN`), live `--db=` SQLite migrate/rollback/pull, `[DB01]`/`[DB02]` guardrails |
 | `mulk web <openapi\|mcp\|a2a> <file.mlk>` | Static OpenAPI 3.1, MCP tool schemas & A2A Agent Card projections |
-| `mulk serve <file.mlk> [--port=8080] [--probe]` | Build & run/probe declared `mulk.web` HTTP endpoints |
+| `mulk serve <file.mlk> [--port=8080] [--host=0.0.0.0] [--probe]` | Build & run/probe declared `mulk.web` HTTP endpoints (supports graceful `SIGTERM`/`SIGINT`) |
+| `mulk docker <file.mlk\|dir> [-o dir] [--port=8080] [--cuda] [--compose]` | Generate multi-stage Ubuntu 24.04 `Dockerfile`, `.dockerignore` & `compose.yml` |
 | `mulk probe [--diag=json]` | Probe host GPU/NPU, SocketCAN-FD, SWD/JTAG (`probe-rs`), and RTT channels |
 | `mulk flash <file.mlk> [--target=...]` | Verify target WCET and flash/verify bare-metal firmware (`--dry-run`, `--diag=json`) |
 | `mulk monitor <file.mlk> [--ticks=N]` | Stream real-time fieldbus & RTT ticks (`--diag=json`) |
@@ -1153,7 +1266,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `E0315` | Contracts | Static `requires` / `ensures` contract violation |
 | `E0316` | Bounds | Static fixed-array or container index out of bounds |
 | `E0317` | Schema | Invalid `mulk.schema` field `limit min..max` range |
-| `E0318` | Traits | Unknown trait, missing trait method, or parameter arity mismatch in `impl` |
+| `E0318` | Traits | Unknown trait, missing trait method, parameter arity mismatch in `impl`, or a `where T: Trait` bound not satisfied at a call site |
 | `E0319` | Errors | `or fail` error propagation used outside a `throws(...)` function |
 | `E0320` | Control Flow | `break` or `continue` used outside a `for`/`while` loop |
 | `E0401` | Real-Time | Heap allocation inside `memory: noHeap` / `every:` |
@@ -1163,6 +1276,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `E0405` | Real-Time | Unbounded syscall inside hard real-time task/function |
 | `E0406` | Real-Time | Statically detectable implicit abort / trap |
 | `E0407` | Real-Time | Estimated `WCET_est` exceeds `every:` deadline budget, or an unannotated C FFI call (no `@wcet(ns: N)`) in a real-time call graph |
+| `E0408` | Memory Policy | Unknown `memory:` policy header (expected `noHeap`, `arena`, or `heap`) |
 | `E0501` | Security | Undeclared capability accessed or capability widening across call (`allow`) |
 | `E0502`–`E0504` | Supply Chain | Dependency policy violation (`allow != []`, build scripts enabled, unsigned packages); `E0503` also reports a missing or out-of-date `Mulk.lock` and VEX-blocked packages |
 | `E0510` | Information Flow | Unencrypted `secret` sent to an output sink, or branching/indexing/`match` on a `secret`; also a user module claiming a reserved `std.*`/`mulk.*` namespace, or `@declassifies` outside the toolchain `std/` root |

@@ -64,21 +64,23 @@ Starter files use the `.mlk.lab` extension so `mulk ci` and `mulk test` never pi
 
 Answer keys are in [answers/](answers/). Instructors: try a lab before opening its key.
 
-## Known compiler issues that affect labs (`0.1.0-alpha-4`)
+## Known compiler issues that affect labs (`0.1.0-alpha-4`, re-verified 2026-12-08, Round 6)
 
-These are tracked in [feedback.md](../../feedback.md). The labs are designed around them, so you won't hit them while doing the labs as written.
+All issues listed in the previous version of this table (P0-16 to P0-19, P1-16 to P1-21) were **fixed by the team and re-verified in Round 5**. The labs still pass with the fixes in place. Labs L3-02 and L3-03 now benefit directly: `send x to ch` traps on a full channel, `parse` traps on invalid input, and `send r.apiToken` is rejected with `E0510`.
 
-| Issue | Effect | Workaround used in the labs |
-|---|---|---|
-| **P0-16** An unused `match` payload binding (even `_`) passes `mulk check` but fails the C build with `E9000` | `Charging(p) => "Charging"` doesn't build | Use every binding you name (L1-01 returns `p`) |
-| **P0-17** Only `Meters`, `Radians` and `NewtonMeters` work as parameter or return types. `Seconds`, `Kilograms`, `Volts` and others fail with `E9000` | `func f(t: Seconds)` doesn't build | Use unit literals inside the body (`250.0.ms`) and `Meters` in signatures (L2-02) |
-| **P1-16** Array parameter types (`[i64; 8]`) don't parse (`E0202`) | Arrays can't be passed to functions | Keep the fixed window inside the task (L3-01) |
-| **P1-17** A plain `task main` runs again on every tick when the program also has `every:` tasks | The "one-off" calibration in L3-01 prints once per tick | The grader only checks that the line appears |
-| **P0-18** Channels are never freed: 64 global slots, then `channel()` silently returns a dead channel. `ch.close()` fails with `E9000` | A channel created per tick stops working after 64 ticks | L3-02 creates channels in a function that runs only a few times |
-| **P0-19** `secret` record fields are not tainted: `send r.apiToken to console` prints the token | The compiler won't stop the leak in L3-03 | The grader forbids it textually; never send secret fields |
-| **P1-19** `send x to ch` silently drops the value when the channel is full | Data loss with no signal | L3-02 teaches `ch.send(x)` (returns `false` when full) |
-| **P1-20** Record literals ignore field `limit` clauses | `Reg { rateHz: 5000 }` compiles despite `limit 1..2000` | L3-03 validates through `check` |
-| **P1-21** `parse` on invalid JSON returns zero values instead of failing | Unchecked input looks valid | L3-03 requires `check` before `parse` |
+Open issues that learners can run into while experimenting beyond the lab text (tracked in [feedback.md](../../feedback.md)):
+
+| Issue | What to do meanwhile |
+|---|---|
+| **P0-20** A secret passed to a non-`secret` parameter loses its taint | Mark parameters that receive secrets as `secret` |
+| **P0-21** Array length isn't checked at call sites | Pass exactly `N` elements to `[T; N]` |
+| **P0-22** Two `parallel` producers on one channel race | One producer per channel |
+| **P0-23** Argument labels are ignored (positional binding) | Pass arguments in declared order |
+| **P1-22** `limit` isn't enforced on computed values | Check computed values explicitly |
+| **P0-24** (Round 6) `Own<T>` use-after-free and double free compile; `Text.asStr()` dangles after `free()` | Free exactly once, inside `always`; send or copy text before freeing |
+| **P0-25** (Round 6) Two `parallel` branches mutating one `List`/`Map`/`Set` crash | Share state across branches only through `Atomic<T>` or `Lock<T>` |
+| **P0-20** (wider, Round 6) Secrets put into collections, `Text`, `Atomic`, closures or returned from trait methods lose taint | Keep secrets in `secret` bindings and parameters only |
+| **P0-26** (Round 6) Some valid closure, trait and generic code fails inside clang with `E9000`; `int`/`double`/`div` as names break the build | Call closures as `let y = f(x)`; avoid C keywords and libc names; see [SKILLS.md](../../SKILLS.md) §6 |
 
 ## For maintainers
 

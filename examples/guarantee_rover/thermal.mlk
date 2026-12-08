@@ -1,0 +1,29 @@
+// examples/guarantee_rover/thermal.mlk
+// Round 5: affine temperatures (RFC 0002) and SI unit types in signatures (P0-17).
+module examples.guarantee_rover.thermal
+
+// Absolute temperatures (TempC) are points; differences (DeltaC) are displacements.
+// TempC + DeltaC -> TempC is legal; TempC + TempC and TempC * k are rejected (E0311).
+func motorTemp(ambient: TempC, rise: DeltaC) -> TempC
+    memory: noHeap
+    allow: []
+{
+    return ambient + rise
+}
+
+func headroomC(limit: TempC, current: TempC) -> f64
+    memory: noHeap
+    allow: []
+{
+    let gap = limit - current
+    return toCelsius(current + gap) - toCelsius(current)
+}
+
+// Seconds/Kilograms in signatures used to fail inside clang (E9000) before the P0-17 fix.
+func coolDown(base: Seconds, payload: Kilograms) -> Seconds
+    memory: noHeap
+    allow: []
+{
+    let extra = (payload / 1.0.kg) * 100.0.ms
+    return base + extra
+}

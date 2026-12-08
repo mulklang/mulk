@@ -1,0 +1,15 @@
+// expect-reject-or-output: [console] 100
+// GAP (Round 5, P0-23): argument labels are ignored; `ratio(speed: 10, distanceMm: 1000)` binds
+// positionally and silently computes 10 / 1000 = 0. Labels must bind by name (-> 100) or be rejected.
+module neg.n56
+import hal.{console}
+func ratio(distanceMm: i64, speed: i64) -> i64
+    allow: []
+{
+    return distanceMm / speed
+}
+task main
+    allow: [console]
+{
+    send ratio(speed: 10, distanceMm: 1000) to console
+}

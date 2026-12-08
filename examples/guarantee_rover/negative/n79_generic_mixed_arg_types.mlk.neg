@@ -1,0 +1,10 @@
+// expect-reject: any
+// GAP (Round 6, P0-26): lt<T>(1, 2.5) binds T twice with different types; clang reports the narrowing.
+module examples.guarantee_rover.negative.n79
+import hal.{console}
+func lt<T>(a: T, b: T) -> bool where T: Order allow: [] {
+    return a < b
+}
+task main allow: [console] {
+    send lt(1, 2.5) to console
+}

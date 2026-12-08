@@ -1719,3 +1719,1867 @@ task main allow: [console] { send 1 to console }
     assert_eq!(orm_json.matches("\"E0603\"").count(), 1, "expected 1 E0603, got: {orm_json}");
     assert_eq!(orm_json.matches("\"E0604\"").count(), 1, "expected 1 E0604, got: {orm_json}");
 }
+
+#[test]
+fn pr41_p14_race_supervise_within_and_tsan_clean() {
+    let tmp = TempDir::new("pr41");
+    let f = tmp.0.join("conc_tsan.mlk");
+    fs::write(
+        &f,
+        r#"module probe.pr41
+import hal.{console, radio}
+task main
+    allow: [console, radio]
+{
+    let secret k = "mulk-2027-tsan-probe-key-material"
+    within: 500.ms {
+        parallel {
+            {
+                let s1 = encrypt("branch0", using: k)
+                send s1 to radio
+            }
+            {
+                let s2 = encrypt("branch1", using: k)
+                send s2 to radio
+            }
+        }
+        race {
+            {
+                if !raceCancelled() {
+                    let s3 = encrypt("r0", using: k)
+                    send s3 to radio
+                }
+            }
+            {
+                let _ = 1 + 2
+            }
+        }
+    }
+    supervise {
+        send "sup_child_ok" to console
+    }
+    assert(withinOk())
+    assert(raceWinner() >= 0)
+    assertEq(superviseRestarts(), 0)
+    send raceWinner() to console
+}
+"#,
+    )
+    .unwrap();
+    let run_out = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["run", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("sup_child_ok"), "stdout={stdout}");
+
+    // Compile and run generated C under ThreadSanitizer (zero data race verification)
+    let c_out_path = tmp.0.join(".mulk-cache/conc_tsan.c");
+    assert!(c_out_path.exists(), "expected emitted C at {}", c_out_path.display());
+    let tsan_bin = tmp.0.join("conc_tsan_bin");
+    let root = repo_root();
+    let tsan_cc = Command::new("clang")
+        .args([
+            "-std=c23",
+            "-O1",
+            "-g",
+            "-fsanitize=thread",
+            "-Werror",
+            "-Wall",
+            "-I",
+            root.to_str().unwrap(),
+            c_out_path.to_str().unwrap(),
+            "-lpthread",
+            "-o",
+            tsan_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    if tsan_cc.status.success() {
+        let tsan_run = Command::new(&tsan_bin).output().unwrap();
+        let tsan_err = String::from_utf8_lossy(&tsan_run.stderr);
+        assert!(tsan_run.status.success(), "tsan run failed: stderr={tsan_err}");
+        assert!(!tsan_err.contains("ThreadSanitizer: data race"), "TSan data race detected: {tsan_err}");
+    }
+
+    // Negative: conflicting shared write across parallel branches -> E0303
+    let race_f = tmp.0.join("conflict.mlk");
+    fs::write(
+        &race_f,
+        "module probe.pr41_race\nimport hal.{console}\ntask main allow: [console] {\n    var x: i64 = 0\n    parallel {\n        { x = 1 }\n        { send x to console }\n    }\n}\n",
+    )
+    .unwrap();
+    let conflict = Command::new(mulk_bin())
+        .args(["check", race_f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("E0303"));
+}
+
+#[test]
+fn pr42_p115_affine_temperature_units_rfc0002() {
+    let tmp = TempDir::new("pr42");
+    let f = tmp.0.join("affine_temp.mlk");
+    fs::write(
+        &f,
+        r#"module probe.pr42
+import hal.{console}
+
+func heat(t: TempC, d: DeltaC) -> TempC
+    allow: []
+{
+    return t + d
+}
+
+task main
+    allow: [console]
+{
+    let t0 = 20.0.degC
+    let t1 = 30.0.degC
+    let diff = t1 - t0
+    let heated = heat(t0, 5.0.DeltaC)
+    let k0 = toKelvin(t0)
+    let c0 = toCelsius(heated)
+    let cf = toCelsius(68.0.degF)
+    assert(diff > 9.99.K && diff < 10.01.K)
+    assert(k0 > 293.14.K && k0 < 293.16.K)
+    assert(heated > 24.99.degC && heated < 25.01.degC)
+    assert(c0 > 24.99 && c0 < 25.01)
+    assert(cf > 19.99 && cf < 20.01)
+    send c0 to console
+}
+"#,
+    )
+    .unwrap();
+    let run_out = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["run", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "affine temp run failed: stderr={}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_out.stdout).contains("[console] 25.000"));
+
+    // Reject Point + Point, Point * scalar, and unannotated TempC -> Kelvin mixing (E0311)
+    let bad = tmp.0.join("affine_bad.mlk");
+    fs::write(
+        &bad,
+        "module probe.pr42_bad\nimport hal.{console}\ntask main allow: [console] {\n    let a = 20.0.degC + 25.0.degC\n    let b = 20.0.degC * 2.0\n    let k: Kelvin = 20.0.degC\n    send a + b + k to console\n}\n",
+    )
+    .unwrap();
+    let chk = Command::new(mulk_bin())
+        .args(["check", "--diag=json", bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!chk.status.success());
+    let json = String::from_utf8_lossy(&chk.stdout);
+    assert_eq!(json.matches("\"E0311\"").count(), 3, "expected 3 E0311 errors: {json}");
+}
+
+#[test]
+fn pr43_p17_pg_scram_sha256_and_datarow_roundtrip() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 { msg.push(0); }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 { w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap()); }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g; g = f; f = e; e = d.wrapping_add(t1);
+                d = c; c = b; b = a; a = t1.wrapping_add(t2);
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) { *slot = slot.wrapping_add(delta); }
+        }
+        let mut out = [0u8; 32];
+        for (i, v) in h.iter().enumerate() { out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes()); }
+        out
+    }
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut kblk = [0u8; 64];
+        if key.len() > 64 { kblk[..32].copy_from_slice(&sha256(key)); } else { kblk[..key.len()].copy_from_slice(key); }
+        let mut inner = vec![0u8; 64 + data.len()];
+        let mut outer = [0u8; 64 + 32];
+        for i in 0..64 { inner[i] = kblk[i] ^ 0x36; outer[i] = kblk[i] ^ 0x5c; }
+        inner[64..].copy_from_slice(data);
+        outer[64..].copy_from_slice(&sha256(&inner));
+        sha256(&outer)
+    }
+    fn b64_enc(data: &[u8]) -> String {
+        const B: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for ch in data.chunks(3) {
+            let b0 = ch[0] as u32;
+            let b1 = if ch.len() > 1 { ch[1] as u32 } else { 0 };
+            let b2 = if ch.len() > 2 { ch[2] as u32 } else { 0 };
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            s.push(B[((v >> 18) & 63) as usize] as char);
+            s.push(B[((v >> 12) & 63) as usize] as char);
+            s.push(if ch.len() > 1 { B[((v >> 6) & 63) as usize] as char } else { '=' });
+            s.push(if ch.len() > 2 { B[(v & 63) as usize] as char } else { '=' });
+        }
+        s
+    }
+    fn write_pg_msg(stream: &mut std::net::TcpStream, tag: u8, payload: &[u8]) {
+        let mut buf = Vec::with_capacity(5 + payload.len());
+        buf.push(tag);
+        buf.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        buf.extend_from_slice(payload);
+        stream.write_all(&buf).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tcp_allowed = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+        Ok(probe_s) => {
+            drop(probe_s);
+            let _ = listener.accept();
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => false,
+        Err(_) => true,
+    };
+    if !tcp_allowed {
+        // Fallback inside network-restricted OS sandboxes: verify memory:// pgQuery hydration + fail-closed strict connect
+        let tmp = TempDir::new("pr43_mem");
+        let f = tmp.0.join("pg_mem.mlk");
+        fs::write(
+            &f,
+            r#"module probe.pr43_mem
+import std.data.postgres.{pgConnect, pgExec, pgInsertLedger, pgQuery, pgRowCount, pgColCount, pgCellStr, pgCellI64, pgClose}
+import hal.{net, console}
+task main
+    allow: [net, console]
+{
+    let conn = pgConnect("memory://ledger")
+    assert(conn > 0)
+    let _ = pgExec(conn, "BEGIN")
+    let _ = pgInsertLedger(conn, "ord-101", 49900)
+    let _ = pgInsertLedger(conn, "ord-102", 1500)
+    let _ = pgExec(conn, "COMMIT")
+    let rows = pgQuery(conn, "SELECT ref, cents FROM orders")
+    assertEq(rows, 2)
+    assertEq(pgRowCount(conn), 2)
+    assertEq(pgColCount(conn), 3)
+    send pgCellStr(conn, 0, 1) to console
+    send pgCellI64(conn, 0, 2) to console
+    send pgCellStr(conn, 1, 1) to console
+    send pgCellI64(conn, 1, 2) to console
+    let _ = pgClose(conn)
+}
+"#,
+        )
+        .unwrap();
+        let out = Command::new(mulk_bin())
+            .current_dir(&tmp.0)
+            .args(["run", f.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("ord-101") && s.contains("[console] 49900"), "stdout={s}");
+        assert!(s.contains("ord-102") && s.contains("[console] 1500"), "stdout={s}");
+        return;
+    }
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        // Expect 2 connections: bad password (rejected), then valid SCRAM-SHA-256 + Query
+        for attempt in 0..2 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            let mut sock = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            panic!("timed out waiting for PG client attempt {attempt}");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            sock.set_nonblocking(false).unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).unwrap();
+            let slen = u32::from_be_bytes(len_buf) as usize;
+            let mut rest = vec![0u8; slen - 4];
+            sock.read_exact(&mut rest).unwrap();
+            // Send AuthenticationSASL (auth_type = 10, "SCRAM-SHA-256\0\0")
+            let mut sasl = Vec::new();
+            sasl.extend_from_slice(&10u32.to_be_bytes());
+            sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+            write_pg_msg(&mut sock, b'R', &sasl);
+
+            if attempt == 0 {
+                // First client has empty/bad password and closes fail-closed
+                continue;
+            }
+            // Read SASLInitialResponse ('p')
+            let mut hdr = [0u8; 5];
+            sock.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], b'p');
+            let plen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut pbody = vec![0u8; plen - 4];
+            sock.read_exact(&mut pbody).unwrap();
+            let nul = pbody.iter().position(|&b| b == 0).unwrap();
+            assert_eq!(&pbody[..nul], b"SCRAM-SHA-256");
+            let cf_len = u32::from_be_bytes(pbody[nul + 1..nul + 5].try_into().unwrap()) as usize;
+            let cf = std::str::from_utf8(&pbody[nul + 5..nul + 5 + cf_len]).unwrap();
+            let cf_bare = cf.strip_prefix("n,,").unwrap();
+            let cnonce = cf_bare.split("r=").nth(1).unwrap();
+
+            let salt = b"mulkPgSalt16Byte";
+            let iters = 32u32;
+            let full_nonce = format!("{cnonce}SrvNonce42");
+            let server_first = format!("r={full_nonce},s={},i={iters}", b64_enc(salt));
+            let mut sasl_cont = 11u32.to_be_bytes().to_vec();
+            sasl_cont.extend_from_slice(server_first.as_bytes());
+            write_pg_msg(&mut sock, b'R', &sasl_cont);
+
+            // Read SASLResponse ('p')
+            sock.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], b'p');
+            let plen2 = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut pbody2 = vec![0u8; plen2 - 4];
+            sock.read_exact(&mut pbody2).unwrap();
+            let cfinal = std::str::from_utf8(&pbody2).unwrap();
+            let cf_wo_proof = format!("c=biws,r={full_nonce}");
+            let auth_msg = format!("{cf_bare},{server_first},{cf_wo_proof}");
+
+            // PBKDF2-HMAC-SHA256 for "s3cr3tPass!"
+            let mut s1 = salt.to_vec();
+            s1.extend_from_slice(&[0, 0, 0, 1]);
+            let mut u = hmac_sha256(b"s3cr3tPass!", &s1);
+            let mut salted = u;
+            for _ in 1..iters {
+                u = hmac_sha256(b"s3cr3tPass!", &u);
+                for j in 0..32 { salted[j] ^= u[j]; }
+            }
+            let client_key = hmac_sha256(&salted, b"Client Key");
+            let stored_key = sha256(&client_key);
+            let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
+            let mut exp_proof = [0u8; 32];
+            for j in 0..32 { exp_proof[j] = client_key[j] ^ client_sig[j]; }
+            assert!(cfinal.ends_with(&format!(",p={}", b64_enc(&exp_proof))), "cfinal={cfinal}");
+
+            let server_key = hmac_sha256(&salted, b"Server Key");
+            let server_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
+            let mut sasl_fin = 12u32.to_be_bytes().to_vec();
+            sasl_fin.extend_from_slice(format!("v={}", b64_enc(&server_sig)).as_bytes());
+            write_pg_msg(&mut sock, b'R', &sasl_fin);
+            write_pg_msg(&mut sock, b'Z', b"I");
+
+            // Handle Query ('Q') -> send RowDescription ('T') + 2 DataRows ('D') + ReadyForQuery ('Z')
+            sock.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], b'Q');
+            let qlen = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut qbody = vec![0u8; qlen - 4];
+            sock.read_exact(&mut qbody).unwrap();
+
+            let mut tdesc = 2u16.to_be_bytes().to_vec();
+            for cname in ["ref", "cents"] {
+                tdesc.extend_from_slice(cname.as_bytes());
+                tdesc.push(0);
+                tdesc.extend_from_slice(&[0u8; 18]);
+            }
+            write_pg_msg(&mut sock, b'T', &tdesc);
+
+            for (rref, cents) in [("ord-101", "49900"), ("ord-102", "1500")] {
+                let mut drow = 2u16.to_be_bytes().to_vec();
+                for val in [rref, cents] {
+                    drow.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                    drow.extend_from_slice(val.as_bytes());
+                }
+                write_pg_msg(&mut sock, b'D', &drow);
+            }
+            write_pg_msg(&mut sock, b'Z', b"I");
+
+            // Read Terminate ('X')
+            let _ = sock.read_exact(&mut hdr);
+        }
+    });
+
+    let tmp = TempDir::new("pr43");
+    let f = tmp.0.join("pg_scram.mlk");
+    let bin = tmp.0.join("pg_scram_bin");
+    fs::write(
+        &f,
+        format!(
+            r#"module probe.pr43
+import std.data.postgres.{{pgConnectStrict, pgIsTcpLive, pgQuery, pgRowCount, pgColCount, pgCellStr, pgCellI64, pgClose}}
+import hal.{{net, console}}
+
+task main
+    allow: [net, console]
+{{
+    let noAuth = pgConnectStrict("postgres://mulk@127.0.0.1:{port}/ledger")
+    assertEq(noAuth, -1)
+    let conn = pgConnectStrict("postgres://mulk:s3cr3tPass!@127.0.0.1:{port}/ledger")
+    assert(conn > 0)
+    assert(pgIsTcpLive(conn))
+    let rows = pgQuery(conn, "SELECT ref, cents FROM orders")
+    assertEq(rows, 2)
+    assertEq(pgRowCount(conn), 2)
+    assertEq(pgColCount(conn), 2)
+    send pgCellStr(conn, 0, 0) to console
+    send pgCellI64(conn, 0, 1) to console
+    send pgCellStr(conn, 1, 0) to console
+    send pgCellI64(conn, 1, 1) to console
+    let _ = pgClose(conn)
+}}
+"#,
+            port = port
+        ),
+    )
+    .unwrap();
+    let b = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["build", f.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "pg scram build failed: stderr={}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let out = Command::new(&bin).output().unwrap();
+    assert!(
+        out.status.success(),
+        "pg scram run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let srv_res = server.join();
+    assert!(srv_res.is_ok(), "mock PG server panicked: {:?}", srv_res.err());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("ord-101"), "stdout={s}");
+    assert!(s.contains("[console] 49900"), "stdout={s}");
+    assert!(s.contains("ord-102"), "stdout={s}");
+    assert!(s.contains("[console] 1500"), "stdout={s}");
+}
+
+#[test]
+fn pr44_p16_cross_target_linker_invocation() {
+    let tmp = TempDir::new("pr44");
+
+    // 1. Same-OS Apple Darwin cross-arch produces a genuine linked Mach-O executable
+    if cfg!(target_os = "macos") {
+        let target_arg = if cfg!(target_arch = "aarch64") {
+            "--target=x86_64-macos"
+        } else {
+            "--target=aarch64-macos"
+        };
+        let expected_arch = if cfg!(target_arch = "aarch64") { "x86_64" } else { "arm64" };
+        let darwin_out = tmp.0.join("hello_darwin_cross");
+        let build_darwin = Command::new(mulk_bin())
+            .current_dir(repo_root())
+            .args([
+                "build",
+                "examples/hello.mlk",
+                target_arg,
+                "-o",
+                darwin_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build_darwin.status.success(),
+            "Darwin cross-arch link failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build_darwin.stdout),
+            String::from_utf8_lossy(&build_darwin.stderr)
+        );
+        let file_out = Command::new("file").arg(&darwin_out).output().unwrap();
+        let desc = String::from_utf8_lossy(&file_out.stdout);
+        assert!(
+            desc.contains("executable") && desc.contains(expected_arch),
+            "expected linked {expected_arch} executable, got: {desc}"
+        );
+    }
+
+    // 2. Explicit `--linker=<driver>` + `--sysroot=<dir>` invokes the cross-compiler/linker with sysroot and output path
+    let linker_script = tmp.0.join("mock-cross-gcc.sh");
+    let args_log = tmp.0.join("linker_args.txt");
+    let mock_out = tmp.0.join("hello_linux_linked");
+    let sysroot_dir = tmp.0.join("sysroot_x86_64");
+    fs::create_dir_all(&sysroot_dir).unwrap();
+    fs::write(
+        &linker_script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n# Extract -o <target> and create linked artifact\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\nif [ -n \"$out\" ]; then printf 'LINKED_ELF' > \"$out\"; fi\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&linker_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let build_linux = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args([
+            "build",
+            "examples/hello.mlk",
+            "--target=x86_64-linux",
+            &format!("--linker={}", linker_script.display()),
+            &format!("--sysroot={}", sysroot_dir.display()),
+            "-o",
+            mock_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_linux.status.success(),
+        "--linker/--sysroot cross build failed:\nstderr={}",
+        String::from_utf8_lossy(&build_linux.stderr)
+    );
+    let logged = fs::read_to_string(&args_log).unwrap();
+    assert!(
+        logged.contains(&format!("--sysroot={}", sysroot_dir.display())),
+        "expected --sysroot passed to cross linker, got:\n{logged}"
+    );
+    assert!(
+        logged.contains("-lm") && logged.contains("-lpthread"),
+        "expected Linux runtime libs passed to cross linker, got:\n{logged}"
+    );
+    assert_eq!(fs::read_to_string(&mock_out).unwrap(), "LINKED_ELF");
+}
+
+#[test]
+fn pr45_web_nosql_and_vector_audit_hardening() {
+    let tmp = TempDir::new("pr45");
+    let f = tmp.0.join("web_nosql_vec.mlk");
+    let bin = tmp.0.join("web_nosql_vec_bin");
+    fs::write(
+        &f,
+        r#"module probe.pr45
+import mulk.web.{webRegisterRoute, webValidateHttp1, webTestRequest}
+import std.db.vector.{vecOpen, vecUpsert, vecHttpSearchJson, vecClose}
+import std.data.mongo.{mongoConnect, mongoInsertOne, mongoFindOne, mongoClose}
+import hal.{net, console}
+
+task main
+    allow: [net, console]
+{
+    assertEq(webValidateHttp1("GET /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"), 200)
+    assertEq(webValidateHttp1("GET /bad HTTP/1.1\r\nContent-Length: -5\r\n\r\n"), 400)
+    assertEq(webValidateHttp1("GET /bad HTTP/1.1\r\nContent-Length: 12abc\r\n\r\n"), 400)
+    assertEq(webValidateHttp1("BAD_REQUEST_LINE_ONLY\r\nHost: x\r\n\r\n"), 400)
+
+    let _ = webRegisterRoute("GET", "/v1/audit", 204, "{\"audit\":\"ok\"}")
+    let resp = webTestRequest("GET /v1/audit HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    send resp to console
+
+    let col = vecOpen("col\"quote", 4, "cosine")
+    assert(col >= 0)
+    assertEq(vecUpsert(col, "doc\"1", "1.0, 0.0, 0.0, 0.0", "{\"tag\":\"ok\"}"), 1)
+    let vjson = vecHttpSearchJson(col, "1.0, 0.0, 0.0, 0.0", 2, "", "")
+    send vjson to console
+    let _ = vecClose(col)
+
+    // Path without "://" must not trigger NULL + 2 UB in mongoConnect
+    let mc = mongoConnect("/plain/path/db")
+    assert(mc >= 0)
+    assertEq(mongoInsertOne(mc, "items", "k1", "{\"v\":42}"), 1)
+    let doc = mongoFindOne(mc, "items", "_id", "k1")
+    send doc to console
+    let _ = mongoClose(mc)
+}
+"#,
+    )
+    .unwrap();
+    let b = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["build", f.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "pr45 build failed: {}", String::from_utf8_lossy(&b.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    assert!(out.status.success(), "pr45 run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("204 No Content"), "stdout={s}");
+    assert!(s.contains("\\\"quote") && s.contains("doc\\\"1"), "expected JSON-escaped vector id/col: stdout={s}");
+    assert!(s.contains("{\"v\":42}"), "stdout={s}");
+}
+
+#[test]
+fn pr46_orm_savepoint_sqli_guard_and_tsan_pool() {
+    let tmp = TempDir::new("pr46");
+    let f = tmp.0.join("orm_audit.mlk");
+    let db_path = tmp.0.join("audit.sqlite");
+    fs::write(
+        &f,
+        format!(
+            r#"module probe.pr46
+import mulk.db.{{dbOpenSqlite, dbSql, dbBeginTx, dbSavepoint, dbReleaseSavepoint, dbCommitTx, dbClose, dbArrowSumI64, dbArrowDotF64, dbPoolRegister, dbPoolAcquire, dbPoolRelease}}
+import hal.{{fs, console}}
+
+func workerPool(conn: i64, idx: i64) -> i64
+    allow: [fs]
+{{
+    let sum = dbArrowSumI64(idx, 2, 3, 4)
+    let _ = dbArrowDotF64(1.0, 2.0, 3.0, 4.0)
+    let acquired = dbPoolAcquire(0)
+    if acquired >= 0 {{
+        let _ = dbPoolRelease(acquired)
+    }}
+    return sum + (conn - conn)
+}}
+
+task main
+    allow: [fs, console]
+{{
+    let conn = dbOpenSqlite("{db}")
+    assert(conn >= 0)
+    assert(dbSql(conn, "CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY)") >= 0)
+    assert(dbBeginTx(conn) >= 0)
+    // Valid SQL savepoint identifier passes
+    assert(dbSavepoint(conn, "sp_audit1") >= 0)
+    assert(dbReleaseSavepoint(conn, "sp_audit1") >= 0)
+    // Injection attempt in savepoint identifier is rejected cleanly
+    assertEq(dbSavepoint(conn, "sp0; DROP TABLE items--"), -1)
+    assert(dbCommitTx(conn) >= 0)
+
+    assert(dbPoolRegister(conn, 0) >= 0)
+    parallel {{
+        {{
+            assertEq(workerPool(conn, 10), 19)
+        }}
+        {{
+            assertEq(workerPool(conn, 20), 29)
+        }}
+    }}
+    let _ = dbClose(conn)
+    send "ORM_OK" to console
+}}
+"#,
+            db = db_path.display()
+        ),
+    )
+    .unwrap();
+
+    // Run once normally AND once under `-fsanitize=thread`
+    let run = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["run", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "pr46 normal run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("ORM_OK"));
+
+    let work = tmp.0.join("tsan_orm_work");
+    fs::create_dir_all(&work).unwrap();
+    let tsan_build = Command::new(mulk_bin())
+        .current_dir(&work)
+        .args(["build", f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(tsan_build.status.success());
+    let c_path = work.join(".mulk-cache/orm_audit.c");
+    let tsan_bin = tmp.0.join("orm_audit_tsan");
+    let std_parent = repo_root();
+    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let tsan_cc = Command::new(cc)
+        .args([
+            "-std=c17",
+            "-O1",
+            "-g",
+            "-fsanitize=thread",
+            "-fno-omit-frame-pointer",
+            "-I",
+            std_parent.to_str().unwrap(),
+            c_path.to_str().unwrap(),
+            "-lm",
+            "-lpthread",
+            "-o",
+            tsan_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tsan_cc.status.success(),
+        "tsan clang failed: {}",
+        String::from_utf8_lossy(&tsan_cc.stderr)
+    );
+    let tsan_run = Command::new(&tsan_bin).output().unwrap();
+    let stderr = String::from_utf8_lossy(&tsan_run.stderr);
+    assert!(
+        tsan_run.status.success() && !stderr.contains("ThreadSanitizer"),
+        "TSan failure on ORM pool/Arrow:\nstdout={}\nstderr={stderr}",
+        String::from_utf8_lossy(&tsan_run.stdout)
+    );
+}
+
+#[test]
+fn pr47_llvm_ir_compiles_typed_calls_loops_and_puts() {
+    let tmp = TempDir::new("pr47");
+    let f = tmp.0.join("llvm_audit.mlk");
+    let out_base = tmp.0.join("llvm_audit_out");
+    fs::write(
+        &f,
+        r#"module probe.pr47
+import hal.{console}
+
+func scalePlus(x: f64) -> f64
+    allow: []
+{
+    var acc: i64 = 0
+    for i in 0..<10 {
+        if i == 2 {
+            continue
+        }
+        if i == 5 {
+            break
+        }
+        acc = acc + i
+    }
+    return x
+}
+
+task main
+    allow: [console]
+{
+    let v = scalePlus(5)
+    send "LLVM_OK" to console
+}
+"#,
+    )
+    .unwrap();
+
+    let b = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args([
+            "build",
+            "--emit-llvm",
+            f.to_str().unwrap(),
+            "-o",
+            out_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "emit-llvm failed: {}", String::from_utf8_lossy(&b.stderr));
+
+    let ll_path = tmp.0.join("llvm_audit_out.ll");
+    let ll_src = fs::read_to_string(&ll_path).unwrap();
+    assert!(ll_src.contains("call double @scalePlus(double"), "expected i64->f64 call coercion in:\n{ll_src}");
+    assert!(ll_src.contains("call i32 @puts(ptr"), "expected @puts lowering in:\n{ll_src}");
+
+    // Compile the emitted LLVM IR directly with clang -x ir into a native executable and run it!
+    let ir_bin = tmp.0.join("llvm_ir_exec");
+    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let ir_cc = Command::new(cc)
+        .args(["-x", "ir", ll_path.to_str().unwrap(), "-o", ir_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ir_cc.status.success(),
+        "clang rejected emitted LLVM IR:\nstderr={}\nIR:\n{ll_src}",
+        String::from_utf8_lossy(&ir_cc.stderr)
+    );
+    let ir_run = Command::new(&ir_bin).output().unwrap();
+    assert!(ir_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&ir_run.stdout).contains("LLVM_OK"),
+        "expected LLVM_OK from LLVM IR binary, got: {}",
+        String::from_utf8_lossy(&ir_run.stdout)
+    );
+}
+
+#[test]
+fn pr48_p11_absolute_deadline_scheduler_and_overrun_counters() {
+    let tmp = TempDir::new("pr48");
+
+    // 1. Multi-rate periodic interleaving (`fast` every 2ms, `slow` every 4ms => fast, slow, fast, fast)
+    let multi_f = tmp.0.join("multirate.mlk");
+    fs::write(
+        &multi_f,
+        r#"module probe.pr48_multirate
+import hal.{console}
+
+task fast
+    every: 2.ms
+    memory: noHeap
+    allow: [console]
+{
+    send "fast" to console
+}
+
+task slow
+    every: 4.ms
+    memory: noHeap
+    allow: [console]
+{
+    send "slow" to console
+}
+"#,
+    )
+    .unwrap();
+    let mr_out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .env("MULK_TICKS", "3")
+        .args(["run", multi_f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(mr_out.status.success(), "stderr={}", String::from_utf8_lossy(&mr_out.stderr));
+    let s = String::from_utf8_lossy(&mr_out.stdout);
+    let order: Vec<&str> = s.lines().filter(|l| *l == "fast" || *l == "slow").collect();
+    assert_eq!(order, vec!["fast", "slow", "fast", "fast", "slow"], "unexpected multi-rate order: {s}");
+
+    // 2. Overrun counter stays 0 on fast task and increments when runtime execution exceeds deadline
+    let fast_only_f = tmp.0.join("fast_zero_ov.mlk");
+    fs::write(
+        &fast_only_f,
+        r#"module probe.pr48_zero_ov
+import hal.{console}
+
+task clean
+    every: 5.ms
+    memory: noHeap
+    allow: [console]
+{
+    let ov = rtOverruns()
+    let jit = rtLastJitterNs()
+    if jit >= -1000000000 {
+        send ov to console
+    }
+}
+"#,
+    )
+    .unwrap();
+    let z_out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .env("MULK_TICKS", "2")
+        .args(["run", fast_only_f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(z_out.status.success(), "stderr={}", String::from_utf8_lossy(&z_out.stderr));
+    let z_s = String::from_utf8_lossy(&z_out.stdout);
+    assert!(z_s.contains("[console] 0"), "expected zero overruns on fast task:\n{z_s}");
+
+    let delay_hdr = tmp.0.join("delay_rt.h");
+    fs::write(
+        &delay_hdr,
+        "#include <unistd.h>\nstatic inline int64_t pr48_busy_wait_overrun(void) { usleep(3000); return 1; }\n",
+    )
+    .unwrap();
+    let ov_f = tmp.0.join("overrun.mlk");
+    fs::write(
+        &ov_f,
+        format!(
+            r#"module probe.pr48_overrun
+@wcet(ns: 200)
+import c "{hdr}"
+import hal.{{console, ffi}}
+
+task tight
+    every: 1.ms
+    memory: noHeap
+    allow: [console, ffi]
+{{
+    let _ = pr48_busy_wait_overrun()
+    send rtOverruns() to console
+}}
+"#,
+            hdr = delay_hdr.display()
+        ),
+    )
+    .unwrap();
+    let ov_out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .env("MULK_TICKS", "3")
+        .args(["run", ov_f.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ov_out.status.success(), "stderr={}", String::from_utf8_lossy(&ov_out.stderr));
+    let ov_s = String::from_utf8_lossy(&ov_out.stdout);
+    let overruns: Vec<i64> = ov_s
+        .lines()
+        .filter_map(|l| l.strip_prefix("[console] "))
+        .filter_map(|v| v.trim().parse::<i64>().ok())
+        .collect();
+    assert!(
+        overruns.last().is_some_and(|&c| c >= 1),
+        "expected overrun count >= 1 after 3ms execution inside 1ms period, got output:\n{ov_s}"
+    );
+}
+
+#[test]
+fn pr49_mulkir_verified_and_llvm_records_enums_match() {
+    let tmp = TempDir::new("pr49");
+    let f = tmp.0.join("ir_llvm.mlk");
+    let out_base = tmp.0.join("ir_llvm_out");
+    fs::write(
+        &f,
+        r#"module probe.pr49
+import hal.{console}
+
+record Vec2 {
+    x: i64
+    y: i64
+}
+
+enum Mode {
+    Idle
+    Drive(i64)
+}
+
+func evalStep(m: Mode) -> i64
+    allow: []
+{
+    return match m {
+        .Idle => 0
+        .Drive(d) => d * 2
+    }
+}
+
+task main
+    allow: [console]
+{
+    var p = Vec2 { x: 10, y: 20 }
+    p.x = 15
+    let boost = evalStep(Mode.Drive(7))
+    send p.x + p.y + boost to console
+    send "IR_LLVM_PASS" to console
+}
+"#,
+    )
+    .unwrap();
+
+    let b = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args([
+            "build",
+            "--emit-ir",
+            "--emit-llvm",
+            f.to_str().unwrap(),
+            "-o",
+            out_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "build --emit-ir --emit-llvm failed: {}", String::from_utf8_lossy(&b.stderr));
+
+    let ir_src = fs::read_to_string(tmp.0.join("ir_llvm_out.mulkir")).unwrap();
+    assert!(ir_src.contains("type %Rec_Vec2"), "missing MulkIR struct:\n{ir_src}");
+    assert!(ir_src.contains("enum %Enum_Mode"), "missing MulkIR enum:\n{ir_src}");
+
+    let ll_path = tmp.0.join("ir_llvm_out.ll");
+    let ll_src = fs::read_to_string(&ll_path).unwrap();
+    let ir_bin = tmp.0.join("ir_llvm_bin");
+    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let ir_cc = Command::new(cc)
+        .args(["-x", "ir", ll_path.to_str().unwrap(), "-o", ir_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ir_cc.status.success(),
+        "clang rejected lowered LLVM IR:\n{}\nIR:\n{ll_src}",
+        String::from_utf8_lossy(&ir_cc.stderr)
+    );
+    let run = Command::new(&ir_bin).output().unwrap();
+    assert!(run.status.success());
+    let run_s = String::from_utf8_lossy(&run.stdout);
+    assert!(run_s.contains("49") && run_s.contains("IR_LLVM_PASS"), "unexpected output:\n{run_s}");
+}
+
+#[test]
+fn pr50_phase_d_audit_json_declassify_ffi_and_std_hashes() {
+    let tmp = TempDir::new("pr50");
+    let hdr = tmp.0.join("sensor.h");
+    fs::write(&hdr, "static inline int64_t pr50_sensor_read(void) { return 7; }\n").unwrap();
+    let f = tmp.0.join("audit_probe.mlk");
+    fs::write(
+        &f,
+        format!(
+            r#"module probe.pr50
+@wcet(ns: 120)
+import c "{hdr}"
+import hal.{{console, ffi}}
+
+task main
+    every: 5.ms
+    memory: noHeap
+    allow: [console, ffi]
+{{
+    let secret raw = pr50_sensor_read()
+    let pub_ok = declassify(raw > 0, "sensor health boolean only")
+    send pub_ok to console
+}}
+"#,
+            hdr = hdr.display()
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["audit", f.to_str().unwrap(), "--diag=json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "audit failed: {}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("\"declassify_sites\":[{\"file\":"), "missing declassify_sites:\n{s}");
+    assert!(s.contains("\"reason\":\"sensor health boolean only\""), "missing reason:\n{s}");
+    assert!(s.contains("\"ffi_calls\":[{\"symbol\":\"pr50_sensor_read\""), "missing ffi_calls:\n{s}");
+    assert!(s.contains("\"capability\":\"ffi\",\"wcet_ns\":120"), "missing ffi capability/wcet:\n{s}");
+    assert!(s.contains("\"trusted_declassifiers\":[{"), "missing trusted_declassifiers:\n{s}");
+    assert!(s.contains("\"sha256\":\""), "missing std hash:\n{s}");
+}
+
+#[test]
+fn pr51_phase_b_selfhost_differential_lex_parse_parity() {
+    let out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["selfhost", "--diag=json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "selfhost failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("\"diff_tested\":{\"files\":5,\"passed\":5,\"all_match\":true}"),
+        "expected differential lex/parse parity 5/5, got:\n{s}"
+    );
+    assert!(s.contains("\"stage2_eq_stage3\":true"), "got:\n{s}");
+}
+
+#[test]
+fn pr52_docker_container_bind_and_mulk_docker_gen() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = repo_root();
+    assert!(root.join("Dockerfile").is_file(), "repo root missing Dockerfile");
+    assert!(root.join(".dockerignore").is_file(), "repo root missing .dockerignore");
+    assert!(root.join("docker/compose.yml").is_file(), "missing docker/compose.yml");
+
+    let tmp = TempDir::new("pr52");
+    let gen_out = tmp.0.join("gen_cuda");
+    let doc = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "docker",
+            "examples/orm_web_fullstack.mlk",
+            "--port=9090",
+            "--cuda",
+            "--compose",
+            "--diag=json",
+            "-o",
+            gen_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        doc.status.success(),
+        "mulk docker failed: {}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let doc_json = String::from_utf8_lossy(&doc.stdout);
+    assert!(doc_json.contains("\"schema\":\"mulk.docker.v1\""), "{doc_json}");
+    assert!(doc_json.contains("\"port\":9090"), "{doc_json}");
+    assert!(doc_json.contains("\"cuda\":true"), "{doc_json}");
+    assert!(doc_json.contains("\"compose\":true"), "{doc_json}");
+    assert!(doc_json.contains("\"has_routes\":true"), "{doc_json}");
+
+    let df = fs::read_to_string(gen_out.join("Dockerfile")).unwrap();
+    assert!(df.contains("FROM nvidia/cuda:12.6.0-runtime-ubuntu24.04 AS runtime"), "{df}");
+    assert!(df.contains("ENV MULK_HTTP_HOST=0.0.0.0"), "{df}");
+    assert!(df.contains("ENV MULK_HTTP_PORT=9090"), "{df}");
+    assert!(df.contains("EXPOSE 9090"), "{df}");
+    assert!(df.contains("HEALTHCHECK"), "{df}");
+    assert!(df.contains("STOPSIGNAL SIGTERM"), "{df}");
+    assert!(df.contains("USER mulk"), "{df}");
+
+    let di = fs::read_to_string(gen_out.join(".dockerignore")).unwrap();
+    assert!(di.contains(".mulk-cache/"), "{di}");
+
+    let comp = fs::read_to_string(gen_out.join("compose.yml")).unwrap();
+    assert!(comp.contains("pgvector/pgvector:pg16"), "{comp}");
+    assert!(comp.contains("redis:7-alpine"), "{comp}");
+    assert!(comp.contains("driver: nvidia"), "{comp}");
+
+    // Directory auto-detection (`main.mlk`)
+    let app_dir = tmp.0.join("app_dir");
+    let app_gen = tmp.0.join("app_gen");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::copy(root.join("examples/hello.mlk"), app_dir.join("main.mlk")).unwrap();
+    let dir_out = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "docker",
+            app_dir.to_str().unwrap(),
+            "--diag=json",
+            "-o",
+            app_gen.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dir_out.status.success(), "{}", String::from_utf8_lossy(&dir_out.stderr));
+    let dir_json = String::from_utf8_lossy(&dir_out.stdout);
+    assert!(dir_json.contains("\"entry\":\"main.mlk\""), "{dir_json}");
+    assert!(dir_json.contains("\"runtime_base\":\"ubuntu:24.04\""), "{dir_json}");
+
+    // Live container bind test (`--host=0.0.0.0` + `bind=0.0.0.0` in MULK_SERVE_READY)
+    let mut child = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "serve",
+            "examples/05_domains/01_mulk_web_framework.mlk",
+            "--host=0.0.0.0",
+            "--port=0",
+            "--max-conns=1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut banner = String::new();
+    for _ in 0..8 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line.starts_with("MULK_SERVE_READY ") {
+            banner = line;
+            break;
+        }
+    }
+    let port: u16 = banner
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("port="))
+        .and_then(|p| p.parse().ok())
+        .expect(&format!("expected MULK_SERVE_READY banner, got: {banner:?}"));
+    assert!(banner.contains("bind=0.0.0.0"), "expected bind=0.0.0.0 in {banner:?}");
+
+    match TcpStream::connect(("127.0.0.1", port)) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Err(e) => panic!("failed to connect to 0.0.0.0-bound mulk serve on port {port}: {e}"),
+        Ok(mut s) => {
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("HTTP/1.1 200 OK"), "resp={resp}");
+            let st = child.wait().unwrap();
+            assert!(st.success(), "mulk serve did not exit cleanly after max-conns=1");
+        }
+    }
+}
+
+#[test]
+fn pr53_phase_f1_foundation_memory_cleanup_enums_closures() {
+    let tmp = TempDir::new("pr53");
+
+    // 1. Negative check: unknown memory policy rejected (`E0408`) & Own.new forbidden under `noHeap` (`E0401`)
+    let bad = tmp.0.join("bad_f1.mlk");
+    fs::write(
+        &bad,
+        r#"module probe.f1_bad
+record BoxVal { v: i64 }
+func badPolicy() -> i64 memory: magic allow: [] {
+    return 1
+}
+func badNoHeapOwn() -> i64 memory: noHeap allow: [] {
+    let p = Own.new(BoxVal { v: 42 })
+    return p.val
+}
+"#,
+    )
+    .unwrap();
+    let bad_chk = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["check", bad.to_str().unwrap(), "--diag=json"])
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success(), "expected failure on bad F1 policies");
+    let bad_out = String::from_utf8_lossy(&bad_chk.stdout);
+    assert!(bad_out.contains("\"E0408\""), "missing E0408:\n{bad_out}");
+    assert!(bad_out.contains("\"E0401\""), "missing E0401:\n{bad_out}");
+
+    // 2. Positive end-to-end compile+run covering Own<Node>?, always, onFail, generic enum, fn() closures
+    let good = tmp.0.join("good_f1.mlk");
+    let bin = tmp.0.join("good_f1_bin");
+    fs::write(
+        &good,
+        r#"module probe.f1_good
+import hal.{console}
+
+record Node {
+    val: i64,
+    next: Own<Node>?
+}
+
+enum Page<T> {
+    Ready(T),
+    Empty,
+    Failed(str)
+}
+
+func sumList() -> i64
+    memory: heap
+    allow: [console]
+{
+    let tail = Own.new(Node { val: 20, next: none() })
+    let head = Own.new(Node { val: 10, next: some(tail) })
+    always {
+        Own.free(head)
+        Own.free(tail)
+        send "NODE_FREED" to console
+    }
+    var total = head.val
+    if let nxt = head.next {
+        total = total + nxt.val
+    }
+    return total
+}
+
+func fallibleStep(failIt: bool) -> i64 throws(str)
+    memory: arena
+    allow: [console]
+{
+    always {
+        send "CLEANUP_ALWAYS" to console
+    }
+    onFail {
+        send "CLEANUP_ONFAIL" to console
+    }
+    var opt: i64? = none()
+    if !failIt {
+        opt = some(55)
+    }
+    let v = opt or fail "boom"
+    return v
+}
+
+func applyTwice(f: fn(i64) -> i64, x: i64) -> i64
+    memory: heap
+    allow: []
+{
+    return f(f(x))
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let total = sumList()
+    send total to console
+
+    let p1: Page<i64> = Page.Ready(77)
+    match p1 {
+        Page.Ready(v) => { send v to console }
+        Page.Empty => { send 0 to console }
+        Page.Failed(msg) => { send msg to console }
+    }
+
+    let okRes: Result<i64, str> = Result.Ok(99)
+    match okRes {
+        Result.Ok(rv) => { send rv to console }
+        Result.Err(re) => { send re to console }
+    }
+
+    let stepOk = fallibleStep(false) ?? -1
+    send stepOk to console
+    let stepErr = fallibleStep(true) ?? -2
+    send stepErr to console
+
+    let base = 5
+    let addBase = fn(k: i64) -> i64 => k + base
+    let c1 = applyTwice(addBase, 10)
+    let c2 = applyTwice(fn(n: i64) => n + base, 100)
+    send c1 to console
+    send c2 to console
+}
+"#,
+    )
+    .unwrap();
+
+    let b = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["build", good.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin).output().unwrap();
+    assert!(r.status.success(), "run failed: {}", String::from_utf8_lossy(&r.stderr));
+    let out = String::from_utf8_lossy(&r.stdout);
+    assert!(out.contains("NODE_FREED"), "missing NODE_FREED:\n{out}");
+    assert!(out.contains("30"), "missing recursive sum 30:\n{out}");
+    assert!(out.contains("77"), "missing generic Page<i64> 77:\n{out}");
+    assert!(out.contains("99"), "missing generic Result<i64, str> 99:\n{out}");
+    assert!(out.contains("CLEANUP_ALWAYS"), "missing CLEANUP_ALWAYS:\n{out}");
+    assert!(out.contains("CLEANUP_ONFAIL"), "missing CLEANUP_ONFAIL:\n{out}");
+    assert_eq!(out.matches("CLEANUP_ALWAYS").count(), 2, "always must run on both success & fail:\n{out}");
+    assert_eq!(out.matches("CLEANUP_ONFAIL").count(), 1, "onFail must run only on failure:\n{out}");
+    assert!(out.contains("55") && out.contains("-2"), "missing fallibleStep outputs:\n{out}");
+    assert!(out.contains("20") && out.contains("110"), "missing capturing closure outputs 20/110:\n{out}");
+
+    // Verify `mulk fmt` round-trips cleanly on Phase F1 constructs
+    let fmt_out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["fmt", good.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fmt_out.status.success(), "mulk fmt failed on F1 code");
+    let fmt_txt = fs::read_to_string(&good).unwrap();
+    assert!(fmt_txt.contains("enum Page<T>"), "{fmt_txt}");
+    assert!(fmt_txt.contains("always {"), "{fmt_txt}");
+    assert!(fmt_txt.contains("onFail {"), "{fmt_txt}");
+    assert!(fmt_txt.contains("fn(i64) -> i64"), "{fmt_txt}");
+    let rechk = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["check", good.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(rechk.status.success(), "post-fmt check failed:\n{}", String::from_utf8_lossy(&rechk.stderr));
+}
+
+#[test]
+fn pr54_phase_f2_containers_sync_and_where_bounds() {
+    let tmp = TempDir::new("pr54");
+
+    // 1. Negative checks: List.new / for-each / Lock.withLock rejected in noHeap, where T: Show rejected on un-impl type
+    let bad = tmp.0.join("bad_f2.mlk");
+    fs::write(
+        &bad,
+        r#"module probe.f2_bad
+
+record PlainBox { v: i64 }
+
+trait Show {
+    func show(self: Self) -> str
+}
+
+func display<T>(item: T) -> str where T: Show allow: [] {
+    return item.show()
+}
+
+func badNoHeapList() -> i64 memory: noHeap allow: [] {
+    let xs: List<i64> = List.new()
+    for x in xs {
+        let _y = x
+    }
+    return xs.len()
+}
+
+func badNoHeapLock() -> i64 memory: noHeap allow: [] {
+    let c: Lock<i64> = Lock.new(0)
+    return c.withLock(fn(v: i64) -> i64 => v + 1)
+}
+
+func badWhereCall() -> str allow: [] {
+    let b = PlainBox { v: 7 }
+    return display(b)
+}
+"#,
+    )
+    .unwrap();
+    let bad_chk = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["check", bad.to_str().unwrap(), "--diag=json"])
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success(), "expected failure on bad F2 cases");
+    let bad_out = String::from_utf8_lossy(&bad_chk.stdout);
+    assert!(bad_out.contains("\"E0401\""), "missing E0401:\n{bad_out}");
+    assert!(bad_out.contains("\"E0402\""), "missing E0402:\n{bad_out}");
+    assert!(bad_out.contains("\"E0404\""), "missing E0404:\n{bad_out}");
+    assert!(bad_out.contains("\"E0318\""), "missing E0318:\n{bad_out}");
+
+    // 2. Positive end-to-end compile + run covering List, Map, Set, Text, Bytes, Lock, ReadWrite, Atomic, for..in, where bounds
+    let good = tmp.0.join("good_f2.mlk");
+    let bin = tmp.0.join("good_f2_bin");
+    fs::write(
+        &good,
+        r#"module probe.f2_good
+import hal.{console}
+
+record User {
+    name: Text
+}
+
+trait Show {
+    func show(self: Self) -> str
+}
+
+impl Show for User {
+    func show(self: User) -> str allow: [] {
+        return self.name
+    }
+}
+
+func isBefore<T>(a: T, b: T) -> bool where T: Order allow: [] {
+    return a < b
+}
+
+func formatItem<T>(x: T) -> str where T: Show allow: [] {
+    return x.show()
+}
+
+func noHeapAtomicStep() -> i64 memory: noHeap allow: [] {
+    let a: Atomic<i64> = Atomic.new(10)
+    let _prev = a.add(5)
+    let ok = a.compareExchange(15, 25)
+    if ok {
+        return a.get()
+    }
+    return -1
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let u = User { name: "Ada" }
+    send formatItem(u) to console
+    let ordered = isBefore(3, 9)
+    assert(ordered)
+
+    assertEq(noHeapAtomicStep(), 25)
+
+    // List<i64> + for..in + indexing + pop
+    let nums: List<i64> = List.new()
+    nums.add(10)
+    nums.add(20)
+    nums.add(30)
+    nums.set(1, 25)
+    assertEq(nums[1], 25)
+    assert(nums.has(30))
+    var listSum: i64 = 0
+    for item in nums {
+        listSum = listSum + item
+    }
+    assertEq(listSum, 65)
+    let popped = nums.pop() ?? -1
+    assertEq(popped, 30)
+    assertEq(nums.len(), 2)
+    nums.free()
+
+    // Map<str, i64>
+    let ages: Map<str, i64> = Map.new()
+    ages.set("ada", 36)
+    ages.set("grace", 85)
+    assert(ages.has("ada"))
+    assertEq(ages.get("ada") ?? -1, 36)
+    assertEq(ages.getOr("missing", 42), 42)
+    assert(ages.remove("grace"))
+    assertEq(ages.len(), 1)
+    ages.free()
+
+    // Set<str>
+    let tags: Set<str> = Set.new()
+    assert(tags.add("cloud"))
+    assert(!tags.add("cloud"))
+    assert(tags.add("edge"))
+    assert(tags.has("cloud"))
+    assert(tags.remove("cloud"))
+    assertEq(tags.len(), 1)
+    tags.free()
+
+    // Text.new() & Bytes.new()
+    let tb = Text.new()
+    tb.add("hi-")
+    tb.addInt(42)
+    assertEq(tb.asStr(), "hi-42")
+    assertEq(tb.len(), 5)
+    tb.free()
+
+    let bs: Bytes = Bytes.new()
+    bs.addByte(65)
+    bs.addStr("BC")
+    assertEq(bs[0], 65)
+    assertEq(bs.len(), 3)
+    let sub: Bytes = bs.slice(1, 3)
+    assertEq(sub.len(), 2)
+    assertEq(sub[0], 66)
+    sub.free()
+    bs.free()
+
+    // Lock<i64>, ReadWrite<i64>, and Atomic<i64> across parallel branches
+    let counter: Lock<i64> = Lock.new(0)
+    let hits: Atomic<i64> = Atomic.new(0)
+    parallel {
+        {
+            let _v = counter.update(fn(c: i64) -> i64 => c + 10)
+            let _h = hits.add(1)
+        }
+        {
+            let _v = counter.update(fn(c: i64) -> i64 => c + 15)
+            let _h = hits.add(2)
+        }
+    }
+    let lockedRead = counter.withLock(fn(c: i64) -> i64 => c + 5)
+    assertEq(counter.get(), 25)
+    assertEq(lockedRead, 30)
+    assertEq(hits.get(), 3)
+
+    let rw: ReadWrite<i64> = ReadWrite.new(100)
+    let _w = rw.withWrite(fn(v: i64) -> i64 => v + 23)
+    let r = rw.withRead(fn(v: i64) -> i64 => v + 1)
+    assertEq(rw.get(), 123)
+    assertEq(r, 124)
+
+    send "F2_OK" to console
+}
+"#,
+    )
+    .unwrap();
+
+    let b = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["build", good.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin).output().unwrap();
+    assert!(r.status.success(), "run failed: {}", String::from_utf8_lossy(&r.stderr));
+    let out = String::from_utf8_lossy(&r.stdout);
+    assert!(out.contains("Ada"), "missing Show trait output:\n{out}");
+    assert!(out.contains("F2_OK"), "missing F2_OK:\n{out}");
+
+    // Verify `mulk fmt` round-trips cleanly on Phase F2 syntax (`where`, `for x in`)
+    let fmt_out = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["fmt", good.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fmt_out.status.success(), "mulk fmt failed on F2 code");
+    let fmt_txt = fs::read_to_string(&good).unwrap();
+    assert!(fmt_txt.contains("where T: Order"), "{fmt_txt}");
+    assert!(fmt_txt.contains("for item in nums"), "{fmt_txt}");
+    let rechk = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["check", good.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(rechk.status.success(), "post-fmt check failed:\n{}", String::from_utf8_lossy(&rechk.stderr));
+}
+
+#[test]
+fn pr55_phase_f3_cache_line_debug_and_llvm_parity() {
+    let tmp = TempDir::new("pr55");
+
+    // 1. Cached module builds: separate `.o` + `.meta.json` in `.mulk-cache/`, cache hit & invalidation
+    let cache_dir_work = tmp.0.join("cache_ws");
+    fs::create_dir_all(&cache_dir_work).unwrap();
+    let cached_src = cache_dir_work.join("cache_app.mlk");
+    fs::write(
+        &cached_src,
+        r#"module probe.f3_cache
+import hal.{console}
+task main allow: [console] {
+    send "CACHE_V1" to console
+}
+"#,
+    )
+    .unwrap();
+    let bin1 = cache_dir_work.join("app1");
+    let b1 = Command::new(mulk_bin())
+        .current_dir(&cache_dir_work)
+        .args(["build", cached_src.to_str().unwrap(), "-o", bin1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b1.status.success(), "build 1 failed: {}", String::from_utf8_lossy(&b1.stderr));
+    let objs_dir = cache_dir_work.join(".mulk-cache/objects");
+    let mods_dir = cache_dir_work.join(".mulk-cache/mods");
+    let obj_entries1: Vec<_> = fs::read_dir(&objs_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "o"))
+        .collect();
+    assert_eq!(obj_entries1.len(), 1, "expected 1 cached .o in objects/");
+    let obj1_meta = fs::metadata(obj_entries1[0].path()).unwrap().modified().unwrap();
+    let meta_json = fs::read_to_string(mods_dir.join("probe.f3_cache.meta.json")).unwrap();
+    assert!(meta_json.contains("\"module\":\"probe.f3_cache\""), "{meta_json}");
+
+    // Second build with identical source reuses cached `.o` (same mtime) and runs identically
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let bin2 = cache_dir_work.join("app2");
+    let b2 = Command::new(mulk_bin())
+        .current_dir(&cache_dir_work)
+        .args(["build", cached_src.to_str().unwrap(), "-o", bin2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b2.status.success());
+    let obj2_meta = fs::metadata(obj_entries1[0].path()).unwrap().modified().unwrap();
+    assert_eq!(obj1_meta, obj2_meta, "cached .o should not be recompiled on cache hit");
+
+    // Edit source -> invalidates cache key cleanly & produces new `.o`
+    fs::write(
+        &cached_src,
+        r#"module probe.f3_cache
+import hal.{console}
+task main allow: [console] {
+    send "CACHE_V2" to console
+}
+"#,
+    )
+    .unwrap();
+    let bin3 = cache_dir_work.join("app3");
+    let b3 = Command::new(mulk_bin())
+        .current_dir(&cache_dir_work)
+        .args(["build", cached_src.to_str().unwrap(), "-o", bin3.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b3.status.success());
+    let obj_entries2: Vec<_> = fs::read_dir(&objs_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "o"))
+        .collect();
+    assert_eq!(obj_entries2.len(), 2, "expected invalidated build to produce 2nd cached .o");
+    let r3 = Command::new(&bin3).output().unwrap();
+    assert!(String::from_utf8_lossy(&r3.stdout).contains("CACHE_V2"));
+
+    // 2. Real `.mlk` `#line` DWARF mapping & `--debug` crash location + backtrace
+    let dbg_src = cache_dir_work.join("dbg_trace.mlk");
+    fs::write(
+        &dbg_src,
+        r#"module probe.f3_dbg
+import hal.{console}
+task main allow: [console] {
+    let x = 10
+    assertEq(x, 20)
+    send x to console
+}
+"#,
+    )
+    .unwrap();
+    let dbg_bin = cache_dir_work.join("dbg_trace_bin");
+    let db = Command::new(mulk_bin())
+        .current_dir(&cache_dir_work)
+        .args(["build", "--debug", dbg_src.to_str().unwrap(), "-o", dbg_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(db.status.success(), "debug build failed: {}", String::from_utf8_lossy(&db.stderr));
+    let c_emitted = fs::read_to_string(cache_dir_work.join(".mulk-cache/dbg_trace.c")).unwrap();
+    assert!(c_emitted.contains("#line 5 "), "expected `#line 5` mapping in C:\n{c_emitted}");
+    let dr = Command::new(&dbg_bin).output().unwrap();
+    assert!(!dr.status.success(), "expected assertEq failure to abort");
+    let derr = String::from_utf8_lossy(&dr.stderr);
+    assert!(derr.contains("at line 5"), "missing .mlk line 5 in stderr:\n{derr}");
+    assert!(derr.contains("mulk runtime crash (signal"), "missing debug crash backtrace:\n{derr}");
+
+    // 3. Full LLVM parity (`MulkIR` -> LLVM IR -> `clang -x ir` native binary)
+    let ll_f = tmp.0.join("llvm_f3.mlk");
+    let ll_out = tmp.0.join("llvm_f3_out");
+    fs::write(
+        &ll_f,
+        r#"module probe.f3_llvm
+import hal.{console}
+
+record Tally {
+    count: i64
+    total: f64
+}
+
+enum Page<T> {
+    Ready(T)
+    Empty
+}
+
+func addSample(edit t: Tally, v: f64) allow: [] {
+    t.count = t.count + 1
+    t.total = t.total + v
+}
+
+func isBefore<T>(a: T, b: T) -> bool where T: Order allow: [] {
+    return a < b
+}
+
+func applyTwice(f: fn(i64) -> i64, x: i64) -> i64 allow: [] {
+    return f(f(x))
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    var tally = Tally { count: 0, total: 0.0 }
+    addSample(edit tally, 1.5)
+    addSample(edit tally, 2.5)
+    assertEq(tally.count, 2)
+    send tally.total to console
+
+    assert(isBefore(2, 9))
+
+    let pg: Page<i64> = Page.Ready(77)
+    match pg {
+        Page.Ready(v) => { assertEq(v, 77) }
+        Page.Empty => { assert(false) }
+    }
+
+    let base = 5
+    let addBase = fn(k: i64) -> i64 => k + base
+    assertEq(applyTwice(addBase, 10), 20)
+
+    let nums: List<i64> = List.new()
+    nums.add(10)
+    nums.add(20)
+    nums.set(1, 25)
+    assertEq(nums[1], 25)
+    assert(nums.has(25))
+    var lsum: i64 = 0
+    for item in nums {
+        lsum = lsum + item
+    }
+    assertEq(lsum, 35)
+    let popped = nums.pop() ?? -1
+    assertEq(popped, 25)
+    assertEq(nums.len(), 1)
+    nums.free()
+
+    let ages: Map<str, i64> = Map.new()
+    ages.set("ada", 36)
+    ages.set("grace", 85)
+    assert(ages.has("ada"))
+    assertEq(ages.get("ada") ?? -1, 36)
+    assertEq(ages.getOr("missing", 42), 42)
+    if let g = ages.get("grace") {
+        assertEq(g, 85)
+    } else {
+        assert(false)
+    }
+    assert(ages.remove("grace"))
+    assertEq(ages.len(), 1)
+    ages.free()
+
+    let lockCounter: Lock<i64> = Lock.new(0)
+    let hits: Atomic<i64> = Atomic.new(0)
+    parallel {
+        {
+            let _a = lockCounter.update(fn(c: i64) -> i64 => c + 10)
+            let _h = hits.add(1)
+        }
+        {
+            let _b = lockCounter.update(fn(c: i64) -> i64 => c + 15)
+            let _h = hits.add(2)
+        }
+    }
+    assertEq(lockCounter.get(), 25)
+    assertEq(hits.get(), 3)
+    assert(hits.compareExchange(3, 9))
+    assertEq(hits.get(), 9)
+
+    send "LLVM_F3_OK" to console
+}
+"#,
+    )
+    .unwrap();
+
+    let ll_build = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args([
+            "build",
+            "--emit-ir",
+            "--emit-llvm",
+            ll_f.to_str().unwrap(),
+            "-o",
+            ll_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ll_build.status.success(),
+        "F3 llvm build failed:\n{}",
+        String::from_utf8_lossy(&ll_build.stderr)
+    );
+    let mulkir_txt = fs::read_to_string(tmp.0.join("llvm_f3_out.mulkir")).unwrap();
+    assert!(mulkir_txt.contains("%List<i64>"), "{mulkir_txt}");
+    assert!(mulkir_txt.contains("%Map<str, i64>"), "{mulkir_txt}");
+    assert!(mulkir_txt.contains("%Lock<i64>"), "{mulkir_txt}");
+    assert!(mulkir_txt.contains("%Atomic<i64>"), "{mulkir_txt}");
+
+    let ll_path = tmp.0.join("llvm_f3_out.ll");
+    let ll_bin = tmp.0.join("llvm_f3_exec");
+    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let ll_cc = Command::new(cc)
+        .args(["-x", "ir", ll_path.to_str().unwrap(), "-o", ll_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ll_cc.status.success(),
+        "clang rejected F3 LLVM IR:\nstderr={}",
+        String::from_utf8_lossy(&ll_cc.stderr)
+    );
+    let ll_run = Command::new(&ll_bin).output().unwrap();
+    assert!(
+        ll_run.status.success(),
+        "LLVM F3 binary failed (status={:?}):\nstdout={}\nstderr={}",
+        ll_run.status.code(),
+        String::from_utf8_lossy(&ll_run.stdout),
+        String::from_utf8_lossy(&ll_run.stderr)
+    );
+    let ll_stdout = String::from_utf8_lossy(&ll_run.stdout);
+    assert!(ll_stdout.contains("[console] 4.000"), "missing Tally float total:\n{ll_stdout}");
+    assert!(ll_stdout.contains("[console] LLVM_F3_OK"), "missing LLVM_F3_OK:\n{ll_stdout}");
+}

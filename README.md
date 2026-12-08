@@ -200,8 +200,8 @@ task main
 | **Capabilities & Supply Chain** | Functions pure by default (`allow: []`); transitive permission attenuation; C FFI gated on `ffi`; `allowBuildScripts = false`, `requireSignedPackages = true` in `Mulk.toml`; fail-closed `std.*`/`mulk.*` & brace imports | `E0290`, `E0306`, `E0501`–`E0504` | [spec/03](spec/03-zero-trust-security.md) |
 | **Canonical `std/` Trust & AEAD Crypto** | `@declassifies` restricted exclusively to toolchain `std/` root; `encrypt`/`decrypt` use 24-byte-nonce XChaCha20-Poly1305 (`_Atomic` seq + OS CSPRNG) & RFC 5869 HKDF-SHA256; integer keys & raw `secret` sinks/branches rejected | `E0308`, `E0510` | [spec/05 §4](spec/05-arithmetic-and-overflow.md) |
 | **Checked Arithmetic & Literal Bounds** | Strict `bool` for `if`/`while`/`&&`/`\|\|`/`!`; compile-time literal range checking (`i8`..`u64`, `Port`, record fields, enums, arrays); runtime signed/narrowing/division traps; explicit `wrapping*`/`saturating*`/`checked*` | `E0308`, `runtime panic` | [spec/05](spec/05-arithmetic-and-overflow.md) |
-| **Ownership, Exhaustiveness & Contracts** | Linear `take`, exclusive `edit`, shared `read`; static `requires`/`ensures` contracts & array bounds; exhaustive unit & payload `enum` matching (block arms & RFC 0001 newline arms) | `E0301`–`E0304`, `E0314`–`E0316` | [spec/02](spec/02-ownership-and-mem.md), [RFC 0001](spec/rfcs/0001-match-and-enum-syntax.md) |
-| **Real-Time & FFI WCET Verification** | Rejects heap ops, unbounded loops, recursion, blocking locks, and blocking syscalls across local & imported call graphs; requires `@wcet(ns: N)` on C imports in `every:` tasks (`-Werror` on generated C by default) | `E0401`–`E0407`, `E9000` | [spec/04](spec/04-robotics-and-ai.md), [RFC 0003](spec/rfcs/0003-ffi-wcet-and-channels.md) |
+| **Ownership, Exhaustiveness & Cleanup** | Linear `take`, exclusive `edit`, shared `read`; `Own<T>` recursive heap handles (**lifetimes not yet checked**, P0-24); LIFO `always` / `onFail` scope cleanup; `Option<T>`, `Result<T, E>` & generic `enum Name<T>`; capturing `fn(A) -> B` callbacks; exhaustive `match` | `E0301`–`E0304`, `E0314`–`E0316` | [spec/02](spec/02-ownership-and-mem.md), [RFC 0001](spec/rfcs/0001-match-and-enum-syntax.md) |
+| **Real-Time & Memory Policies** | Explicit header `memory: noHeap \| arena \| heap` (`[E0408]`); `noHeap`/`every:` rejects `Own.new`/heap ops, unbounded loops, recursion, blocking locks/syscalls; `@wcet(ns: N)` on C FFI imports (`-Werror` default) | `E0401`–`E0408`, `E9000` | [spec/04](spec/04-robotics-and-ai.md), [RFC 0003](spec/rfcs/0003-ffi-wcet-and-channels.md) |
 | **SI Units, Frames & Tensors** | Dimensional `[L,M,T,I,Θ,A]` algebra with scale normalization (`km` -> `Meters`), spatial frames (`LidarFrame` -> `BodyFrame`), and static `Tensor<[R, C], T>` shapes *(affine unit RFC in `0002`)* | `E0310`–`E0313` | [spec/04](spec/04-robotics-and-ai.md), [RFC 0002](spec/rfcs/0002-affine-units.md) |
 | **Zero-Heap Boundary Schemas, ORM & Web** | Static JSON/Form/Env/`@wire` validation + Draft 2020-12 OpenAPI/JSON Schema; tenant-scoped compile-time `mulk.db` ORM (`libsqlite3`, PG Wire v3); `mulk.web` HTTP/WS/SSE | `E0317`, `E0601`–`E0605`, `E0701`–`E0702` | [docs.md §4.7 & §9](docs.md) |
 
@@ -220,10 +220,12 @@ mulk build --release --sign-key=release.key examples/hello.mlk -o /tmp/hello_rel
 mulk build std/tensor/tensor.mlk --emit-llvm --emit-mlir --emit-ptx --emit-spirv -o /tmp/t
 mulk build examples/hello.mlk --emit-standalone-elf --target=aarch64-linux -o /tmp/hello_a64
 
-# 3. AI-agent MCP server, capability/Multi-BOM audit, FFI bindings & ORM tools
+# 3. AI-agent MCP server, capability/Multi-BOM audit, FFI bindings, ORM & Docker containers
 mulk audit --diag=json examples/first_loop.mlk
 mulk bindgen std/units/units.mlk -o /tmp/bindings
 mulk db verify examples/orm_fullstack_app.mlk
+mulk docker examples/orm_web_fullstack.mlk --port=8080 --compose -o /tmp/docker_app
+mulk serve examples/05_domains/01_mulk_web_framework.mlk --host=0.0.0.0 --port=8080
 mulk mcp
 
 # 4. Run full verification suites in this repository
@@ -237,8 +239,20 @@ bash examples/guarantee_rover/verify.sh
 ```
 
 ### Verification Snapshot (`0.1.0-alpha-4`)
-- **Stage-0 Crates:** `--lib` (`mulk_codegen`: 12, `mulk_lexer`: 54, `mulk_parser`: 7, `mulk_sema`: 43 passed) and `mulk_lsp` (**5/5**).
-- **Adversarial & End-to-End Suites:** `architect_probes` (**29/29**, `pr01`–`pr29`), parallel `dod_v01` (**48/48**), native `tests/*.mlk` (**9/9**), `examples/` CI gate (**70/70** checked files + tests), and `examples/guarantee_rover/verify.sh` (**42/42** positive + negative proofs `n01`–`n39` + `n20`).
+*Independently re-run by the Principal Architect on 2026-12-08 (Round 6).*
+- **Stage-0 crates:** all `cargo test --workspace --release` suites pass (`mulk_lexer` 54, `mulk_sema` 43, `mulk_codegen` 13, `mulk_parser` 7, `mulk_lsp` 6).
+- **Team suites:**
+  - `architect_probes` **55/55** (includes Docker container generator/bind, Phase F1 `Own<T>`/`always`/`onFail`/generic `enum`/capturing `fn()`, Phase F2 containers/`where T: Trait`/`Lock`/`ReadWrite`/`Atomic`/`for x in`, and Phase F3 `.o`+`.meta.json` build cache, `#line` DWARF + crash backtraces, and an LLVM IR smoke test). LLVM parity is **partial**: see the acceptance gate below
+  - parallel `dod_v01` **48/48**
+  - native `tests/*.mlk` **9/9**
+  - `examples/` CI gate **74/74**
+  - course labs self-check **11/11**
+  - docs snippet gate: **0 failed**
+  - Ubuntu 24.04 Docker images (`mulk-toolchain:latest`, `mulk-runtime:latest`): verified live container build, `mulk test tests` **9/9**, and non-root `mulk serve` (`bind=0.0.0.0`, `SIGTERM`) on `linux/aarch64`
+- **Acceptance gate:** `examples/guarantee_rover/verify.sh` is **79 passed, 35 failed**. Round 6 extended it with a Phase F module (`fleet.mlk`), an ASan + UBSan run, two more LLVM differentials and 38 new negative cases.
+  - **Passing:** the Phase F positive program, the ASan + UBSan run, and the 13 Phase F regression locks.
+  - **Still failing:** the 8 Round 5 findings (`n52`–`n59`, none fixed yet) and 25 Round 6 findings: memory lifetimes (P0-24), collection data races (P0-25), taint lost through containers and closures (P0-20), and `E9000` backend failures (P0-26). Two LLVM differentials also fail.
+  - See [feedback.md](feedback.md) §2. The release is **not** sound until this gate is green.
 - **Transparent Maturity Notes:**
   - Simulated host fallbacks (`mulk_canbus_joint_angles`, `mulk_aipolicy_predict`) emit explicit `simulated` runtime notices on `stderr`.
   - Developer/target commands `mulk debug`, `mulk sim`, `mulk flash`, and `mulk play` are **`[preview]`** features.
@@ -287,6 +301,7 @@ Browse all **70 checked `.mlk` examples** in [examples/README.md](examples/READM
 | [tests/](tests/) | 9 native `test "..."` suites covering stdlib, crypto, ORM, web/WS/SSE, NoSQL/VectorDB, formats, and MUID |
 | [compiler/](compiler/) | Experimental Stage-1 template bootstrap driver (`compiler/main.mlk`, `mulkir`, backends) |
 | [editors/](editors/) | `vscode-mulk` extension and `tree-sitter-mulk` grammar |
+| [Dockerfile](Dockerfile) · [docker/](docker/) | Multi-stage Ubuntu 24.04 container images (`toolchain` & non-root `runtime`), Compose stack (`postgres`/`redis`), and cloud deployment guide |
 | [benchmarks/](benchmarks/) · [scripts/](scripts/) · [packaging/](packaging/) | 2 kHz loop harness, release archiver, installer/uninstaller, and Homebrew packaging |
 
 ---

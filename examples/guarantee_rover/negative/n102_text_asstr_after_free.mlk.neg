@@ -1,0 +1,21 @@
+// expect-reject-or-output: hello-12345
+// GAP (Round 6, P0-24): `Text.asStr()` returns a borrowed pointer; after `tb.free()` the returned str dangles
+// (prints garbage or nothing; ASan: heap-use-after-free). asStr must copy, or the borrow must outlive the free.
+module examples.guarantee_rover.negative.n102
+import hal.{console}
+func mk() -> str memory: heap allow: [] {
+    let tb = Text.new()
+    tb.add("hello-")
+    tb.addInt(12345)
+    let s = tb.asStr()
+    tb.free()
+    return s
+}
+task main memory: heap allow: [console] {
+    let a = mk()
+    let xs: List<i64> = List.new()
+    for i in 0..<64 {
+        xs.add(i * 1000000)
+    }
+    send a to console
+}

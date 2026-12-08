@@ -182,6 +182,14 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | Output | `send value to console` / `to radio` / `to canBus` | Sink must be in `allow:`. |
 | Tests | `test "name" \n allow: [] { assert(x) \n assertEq(a, b) }` | Run with `mulk test`. |
 | C FFI | `@wcet(ns: 300) import c "my.h"` · trusted `import c "std/robot/shm_ring.h"` | Needs `ffi` in `allow:` (`E0501`). Your own headers need `@wcet` when called from `every:` code (`E0407`). |
+| Memory policy | `memory: noHeap` · `memory: arena` · `memory: heap` (header clause, not on `test`) | Unknown name → `E0408`. Heap work in `noHeap`/`every:` → `E0401`. |
+| Owned heap value | `let p = Own.new(Node { ... })` · `Own.free(p)` · field `next: Own<Node>?` | **Not checked yet (P0-24):** free exactly once, never touch `p` after the free. |
+| Cleanup | `always { ... }` (every exit) · `onFail { ... }` (only `or fail` exits) | Put `xs.free()` / `Own.free(p)` in `always` right after creating the value. A runtime trap skips cleanup. |
+| Closures | type `fn(i64) -> i64` · literal `fn(k: i64) -> i64 => k + base` | Captures by value. **Call only as `let y = f(x)` or `return f(x)` (P0-26).** |
+| Generic enum | `enum Page<T> {` one variant per line `}` · `let p: Page<i64> = Page.Ready(7)` | Built-ins `Option<T>`, `Result<T, E>`. Match must be exhaustive (`E0314`). |
+| Trait bound | `func maxOf<T>(a: T, b: T) -> T` then `where T: Order` | Unsatisfied or unknown trait → `E0318`. |
+| Collections | `let xs: List<i64> = List.new()` · `xs.add(v)` · `xs[i]` · `for x in xs { }` · `Map<K, V>`, `Set<T>`, `Text.new()`, `Bytes.new()` | Index out of range traps. Call `.free()` (in `always`). Don't mutate from two `parallel` branches (P0-25). |
+| Shared state | `Atomic<i64>` (`add`, `get`, `compareExchange`) · `Lock<T>` (`update`, `withLock`) · `ReadWrite<T>` | Locks are rejected in real-time code (`E0404`). `Atomic.add` wraps on overflow (P1-26). |
 
 ---
 
@@ -203,7 +211,11 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | `E0403` | recursion in real-time call graph | Make it iterative and bounded | |
 | `E0407` | WCET exceeds `every:` deadline, or unannotated FFI | Reduce the work, raise the period with human approval, or add `@wcet(ns: N)` to the C import | Inventing a tiny `@wcet` value |
 | `E0315` / `E0316` | contract violation / index out of bounds | Fix the caller's value or the bound | Deleting the contract |
-| `E9000` | internal compiler error: C backend failed | **Stop.** Make a minimal repro and report it (compiler bug) | Editing `.mulk-cache/*.c` |
+| `E0318` | type `R` does not implement trait `Order` (in `where`) · unknown trait | Implement the trait for the type, or call with a type that has it | Deleting the `where` bound |
+| `E0320` | `break`/`continue` used outside of a loop | Move it inside the loop, or use `return` | |
+| `E0401` | `List.new` / `Own.new` in `noHeap` or `every:` code | Pre-allocate outside the real-time task, or use fixed arrays `[T; N]` | Removing `every:` or `memory: noHeap` |
+| `E0408` | unknown memory policy | Use `noHeap`, `arena` or `heap` | |
+| `E9000` | internal compiler error: C backend failed | **Stop.** Make a minimal repro and report it (compiler bug). Check §6 for known Round 6 triggers first | Editing `.mulk-cache/*.c` |
 
 The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e01xx--e07xx--migration-guardrails-db01db02).
 
@@ -214,14 +226,37 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
 - Host builds of `canBus.jointAngles()` and `aiPolicy.predict(...)` are **simulated**, and they print a `simulated` notice on stderr. Real hardware needs a HAL binding.
 - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are `[preview]`.
 - `mulk selfhost` is a template bootstrap, not real self-hosting. `mulk bench` is a synthetic micro-harness.
-- Affine units such as `degC` are not implemented yet (RFC 0002). Use Kelvin-based values.
+- Affine temperature units (`degC`/`TempC`, `degF`/`TempF`, `DeltaC`) follow [RFC 0002](spec/rfcs/0002-affine-units.md): use `toKelvin(t)`/`toCelsius(k)` or `DeltaC` displacements rather than adding two absolute temperatures (`E0311`).
 - **Recent fixes in `0.1.0-alpha-4`:**
   - Fixed-size array parameters (`read xs: [i64; 8]`, `edit xs: [i64; 8]`) are supported with compile-time `[E0316]` and runtime bounds checks (`P1-16`).
   - Plain tasks without `every:` (such as `task main`) run **once** at startup even when `every:` tasks are present (`P1-17`).
   - Functions whose every return path is public or explicitly `declassify(...)`d return clean values at call sites without requiring double declassification (`P1-18`).
   - Statement `send x to ch` traps loudly if the channel is full or closed; use `ch.send(x) -> bool` for explicit non-trapping backpressure handling (`P1-19`).
   - `parse(Record, ...)` traps loudly on invalid input instead of returning zeroed fields, and `tryParse(Record, ...) -> Record?` provides fallible `Optional` parsing (`P1-21`).
-- `race`, `supervise` and `within` are pending architect audit (P1-4). Don't build safety logic on them yet.
+- **Open release blockers found in Round 5 (verified 2026-12-08). Code defensively until `verify.sh` is green:**
+  - **P0-20:** passing a `secret` to a parameter **not** marked `secret` drops the taint, so the callee can print it. Mark every parameter that may receive a secret as `secret`.
+  - **P0-21:** array lengths are not checked at call sites. Passing `[1, 2, 3]` to `[i64; 8]` compiles and reads out of bounds. Always pass exactly `N` elements.
+  - **P0-22:** `Channel` is single-producer. Never send to one channel from two `parallel` branches; it compiles and loses messages.
+  - **P0-23:** **argument labels are ignored.** `f(speed: 10, distanceMm: 1000)` binds positionally, and unknown labels are accepted. Always pass arguments in declared order.
+  - **P1-22:** `limit a..b` is enforced for literals only; computed values can violate it. Validate computed values yourself.
+  - **P1-23:** don't return a channel from the function that created it; it is freed at scope exit.
+  - **P1-24:** `--emit-llvm` output is experimental. It passes `edit` parameters by value and its sinks differ from the C backend. Use the C backend.
+  - **P1-25:** `mulk fmt` deletes enum payload field names (`drive(distanceMm: i64)` becomes `drive(i64)`).
+- **Open release blockers found in Round 6 (Phase F, verified 2026-12-08).** The compiler accepts these, so you must avoid them yourself:
+  - **P0-24 `Own<T>` / `Text` lifetimes are not checked.** Use-after-free, double free and freeing in one `parallel` branch while reading in another all compile (ASan confirms). `Text.asStr()` returns a borrow that dangles after `tb.free()`. Free once, in `always`, and send or copy the `str` before the free.
+  - **P0-25 collections are not thread-safe.** Two `parallel` branches calling `xs.add(...)` on one `List` crash every run. Share state across branches only through `Atomic<T>` or `Lock<T>`.
+  - **P0-20 (wider): secret taint is lost** when a secret goes into a `List`, `Map`, `Set`, `Text` builder or `Atomic`, is captured by a closure, or is returned from a trait method via `self`. `Lock.new(secret)` *is* caught. Never put secrets into these.
+  - **P0-26 valid-looking code fails inside clang (`E9000`):**
+    - a closure call inside a larger expression (`f(x) + 1`)
+    - a closure that calls a named function
+    - a `fn` field in a record
+    - a trait method that never reads `self`
+    - identifiers that are C keywords or libc names (`int`, `char`, `double`, `div`, `abs`)
+    - type errors in generics or closures (wrong closure arity or type, mixed `T`, wrong generic-enum payload, `<` on an unbounded `T`) that should be Mulk diagnostics
+  - **P1-26:** `Bytes.addByte(300)` stores 44 and `Atomic.add` wraps at `INT64_MAX`. Range-check yourself.
+  - **P1-27:** a function declared `allow: []` can still do I/O by calling a closure argument. Don't rely on `allow: []` meaning "no effects" when a function takes an `fn(...)` parameter.
+  - **`--emit-llvm` is still experimental.** The Phase F differential doesn't compile as LLVM IR, and overflow and bounds traps are missing in LLVM builds. Ship with the C backend.
+- Structured concurrency guarantees: `parallel` and `race` reject conflicting cross-branch shared-variable writes (`E0303`); `parallel`/`race`/`supervise` are rejected in hard real-time `every:`/`noHeap` tasks (`E0404`); `race` tracks first finisher atomically (`raceWinner()`, `raceCancelled()`); `within:` *measures* the block and sets atomic `withinOk()` (it does not abort it); `race` losers are not pre-empted (they observe `raceCancelled()` cooperatively); and `supervise` runs process-isolated child supervision (`superviseRestarts()`).
 
 ---
 

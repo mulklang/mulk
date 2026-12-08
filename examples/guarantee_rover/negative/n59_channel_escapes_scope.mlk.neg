@@ -1,0 +1,19 @@
+// expect-reject-or-output: [console] 42
+// GAP (Round 5, P1-23): a channel returned from a function is freed at the callee's scope exit
+// (P0-18 cleanup), so the caller silently reads nothing (-1). Either reject the escape or keep it alive.
+module neg.n59
+import hal.{console}
+func makeLoaded() -> Channel
+    allow: []
+{
+    let ch = channel(2)
+    send 42 to ch
+    return ch
+}
+task main
+    allow: [console]
+{
+    let c = makeLoaded()
+    let v = latest c.tryRecv() or -1
+    send v to console
+}

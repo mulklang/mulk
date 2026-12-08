@@ -1,0 +1,11 @@
+// expect-reject: any
+// GAP (Round 6, P0-26): `<` on an unbounded T instantiated with a record reaches clang ("invalid operands").
+module examples.guarantee_rover.negative.n78
+import hal.{console}
+record R { v: i64 }
+func lt<T>(a: T, b: T) -> bool allow: [] {
+    return a < b
+}
+task main allow: [console] {
+    send lt(R { v: 1 }, R { v: 2 }) to console
+}

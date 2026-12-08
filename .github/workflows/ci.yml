@@ -9,7 +9,7 @@ jobs:
   verify:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -55,3 +55,29 @@ jobs:
           test -x /tmp/mulk-ci-prefix/bin/mulk
           test -x /tmp/mulk-ci-prefix/bin/mulk-lsp
           ./scripts/uninstall.sh --prefix /tmp/mulk-ci-prefix --yes
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Ubuntu 24.04 toolchain & runtime images
+        run: |
+          docker build --target toolchain -t mulk-toolchain:ci .
+          docker build --target runtime -t mulk-runtime:ci .
+
+      - name: Smoke test Ubuntu container toolchain
+        run: |
+          docker run --rm mulk-toolchain:ci mulk version
+          docker run --rm mulk-toolchain:ci mulk doctor
+          docker run --rm -v "$PWD:/workspace" -w /workspace mulk-toolchain:ci bash -c "
+            mulk check examples/hello.mlk &&
+            mulk run examples/first_loop.mlk &&
+            mulk docker examples/orm_web_fullstack.mlk --compose -o /tmp/docker-gen &&
+            test -f /tmp/docker-gen/Dockerfile &&
+            test -f /tmp/docker-gen/.dockerignore &&
+            test -f /tmp/docker-gen/compose.yml
+          "

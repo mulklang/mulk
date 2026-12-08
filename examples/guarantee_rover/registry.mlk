@@ -1,0 +1,24 @@
+// examples/guarantee_rover/registry.mlk
+// Round 5: boundary schemas with a secret field (P0-19), fallible parsing (P1-21) and limits (P1-20).
+module examples.guarantee_rover.registry
+
+import mulk.schema.{Email, Port, tryParse}
+
+record Beacon {
+    ownerEmail: Email
+    listenPort: Port
+    rateHz: i64 limit 1..2000
+    apiToken: secret Text limit 16..128
+    ensure rateHz <= 500 || listenPort >= 1024
+        error: "fast beacons need a non-privileged port"
+}
+
+// Returns the beacon's port, or -1 when the JSON is invalid. Reading `apiToken` here would taint the result.
+func beaconPort(json: Text) -> i64
+    allow: []
+{
+    if let b = tryParse(Beacon, from: json) {
+        return b.listenPort
+    }
+    return -1
+}
