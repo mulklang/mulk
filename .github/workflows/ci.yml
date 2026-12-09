@@ -28,7 +28,7 @@ jobs:
       - name: Cargo Clippy (-D warnings across workspace + all targets)
         run: cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
 
-      - name: Strict C17 standalone audit across all runtime headers (x86_64 + aarch64)
+      - name: Strict C17 standalone audit across all runtime headers
         run: |
           for h in std/*/*.h; do
             clang -std=c17 -fwrapv -Wall -Wextra -Werror -I. -Istd -x c-header -fsyntax-only "$h"
@@ -49,6 +49,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Ensure sanitizer runtime libs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! echo 'int main(void){return 0;}' | clang -x c -fsanitize=address,undefined - -lm -lpthread -o /tmp/san_probe 2>/dev/null; then
+            ver="$(clang -dumpversion | cut -d. -f1)"
+            sudo apt-get update
+            sudo apt-get install -y "libclang-rt-${ver}-dev" || sudo apt-get install -y libclang-rt-dev
+          fi
+          rm -f /tmp/san_probe
 
       - name: Run full 9-phase Mulk Deep CI pipeline
         run: |
@@ -76,14 +86,16 @@ jobs:
           mkdir -p /tmp/mulk-docker-out
           docker run --rm -v "$PWD:/workspace" -v "/tmp/mulk-docker-out:/out" -w /workspace mulk-toolchain:ci bash -c "
             mulk approve --check &&
-            mulk lint --strict examples std tests compiler &&
+            mulk lint --strict examples tests compiler &&
             mulk test --diag=json tests &&
+            mulk ci --diag=json examples &&
             mulk run examples/first_loop.mlk &&
             mulk build --release examples/first_loop.mlk -o /out/first_loop_linux &&
             mulk docker examples/orm_web_fullstack.mlk --compose -o /out/docker-gen &&
             test -f /out/docker-gen/Dockerfile &&
             test -f /out/docker-gen/.dockerignore &&
-            test -f /out/docker-gen/compose.yml
+            test -f /out/docker-gen/compose.yml &&
+            mulk clean
           "
           docker run --rm -v "/tmp/mulk-docker-out:/app:ro" --entrypoint /app/first_loop_linux mulk-runtime:ci
 

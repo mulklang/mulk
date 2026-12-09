@@ -331,10 +331,11 @@ static inline bool mulk_pg_scram_sha256_tls(
     snprintf(sf_copy, sizeof(sf_copy), "%s", server_first);
     char* saveptr = NULL;
 #if defined(_WIN32)
-    for (char* tok = strtok_s(sf_copy, ",", &saveptr); tok; tok = strtok_s(NULL, ",", &saveptr)) {
+#define MULK_PG_STRTOK_R strtok_s
 #else
-    for (char* tok = strtok_r(sf_copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
+#define MULK_PG_STRTOK_R strtok_r
 #endif
+    for (char* tok = MULK_PG_STRTOK_R(sf_copy, ",", &saveptr); tok; tok = MULK_PG_STRTOK_R(NULL, ",", &saveptr)) {
         if (strncmp(tok, "r=", 2) == 0) snprintf(snonce, sizeof(snonce), "%s", tok + 2);
         else if (strncmp(tok, "s=", 2) == 0) snprintf(salt_b64, sizeof(salt_b64), "%s", tok + 2);
         else if (strncmp(tok, "i=", 2) == 0) iters = (uint32_t)strtoul(tok + 2, NULL, 10);

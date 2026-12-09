@@ -318,6 +318,7 @@ pub fn extract_c_header_symbols(header_src: &str) -> Vec<String> {
     let mut i = 0usize;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut cond_stack: Vec<(usize, usize)> = Vec::new();
     let mut last_ident: Option<String> = None;
 
     let is_c_kw = |s: &str| {
@@ -380,14 +381,34 @@ pub fn extract_c_header_symbols(header_src: &str) -> Vec<String> {
             last_ident = None;
             continue;
         }
-        // Preprocessor line: extract `#define NAME(` function macros
+        // Preprocessor line: track conditional brace scopes and extract `#define NAME(` macros
         if b == b'#' {
             let line_start = i + 1;
             while i < n && bytes[i] != b'\n' {
                 i += 1;
             }
             let line = std::str::from_utf8(&bytes[line_start..i]).unwrap_or("").trim_start();
-            if let Some(rest) = line.strip_prefix("define") {
+            if line.starts_with("ifdef")
+                || line.starts_with("ifndef")
+                || line.starts_with("if")
+                    && line[2..].starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+            {
+                cond_stack.push((brace_depth, paren_depth));
+            } else if line.starts_with("elif")
+                || line == "else"
+                || line.starts_with("else")
+                    && line[4..].starts_with(|c: char| c.is_ascii_whitespace() || c == '/')
+            {
+                if let Some(&(saved_b, saved_p)) = cond_stack.last() {
+                    brace_depth = saved_b;
+                    paren_depth = saved_p;
+                }
+            } else if line == "endif"
+                || line.starts_with("endif")
+                    && line[5..].starts_with(|c: char| c.is_ascii_whitespace() || c == '/')
+            {
+                let _ = cond_stack.pop();
+            } else if let Some(rest) = line.strip_prefix("define") {
                 if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
                     let rest = rest.trim_start();
                     let name_end = rest
@@ -585,5 +606,29 @@ pub fn lsp_uri_to_path(uri: &str) -> String {
         rest.replace("%20", " ")
     } else {
         uri.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_c_symbols_handles_conditional_braces() {
+        let hdr = r#"
+static inline int helper_before(void) {
+#if defined(_WIN32)
+    for (int i = 0; i < 1; ++i) {
+#else
+    for (int i = 0; i < 2; ++i) {
+#endif
+        return i;
+    }
+}
+static inline int mulk_after_cond(int x) { return x + 1; }
+"#;
+        let syms = extract_c_header_symbols(hdr);
+        assert!(syms.contains(&"helper_before".to_string()));
+        assert!(syms.contains(&"mulk_after_cond".to_string()));
     }
 }
