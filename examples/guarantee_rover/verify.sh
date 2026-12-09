@@ -41,7 +41,7 @@ case "$STD_LINE" in
 esac
 
 echo "== Positive: guarantee_rover =="
-cd "$ROOT"
+cd "$ROOT" || exit 2
 if "$MULK" build "$EX/main.mlk" -o "$WORK/rover" >"$WORK/build.log" 2>&1; then
   out="$(MULK_TICKS=2 "$WORK/rover" 2>&1)"; ec=$?
   if [ $ec -eq 0 ] && grep -q "2000.500" <<<"$out" && grep -q "\[console\] 240" <<<"$out"; then

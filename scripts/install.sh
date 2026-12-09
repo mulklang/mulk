@@ -118,7 +118,7 @@ if [ -z "$PKG_ROOT" ] || [ ! -x "$PKG_ROOT/bin/mulk" ]; then
   exit 1
 fi
 
-rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/share/mulk"
+rm -rf "${INSTALL_DIR:?}/bin" "${INSTALL_DIR:?}/share/mulk"
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/share/mulk"
 cp "$PKG_ROOT/bin/mulk" "$INSTALL_DIR/bin/mulk"
 cp "$PKG_ROOT/bin/mulk-lsp" "$INSTALL_DIR/bin/mulk-lsp"
@@ -127,7 +127,7 @@ cp -R "$PKG_ROOT/share/mulk/std" "$INSTALL_DIR/share/mulk/std"
 
 if [ "$FROM_SOURCE" -eq 1 ] && [ -d "${REPO_ROOT:-}/editors/vscode-mulk" ]; then
   mkdir -p "$INSTALL_DIR/share/mulk/editors"
-  rm -rf "$INSTALL_DIR/share/mulk/editors/vscode-mulk"
+  rm -rf "${INSTALL_DIR:?}/share/mulk/editors/vscode-mulk"
   cp -R "$REPO_ROOT/editors/vscode-mulk" "$INSTALL_DIR/share/mulk/editors/vscode-mulk"
   for ext_root in "$HOME/.antigravity-ide/extensions" "$HOME/.vscode/extensions" "$HOME/.cursor/extensions"; do
     if [ -d "$ext_root" ]; then

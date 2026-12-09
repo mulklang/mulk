@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 1
 
 MULK_BIN="$ROOT/stage0/target/release/mulk"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mulk_ci_deep.XXXXXX")"
