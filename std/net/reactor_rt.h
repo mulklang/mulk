@@ -3,6 +3,18 @@
 #ifndef MULK_REACTOR_RT_H
 #define MULK_REACTOR_RT_H
 
+#if defined(__linux__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>

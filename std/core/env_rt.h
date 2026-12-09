@@ -3,6 +3,15 @@
 #ifndef MULK_ENV_RT_H
 #define MULK_ENV_RT_H
 
+#if defined(__linux__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -85,7 +94,13 @@ MULK_ENV_UNUSED static inline int64_t mulk_env_load_file_opts(const char* path, 
         memcpy(vbuf, vptr, vlen);
         vbuf[vlen] = '\0';
 
+#if defined(_WIN32)
+        if (overwrite || !getenv(kbuf)) {
+            _putenv_s(kbuf, vbuf);
+        }
+#else
         setenv(kbuf, vbuf, overwrite ? 1 : 0);
+#endif
         loaded++;
     }
     fclose(fp);
@@ -116,7 +131,11 @@ MULK_ENV_UNUSED static inline int64_t mulk_env_get_i64(const char* key, int64_t 
 
 MULK_ENV_UNUSED static inline int64_t mulk_env_set(const char* key, const char* val) {
     if (!key || !*key || !val) return -1;
+#if defined(_WIN32)
+    return _putenv_s(key, val) == 0 ? 1 : -1;
+#else
     return setenv(key, val, 1) == 0 ? 1 : -1;
+#endif
 }
 
 #endif // MULK_ENV_RT_H

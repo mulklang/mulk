@@ -6,13 +6,25 @@
 #ifndef MULK_WEB_RT_H
 #define MULK_WEB_RT_H
 
+#if defined(__linux__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
+#include "std/core/win_posix_compat.h"
 #include "std/crypto/sha256_rt.h"
 #include "std/crypto/pq_aead_rt.h"
 #include "std/net/reactor_rt.h"
 #include "std/net/tls_rt.h"
 #include "std/web/ws_sse_rt.h"
 #include "std/web/http_multi_rt.h"
-#include "std/core/win_posix_compat.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdatomic.h>

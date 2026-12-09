@@ -3,6 +3,15 @@
 #ifndef MULK_OTEL_RT_H
 #define MULK_OTEL_RT_H
 
+#if defined(__linux__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "std/net/http_client_rt.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -59,7 +68,7 @@ MULK_OTEL_UNUSED static inline int64_t mulk_otel_export_span(
     mulk_otel_json_escape(span_name && span_name[0] ? span_name : "task.exec", esp, sizeof(esp));
     mulk_otel_json_escape(trace_id && trace_id[0] ? trace_id : "00000000000000000000000000000001", tid, sizeof(tid));
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    (void)timespec_get(&ts, TIME_UTC);
     uint64_t end_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
     uint64_t start_ns = (duration_ns > 0 && end_ns > (uint64_t)duration_ns) ? (end_ns - (uint64_t)duration_ns) : end_ns;
     snprintf(payload, sizeof(payload),
@@ -80,7 +89,7 @@ MULK_OTEL_UNUSED static inline int64_t mulk_otel_export_metrics(
     char esvc[128], payload[2048];
     mulk_otel_json_escape(service && service[0] ? service : "mulk-service", esvc, sizeof(esvc));
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    (void)timespec_get(&ts, TIME_UTC);
     uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
     snprintf(payload, sizeof(payload),
         "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"%s\"}}]},"

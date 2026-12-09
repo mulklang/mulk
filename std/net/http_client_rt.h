@@ -3,6 +3,15 @@
 #ifndef MULK_HTTP_CLIENT_RT_H
 #define MULK_HTTP_CLIENT_RT_H
 
+#if defined(__linux__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "std/crypto/sha256_rt.h"
 #include "std/crypto/pq_aead_rt.h"
 #include "std/net/tls_rt.h"

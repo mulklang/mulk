@@ -3,6 +3,15 @@
 #ifndef MULK_PG_RT_H
 #define MULK_PG_RT_H
 
+#if defined(__linux__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "std/core/win_posix_compat.h"
 #include "std/crypto/sha256_rt.h"
 #include "std/net/tls_rt.h"
@@ -321,7 +330,11 @@ static inline bool mulk_pg_scram_sha256_tls(
     char sf_copy[384];
     snprintf(sf_copy, sizeof(sf_copy), "%s", server_first);
     char* saveptr = NULL;
+#if defined(_WIN32)
+    for (char* tok = strtok_s(sf_copy, ",", &saveptr); tok; tok = strtok_s(NULL, ",", &saveptr)) {
+#else
     for (char* tok = strtok_r(sf_copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
+#endif
         if (strncmp(tok, "r=", 2) == 0) snprintf(snonce, sizeof(snonce), "%s", tok + 2);
         else if (strncmp(tok, "s=", 2) == 0) snprintf(salt_b64, sizeof(salt_b64), "%s", tok + 2);
         else if (strncmp(tok, "i=", 2) == 0) iters = (uint32_t)strtoul(tok + 2, NULL, 10);
