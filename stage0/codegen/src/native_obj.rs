@@ -205,9 +205,9 @@ impl<'a> Arm64Lowering<'a> {
     }
 
     fn emit_mov_imm64(&mut self, reg: u32, val: i64) {
-        if val >= 0 && val <= 65535 {
+        if (0..=65535).contains(&val) {
             self.emit_u32(0xD280_0000 | ((val as u32) << 5) | (reg & 31));
-        } else if val < 0 && val >= -65536 {
+        } else if (-65536..0).contains(&val) {
             let enc = (!val) as u16;
             self.emit_u32(0x9280_0000 | ((enc as u32) << 5) | (reg & 31));
         } else {
@@ -245,7 +245,7 @@ impl<'a> Arm64Lowering<'a> {
         self.emit_u32(0xA9BF_7BFD); // STP X29, X30, [SP, #-16]!
         self.emit_u32(0x9100_03FD); // MOV X29, SP
         // SUB SP, SP, #256 (256 << 10 = 0x40000)
-        self.emit_u32(0xD100_03FF | ((self.frame_bytes / 1) << 10));
+        self.emit_u32(0xD100_03FF | (self.frame_bytes << 10));
 
         // Spill incoming args X0..X7 into local stack slots
         for (i, p) in f.params.iter().take(8).enumerate() {
@@ -271,7 +271,7 @@ impl<'a> Arm64Lowering<'a> {
         }
 
         // Epilogue
-        self.emit_u32(0x9100_03FF | ((self.frame_bytes / 1) << 10)); // ADD SP, SP, #256
+        self.emit_u32(0x9100_03FF | (self.frame_bytes << 10)); // ADD SP, SP, #256
         self.emit_u32(0xA8C1_7BFD); // LDP X29, X30, [SP], #16
         self.emit_u32(0xD65F_03C0); // RET
     }
@@ -1887,7 +1887,7 @@ pub fn verify_ct_select_has_no_branch(machine: &[u8], arch: &str) -> bool {
             .any(|w| w[0] == 0x0F && (0x80..=0x8F).contains(&w[1]));
     }
     // ARM64: inspect 32-bit LE words for B.cond (0x54..), CBZ/CBNZ (0x34/0x35/0xB4/0xB5)
-    for chunk in machine.chunks_exact(4) {
+    for chunk in machine.as_chunks::<4>().0 {
         let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let op8 = (w >> 24) & 0xFF;
         if op8 == 0x54 || matches!(op8, 0x34 | 0x35 | 0xB4 | 0xB5) {

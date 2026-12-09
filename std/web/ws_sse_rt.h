@@ -4,16 +4,12 @@
 #ifndef MULK_WS_SSE_RT_H
 #define MULK_WS_SSE_RT_H
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
+#include "std/core/win_posix_compat.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_WSSSE_UNUSED __attribute__((unused))
@@ -508,7 +504,7 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_send_text(int64_t ch, const char
         if (wlen < 0) return -1;
         size_t sent = 0;
         while (sent < (size_t)wlen) {
-            ssize_t n = send(c->fd, wire + sent, (size_t)wlen - sent, 0);
+            ssize_t n = mulk_compat_sock_send(c->fd, wire + sent, (size_t)wlen - sent, 0);
             if (n <= 0) return -1;
             sent += (size_t)n;
         }
@@ -532,12 +528,8 @@ MULK_WSSSE_UNUSED static inline const char* mulk_ws_recv_text(int64_t ch) {
         uint8_t buf[1900];
         size_t got = 0;
         for (int tries = 0; tries < 8; ++tries) {
-            struct pollfd pfd;
-            pfd.fd = c->fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 1000) <= 0) break;
-            ssize_t r = recv(c->fd, buf + got, sizeof(buf) - got, 0);
+            if (mulk_compat_sock_poll1(c->fd, POLLIN, 1000, NULL) <= 0) break;
+            ssize_t r = mulk_compat_sock_recv(c->fd, buf + got, sizeof(buf) - got, 0);
             if (r <= 0) break;
             got += (size_t)r;
 
@@ -553,7 +545,7 @@ MULK_WSSSE_UNUSED static inline const char* mulk_ws_recv_text(int64_t ch) {
                     uint8_t pong[256];
                     uint32_t m = c->is_client ? 0x13572468u : 0u;
                     int plen_w = mulk_ws_pack_raw_frame(0xAu, 1, m, payload, plen, pong, sizeof(pong));
-                    if (plen_w > 0) (void)send(c->fd, pong, (size_t)plen_w, 0);
+                    if (plen_w > 0) (void)mulk_compat_sock_send(c->fd, pong, (size_t)plen_w, 0);
                     got = 0;
                     continue;
                 }
@@ -595,7 +587,7 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_ping(int64_t ch, const char* non
         uint32_t m = c->is_client ? 0xCAFEBABEu : 0u;
         int wlen = mulk_ws_pack_raw_frame(0x9u, 1, m, (const uint8_t*)n, strlen(n), frame, sizeof(frame));
         if (wlen < 0) return -1;
-        if (send(c->fd, frame, (size_t)wlen, 0) <= 0) return -1;
+        if (mulk_compat_sock_send(c->fd, frame, (size_t)wlen, 0) <= 0) return -1;
         return c->ping_count;
     }
     c->pong_count++;
@@ -620,9 +612,9 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_close(int64_t ch, int64_t code) 
             uint8_t frame[16];
             uint32_t m = c->is_client ? 0xDEADBEEFu : 0u;
             int wlen = mulk_ws_pack_raw_frame(0x8u, 1, m, payload, 2u, frame, sizeof(frame));
-            if (wlen > 0) (void)send(c->fd, frame, (size_t)wlen, 0);
+            if (wlen > 0) (void)mulk_compat_sock_send(c->fd, frame, (size_t)wlen, 0);
         }
-        close(c->fd);
+        mulk_compat_sock_close(c->fd);
         c->fd = -1;
     }
     c->is_open = 0;
@@ -631,10 +623,10 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_close(int64_t ch, int64_t code) 
 }
 
 MULK_WSSSE_UNUSED static inline int64_t mulk_ws_listen_local(int64_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = mulk_compat_sock_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int yes = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    (void)mulk_compat_sock_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -642,14 +634,14 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_listen_local(int64_t port) {
     if (host && (strcmp(host, "0.0.0.0") == 0 || strcmp(host, "*") == 0)) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (host && host[0]) {
-        in_addr_t parsed = inet_addr(host);
-        addr.sin_addr.s_addr = (parsed != INADDR_NONE) ? parsed : htonl(INADDR_LOOPBACK);
+        uint32_t parsed = (uint32_t)inet_addr(host);
+        addr.sin_addr.s_addr = (parsed != (uint32_t)INADDR_NONE) ? parsed : htonl(INADDR_LOOPBACK);
     } else {
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     }
     addr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
-        close(fd);
+        mulk_compat_sock_close(fd);
         return -1;
     }
     return (int64_t)fd;
@@ -665,36 +657,32 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_bound_port(int64_t listen_fd) {
 
 MULK_WSSSE_UNUSED static inline int64_t mulk_ws_accept_client(int64_t listen_fd, int64_t timeout_ms) {
     if (listen_fd < 0) return -1;
-    struct pollfd pfd;
-    pfd.fd = (int)listen_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    if (poll(&pfd, 1, (int)timeout_ms) <= 0) return -1;
-    int cli = accept((int)listen_fd, NULL, NULL);
+    if (mulk_compat_sock_poll1((int)listen_fd, POLLIN, (int)timeout_ms, NULL) <= 0) return -1;
+    int cli = mulk_compat_sock_accept((int)listen_fd, NULL, NULL);
     if (cli < 0) return -1;
 
     char req[1024];
-    ssize_t rn = recv(cli, req, sizeof(req) - 1u, 0);
+    ssize_t rn = mulk_compat_sock_recv(cli, req, sizeof(req) - 1u, 0);
     if (rn <= 0) {
-        close(cli);
+        mulk_compat_sock_close(cli);
         return -1;
     }
     req[rn] = '\0';
     const char* resp = mulk_ws_handshake_response(req);
-    (void)send(cli, resp, strlen(resp), 0);
+    (void)mulk_compat_sock_send(cli, resp, strlen(resp), 0);
     if (strstr(resp, "101 ") == NULL) {
-        close(cli);
+        mulk_compat_sock_close(cli);
         return -1;
     }
     int64_t ch = mulk_ws_alloc_channel("/ws", cli, 0);
-    if (ch < 0) close(cli);
+    if (ch < 0) mulk_compat_sock_close(cli);
     return ch;
 }
 
 MULK_WSSSE_UNUSED static inline int64_t mulk_ws_connect_local(
     int64_t port, const char* path, const char* client_key
 ) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = mulk_compat_sock_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -702,7 +690,7 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_connect_local(
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close(fd);
+        mulk_compat_sock_close(fd);
         return -1;
     }
     const char* key = (client_key && client_key[0]) ? client_key : "dGhlIHNhbXBsZSBub25jZQ==";
@@ -719,34 +707,32 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_ws_connect_local(
         "\r\n",
         p, key
     );
-    if (rn <= 0 || send(fd, req, (size_t)rn, 0) <= 0) {
-        close(fd);
+    if (rn <= 0 || mulk_compat_sock_send(fd, req, (size_t)rn, 0) <= 0) {
+        mulk_compat_sock_close(fd);
         return -1;
     }
     char resp[1024];
-    struct pollfd pfd;
-    pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
-    if (poll(&pfd, 1, 1000) <= 0) {
-        close(fd);
+    if (mulk_compat_sock_poll1(fd, POLLIN, 1000, NULL) <= 0) {
+        mulk_compat_sock_close(fd);
         return -1;
     }
-    ssize_t n = recv(fd, resp, sizeof(resp) - 1u, 0);
+    ssize_t n = mulk_compat_sock_recv(fd, resp, sizeof(resp) - 1u, 0);
     if (n <= 0) {
-        close(fd);
+        mulk_compat_sock_close(fd);
         return -1;
     }
     resp[n] = '\0';
     if (!mulk_ws_verify_handshake_resp(key, resp)) {
-        close(fd);
+        mulk_compat_sock_close(fd);
         return -1;
     }
     int64_t ch = mulk_ws_alloc_channel(p, fd, 1);
-    if (ch < 0) close(fd);
+    if (ch < 0) mulk_compat_sock_close(fd);
     return ch;
 }
 
 MULK_WSSSE_UNUSED static inline void mulk_ws_close_listener(int64_t listen_fd) {
-    if (listen_fd >= 0) close((int)listen_fd);
+    if (listen_fd >= 0) mulk_compat_sock_close((int)listen_fd);
 }
 
 /* ============================================================================
@@ -929,15 +915,11 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_sse_serve_once(
     int64_t listen_fd, int64_t stream_id, int64_t timeout_ms
 ) {
     if (listen_fd < 0 || stream_id < 0 || stream_id >= MULK_SSE_MAX_STREAMS) return -1;
-    struct pollfd pfd;
-    pfd.fd = (int)listen_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    if (poll(&pfd, 1, (int)timeout_ms) <= 0) return 0;
-    int cli = accept((int)listen_fd, NULL, NULL);
+    if (mulk_compat_sock_poll1((int)listen_fd, POLLIN, (int)timeout_ms, NULL) <= 0) return 0;
+    int cli = mulk_compat_sock_accept((int)listen_fd, NULL, NULL);
     if (cli < 0) return -1;
     char req[1024];
-    ssize_t rn = recv(cli, req, sizeof(req) - 1u, 0);
+    ssize_t rn = mulk_compat_sock_recv(cli, req, sizeof(req) - 1u, 0);
     req[rn > 0 ? rn : 0] = '\0';
 
     char last_hdr[64];
@@ -947,9 +929,9 @@ MULK_WSSSE_UNUSED static inline int64_t mulk_sse_serve_once(
     }
     const char* hdrs = mulk_sse_response_headers("");
     const char* body = mulk_sse_poll_since(stream_id, since_id);
-    (void)send(cli, hdrs, strlen(hdrs), 0);
-    if (body[0]) (void)send(cli, body, strlen(body), 0);
-    close(cli);
+    (void)mulk_compat_sock_send(cli, hdrs, strlen(hdrs), 0);
+    if (body[0]) (void)mulk_compat_sock_send(cli, body, strlen(body), 0);
+    mulk_compat_sock_close(cli);
     return 1;
 }
 
@@ -957,7 +939,7 @@ MULK_WSSSE_UNUSED static inline const char* mulk_sse_fetch_local(
     int64_t port, const char* path, int64_t last_event_id
 ) {
     char* out = mulk_ws_next_slot();
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = mulk_compat_sock_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return out;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -965,7 +947,7 @@ MULK_WSSSE_UNUSED static inline const char* mulk_sse_fetch_local(
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close(fd);
+        mulk_compat_sock_close(fd);
         return out;
     }
     char req[512];
@@ -983,18 +965,16 @@ MULK_WSSSE_UNUSED static inline const char* mulk_sse_fetch_local(
             path ? path : "/events"
         );
     }
-    if (rn > 0) (void)send(fd, req, (size_t)rn, 0);
+    if (rn > 0) (void)mulk_compat_sock_send(fd, req, (size_t)rn, 0);
 
     size_t total = 0;
-    struct pollfd pfd;
-    pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
-    while (total + 1u < 4096u && poll(&pfd, 1, 500) > 0) {
-        ssize_t r = recv(fd, out + total, 4096u - 1u - total, 0);
+    while (total + 1u < 4096u && mulk_compat_sock_poll1(fd, POLLIN, 500, NULL) > 0) {
+        ssize_t r = mulk_compat_sock_recv(fd, out + total, 4096u - 1u - total, 0);
         if (r <= 0) break;
         total += (size_t)r;
     }
     out[total] = '\0';
-    close(fd);
+    mulk_compat_sock_close(fd);
     const char* body = strstr(out, "\r\n\r\n");
     if (body) {
         size_t blen = strlen(body + 4);

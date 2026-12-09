@@ -11,6 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef MULK_UNUSED
+#if defined(__GNUC__) || defined(__clang__)
+#define MULK_UNUSED __attribute__((unused))
+#else
+#define MULK_UNUSED
+#endif
+#endif
+
 static char mulk_schema_err_buf[512] = "";
 static char mulk_schema_agent_buf[512] = "";
 static char mulk_schema_str_pool[4096];

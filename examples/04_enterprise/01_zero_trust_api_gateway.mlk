@@ -38,7 +38,7 @@ func loadConfig() -> GatewayConfig
 
 task main
     memory: noHeap
-    allow: [clock, radio, console]
+    allow: [radio, console]
 {
     let cfg = loadConfig()
     let secret auditKey = "mulk-2027-gateway-aead-audit-key"

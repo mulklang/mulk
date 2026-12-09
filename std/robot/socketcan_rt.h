@@ -17,12 +17,22 @@
 #include <unistd.h>
 #endif
 
+#if defined(_WIN32)
+#include "std/core/win_posix_compat.h"
+#endif
+
 static inline void mulk_rt_sleep_ns(uint64_t ns) {
     if (ns == 0) return;
+#if defined(_WIN32)
+    DWORD ms = (DWORD)(ns / 1000000ULL);
+    if (ms == 0) ms = 1;
+    Sleep(ms);
+#else
     struct timespec req;
     req.tv_sec = (time_t)(ns / 1000000000ULL);
     req.tv_nsec = (long)(ns % 1000000000ULL);
     nanosleep(&req, NULL);
+#endif
 }
 
 static inline int mulk_socketcan_open(const char* ifname) {

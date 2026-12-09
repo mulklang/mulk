@@ -465,9 +465,9 @@ fn check_capabilities_program(
     };
 
     // Pass 1a: collect direct capability uses and outgoing edges for every Func / Impl method across ALL modules
+    type CollectedBody = (HashMap<String, Span>, Vec<(usize, Span)>);
     let fn_count = idx.fns.len();
-    let mut collected_bodies: Vec<(HashMap<String, Span>, Vec<(usize, Span)>)> =
-        Vec::with_capacity(fn_count);
+    let mut collected_bodies: Vec<CollectedBody> = Vec::with_capacity(fn_count);
     for (midx, m) in idx.modules.iter().enumerate() {
         for item in &m.items {
             match item {
@@ -528,13 +528,13 @@ fn check_capabilities_program(
                     .map(|(k, chain)| (k.clone(), chain.clone()))
                     .collect();
                 for (cap, v_chain) in v_reqs {
-                    if !eff_req[u].contains_key(&cap) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = eff_req[u].entry(cap) {
                         let next_chain = if v_chain.is_empty() {
                             v_name.clone()
                         } else {
                             format!("{} -> {}", v_name, v_chain)
                         };
-                        eff_req[u].insert(cap, next_chain);
+                        e.insert(next_chain);
                         changed = true;
                     }
                 }
@@ -785,7 +785,7 @@ impl<'a> CapBodyCollector<'a> {
                     for b in &arm.bindings {
                         arm_locals.insert(b.clone());
                     }
-                    self.visit_expr(&arm.body, &mut arm_locals);
+                    self.visit_expr(&arm.body, &arm_locals);
                 }
             }
             ExprKind::Closure { params, body, .. } => {
@@ -1048,7 +1048,7 @@ impl<'a> CapChecker<'a> {
                     for b in &arm.bindings {
                         arm_locals.insert(b.clone());
                     }
-                    self.visit_expr(&arm.body, &mut arm_locals);
+                    self.visit_expr(&arm.body, &arm_locals);
                 }
             }
             ExprKind::Closure { params, body, .. } => {
@@ -2185,11 +2185,11 @@ impl<'a> SecretChecker<'a> {
 
                 if is_key_material_output || impl_returns_secret {
                     true
-                } else if is_trusted_declassifier || is_unshadowed_builtin_sealer {
-                    false
-                } else if resolved_fn
-                    .as_ref()
-                    .is_some_and(|k| self.ctx.clean_return_funcs.contains(k))
+                } else if is_trusted_declassifier
+                    || is_unshadowed_builtin_sealer
+                    || resolved_fn
+                        .as_ref()
+                        .is_some_and(|k| self.ctx.clean_return_funcs.contains(k))
                 {
                     false
                 } else if let Some(ret_s) = polymorphic_return_secret {

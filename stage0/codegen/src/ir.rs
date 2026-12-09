@@ -473,6 +473,7 @@ pub fn verify_mulk_ir(
     }
 }
 
+#[allow(clippy::only_used_in_recursion)]
 fn verify_block_ir(
     block: &Block,
     funcs: &HashMap<&str, &IrFunc>,

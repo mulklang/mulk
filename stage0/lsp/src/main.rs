@@ -459,8 +459,8 @@ fn extract_json_raw_field(json: &str, key: &str) -> Option<String> {
     let pos = json.find(&needle)?;
     let rest = json[pos + needle.len()..].trim_start();
     let after_colon = rest.strip_prefix(':')?.trim_start();
-    if after_colon.starts_with('"') {
-        let inner = parse_json_str_body(&after_colon[1..])?;
+    if let Some(after_quote) = after_colon.strip_prefix('"') {
+        let inner = parse_json_str_body(after_quote)?;
         Some(format!("\"{}\"", json_escape(&inner)))
     } else {
         let end = after_colon

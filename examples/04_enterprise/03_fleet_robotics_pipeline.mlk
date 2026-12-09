@@ -45,7 +45,7 @@ task controlLoop2kHz
 // Non-RT supervisor & edge persistence pipeline
 task main
     memory: noHeap
-    allow: [canBus, npu0, radio, db, fs, console]
+    allow: [db, fs, console]
 {
     let manifestToml = "[fleet]\nid = \"quad-north-01\"\nloop_hz = 2000\n"
     let fleetId = tomlGetStr(manifestToml, "fleet.id")

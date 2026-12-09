@@ -11,6 +11,7 @@ permissions:
 jobs:
   build-release:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: macos-latest
@@ -23,11 +24,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain & clippy
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Verify full workspace tests before packaging
-        run: cargo test --manifest-path stage0/Cargo.toml --workspace
+      - name: Run strict pre-release verification (clippy + tests + deep suite)
+        run: |
+          chmod +x scripts/ci-deep.sh
+          ./scripts/ci-deep.sh --ci --skip-packaging
 
       - name: Build release archive and SHA-256 checksum
         run: |
@@ -35,9 +40,18 @@ jobs:
           chmod +x scripts/build-release-archive.sh
           ./scripts/build-release-archive.sh "$TAG_VERSION" "${{ matrix.target }}" dist
 
+      - name: Build Debian .deb package on Linux runners
+        if: runner.os == 'Linux'
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x scripts/build-deb.sh
+          ./scripts/build-deb.sh --skip-build --version="$TAG_VERSION" --out-dir=dist
+
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.deb
+            dist/*.deb.sha256

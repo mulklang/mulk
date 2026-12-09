@@ -2,16 +2,16 @@
 module compiler.codegen
 
 enum TargetArch {
-    X86_64,
-    Arm64,
-    RiscV64,
+    X86_64
+    Arm64
+    RiscV64
     ThumbV8M
 }
 
 record CodegenUnit {
-    arch: TargetArch,
-    noHeapVerified: bool,
-    wcetBudgetNs: u64,
+    arch: TargetArch
+    noHeapVerified: bool
+    wcetBudgetNs: u64
     emittedBytes: u64
 }
 

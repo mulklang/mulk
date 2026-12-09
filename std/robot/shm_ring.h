@@ -4,13 +4,17 @@
 #ifndef MULK_SHM_RING_H
 #define MULK_SHM_RING_H
 
-#include <fcntl.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <sys/mman.h>
 #include <time.h>
+#if defined(_WIN32)
+#include "std/core/win_posix_compat.h"
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 enum { MULK_RING_CAP = 64 };
 
@@ -66,6 +70,11 @@ static inline bool mulk_spsc_pop(MulkSpscRing* r, MulkSensorFrame* out) {
 }
 
 static inline MulkSpscRing* mulk_shm_ring_open(const char* name, bool create) {
+#if defined(_WIN32)
+    (void)name;
+    (void)create;
+    return NULL;
+#else
     int flags = create ? (O_CREAT | O_RDWR) : O_RDWR;
     int fd = shm_open(name, flags, 0600);
     if (fd < 0) return NULL;
@@ -79,6 +88,7 @@ static inline MulkSpscRing* mulk_shm_ring_open(const char* name, bool create) {
     MulkSpscRing* ring = (MulkSpscRing*)mem;
     if (create) mulk_spsc_init(ring);
     return ring;
+#endif
 }
 
 static inline double mulk_shm_ring_self_test(double val) {

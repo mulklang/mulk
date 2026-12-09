@@ -2,20 +2,20 @@
 module compiler.cli
 
 enum CliCommand {
-    Init,
-    Check,
-    Fmt,
-    Build,
-    Run,
-    Clean,
-    Doctor,
+    Init
+    Check
+    Fmt
+    Build
+    Run
+    Clean
+    Doctor
     Approve
 }
 
 record CliOptions {
-    diagJson: bool,
-    dumpAst: bool,
-    releaseMode: bool,
+    diagJson: bool
+    dumpAst: bool
+    releaseMode: bool
     verifyLock: bool
 }
 

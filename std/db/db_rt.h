@@ -14,7 +14,9 @@
 #include "std/db/pool_rt.h"
 #include "std/crypto/pq_aead_rt.h"
 #include <math.h>
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>

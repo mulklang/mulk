@@ -2,40 +2,40 @@
 module compiler.lexer
 
 enum TokenTag {
-    Eof,
-    Ident,
-    Keyword,
-    IntLit,
-    FloatLit,
-    StringLit,
-    LBrace,
-    RBrace,
-    LParen,
-    RParen,
-    LBracket,
-    RBracket,
-    Dot,
-    DotDotLt,
-    Comma,
-    Colon,
-    Plus,
-    Minus,
-    Star,
-    Slash,
+    Eof
+    Ident
+    Keyword
+    IntLit
+    FloatLit
+    StringLit
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Dot
+    DotDotLt
+    Comma
+    Colon
+    Plus
+    Minus
+    Star
+    Slash
     Eq
 }
 
 record LexToken {
-    tag: TokenTag,
-    offset: u64,
-    line: u32,
-    col: u32,
+    tag: TokenTag
+    offset: u64
+    line: u32
+    col: u32
     len: u32
 }
 
 record LexCursor {
-    pos: u64,
-    line: u32,
+    pos: u64
+    line: u32
     col: u32
 }
 

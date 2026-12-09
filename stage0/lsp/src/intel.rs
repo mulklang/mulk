@@ -1020,7 +1020,7 @@ fn format_func_doc(f: &FuncDecl) -> String {
         })
         .collect();
     let ret = f.return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
-    let caps = f.allow.as_ref().map(|a| a.join(", ")).unwrap_or_else(|| "".to_string());
+    let caps = f.allow.as_ref().map(|a| a.join(", ")).unwrap_or_default();
     let gen = if f.type_params.is_empty() {
         String::new()
     } else {
@@ -1046,7 +1046,7 @@ fn format_func_doc(f: &FuncDecl) -> String {
 }
 
 fn format_task_doc(t: &TaskDecl) -> String {
-    let caps = t.allow.as_ref().map(|a| a.join(", ")).unwrap_or_else(|| "".to_string());
+    let caps = t.allow.as_ref().map(|a| a.join(", ")).unwrap_or_default();
     format!(
         "```mulk\ntask {}\n```\n* **memory:** `{}` · **allow:** `[{}]` · **realtime:** `{}`",
         t.name,

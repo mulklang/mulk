@@ -41,7 +41,7 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(128) {
+    for chunk in padded.as_chunks::<128>().0 {
         let mut w = [0u64; 80];
         for i in 0..16 {
             w[i] = u64::from_be_bytes(chunk[i * 8..(i + 1) * 8].try_into().unwrap());
@@ -542,7 +542,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
     let clean = hex.trim();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);

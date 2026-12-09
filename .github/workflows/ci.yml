@@ -1,4 +1,4 @@
-name: Mulk v0.1 CI
+name: Mulk Deep CI
 
 on:
   push:
@@ -6,7 +6,37 @@ on:
   pull_request:
 
 jobs:
+  static-analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & components
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Shell script syntax & ShellCheck audit
+        run: |
+          for s in scripts/*.sh examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh; do
+            bash -n "$s"
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning scripts/*.sh examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh
+          fi
+
+      - name: Cargo Clippy (-D warnings across workspace + all targets)
+        run: cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Strict C17 standalone audit across all runtime headers (x86_64 + aarch64)
+        run: |
+          for h in std/*/*.h; do
+            clang -std=c17 -fwrapv -Wall -Wextra -Werror -I. -Istd -x c-header -fsyntax-only "$h"
+            clang -std=c17 -fwrapv -Wall -Wextra -Werror -DMULK_NO_HEAP -I. -Istd -x c-header -fsyntax-only "$h"
+          done
+
   verify:
+    needs: static-analysis
     strategy:
       fail-fast: false
       matrix:
@@ -17,47 +47,16 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Run Stage-0 unit and v0.1-alpha DoD tests
-        run: cargo test --manifest-path stage0/Cargo.toml --workspace
-
-      - name: Build mulk CLI
-        run: cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
-
-      - name: Run mulk doctor and lockfile verification
+      - name: Run full 9-phase Mulk Deep CI pipeline
         run: |
-          ./stage0/target/release/mulk doctor
-          ./stage0/target/release/mulk approve --check
-
-      - name: Check examples, std, tests, compiler, and benchmarks .mlk modules
-        run: |
-          for f in examples/*.mlk std/*/*.mlk tests/*.mlk compiler/*.mlk compiler/*/*.mlk benchmarks/ros2-vs-mulk/*.mlk; do
-            ./stage0/target/release/mulk check "$f"
-          done
-
-      - name: Run native Mulk unit test suites & CI
-        run: |
-          ./stage0/target/release/mulk test --diag=json tests
-          ./stage0/target/release/mulk ci --diag=json examples
-
-      - name: Build release first_loop, run ASan+UBSan check, and verify SBOM
-        run: |
-          ./stage0/target/release/mulk build --release examples/first_loop.mlk -o .mulk-cache/first_loop
-          test -f .mulk-cache/first_loop.cdx.json
-          test -f .mulk-cache/first_loop.audit.json
-          ./.mulk-cache/first_loop
-          clang -std=c17 -O1 -g -fsanitize=address,undefined -I. .mulk-cache/first_loop.c -lm -lpthread -o .mulk-cache/first_loop_asan
-          ./.mulk-cache/first_loop_asan
-          ./stage0/target/release/mulk clean
-
-      - name: Smoke test install.sh and uninstall.sh
-        run: |
-          ./scripts/install.sh --from-source --prefix /tmp/mulk-ci-prefix --no-modify-path
-          test -x /tmp/mulk-ci-prefix/bin/mulk
-          test -x /tmp/mulk-ci-prefix/bin/mulk-lsp
-          ./scripts/uninstall.sh --prefix /tmp/mulk-ci-prefix --yes
+          chmod +x scripts/ci-deep.sh
+          ./scripts/ci-deep.sh --ci
 
   docker:
+    needs: static-analysis
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,20 +69,26 @@ jobs:
           docker build --target toolchain -t mulk-toolchain:ci .
           docker build --target runtime -t mulk-runtime:ci .
 
-      - name: Smoke test Ubuntu container toolchain
+      - name: Deep container toolchain, std tests, compose & stripped runtime test
         run: |
           docker run --rm mulk-toolchain:ci mulk version
           docker run --rm mulk-toolchain:ci mulk doctor
-          docker run --rm -v "$PWD:/workspace" -w /workspace mulk-toolchain:ci bash -c "
-            mulk check examples/hello.mlk &&
+          mkdir -p /tmp/mulk-docker-out
+          docker run --rm -v "$PWD:/workspace" -v "/tmp/mulk-docker-out:/out" -w /workspace mulk-toolchain:ci bash -c "
+            mulk approve --check &&
+            mulk lint --strict examples std tests compiler &&
+            mulk test --diag=json tests &&
             mulk run examples/first_loop.mlk &&
-            mulk docker examples/orm_web_fullstack.mlk --compose -o /tmp/docker-gen &&
-            test -f /tmp/docker-gen/Dockerfile &&
-            test -f /tmp/docker-gen/.dockerignore &&
-            test -f /tmp/docker-gen/compose.yml
+            mulk build --release examples/first_loop.mlk -o /out/first_loop_linux &&
+            mulk docker examples/orm_web_fullstack.mlk --compose -o /out/docker-gen &&
+            test -f /out/docker-gen/Dockerfile &&
+            test -f /out/docker-gen/.dockerignore &&
+            test -f /out/docker-gen/compose.yml
           "
+          docker run --rm -v "/tmp/mulk-docker-out:/app:ro" --entrypoint /app/first_loop_linux mulk-runtime:ci
 
   windows:
+    needs: static-analysis
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,21 +96,38 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Setup MSYS2 MinGW-w64 (clang + gcc)
+      - name: Setup MSYS2 MinGW-w64 (clang + gcc + lld)
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           path-type: inherit
           update: false
-          install: mingw-w64-x86_64-clang mingw-w64-x86_64-lld
+          install: mingw-w64-x86_64-clang mingw-w64-x86_64-gcc mingw-w64-x86_64-lld
 
-      - name: Build Mulk CLI and run Windows tests
+      - name: Full Windows test, strict header, lint, std & backend verification
         shell: msys2 {0}
         run: |
+          set -euo pipefail
           export PATH="/c/Users/runneradmin/.cargo/bin:$PATH"
           cargo test --manifest-path stage0/Cargo.toml --workspace -- --test-threads=1
           cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
           ./stage0/target/release/mulk.exe doctor
-          ./stage0/target/release/mulk.exe check examples/hello.mlk
-          ./stage0/target/release/mulk.exe build --release examples/first_loop.mlk -o .mulk-cache/first_loop.exe
-          ./.mulk-cache/first_loop.exe
+          ./stage0/target/release/mulk.exe approve --check
+          for h in std/*/*.h; do
+            clang -std=c17 -fwrapv -Wall -Wextra -Werror -I. -Istd -x c-header -fsyntax-only "$h"
+            clang -std=c17 -fwrapv -Wall -Wextra -Werror -DMULK_NO_HEAP -I. -Istd -x c-header -fsyntax-only "$h"
+          done
+          find examples std tests compiler benchmarks -name '*.mlk' | sort | while read -r f; do
+            ./stage0/target/release/mulk.exe check "$f" >/dev/null
+          done
+          ./stage0/target/release/mulk.exe lint --strict --diag=json examples std tests compiler >/dev/null
+          ./stage0/target/release/mulk.exe test --diag=json tests
+          ./stage0/target/release/mulk.exe ci --diag=json examples
+          ./stage0/target/release/mulk.exe selfhost --diag=json
+          ./stage0/target/release/mulk.exe build --release examples/first_loop.mlk \
+            --emit-ir --emit-llvm --emit-mlir --emit-ptx --emit-spirv --emit-wasm --emit-native-obj \
+            -o .mulk-cache/first_loop_win.exe
+          ./.mulk-cache/first_loop_win.exe
+          test -f .mulk-cache/first_loop_win.exe.cdx.json
+          test -f .mulk-cache/first_loop_win.exe.audit.json
+          ./stage0/target/release/mulk.exe clean

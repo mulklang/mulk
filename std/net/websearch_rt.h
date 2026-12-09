@@ -3,20 +3,17 @@
 #ifndef MULK_WEBSEARCH_RT_H
 #define MULK_WEBSEARCH_RT_H
 
-#include <arpa/inet.h>
+#include "std/core/win_posix_compat.h"
 #include <ctype.h>
-#include <dlfcn.h>
 #include <math.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_WSRCH_UNUSED __attribute__((unused))
@@ -247,12 +244,13 @@ MULK_WSRCH_UNUSED static inline const char* mulk_web_fetch_url_proto(const char*
         mulk_wsrch_last_status = -1;
         return out;
     }
+    mulk_compat_sock_init();
     int fd = -1;
     for (struct addrinfo* p = res; p; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        fd = mulk_compat_sock_socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
-        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
-        close(fd);
+        if (connect(fd, p->ai_addr, (socklen_t)p->ai_addrlen) == 0) break;
+        mulk_compat_sock_close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
@@ -280,7 +278,7 @@ MULK_WSRCH_UNUSED static inline const char* mulk_web_fetch_url_proto(const char*
             '\r','\n','S','M','\r','\n','\r','\n',
             0x00,0x00,0x00, 0x04, 0x00, 0x00,0x00,0x00,0x00
         };
-        (void)send(fd, h2_preface, sizeof(h2_preface), 0);
+        (void)mulk_compat_sock_send(fd, h2_preface, sizeof(h2_preface), 0);
     } else {
         char req[1200];
         int rn = snprintf(
@@ -294,20 +292,18 @@ MULK_WSRCH_UNUSED static inline const char* mulk_web_fetch_url_proto(const char*
             path, wire_ver, host, port,
             extra_hdr[0] ? extra_hdr : ""
         );
-        if (rn > 0) (void)send(fd, req, (size_t)rn, 0);
+        if (rn > 0) (void)mulk_compat_sock_send(fd, req, (size_t)rn, 0);
     }
 
     char raw[MULK_WSRCH_MAX_BUF];
     size_t total = 0;
-    struct pollfd pfd;
-    pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
-    while (total + 1u < sizeof(raw) && poll(&pfd, 1, 1500) > 0) {
-        ssize_t r = recv(fd, raw + total, sizeof(raw) - 1u - total, 0);
+    while (total + 1u < sizeof(raw) && mulk_compat_sock_poll1(fd, POLLIN, 1500, NULL) > 0) {
+        ssize_t r = mulk_compat_sock_recv(fd, raw + total, sizeof(raw) - 1u - total, 0);
         if (r <= 0) break;
         total += (size_t)r;
     }
     raw[total] = '\0';
-    close(fd);
+    mulk_compat_sock_close(fd);
 
     if (total == 0) {
         mulk_wsrch_last_status = -1;
@@ -381,13 +377,11 @@ MULK_WSRCH_UNUSED static inline int64_t mulk_web_serve_html_once(
     int64_t listen_fd, const char* html_body, int64_t timeout_ms
 ) {
     if (listen_fd < 0) return -1;
-    struct pollfd pfd;
-    pfd.fd = (int)listen_fd; pfd.events = POLLIN; pfd.revents = 0;
-    if (poll(&pfd, 1, (int)timeout_ms) <= 0) return 0;
-    int cli = accept((int)listen_fd, NULL, NULL);
+    if (mulk_compat_sock_poll1((int)listen_fd, POLLIN, (int)timeout_ms, NULL) <= 0) return 0;
+    int cli = mulk_compat_sock_accept((int)listen_fd, NULL, NULL);
     if (cli < 0) return -1;
     char req[1024];
-    (void)recv(cli, req, sizeof(req) - 1u, 0);
+    (void)mulk_compat_sock_recv(cli, req, sizeof(req) - 1u, 0);
     const char* b = html_body ? html_body : "<html><body>empty</body></html>";
     char resp[MULK_WSRCH_MAX_BUF];
     int rn = snprintf(
@@ -398,8 +392,8 @@ MULK_WSRCH_UNUSED static inline int64_t mulk_web_serve_html_once(
         "Connection: close\r\n\r\n%s",
         strlen(b), b
     );
-    if (rn > 0) (void)send(cli, resp, (size_t)rn, 0);
-    close(cli);
+    if (rn > 0) (void)mulk_compat_sock_send(cli, resp, (size_t)rn, 0);
+    mulk_compat_sock_close(cli);
     return 1;
 }
 
@@ -901,7 +895,7 @@ static inline void mulk_wsrch_send_h2_wire(int cli, const char* body) {
     memcpy(buf + off, h, 10u); off += 10u;
     memcpy(buf + off, d, 9u); off += 9u;
     if (blen > 0u) { memcpy(buf + off, body, blen); off += blen; }
-    (void)send(cli, buf, off, 0);
+    (void)mulk_compat_sock_send(cli, buf, off, 0);
 }
 
 MULK_WSRCH_UNUSED static inline int64_t mulk_web_origin_serve_n(
@@ -910,16 +904,13 @@ MULK_WSRCH_UNUSED static inline int64_t mulk_web_origin_serve_n(
     if (listen_fd < 0 || max_reqs <= 0) return -1;
     int64_t served = 0;
     while (served < max_reqs) {
-        struct pollfd pfd;
-        pfd.fd = (int)listen_fd; pfd.events = POLLIN; pfd.revents = 0;
-        if (poll(&pfd, 1, (int)timeout_ms) <= 0) break;
-        int cli = accept((int)listen_fd, NULL, NULL);
+        if (mulk_compat_sock_poll1((int)listen_fd, POLLIN, (int)timeout_ms, NULL) <= 0) break;
+        int cli = mulk_compat_sock_accept((int)listen_fd, NULL, NULL);
         if (cli < 0) break;
 
         char req[2048];
-        struct pollfd cpfd = { cli, POLLIN, 0 };
-        ssize_t rn = (poll(&cpfd, 1, 500) > 0) ? recv(cli, req, sizeof(req) - 1u, 0) : 0;
-        if (rn <= 0) { close(cli); continue; }
+        ssize_t rn = (mulk_compat_sock_poll1(cli, POLLIN, 500, NULL) > 0) ? mulk_compat_sock_recv(cli, req, sizeof(req) - 1u, 0) : 0;
+        if (rn <= 0) { mulk_compat_sock_close(cli); continue; }
         req[rn] = '\0';
 
         if (rn >= 24 && memcmp(req, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0) {
@@ -932,7 +923,7 @@ MULK_WSRCH_UNUSED static inline int64_t mulk_web_origin_serve_n(
                 }
             }
             mulk_wsrch_send_h2_wire(cli, h2_body);
-            close(cli);
+            mulk_compat_sock_close(cli);
             served++;
             continue;
         }
@@ -961,7 +952,7 @@ MULK_WSRCH_UNUSED static inline int64_t mulk_web_origin_serve_n(
                 "Connection: Upgrade\r\n"
                 "Upgrade: h2c\r\n"
                 "Alt-Svc: h3=\":443\"; ma=86400\r\n\r\n";
-            (void)send(cli, SW, sizeof(SW) - 1u, 0);
+            (void)mulk_compat_sock_send(cli, SW, sizeof(SW) - 1u, 0);
             mulk_wsrch_send_h2_wire(cli, body);
         } else {
             char resp[MULK_WSRCH_MAX_BUF];
@@ -975,9 +966,9 @@ MULK_WSRCH_UNUSED static inline int64_t mulk_web_origin_serve_n(
                 "Connection: close\r\n\r\n%s",
                 ver, status, match ? "OK" : "Not Found", ctype, ver, strlen(body), body
             );
-            if (wn > 0) (void)send(cli, resp, (size_t)wn, 0);
+            if (wn > 0) (void)mulk_compat_sock_send(cli, resp, (size_t)wn, 0);
         }
-        close(cli);
+        mulk_compat_sock_close(cli);
         served++;
     }
     return served;

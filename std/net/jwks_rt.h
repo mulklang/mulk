@@ -3,16 +3,19 @@
 #ifndef MULK_JWKS_RT_H
 #define MULK_JWKS_RT_H
 
+#include "std/core/win_posix_compat.h"
 #include "std/crypto/sha256_rt.h"
 #include "std/net/http3_uring_rt.h"
 #include "std/net/http_client_rt.h"
-#include <dlfcn.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_JWKS_UNUSED __attribute__((unused))

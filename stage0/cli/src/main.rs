@@ -1046,6 +1046,7 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_native(
     path: &str,
     out_path: Option<&str>,
@@ -1245,6 +1246,36 @@ fn resolve_cross_linker(
     None
 }
 
+fn normalize_c_include_dir(p: &Path) -> String {
+    let s = p.display().to_string();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if cfg!(windows) {
+        stripped.replace('\\', "/")
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn detect_effective_c_host_triple(cc: &str, host_triple: &'static str) -> &'static str {
+    if !cfg!(target_os = "windows") {
+        return host_triple;
+    }
+    static WIN_CC_TRIPLE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    WIN_CC_TRIPLE.get_or_init(|| {
+        if let Some(out) = probe_command(cc, &["-dumpmachine"]) {
+            let lower = out.to_ascii_lowercase();
+            if lower.contains("mingw") || lower.contains("gnu") {
+                return if cfg!(target_arch = "aarch64") {
+                    "aarch64-pc-windows-gnu"
+                } else {
+                    "x86_64-pc-windows-gnu"
+                };
+            }
+        }
+        host_triple
+    })
+}
+
 fn configure_common_c_flags(
     cmd: &mut Command,
     opt_flag: &str,
@@ -1258,10 +1289,10 @@ fn configure_common_c_flags(
     if let Some(std_parent) = mulk_sema::imports::find_toolchain_std_root()
         .and_then(|r| r.parent().map(|p| p.to_path_buf()))
     {
-        cmd.arg(format!("-I{}", std_parent.display()));
+        cmd.arg(format!("-I{}", normalize_c_include_dir(&std_parent)));
     }
     for root in search_roots {
-        cmd.arg(format!("-I{}", root.display()));
+        cmd.arg(format!("-I{}", normalize_c_include_dir(root)));
     }
     cmd.arg("-I.");
 }
@@ -1318,6 +1349,7 @@ fn compute_c_cache_key(
     sha256_hex(key_buf.as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_cached_module_meta(
     mod_dir: &Path,
     imported_modules: &[Module],
@@ -1778,7 +1810,8 @@ fn build_native_inner(
                     }
                 }
                 link_cmd.arg(&cached_obj);
-                append_target_link_libs(&mut link_cmd, host_triple);
+                let link_triple = detect_effective_c_host_triple(cc, host_triple);
+                append_target_link_libs(&mut link_cmd, link_triple);
                 link_cmd.arg("-o").arg(&bin_path).status()
             }
             Ok(()) => {
@@ -1797,7 +1830,8 @@ fn build_native_inner(
                     cc_cmd.arg("-Werror");
                 }
                 cc_cmd.arg(&c_compile_path);
-                append_target_link_libs(&mut cc_cmd, host_triple);
+                let link_triple = detect_effective_c_host_triple(cc, host_triple);
+                append_target_link_libs(&mut cc_cmd, link_triple);
                 cc_cmd.arg("-o").arg(&bin_path).status()
             }
             Err(e) => Err(e),
@@ -3333,7 +3367,7 @@ fn resolve_module_imports_rec(
                     let parsed = parse_tokens(&lex.tokens);
                     let has_syntax_err = lex.diagnostics.iter().any(|d| d.severity == Severity::Error)
                         || parsed.diagnostics.iter().any(|d| d.severity == Severity::Error);
-                    for d in lex.diagnostics.into_iter().chain(parsed.diagnostics.into_iter()) {
+                    for d in lex.diagnostics.into_iter().chain(parsed.diagnostics) {
                         let d_with_file = if d.file.is_some() { d } else { d.with_file(key.clone()) };
                         diags.push(d_with_file);
                     }

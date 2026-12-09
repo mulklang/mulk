@@ -393,8 +393,8 @@ impl<'a> Parser<'a> {
         let start = self.advance().span; // `import`
 
         // `import c "header.h"`
-        if matches!(&self.current().kind, TokenKind::Ident(s) if s == "c") {
-            if matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::String(_))) {
+        if matches!(&self.current().kind, TokenKind::Ident(s) if s == "c")
+            && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::String(_))) {
                 self.advance(); // `c`
                 if let TokenKind::String(header) = &self.current().kind {
                     let header = header.clone();
@@ -408,7 +408,6 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-        }
 
         let mut path = Vec::new();
         let (first, mut end) = self.expect_ident("expected module path after `import`")?;

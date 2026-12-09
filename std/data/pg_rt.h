@@ -3,20 +3,15 @@
 #ifndef MULK_PG_RT_H
 #define MULK_PG_RT_H
 
+#include "std/core/win_posix_compat.h"
 #include "std/crypto/sha256_rt.h"
 #include "std/net/tls_rt.h"
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_PG_UNUSED __attribute__((unused))
@@ -150,9 +145,9 @@ MULK_PG_UNUSED static inline bool mulk_pg_parse_url(
 static inline ssize_t mulk_pg_stream_send(int fd, MulkTlsConn* tls, const void* buf, size_t len) {
     if (tls) return mulk_tls_write_all_conn(tls, buf, len);
 #ifdef MSG_NOSIGNAL
-    return send(fd, buf, len, MSG_NOSIGNAL);
+    return mulk_compat_sock_send(fd, buf, len, MSG_NOSIGNAL);
 #else
-    return send(fd, buf, len, 0);
+    return mulk_compat_sock_send(fd, buf, len, 0);
 #endif
 }
 
@@ -163,7 +158,7 @@ static inline ssize_t mulk_pg_safe_send(int fd, const void* buf, size_t len) {
 static inline bool mulk_pg_stream_recv_exact(int fd, MulkTlsConn* tls, uint8_t* buf, size_t need) {
     size_t got = 0;
     while (got < need) {
-        ssize_t n = tls ? mulk_tls_read_conn(tls, buf + got, need - got) : recv(fd, buf + got, need - got, 0);
+        ssize_t n = tls ? mulk_tls_read_conn(tls, buf + got, need - got) : mulk_compat_sock_recv(fd, buf + got, need - got, 0);
         if (n <= 0) return false;
         got += (size_t)n;
     }
@@ -264,12 +259,22 @@ static inline bool mulk_pg_scram_sha256_tls(
     /* Generate client nonce from OS entropy */
     uint8_t rnd[18];
     memset(rnd, 0x42, sizeof(rnd));
+#if defined(_WIN32)
+    {
+        uint64_t seed = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32);
+        for (size_t i = 0; i < sizeof(rnd); ++i) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            rnd[i] = (uint8_t)(seed >> 56);
+        }
+    }
+#else
     int ufd = open("/dev/urandom", O_RDONLY);
     if (ufd >= 0) {
         ssize_t rn = read(ufd, rnd, sizeof(rnd));
         (void)rn;
         close(ufd);
     }
+#endif
     char cnonce[40];
     mulk_pg_b64_encode(rnd, sizeof(rnd), cnonce, sizeof(cnonce));
 
@@ -446,30 +451,17 @@ MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp_auth_tls(
         used_gai = true;
     }
 
+    mulk_compat_sock_init();
     int fd = -1;
     for (struct addrinfo* it = res; it; it = it->ai_next) {
-        int s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        int s = mulk_compat_sock_socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (s < 0) continue;
 #ifdef SO_NOSIGPIPE
         int on = 1;
-        (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+        (void)mulk_compat_sock_setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
-        int flags = fcntl(s, F_GETFL, 0);
-        if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
-        int rc = connect(s, it->ai_addr, it->ai_addrlen);
-        if (rc == 0 || (rc < 0 && errno == EINPROGRESS)) {
-            fd_set wfds;
-            FD_ZERO(&wfds);
-            FD_SET(s, &wfds);
-            struct timeval tv = {0, 80000};
-            if (select(s + 1, NULL, &wfds, NULL, &tv) > 0) {
-                int so_err = 0;
-                socklen_t slen = sizeof(so_err);
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                    if (flags >= 0) fcntl(s, F_SETFL, flags);
-                    struct timeval rtv = {0, 300000};
-                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-                    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+        if (mulk_compat_sock_connect_wait(s, it->ai_addr, (socklen_t)it->ai_addrlen, 80) == 0) {
+            mulk_compat_sock_set_timeouts_ms(s, 300, 300);
 
                     MulkTlsCtx* tctx = NULL;
                     MulkTlsConn* tconn = NULL;
@@ -563,10 +555,8 @@ MULK_PG_UNUSED static inline int mulk_pg_try_startup_tcp_auth_tls(
                     }
                     if (tconn) mulk_tls_close_conn(tconn);
                     if (tctx) mulk_tls_ctx_free(tctx);
-                }
-            }
         }
-        close(s);
+        mulk_compat_sock_close(s);
     }
     if (used_gai && res) freeaddrinfo(res);
     return fd;
@@ -714,7 +704,7 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_query(int64_t handle, const char* s
         memcpy(msg + 5, sql, slen);
         if (mulk_pg_stream_send(c->sock_fd, c->tls_conn, msg, 5u + slen) <= 0) {
             if (c->tls_conn) { mulk_tls_close_conn(c->tls_conn); c->tls_conn = NULL; }
-            close(c->sock_fd);
+            mulk_compat_sock_close(c->sock_fd);
             c->sock_fd = -1;
             c->tcp_live = false;
             c->tls_live = false;
@@ -787,7 +777,7 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_exec(int64_t handle, const char* sq
             memcpy(msg + 5, sql, slen);
             if (mulk_pg_stream_send(c->sock_fd, c->tls_conn, msg, 5 + slen) <= 0) {
                 if (c->tls_conn) { mulk_tls_close_conn(c->tls_conn); c->tls_conn = NULL; }
-                close(c->sock_fd);
+                mulk_compat_sock_close(c->sock_fd);
                 c->sock_fd = -1;
                 c->tcp_live = false;
                 c->tls_live = false;
@@ -871,7 +861,7 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_insert_ledger(int64_t handle, const
                 }
             } else {
                 if (c->tls_conn) { mulk_tls_close_conn(c->tls_conn); c->tls_conn = NULL; }
-                close(c->sock_fd);
+                mulk_compat_sock_close(c->sock_fd);
                 c->sock_fd = -1;
                 c->tcp_live = false;
                 c->tls_live = false;
@@ -901,7 +891,7 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_close(int64_t handle) {
             mulk_tls_close_conn(c->tls_conn);
             c->tls_conn = NULL;
         }
-        close(c->sock_fd);
+        mulk_compat_sock_close(c->sock_fd);
     }
     if (c->tls_ctx) {
         mulk_tls_ctx_free(c->tls_ctx);

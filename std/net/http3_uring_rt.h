@@ -3,17 +3,13 @@
 #ifndef MULK_HTTP3_URING_RT_H
 #define MULK_HTTP3_URING_RT_H
 
+#include "std/core/win_posix_compat.h"
 #include "std/crypto/sha256_rt.h"
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_NET_UNUSED __attribute__((unused))
@@ -132,17 +128,17 @@ static char mulk_http_resp_slots[4][MULK_HTTP_RESP_CAP];
 static size_t mulk_http_resp_slot = 0;
 
 MULK_NET_UNUSED static inline int64_t mulk_http_listen_local(int64_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = mulk_compat_sock_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int yes = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    (void)mulk_compat_sock_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
-        close(fd);
+        mulk_compat_sock_close(fd);
         return -1;
     }
     return (int64_t)fd;
@@ -160,15 +156,11 @@ MULK_NET_UNUSED static inline int64_t mulk_http_serve_once(
     int64_t listen_fd, int64_t status_code, const char* body, int64_t timeout_ms
 ) {
     if (listen_fd < 0) return -1;
-    struct pollfd pfd;
-    pfd.fd = (int)listen_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    if (poll(&pfd, 1, (int)timeout_ms) <= 0) return 0;
-    int cli = accept((int)listen_fd, NULL, NULL);
+    if (mulk_compat_sock_poll1((int)listen_fd, POLLIN, (int)timeout_ms, NULL) <= 0) return 0;
+    int cli = mulk_compat_sock_accept((int)listen_fd, NULL, NULL);
     if (cli < 0) return -1;
     char req_buf[1024];
-    (void)recv(cli, req_buf, sizeof(req_buf) - 1u, 0);
+    (void)mulk_compat_sock_recv(cli, req_buf, sizeof(req_buf) - 1u, 0);
     const char* b = body ? body : "";
     char hdr[1280];
     int n = snprintf(
@@ -176,8 +168,8 @@ MULK_NET_UNUSED static inline int64_t mulk_http_serve_once(
         "HTTP/1.1 %lld OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
         (long long)status_code, strlen(b), b
     );
-    if (n > 0) (void)send(cli, hdr, (size_t)n, 0);
-    close(cli);
+    if (n > 0) (void)mulk_compat_sock_send(cli, hdr, (size_t)n, 0);
+    mulk_compat_sock_close(cli);
     return 1;
 }
 
@@ -185,7 +177,7 @@ MULK_NET_UNUSED static inline const char* mulk_http_get_local(int64_t port, cons
     char* out = mulk_http_resp_slots[mulk_http_resp_slot];
     mulk_http_resp_slot = (mulk_http_resp_slot + 1u) % 4u;
     out[0] = '\0';
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = mulk_compat_sock_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return out;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -193,28 +185,26 @@ MULK_NET_UNUSED static inline const char* mulk_http_get_local(int64_t port, cons
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close(fd);
+        mulk_compat_sock_close(fd);
         return out;
     }
     char req[512];
     int rn = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path ? path : "/");
-    if (rn > 0) (void)send(fd, req, (size_t)rn, 0);
+    if (rn > 0) (void)mulk_compat_sock_send(fd, req, (size_t)rn, 0);
     size_t total = 0;
-    struct pollfd pfd;
-    pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
-    while (total + 1u < MULK_HTTP_RESP_CAP && poll(&pfd, 1, 500) > 0) {
-        ssize_t r = recv(fd, out + total, MULK_HTTP_RESP_CAP - 1u - total, 0);
+    while (total + 1u < MULK_HTTP_RESP_CAP && mulk_compat_sock_poll1(fd, POLLIN, 500, NULL) > 0) {
+        ssize_t r = mulk_compat_sock_recv(fd, out + total, MULK_HTTP_RESP_CAP - 1u - total, 0);
         if (r <= 0) break;
         total += (size_t)r;
     }
     out[total] = '\0';
-    close(fd);
+    mulk_compat_sock_close(fd);
     const char* body = strstr(out, "\r\n\r\n");
     return body ? (body + 4) : out;
 }
 
 MULK_NET_UNUSED static inline void mulk_http_close(int64_t fd) {
-    if (fd >= 0) close((int)fd);
+    if (fd >= 0) mulk_compat_sock_close((int)fd);
 }
 
 #endif // MULK_HTTP3_URING_RT_H

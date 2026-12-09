@@ -894,6 +894,7 @@ fn extract_ownership_root_ident(expr: &Expr) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_stmt_rw_ch(
     stmt: &Stmt,
     outer: &std::collections::HashSet<String>,

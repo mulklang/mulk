@@ -2,18 +2,18 @@
 module std.core
 
 record Slice {
-    ptr: u64,
+    ptr: u64
     len: u64
 }
 
 record StaticArena {
-    base: u64,
-    capacity: u64,
+    base: u64
+    capacity: u64
     used: u64
 }
 
 enum Status {
-    Ok,
+    Ok
     Err(i32)
 }
 

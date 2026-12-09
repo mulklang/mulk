@@ -3,19 +3,14 @@
 #ifndef MULK_REDIS_RT_H
 #define MULK_REDIS_RT_H
 
+#include "std/core/win_posix_compat.h"
 #include "std/net/tls_rt.h"
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_RD_UNUSED __attribute__((unused))
@@ -129,6 +124,7 @@ MULK_RD_UNUSED static inline bool mulk_redis_parse_url(
 }
 
 MULK_RD_UNUSED static inline int mulk_redis_try_tcp(const char* host, int port) {
+    mulk_compat_sock_init();
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", port);
     struct addrinfo hints;
@@ -140,33 +136,14 @@ MULK_RD_UNUSED static inline int mulk_redis_try_tcp(const char* host, int port) 
 
     int fd = -1;
     for (struct addrinfo* it = res; it; it = it->ai_next) {
-        int s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        int s = mulk_compat_sock_socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (s < 0) continue;
-        int flags = fcntl(s, F_GETFL, 0);
-        if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
-        int rc = connect(s, it->ai_addr, it->ai_addrlen);
-        if (rc == 0 || (rc < 0 && errno == EINPROGRESS)) {
-            fd_set wfds;
-            FD_ZERO(&wfds);
-            FD_SET(s, &wfds);
-            struct timeval tv;
-            tv.tv_sec = 0;
-            tv.tv_usec = 80000; // 80 ms connect guard
-            if (select(s + 1, NULL, &wfds, NULL, &tv) > 0) {
-                int so_err = 0;
-                socklen_t slen = sizeof(so_err);
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                    if (flags >= 0) fcntl(s, F_SETFL, flags);
-                    struct timeval rtv;
-                    rtv.tv_sec = 0;
-                    rtv.tv_usec = 150000;
-                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-                    fd = s;
-                    break;
-                }
-            }
+        if (mulk_compat_sock_connect_wait(s, it->ai_addr, (socklen_t)it->ai_addrlen, 80) == 0) {
+            mulk_compat_sock_set_timeouts_ms(s, 150, 150);
+            fd = s;
+            break;
         }
-        close(s);
+        mulk_compat_sock_close(s);
     }
     freeaddrinfo(res);
     return fd;
@@ -176,9 +153,9 @@ MULK_RD_UNUSED static inline int mulk_redis_send_resp_io(
     int fd, MulkTlsConn* tls, const char* req, size_t req_len, char* resp, size_t cap
 ) {
     if (fd < 0 || !req || !resp || cap == 0) return -1;
-    ssize_t sn = tls ? mulk_tls_write_all_conn(tls, req, req_len) : send(fd, req, req_len, 0);
+    ssize_t sn = tls ? mulk_tls_write_all_conn(tls, req, req_len) : mulk_compat_sock_send(fd, req, req_len, 0);
     if (sn < 0) return -1;
-    ssize_t n = tls ? mulk_tls_read_conn(tls, resp, cap - 1) : recv(fd, resp, cap - 1, 0);
+    ssize_t n = tls ? mulk_tls_read_conn(tls, resp, cap - 1) : mulk_compat_sock_recv(fd, resp, cap - 1, 0);
     if (n <= 0) return -1;
     resp[n] = '\0';
     return (int)n;
@@ -230,7 +207,7 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_connect(const char* url) {
             } else {
                 if (tconn) mulk_tls_close_conn(tconn);
                 if (tctx) mulk_tls_ctx_free(tctx);
-                close(fd);
+                mulk_compat_sock_close(fd);
             }
         }
     }
@@ -443,7 +420,7 @@ MULK_RD_UNUSED static inline int64_t mulk_redis_close(int64_t handle) {
         mulk_tls_ctx_free(c->tls_ctx);
         c->tls_ctx = NULL;
     }
-    if (c->tcp_live && c->sock_fd >= 0) close(c->sock_fd);
+    if (c->tcp_live && c->sock_fd >= 0) mulk_compat_sock_close(c->sock_fd);
     c->active = false;
     c->tcp_live = false;
     c->sock_fd = -1;

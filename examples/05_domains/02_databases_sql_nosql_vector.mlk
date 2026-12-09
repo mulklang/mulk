@@ -21,7 +21,7 @@ table record Account {
 
 task main
     memory: noHeap
-    allow: [db, fs, net, console]
+    allow: [fs, net, console]
 {
     // 1. Embedded SQLite3 via compile-time `mulk.db` ORM + SAVEPOINT safety
     let sdb = dbOpenSqlite(":memory:")

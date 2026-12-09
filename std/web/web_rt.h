@@ -12,10 +12,8 @@
 #include "std/net/tls_rt.h"
 #include "std/web/ws_sse_rt.h"
 #include "std/web/http_multi_rt.h"
+#include "std/core/win_posix_compat.h"
 #include <errno.h>
-#include <fcntl.h>
-#include <netinet/tcp.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -23,8 +21,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/event.h>
 #elif defined(__linux__)
@@ -695,7 +695,7 @@ static inline ssize_t mulk_web_conn_recv(MulkWebConn* c, void* buf, size_t len) 
 #ifdef MULK_TLS_RT_H
     if (c->tls) return mulk_tls_read_conn((MulkTlsConn*)c->tls, buf, len);
 #endif
-    return recv(c->fd, buf, len, 0);
+    return mulk_compat_sock_recv(c->fd, buf, len, 0);
 }
 
 static inline ssize_t mulk_web_conn_send_all(MulkWebConn* c, const void* buf, size_t len) {
@@ -706,9 +706,9 @@ static inline ssize_t mulk_web_conn_send_all(MulkWebConn* c, const void* buf, si
     const uint8_t* p = (const uint8_t*)buf;
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(c->fd, p + sent, len - sent, 0);
+        ssize_t n = mulk_compat_sock_send(c->fd, p + sent, len - sent, 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (mulk_compat_sock_last_eintr()) continue;
             return -1;
         }
         if (n == 0) break;
@@ -722,15 +722,7 @@ static inline int mulk_web_conn_wait_read(MulkWebConn* c, int timeout_ms) {
 #ifdef MULK_TLS_RT_H
     if (c->tls && mulk_tls_pending_conn((MulkTlsConn*)c->tls) > 0) return 1;
 #endif
-    struct pollfd pfd;
-    pfd.fd = c->fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int r;
-    do {
-        r = poll(&pfd, 1, timeout_ms);
-    } while (r < 0 && errno == EINTR);
-    return r;
+    return mulk_compat_sock_poll1(c->fd, POLLIN, timeout_ms, NULL);
 }
 
 static inline MulkWebRoute* mulk_web_match_route(const char* method, const char* path) {
@@ -973,27 +965,31 @@ static void mulk_web_on_signal(int sig) {
 }
 
 static inline int64_t mulk_web_now_ms(void) {
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+#endif
 }
 
 static inline int64_t mulk_web_mono_us(void) {
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64() * 1000LL;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+#endif
 }
 
 static inline void mulk_web_set_sock_timeouts(int fd, int timeout_ms) {
     if (fd < 0) return;
     int yes = 1;
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    (void)mulk_compat_sock_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     if (timeout_ms <= 0) return;
-    struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    mulk_compat_sock_set_timeouts_ms(fd, timeout_ms, timeout_ms);
 }
 
 static inline int mulk_web_wants_keepalive(const char* req, const char* wire_ver) {
@@ -1176,10 +1172,9 @@ static inline void mulk_web_handle_client(
             (void)mulk_web_send_h2_conn(conn, stream_id, body_buf, need_ack, 1);
             if (!is_tls) {
                 (void)shutdown(conn->fd, SHUT_WR);
-                struct pollfd dpfd = { conn->fd, POLLIN, 0 };
-                for (int d = 0; d < 4 && poll(&dpfd, 1, 30) > 0; ++d) {
+                for (int d = 0; d < 4 && mulk_compat_sock_poll1(conn->fd, POLLIN, 30, NULL) > 0; ++d) {
                     char drain[512];
-                    if (recv(conn->fd, drain, sizeof(drain), 0) <= 0) break;
+                    if (mulk_compat_sock_recv(conn->fd, drain, sizeof(drain), 0) <= 0) break;
                 }
             }
             mulk_web_log_access_json(h2_method, h2_rt ? h2_rt->pattern : "/", 200, mulk_web_mono_us() - t0, 0, is_tls);
@@ -1239,10 +1234,9 @@ static inline void mulk_web_handle_client(
             (void)mulk_web_conn_send_all(conn, H2C_SW, sizeof(H2C_SW) - 1u);
             (void)mulk_web_send_h2_conn(conn, 1u, body_buf, 0, 1);
             (void)shutdown(conn->fd, SHUT_WR);
-            struct pollfd dpfd = { conn->fd, POLLIN, 0 };
-            for (int d = 0; d < 4 && poll(&dpfd, 1, 25) > 0; ++d) {
+            for (int d = 0; d < 4 && mulk_compat_sock_poll1(conn->fd, POLLIN, 25, NULL) > 0; ++d) {
                 char drain[256];
-                if (recv(conn->fd, drain, sizeof(drain), 0) <= 0) break;
+                if (mulk_compat_sock_recv(conn->fd, drain, sizeof(drain), 0) <= 0) break;
             }
             mulk_web_log_access_json(method, path, 101, mulk_web_mono_us() - t0, 0, is_tls);
             break;
@@ -1368,14 +1362,13 @@ typedef struct {
 static inline int mulk_web_send_fd_nb(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, 0);
+        ssize_t n = mulk_compat_sock_send(fd, data + sent, len - sent, 0);
         if (n > 0) {
             sent += (size_t)n;
             continue;
         }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-            struct pollfd pfd = { fd, POLLOUT, 0 };
-            if (poll(&pfd, 1, 200) <= 0) return -1;
+        if (n < 0 && (mulk_compat_sock_last_wouldblock() || mulk_compat_sock_last_eintr())) {
+            if (mulk_compat_sock_poll1(fd, POLLOUT, 200, NULL) <= 0) return -1;
             continue;
         }
         return -1;
@@ -1733,6 +1726,7 @@ static inline int mulk_web_serve_fast_h1(
     return 0;
 }
 
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__linux__)
 typedef struct {
     int in_use;
     int fd;
@@ -2070,6 +2064,7 @@ static void* mulk_web_mux_worker_main(void* arg) {
     free(handoff_req);
     return NULL;
 }
+#endif
 
 static void* mulk_web_worker_main(void* arg) {
     MulkServePool* pool = (MulkServePool*)arg;
@@ -2111,7 +2106,7 @@ static void* mulk_web_worker_main(void* arg) {
         if (pool->tls_ctx) {
             conn.tls = mulk_tls_accept_fd((MulkTlsCtx*)pool->tls_ctx, cli);
             if (!conn.tls) {
-                close(cli);
+                mulk_compat_sock_close(cli);
                 continue;
             }
         }
@@ -2126,7 +2121,7 @@ static void* mulk_web_worker_main(void* arg) {
             conn.tls = NULL;
         }
 #endif
-        if (conn.fd >= 0) close(conn.fd);
+        if (conn.fd >= 0) mulk_compat_sock_close(conn.fd);
     }
 #ifndef MULK_NO_HEAP
     free(req);
@@ -2140,12 +2135,13 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
     atomic_store_explicit(&mulk_web_stop_requested, 0, memory_order_release);
     (void)signal(SIGTERM, mulk_web_on_signal);
     (void)signal(SIGINT, mulk_web_on_signal);
+#ifdef SIGPIPE
     (void)signal(SIGPIPE, SIG_IGN);
+#endif
     mulk_web_refresh_log_flag();
     int64_t srv = mulk_ws_listen_local(port);
     if (srv < 0) return -1;
-    int srv_fl = fcntl((int)srv, F_GETFL, 0);
-    if (srv_fl >= 0) (void)fcntl((int)srv, F_SETFL, srv_fl | O_NONBLOCK);
+    (void)mulk_compat_sock_set_nonblock((int)srv, 1);
     int64_t actual_port = mulk_ws_bound_port(srv);
     const char* rx_backend = mulk_web_reactor_backend();
     const char* bind_host = getenv("MULK_HTTP_HOST");
@@ -2194,10 +2190,6 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__linux__)
     int use_mux = (tls_ctx == NULL);
-#else
-    int use_mux = 0;
-#endif
-
     if (use_mux) {
         MulkMuxWorker* mws = (MulkMuxWorker*)calloc((size_t)workers, sizeof(MulkMuxWorker));
         pthread_t tids[64];
@@ -2304,8 +2296,9 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
         }
         free(mws);
     }
+#endif
 
-    if (srv_fl >= 0) (void)fcntl((int)srv, F_SETFL, srv_fl);
+    (void)mulk_compat_sock_set_nonblock((int)srv, 0);
     MulkServePool pool;
     memset(&pool, 0, sizeof(pool));
     pthread_mutex_init(&pool.mu, NULL);
@@ -2330,7 +2323,7 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
             if (max_conns > 0 && handled >= max_conns) break;
             continue;
         }
-        int cli = accept((int)srv, NULL, NULL);
+        int cli = mulk_compat_sock_accept((int)srv, NULL, NULL);
         if (cli < 0) continue;
 
         pthread_mutex_lock(&pool.mu);
@@ -2341,8 +2334,8 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
                 "Connection: close\r\n"
                 "Retry-After: 1\r\n"
                 "\r\n{\"error\":\"server_busy\"}";
-            (void)send(cli, BUSY, sizeof(BUSY) - 1u, 0);
-            close(cli);
+            (void)mulk_compat_sock_send(cli, BUSY, sizeof(BUSY) - 1u, 0);
+            mulk_compat_sock_close(cli);
             handled++;
             continue;
         }

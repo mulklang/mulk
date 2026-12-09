@@ -136,12 +136,12 @@ fn collect_wasi_strings_in_block(
                         _ => None,
                     };
                     if let Some(s) = resolved {
-                        if !map.contains_key(&s) {
+                        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(s.clone()) {
                             let off = 64u32 + (data.len() as u32);
                             data.extend_from_slice(s.as_bytes());
                             data.push(b'\n');
                             let len = (s.len() + 1) as u32;
-                            map.insert(s, (off, len));
+                            e.insert((off, len));
                         }
                     }
                 }
@@ -244,7 +244,7 @@ fn emit_wat_block(
                 out.push(format!("{}end", pad));
             }
             Stmt::ForEach { body, .. } => {
-                emit_wat_block(body, fns, locals, extra, out, indent + 0);
+                emit_wat_block(body, fns, locals, extra, out, indent);
             }
             Stmt::For {
                 var,
@@ -444,9 +444,7 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     for (pc, hr) in &type_sigs {
         type_sec.push(0x60);
         push_uleb(&mut type_sec, *pc as u64);
-        for _ in 0..*pc {
-            type_sec.push(0x7e); // i64
-        }
+        type_sec.resize(type_sec.len() + *pc, 0x7e); // i64 params
         if *hr {
             type_sec.push(0x01);
             type_sec.push(0x7e); // i64

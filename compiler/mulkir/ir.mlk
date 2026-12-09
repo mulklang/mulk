@@ -2,34 +2,34 @@
 module compiler.mulkir
 
 enum IrOp {
-    ConstInt(i64),
-    ConstFloat(f64),
-    Add,
-    Sub,
-    Mul,
-    Div,
-    SecretSelect,
-    SealCipher,
-    Call(u32),
-    Send(u32),
+    ConstInt(i64)
+    ConstFloat(f64)
+    Add
+    Sub
+    Mul
+    Div
+    SecretSelect
+    SealCipher
+    Call(u32)
+    Send(u32)
     Return
 }
 
 record IrValue {
-    id: u32,
-    isSecret: bool,
-    dimLen: i32,
-    dimMass: i32,
-    dimTime: i32,
-    dimAngle: i32,
+    id: u32
+    isSecret: bool
+    dimLen: i32
+    dimMass: i32
+    dimTime: i32
+    dimAngle: i32
     wcetCycles: u32
 }
 
 record IrInstr {
-    op: IrOp,
-    dst: u32,
-    lhs: u32,
-    rhs: u32,
+    op: IrOp
+    dst: u32
+    lhs: u32
+    rhs: u32
     wcetCost: u32
 }
 

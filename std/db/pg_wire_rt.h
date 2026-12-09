@@ -3,7 +3,9 @@
 #ifndef MULK_PG_WIRE_RT_H
 #define MULK_PG_WIRE_RT_H
 
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>

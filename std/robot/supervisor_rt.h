@@ -4,9 +4,13 @@
 #define MULK_SUPERVISOR_RT_H
 
 #include <stdint.h>
+#if defined(_WIN32)
+#include "std/core/win_posix_compat.h"
+#else
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_SUP_UNUSED __attribute__((unused))
@@ -16,6 +20,11 @@
 
 /* Runs a bounded isolated worker child probe and returns number of clean restarts executed */
 MULK_SUP_UNUSED static inline int64_t mulk_sup_run_isolated(int64_t fail_first_n, int64_t max_restarts) {
+#if defined(_WIN32)
+    (void)fail_first_n;
+    (void)max_restarts;
+    return -1;
+#else
     if (max_restarts < 0) return -1;
     int64_t attempts = 0;
     while (attempts <= max_restarts) {
@@ -39,6 +48,7 @@ MULK_SUP_UNUSED static inline int64_t mulk_sup_run_isolated(int64_t fail_first_n
         attempts += 1;
     }
     return -2; /* Max restarts exceeded -> escalate fault */
+#endif
 }
 
 #endif

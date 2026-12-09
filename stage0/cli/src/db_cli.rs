@@ -218,7 +218,7 @@ fn serialize_snapshot(tables: &[DbTableMeta]) -> String {
             out.push_str(&format!(
                 "        \"{}\": {{ \"type\": \"{}\", \"nullable\": {}, \"default\": {} }}{}\n",
                 json_escape(&c.sql_name),
-                json_escape(&c.sql_type),
+                json_escape(c.sql_type),
                 c.nullable,
                 def_json,
                 comma
@@ -912,7 +912,7 @@ fn cmd_db_seed(args: &[String]) -> ExitCode {
         eprintln!("usage: mulk db seed <seed.mlk>");
         return ExitCode::FAILURE;
     };
-    crate::cmd_run(&[seed_file.clone()])
+    crate::cmd_run(std::slice::from_ref(seed_file))
 }
 
 #[cfg(test)]

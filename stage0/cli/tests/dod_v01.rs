@@ -1740,7 +1740,7 @@ fn alpha6_stage2_selfhost_dap_mulkhub_sim_ota_otel_abi_end_to_end() {
         &mulk_parser::parse_tokens(&mulk_lexer::tokenize(&mulk_ast::SourceFile::new(
             0,
             "a6.mlk",
-            &fs::read_to_string(&example).unwrap(),
+            fs::read_to_string(&example).unwrap(),
         ))
         .tokens)
         .module,
@@ -3040,7 +3040,7 @@ task main
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix("port="))
         .and_then(|p| p.parse().ok())
-        .expect(&format!("expected MULK_SERVE_READY banner, got: {banner:?}"));
+        .unwrap_or_else(|| panic!("expected MULK_SERVE_READY banner, got: {banner:?}"));
     assert!(banner.contains("reactor="), "banner={banner:?}");
 
     // 1. Live HTTP GET /v1/ping + 7 security headers + SCITT + Reactor headers
@@ -3374,7 +3374,7 @@ fn web_search_and_fetch_engine_end_to_end() {
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix("port="))
         .and_then(|p| p.parse().ok())
-        .expect(&format!("expected MULK_SERVE_READY banner, got: {banner:?}"));
+        .unwrap_or_else(|| panic!("expected MULK_SERVE_READY banner, got: {banner:?}"));
 
     match TcpStream::connect(("127.0.0.1", port)) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

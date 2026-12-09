@@ -864,17 +864,21 @@ impl CGen {
         self.out.push_str("#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)\n");
         self.out.push_str("#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n");
         self.out.push_str("#include <winsock2.h>\n#include <windows.h>\n#include <process.h>\n");
-        self.out.push_str("typedef struct { CRITICAL_SECTION cs; } pthread_mutex_t;\n");
+        self.out.push_str("typedef struct { volatile LONG inited; CRITICAL_SECTION cs; } pthread_mutex_t;\n");
         self.out.push_str("typedef struct { CONDITION_VARIABLE cv; } pthread_cond_t;\n");
         self.out.push_str("typedef struct { SRWLOCK lock; int excl; } pthread_rwlock_t;\n");
         self.out.push_str("typedef HANDLE pthread_t;\n");
         self.out.push_str("typedef struct { int detached; } pthread_attr_t;\n");
         self.out.push_str("typedef INIT_ONCE pthread_once_t;\n");
-        self.out.push_str("#define PTHREAD_MUTEX_INITIALIZER {0}\n");
-        self.out.push_str("#define PTHREAD_COND_INITIALIZER {0}\n");
+        self.out.push_str("#define PTHREAD_MUTEX_INITIALIZER { 0 }\n");
+        self.out.push_str("#define PTHREAD_COND_INITIALIZER { CONDITION_VARIABLE_INIT }\n");
         self.out.push_str("#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT\n");
         self.out.push_str("#define PTHREAD_CREATE_DETACHED 1\n");
-        self.out.push_str("static inline int pthread_mutex_lock(pthread_mutex_t* m) { static volatile LONG init = 0; (void)init; if (m->cs.DebugInfo == NULL) InitializeCriticalSection(&m->cs); EnterCriticalSection(&m->cs); return 0; }\n");
+        self.out.push_str("static inline int pthread_mutex_lock(pthread_mutex_t* m) {\n");
+        self.out.push_str("    LONG st = InterlockedCompareExchange(&m->inited, 1, 0);\n");
+        self.out.push_str("    if (st == 0) { InitializeCriticalSection(&m->cs); InterlockedExchange(&m->inited, 2); }\n");
+        self.out.push_str("    else { while (InterlockedCompareExchange(&m->inited, 2, 2) != 2) { SwitchToThread(); } }\n");
+        self.out.push_str("    EnterCriticalSection(&m->cs); return 0;\n}\n");
         self.out.push_str("static inline int pthread_mutex_unlock(pthread_mutex_t* m) { LeaveCriticalSection(&m->cs); return 0; }\n");
         self.out.push_str("static inline int pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) { SleepConditionVariableCS(&c->cv, &m->cs, INFINITE); return 0; }\n");
         self.out.push_str("static inline int pthread_cond_broadcast(pthread_cond_t* c) { WakeAllConditionVariable(&c->cv); return 0; }\n");
@@ -1680,7 +1684,10 @@ MULK_UNUSED static inline uint64_t mulk_now_ns(void) {
     LARGE_INTEGER freq, cnt;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&cnt);
-    return (freq.QuadPart > 0) ? (uint64_t)(((__int128)cnt.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart) : 0ULL;
+    if (freq.QuadPart <= 0) return 0ULL;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t c = (uint64_t)cnt.QuadPart;
+    return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -5136,10 +5143,11 @@ MULK_UNUSED static const int64_t env = 0;
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Member { target, member } = &callee.kind {
-                    if matches!(&target.kind, ExprKind::Ident(id) if id == "Own") {
-                        if member == "free" && args.len() == 1 {
-                            return format!("mulk_heap_free((void*)({}))", self.emit_expr(&args[0].value));
-                        }
+                    if member == "free"
+                        && args.len() == 1
+                        && matches!(&target.kind, ExprKind::Ident(id) if id == "Own")
+                    {
+                        return format!("mulk_heap_free((void*)({}))", self.emit_expr(&args[0].value));
                     }
                     if member == "get" && args.is_empty() && matches!(self.infer_expr_type(target), CType::Own(_)) {
                         return format!("(*({}))", self.emit_expr(target));
@@ -5692,13 +5700,10 @@ MULK_UNUSED static const int64_t env = 0;
                     .map(|(idx, a)| {
                         if edit_flags.get(idx).copied().unwrap_or(false) {
                             let mut inner = &a.value;
-                            loop {
-                                match &inner.kind {
-                                    ExprKind::Ownership { expr: next, .. } | ExprKind::Paren(next) => {
-                                        inner = next.as_ref();
-                                    }
-                                    _ => break,
-                                }
+                            while let ExprKind::Ownership { expr: next, .. }
+                            | ExprKind::Paren(next) = &inner.kind
+                            {
+                                inner = next.as_ref();
                             }
                             if let ExprKind::Ident(id) = &inner.kind {
                                 if self.active_edit_vars.contains(id) {
@@ -6547,7 +6552,7 @@ impl CGen {
                 let ec = elem.as_c();
                 let opt_c = opt_type_for(elem).as_c();
                 let opt_none = opt_none_expr(elem);
-                let opt_some = opt_some_expr(elem, &format!("l->data[l->len]"));
+                let opt_some = opt_some_expr(elem, "l->data[l->len]");
                 let eq_expr = if **elem == CType::Str {
                     "strcmp(l->data[i] ? l->data[i] : \"\", v ? v : \"\") == 0"
                 } else {
@@ -7076,11 +7081,15 @@ impl CGen {
                             self.ensure_f2_type_def(&f2_ty);
                         }
                         if let Some(ed) = self.generic_enums.get(en).cloned() {
-                            if ed.type_params.len() == 1 && args.len() == 1 {
-                                if ed.variants.iter().any(|v| &v.name == member && !v.fields.is_empty()) {
-                                    let t0 = self.infer_expr_type(&args[0].value);
-                                    let _ = self.instantiate_generic_enum(en, &[t0]);
-                                }
+                            if ed.type_params.len() == 1
+                                && args.len() == 1
+                                && ed
+                                    .variants
+                                    .iter()
+                                    .any(|v| &v.name == member && !v.fields.is_empty())
+                            {
+                                let t0 = self.infer_expr_type(&args[0].value);
+                                let _ = self.instantiate_generic_enum(en, &[t0]);
                             }
                         }
                     }
@@ -7412,13 +7421,7 @@ impl CGen {
                 if term == "first" {
                     let mut target_rec: Option<String> = None;
                     for (m, margs) in &chain {
-                        if m == "from" {
-                            if let Some(a0) = margs.first() {
-                                if let ExprKind::Ident(n) = &a0.value.kind {
-                                    target_rec = Some(n.clone());
-                                }
-                            }
-                        } else if m == "select" {
+                        if m == "from" || m == "select" {
                             if let Some(a0) = margs.first() {
                                 if let ExprKind::Ident(n) = &a0.value.kind {
                                     target_rec = Some(n.clone());

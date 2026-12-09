@@ -208,7 +208,7 @@ pub fn cmd_add(args: &[String]) -> ExitCode {
             }),
         )
     } else {
-        let short = spec.split('/').last().unwrap_or(&spec).to_string();
+        let short = spec.split('/').next_back().unwrap_or(&spec).to_string();
         (
             spec.clone(),
             short,
@@ -480,7 +480,7 @@ fn try_verify_local_registry_pkg(
             return None;
         }
     }
-    let alias = spec.split('/').last().unwrap_or(spec).to_string();
+    let alias = spec.split('/').next_back().unwrap_or(spec).to_string();
     let mut caps = Vec::new();
     if let Some(apos) = meta.find("\"allow\"") {
         if let Some(lb) = meta[apos..].find('[') {

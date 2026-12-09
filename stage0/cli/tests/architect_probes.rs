@@ -1909,7 +1909,7 @@ fn pr43_p17_pg_scram_sha256_and_datarow_roundtrip() {
         msg.push(0x80);
         while msg.len() % 64 != 56 { msg.push(0); }
         msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
             for i in 0..16 { w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap()); }
             for i in 16..64 {
@@ -2237,24 +2237,43 @@ fn pr44_p16_cross_target_linker_invocation() {
     }
 
     // 2. Explicit `--linker=<driver>` + `--sysroot=<dir>` invokes the cross-compiler/linker with sysroot and output path
-    let linker_script = tmp.0.join("mock-cross-gcc.sh");
     let args_log = tmp.0.join("linker_args.txt");
     let mock_out = tmp.0.join("hello_linux_linked");
     let sysroot_dir = tmp.0.join("sysroot_x86_64");
     fs::create_dir_all(&sysroot_dir).unwrap();
-    fs::write(
-        &linker_script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n# Extract -o <target> and create linked artifact\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\nif [ -n \"$out\" ]; then printf 'LINKED_ELF' > \"$out\"; fi\n",
-            args_log.display()
-        ),
-    )
-    .unwrap();
     #[cfg(unix)]
-    {
+    let linker_script = {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&linker_script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        let script = tmp.0.join("mock-cross-gcc.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n# Extract -o <target> and create linked artifact\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\nif [ -n \"$out\" ]; then printf 'LINKED_ELF' > \"$out\"; fi\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+    #[cfg(windows)]
+    let linker_script = {
+        let src = tmp.0.join("mock_cross_gcc.c");
+        let exe = tmp.0.join("mock-cross-gcc.exe");
+        let log_esc = args_log.display().to_string().replace('\\', "\\\\");
+        fs::write(
+            &src,
+            format!(
+                "#include <stdio.h>\n#include <string.h>\nint main(int argc, char** argv) {{\n  FILE* lf = fopen(\"{}\", \"w\");\n  const char* out = NULL;\n  for (int i = 1; i < argc; ++i) {{\n    if (lf) fprintf(lf, \"%s\\n\", argv[i]);\n    if (i > 1 && strcmp(argv[i - 1], \"-o\") == 0) out = argv[i];\n  }}\n  if (lf) fclose(lf);\n  if (out) {{ FILE* of = fopen(out, \"wb\"); if (of) {{ fwrite(\"LINKED_ELF\", 1, 10, of); fclose(of); }} }}\n  return 0;\n}}\n",
+                log_esc
+            ),
+        )
+        .unwrap();
+        let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+        let st = Command::new(&cc).arg(&src).arg("-o").arg(&exe).status().unwrap();
+        assert!(st.success(), "failed to compile mock-cross-gcc.exe");
+        exe
+    };
 
     let build_linux = Command::new(mulk_bin())
         .current_dir(repo_root())
@@ -2290,6 +2309,10 @@ fn pr44_p16_cross_target_linker_invocation() {
         "--target=aarch64-macos"
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         "--target=x86_64-macos"
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "--target=aarch64-windows"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "--target=x86_64-windows"
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         "--target=aarch64-linux"
     } else {
@@ -2934,7 +2957,7 @@ fn pr52_docker_container_bind_and_mulk_docker_gen() {
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix("port="))
         .and_then(|p| p.parse().ok())
-        .expect(&format!("expected MULK_SERVE_READY banner, got: {banner:?}"));
+        .unwrap_or_else(|| panic!("expected MULK_SERVE_READY banner, got: {banner:?}"));
     assert!(banner.contains("bind=0.0.0.0"), "expected bind=0.0.0.0 in {banner:?}");
 
     match TcpStream::connect(("127.0.0.1", port)) {
@@ -4228,7 +4251,7 @@ fn pr58_cloud_agnostic_linux_server_e2e() {
                         }
                         let total = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
                         let req_id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-                        if total < 26 || total > 4096 {
+                        if !(26..=4096).contains(&total) {
                             break;
                         }
                         let mut body = vec![0u8; total - 21];

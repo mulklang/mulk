@@ -2,19 +2,19 @@
 module compiler.backends.native
 
 enum MachineOp {
-    MovImm,
-    AddReg,
-    SubReg,
-    MulReg,
-    CmovSecret,
+    MovImm
+    AddReg
+    SubReg
+    MulReg
+    CmovSecret
     Ret
 }
 
 record EncodedInstr {
-    opcode: MachineOp,
-    rd: u8,
-    rn: u8,
-    rm: u8,
+    opcode: MachineOp
+    rd: u8
+    rn: u8
+    rm: u8
     word: u32
 }
 

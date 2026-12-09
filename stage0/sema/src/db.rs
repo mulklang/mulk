@@ -698,7 +698,7 @@ fn verify_builder_chain(
                                 ));
                             }
                         }
-                    } else if tables.is_empty() == false {
+                    } else if !tables.is_empty() {
                         diags.push(Diagnostic::error(
                             "E0601",
                             format!("unknown `table record` `{}` in query builder", tname),
@@ -853,7 +853,7 @@ fn verify_static_sql(
                     {
                         continue;
                     }
-                    let bare = clean.split('.').last().unwrap_or(clean).trim();
+                    let bare = clean.split('.').next_back().unwrap_or(clean).trim();
                     let found_in_any = referenced_tables.iter().any(|t| {
                         t.columns
                             .iter()

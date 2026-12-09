@@ -178,13 +178,51 @@ fn lint_module(
     let mut issues = Vec::new();
     let mut applied_write = false;
 
+    let has_c_imports = module.imports.iter().any(|imp| imp.c_header.is_some());
+    let mut c_syms: HashSet<String> = HashSet::new();
+    if has_c_imports {
+        let std_root = mulk_sema::imports::find_toolchain_std_root();
+        let src_dir = Path::new(src.path.as_str()).parent();
+        for imp in &module.imports {
+            if let Some(hdr) = &imp.c_header {
+                let mut candidates = Vec::new();
+                if let Some(d) = src_dir {
+                    candidates.push(d.join(hdr));
+                }
+                if let Some(sr) = &std_root {
+                    if let Some(stripped) = hdr.strip_prefix("std/") {
+                        candidates.push(sr.join(stripped));
+                    }
+                    if let Some(parent) = sr.parent() {
+                        candidates.push(parent.join(hdr));
+                    }
+                }
+                candidates.push(PathBuf::from(hdr));
+                for cand in candidates {
+                    if let Ok(content) = fs::read_to_string(&cand) {
+                        for s in mulk_sema::imports::extract_c_header_symbols(&content) {
+                            c_syms.insert(s);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let mut fn_allows: std::collections::HashMap<&str, &[String]> = std::collections::HashMap::new();
+    let mut fn_callees: std::collections::HashMap<&str, HashSet<String>> =
+        std::collections::HashMap::new();
     for m in imported.iter().chain(std::iter::once(module)) {
         for item in &m.items {
             if let Item::Func(f) = item {
                 if let Some(allow) = &f.allow {
                     fn_allows.insert(f.name.as_str(), allow.as_slice());
                 }
+                let mut syms = HashSet::new();
+                let mut sec = Vec::new();
+                collect_used_symbols_in_block(&f.body, &mut syms, &mut sec);
+                fn_callees.insert(f.name.as_str(), syms);
             }
         }
     }
@@ -195,12 +233,23 @@ fn lint_module(
                 let mut used = HashSet::new();
                 let mut secrets = Vec::new();
                 collect_used_symbols_in_block(&t.body, &mut used, &mut secrets);
-                let used_snapshot: Vec<String> = used.iter().cloned().collect();
-                for sym in &used_snapshot {
+                let mut frontier: Vec<String> = used.iter().cloned().collect();
+                let mut visited: HashSet<String> = used.clone();
+                while let Some(sym) = frontier.pop() {
                     if let Some(caps) = fn_allows.get(sym.as_str()) {
                         for cap in *caps {
                             used.insert(cap.clone());
                         }
+                    }
+                    if let Some(callees) = fn_callees.get(sym.as_str()) {
+                        for c in callees {
+                            if visited.insert(c.clone()) {
+                                frontier.push(c.clone());
+                            }
+                        }
+                    }
+                    if c_syms.contains(&sym) || (has_c_imports && sym.starts_with("mulk_")) {
+                        used.insert("ffi".to_string());
                     }
                 }
                 if let Some(allow) = &t.allow {
@@ -231,19 +280,17 @@ fn lint_module(
                     }
                 }
             }
-            Item::Func(f) => {
-                if f.allow.is_none() && f.memory.is_none() {
-                    issues.push(LintIssue {
-                        file: path.to_string(),
-                        code: "L0103",
-                        severity: "warning",
-                        message: format!(
-                            "func `{}` omits explicit `allow: []` / `memory: noHeap` one-sight header",
-                            f.name
-                        ),
-                        fixable: false,
-                    });
-                }
+            Item::Func(f) if f.allow.is_none() && f.memory.is_none() => {
+                issues.push(LintIssue {
+                    file: path.to_string(),
+                    code: "L0103",
+                    severity: "warning",
+                    message: format!(
+                        "func `{}` omits explicit `allow: []` / `memory: noHeap` one-sight header",
+                        f.name
+                    ),
+                    fixable: false,
+                });
             }
             _ => {}
         }
@@ -699,7 +746,7 @@ fn dispatch_mcp_rpc(msg: &str, guard: &mut McpSessionGuard) -> (Option<String>, 
         }),
         "tools/call" => id.map(|req_id| {
             let tool_name = extract_json_str(msg, "name").unwrap_or_default();
-            let req_toks = (msg.len() + 3) / 4;
+            let req_toks = msg.len().div_ceil(4);
             if let Err(limit_err) = guard.check_and_consume(req_toks) {
                 return format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":true}}}}",
@@ -707,7 +754,7 @@ fn dispatch_mcp_rpc(msg: &str, guard: &mut McpSessionGuard) -> (Option<String>, 
                 );
             }
             let (text, is_error) = execute_mcp_tool(&tool_name, msg);
-            let out_toks = (text.len() + 3) / 4;
+            let out_toks = text.len().div_ceil(4);
             if guard.token_budget > 0 && guard.tokens_used.saturating_add(out_toks) > guard.token_budget {
                 let err_msg = format!(
                     "token budget exceeded by tool response ({} + {} > {})",

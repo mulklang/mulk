@@ -5,21 +5,16 @@
 #ifndef MULK_NOSQL_RT_H
 #define MULK_NOSQL_RT_H
 
+#include "std/core/win_posix_compat.h"
 #include "std/crypto/sha256_rt.h"
 #include "std/net/tls_rt.h"
 #include "std/net/http_client_rt.h"
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_NOSQL_UNUSED __attribute__((unused))
@@ -406,7 +401,7 @@ static inline bool mulk_mongo_io_send(MulkMongoConn* c, const uint8_t* buf, size
     if (c->tls_conn) return mulk_tls_write_all_conn(c->tls_conn, buf, len) == (ssize_t)len;
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(c->sock_fd, buf + sent, len - sent, 0);
+        ssize_t n = mulk_compat_sock_send(c->sock_fd, buf + sent, len - sent, 0);
         if (n <= 0) return false;
         sent += (size_t)n;
     }
@@ -418,7 +413,7 @@ static inline bool mulk_mongo_io_recv_exact(MulkMongoConn* c, uint8_t* buf, size
     size_t got = 0;
     while (got < need) {
         ssize_t n = c->tls_conn ? mulk_tls_read_conn(c->tls_conn, buf + got, need - got)
-                                : recv(c->sock_fd, buf + got, need - got, 0);
+                                : mulk_compat_sock_recv(c->sock_fd, buf + got, need - got, 0);
         if (n <= 0) return false;
         got += (size_t)n;
     }
@@ -582,7 +577,7 @@ static inline int mulk_mongo_connect_tcp_tls(
         MulkTlsConn* conn = ctx ? mulk_tls_connect_fd(ctx, fd, host) : NULL;
         if (!conn) {
             if (ctx) mulk_tls_ctx_free(ctx);
-            close(fd);
+            mulk_compat_sock_close(fd);
             return -1;
         }
         *out_fd = fd;
@@ -870,7 +865,7 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_close(int64_t conn) {
         mulk_tls_ctx_free(mulk_mongo_conns[conn].tls_ctx);
         mulk_mongo_conns[conn].tls_ctx = NULL;
     }
-    if (mulk_mongo_conns[conn].sock_fd >= 0) close(mulk_mongo_conns[conn].sock_fd);
+    if (mulk_mongo_conns[conn].sock_fd >= 0) mulk_compat_sock_close(mulk_mongo_conns[conn].sock_fd);
     mulk_mongo_conns[conn].open = 0;
     return 0;
 }

@@ -4,14 +4,14 @@ module std.robot
 import hal.{canBus}
 
 record JointCommand {
-    jointId: u8,
-    torqueNm: f64,
+    jointId: u8
+    torqueNm: f64
     timestampUs: u64
 }
 
 enum SupervisorState {
-    Nominal,
-    SafeHold,
+    Nominal
+    SafeHold
     Fault(i32)
 }
 
