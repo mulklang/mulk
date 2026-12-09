@@ -95,12 +95,14 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
+          path-type: inherit
           update: false
-          install: mingw-w64-x86_64-clang
+          install: mingw-w64-x86_64-clang mingw-w64-x86_64-lld
 
       - name: Build Mulk CLI and run Windows tests
         shell: msys2 {0}
         run: |
+          export PATH="/c/Users/runneradmin/.cargo/bin:$PATH"
           cargo test --manifest-path stage0/Cargo.toml --workspace -- --test-threads=1
           cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
           ./stage0/target/release/mulk.exe doctor

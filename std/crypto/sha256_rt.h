@@ -18,6 +18,7 @@
 #define HWCAP_SHA2 (1UL << 6)
 #endif
 #elif (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 #endif
@@ -131,7 +132,15 @@ MULK_SHA_UNUSED static atomic_int mulk_hw_sha2_x86 = -1;
 static inline int mulk_has_hw_sha2_x86(void) {
     int c = atomic_load_explicit(&mulk_hw_sha2_x86, memory_order_relaxed);
     if (c < 0) {
-        c = (__builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3")) ? 1 : 0;
+        unsigned int eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+        int has_sse = __get_cpuid(1u, &eax, &ebx, &ecx, &edx) &&
+                      ((ecx & (1u << 9)) != 0u) &&  /* SSSE3 */
+                      ((ecx & (1u << 19)) != 0u);   /* SSE4.1 */
+        unsigned int max_leaf = __get_cpuid_max(0u, NULL);
+        int has_sha = (max_leaf >= 7u) &&
+                      __get_cpuid_count(7u, 0u, &eax, &ebx, &ecx, &edx) &&
+                      ((ebx & (1u << 29)) != 0u);   /* SHA-NI */
+        c = (has_sse && has_sha) ? 1 : 0;
         atomic_store_explicit(&mulk_hw_sha2_x86, c, memory_order_relaxed);
     }
     return c;
