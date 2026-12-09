@@ -33,7 +33,7 @@ func safeTorqueFallback(currentVel: f64, dampingGain: f64) -> f64
     allow: []
 {
     let raw = -currentVel * dampingGain
-    return raw.limit(between: -15.0.Nm, and: 15.0.Nm)
+    return raw.limit(between: -15.0, and: 15.0)
 }
 
 func superviseIsolatedWorker(failFirstN: i64, maxRestarts: i64) -> i64

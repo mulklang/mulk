@@ -19,6 +19,6 @@ func dispatchTorque(torque: f64)
     memory: noHeap
     allow: [canBus]
 {
-    let safe = torque.limit(between: -40.0.Nm, and: 40.0.Nm)
+    let safe = torque.limit(between: -40.0, and: 40.0)
     send safe to canBus
 }
