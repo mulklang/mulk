@@ -114,7 +114,7 @@ jobs:
           msystem: MINGW64
           path-type: inherit
           update: false
-          install: mingw-w64-x86_64-clang mingw-w64-x86_64-gcc mingw-w64-x86_64-lld
+          install: mingw-w64-x86_64-clang mingw-w64-x86_64-gcc mingw-w64-x86_64-lld mingw-w64-x86_64-openssl
 
       - name: Full Windows test, strict header, lint, std & backend verification
         shell: msys2 {0}

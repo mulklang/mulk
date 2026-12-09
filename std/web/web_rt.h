@@ -34,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(__MINGW32__) || defined(__MINGW64__)
 #include <pthread.h>
 #endif
 #if defined(__APPLE__) || defined(__FreeBSD__)

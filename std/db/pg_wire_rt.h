@@ -3,7 +3,7 @@
 #ifndef MULK_PG_WIRE_RT_H
 #define MULK_PG_WIRE_RT_H
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(__MINGW32__) || defined(__MINGW64__)
 #include <pthread.h>
 #endif
 #include <stdint.h>

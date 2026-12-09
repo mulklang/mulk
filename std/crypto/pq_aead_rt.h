@@ -14,6 +14,12 @@
 #include <time.h>
 #if defined(__linux__)
 #include <sys/random.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -487,6 +493,25 @@ MULK_PQ_UNUSED static inline void mulk_aead_os_entropy(uint8_t* out, size_t n) {
         exit(1);
     }
     fclose(f);
+#elif defined(_WIN32)
+    typedef long (WINAPI *MulkBCryptGenRandomFn)(void*, unsigned char*, unsigned long, unsigned long);
+    typedef unsigned char (WINAPI *MulkRtlGenRandomFn)(void*, unsigned long);
+    HMODULE h_bc = LoadLibraryA("bcrypt.dll");
+    if (h_bc) {
+        MulkBCryptGenRandomFn bc_fn = (MulkBCryptGenRandomFn)(void*)(uintptr_t)GetProcAddress(h_bc, "BCryptGenRandom");
+        long st = bc_fn ? bc_fn(NULL, out, (unsigned long)n, 0x00000002u) : -1;
+        FreeLibrary(h_bc);
+        if (st >= 0) return;
+    }
+    HMODULE h_adv = LoadLibraryA("advapi32.dll");
+    if (h_adv) {
+        MulkRtlGenRandomFn rtl_fn = (MulkRtlGenRandomFn)(void*)(uintptr_t)GetProcAddress(h_adv, "SystemFunction036");
+        unsigned char ok = rtl_fn ? rtl_fn(out, (unsigned long)n) : 0;
+        FreeLibrary(h_adv);
+        if (ok) return;
+    }
+    fprintf(stderr, "panic: AEAD Windows CSPRNG unavailable\n");
+    exit(1);
 #elif defined(_POSIX_VERSION)
     FILE* f = fopen("/dev/urandom", "rb");
     if (!f || fread(out, 1u, n, f) != n) {

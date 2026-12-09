@@ -21,6 +21,10 @@
 #include <time.h>
 
 #if defined(_WIN32)
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -28,7 +32,9 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
-#if !defined(MULK_SSIZE_T_DEFINED)
+#if defined(__MINGW32__) || defined(__MINGW64__)
+#include <sys/types.h>
+#elif !defined(MULK_SSIZE_T_DEFINED)
 #define MULK_SSIZE_T_DEFINED 1
 typedef intptr_t mulk_ssize_t;
 #ifndef ssize_t
@@ -76,10 +82,16 @@ static inline int mulk_win_dlclose(void* lib) {
 #ifndef EWOULDBLOCK
 #define EWOULDBLOCK WSAEWOULDBLOCK
 #endif
-#ifndef F_GETFL
+#ifndef O_NONBLOCK
 #define F_GETFL 3
 #define F_SETFL 4
 #define O_NONBLOCK 0x0800
+#endif
+#ifndef POLLIN
+#define POLLIN POLLRDNORM
+#endif
+#ifndef POLLOUT
+#define POLLOUT POLLWRNORM
 #endif
 
 static inline int mulk_win_poll_fd(int fd, short events, int timeout_ms, short* out_revents) {

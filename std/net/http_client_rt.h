@@ -24,15 +24,23 @@
 #include <string.h>
 #include <time.h>
 #if defined(_WIN32)
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#if !defined(MULK_SSIZE_T_DEFINED)
+#if defined(__MINGW32__) || defined(__MINGW64__)
+#include <sys/types.h>
+#elif !defined(MULK_SSIZE_T_DEFINED)
 #define MULK_SSIZE_T_DEFINED 1
 typedef intptr_t mulk_ssize_t;
+#ifndef ssize_t
 #define ssize_t mulk_ssize_t
+#endif
 #endif
 static inline void mulk_hc_wsa_once(void) {
     static int inited = 0;

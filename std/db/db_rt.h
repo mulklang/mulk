@@ -14,7 +14,7 @@
 #include "std/db/pool_rt.h"
 #include "std/crypto/pq_aead_rt.h"
 #include <math.h>
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(__MINGW32__) || defined(__MINGW64__)
 #include <pthread.h>
 #endif
 #include <stdint.h>

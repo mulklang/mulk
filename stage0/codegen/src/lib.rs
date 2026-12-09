@@ -862,8 +862,9 @@ impl CGen {
         self.out.push_str("#include <stdlib.h>\n");
         self.out.push_str("#include <string.h>\n");
         self.out.push_str("#if defined(_WIN32)\n");
+        self.out.push_str("#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)\n#undef _WIN32_WINNT\n#define _WIN32_WINNT 0x0601\n#endif\n");
         self.out.push_str("#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n");
-        self.out.push_str("#include <winsock2.h>\n#include <windows.h>\n#include <process.h>\n");
+        self.out.push_str("#include <winsock2.h>\n#include <windows.h>\n#include <process.h>\n#include <fcntl.h>\n#include <io.h>\n");
         self.out.push_str("#endif\n");
         self.out.push_str("#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)\n");
         self.out.push_str("typedef struct { volatile LONG inited; CRITICAL_SECTION cs; } pthread_mutex_t;\n");
@@ -1334,7 +1335,7 @@ impl CGen {
         self.emit_lines_for_current = false;
 
         // Emit C main entrypoint with optional test suite / live `mulk serve` / MULK_TICKS loop
-        self.out.push_str("int main(int __mulk_argc, char** __mulk_argv) {\n    mulk_os_argc = __mulk_argc;\n    mulk_os_argv = __mulk_argv;\n");
+        self.out.push_str("int main(int __mulk_argc, char** __mulk_argv) {\n#if defined(_WIN32)\n    (void)_setmode(_fileno(stdout), _O_BINARY);\n    (void)_setmode(_fileno(stderr), _O_BINARY);\n#endif\n    mulk_os_argc = __mulk_argc;\n    mulk_os_argv = __mulk_argv;\n");
         self.out.push_str("#ifdef MULK_DEBUG\n    mulk_install_crash_handler();\n#endif\n");
         if !routes.is_empty() {
             for rt in &routes {

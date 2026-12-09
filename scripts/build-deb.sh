@@ -37,7 +37,7 @@ EOF
   esac
 done
 
-DEB_VERSION="${VERSION//-/~}"
+DEB_VERSION="$(printf '%s' "$VERSION" | tr '-' '~')"
 if [ -n "$TARGET" ]; then
   CARGO_TARGET_ARGS=(--target "$TARGET")
   BIN_DIR="$ROOT_DIR/stage0/target/$TARGET/release"

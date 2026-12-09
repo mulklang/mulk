@@ -18,11 +18,25 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#if defined(__MINGW32__) || defined(__MINGW64__)
+#include <sys/types.h>
+#include <pthread.h>
+#elif !defined(MULK_SSIZE_T_DEFINED)
+#define MULK_SSIZE_T_DEFINED 1
+typedef intptr_t mulk_ssize_t;
+#ifndef ssize_t
+#define ssize_t mulk_ssize_t
+#endif
+#endif
 #else
 #include <dlfcn.h>
 #include <poll.h>
@@ -108,7 +122,9 @@ static void mulk_tls_load_once(void) {
         "libssl-3-x64.dll",
         "libssl-3-arm64.dll",
         "libssl-3.dll",
-        "libssl-1_1-x64.dll"
+        "libssl-1_1-x64.dll",
+        "C:\\Program Files\\OpenSSL-Win64\\bin\\libssl-3-x64.dll",
+        "C:\\Program Files\\Git\\mingw64\\bin\\libssl-3-x64.dll"
     };
     memset(&mulk_tls_api, 0, sizeof(mulk_tls_api));
     mulk_tls_api.attempted = 1;

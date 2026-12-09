@@ -14,6 +14,8 @@
 #include <time.h>
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
+#if !defined(_WIN32) || defined(__MINGW32__) || defined(__MINGW64__)
 #include <pthread.h>
 #endif
 
@@ -49,7 +51,13 @@ static void mulk_crypto_load_once(void) {
         "libcrypto.so",
         "libcrypto.4.dylib",
         "libcrypto.3.dylib",
-        "libcrypto.dylib"
+        "libcrypto.dylib",
+        "libcrypto-3-x64.dll",
+        "libcrypto-3-arm64.dll",
+        "libcrypto-3.dll",
+        "libcrypto-1_1-x64.dll",
+        "C:\\Program Files\\OpenSSL-Win64\\bin\\libcrypto-3-x64.dll",
+        "C:\\Program Files\\Git\\mingw64\\bin\\libcrypto-3-x64.dll"
     };
     memset(&mulk_crypto_api, 0, sizeof(mulk_crypto_api));
     void* lib = NULL;

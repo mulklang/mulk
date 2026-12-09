@@ -2671,7 +2671,7 @@ task clean
     let delay_hdr = tmp.0.join("delay_rt.h");
     fs::write(
         &delay_hdr,
-        "#include <unistd.h>\nstatic inline int64_t pr48_busy_wait_overrun(void) { usleep(3000); return 1; }\n",
+        "#ifdef _WIN32\n#include <windows.h>\nstatic inline int64_t pr48_busy_wait_overrun(void) { Sleep(3); return 1; }\n#else\n#include <unistd.h>\nstatic inline int64_t pr48_busy_wait_overrun(void) { usleep(3000); return 1; }\n#endif\n",
     )
     .unwrap();
     let ov_f = tmp.0.join("overrun.mlk");
@@ -2692,7 +2692,7 @@ task tight
     send rtOverruns() to console
 }}
 "#,
-            hdr = delay_hdr.display()
+            hdr = delay_hdr.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -2818,7 +2818,7 @@ task main
     send pub_ok to console
 }}
 "#,
-            hdr = hdr.display()
+            hdr = hdr.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -4498,7 +4498,7 @@ task main allow: [net, fs, env, console] {{
     assertEq(osArg(2), "8080")
     assert(osPid() > 0)
     let cwd = osCwd()
-    assert(strContains(cwd, "/"))
+    assert(strContains(cwd, "/") || strContains(cwd, "\\"))
     let host = osHostname()
     assert(host != "")
     let plat = osPlatform()
@@ -4506,7 +4506,7 @@ task main allow: [net, fs, env, console] {{
     let arch = osArch()
     assert(arch != "")
     assertEq(osSetEnv("MULK_E2E_ENV", "ready"), 0)
-    assertEq(osExecStatus("true"), 0)
+    assertEq(osExecStatus("exit 0"), 0)
 
     // Filesystem mkdir -p, write, rename, readdir
     let subDir = "{work_dir_str}/nested/sub"
