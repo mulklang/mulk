@@ -8,6 +8,7 @@ on:
 jobs:
   verify:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
@@ -81,3 +82,28 @@ jobs:
             test -f /tmp/docker-gen/.dockerignore &&
             test -f /tmp/docker-gen/compose.yml
           "
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup MSYS2 MinGW-w64 (clang + gcc)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-clang
+
+      - name: Build Mulk CLI and run Windows tests
+        shell: msys2 {0}
+        run: |
+          cargo test --manifest-path stage0/Cargo.toml --workspace -- --test-threads=1
+          cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+          ./stage0/target/release/mulk.exe doctor
+          ./stage0/target/release/mulk.exe check examples/hello.mlk
+          ./stage0/target/release/mulk.exe build --release examples/first_loop.mlk -o .mulk-cache/first_loop.exe
+          ./.mulk-cache/first_loop.exe

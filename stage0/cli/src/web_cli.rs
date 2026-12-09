@@ -103,12 +103,15 @@ fn cmd_web_project(args: &[String], mode: &str) -> ExitCode {
                         r.path.trim_matches('/').replace('/', "_")
                     );
                     format!(
-                        "{{\"name\":{:?},\"description\":\"Mulk {} endpoint `{}`\",\"durable\":{}}}",
+                        "{{\"name\":{:?},\"description\":\"Mulk {} endpoint `{}`\",\"durable\":{},\"rateLimit\":{{\"requestsPerMinute\":120}},\"tokenBudget\":{{\"maxTokens\":100000}}}}",
                         tname, r.method, r.path, r.durable
                     )
                 })
                 .collect();
-            format!("{{\"tools\":[{}]}}", tools_json.join(","))
+            format!(
+                "{{\"transports\":[\"stdio\",\"http+sse\"],\"endpoints\":{{\"sse\":\"/sse\",\"messages\":\"/messages\"}},\"tools\":[{}]}}",
+                tools_json.join(",")
+            )
         }
         _ => {
             let skills_json: Vec<String> = routes
@@ -124,7 +127,7 @@ fn cmd_web_project(args: &[String], mode: &str) -> ExitCode {
                 })
                 .collect();
             format!(
-                "{{\"name\":\"mulk-agent\",\"version\":\"0.1.0\",\"protocol\":\"A2A/1.0\",\"capabilities\":{{\"scitt\":true,\"rfc9421\":true}},\"skills\":[{}]}}",
+                "{{\"name\":\"mulk-agent\",\"version\":\"0.1.0\",\"protocol\":\"A2A/1.0\",\"transports\":[\"http+sse\"],\"capabilities\":{{\"scitt\":true,\"rfc9421\":true,\"streaming\":true,\"rateLimitPerMin\":120,\"tokenBudget\":100000}},\"skills\":[{}]}}",
                 skills_json.join(",")
             )
         }

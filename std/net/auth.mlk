@@ -1,8 +1,10 @@
 // std/net/auth.mlk
-// Zero-trust OIDC/JWT HS256 cryptographic signing & verification (`std.net.auth`)
+// Zero-trust OIDC/JWT HS256 & Asymmetric RS256/ES256 JWKS Cryptographic Verification (`std.net.auth`)
 module std.net.auth
 
 import c "std/net/http3_uring_rt.h"
+import c "std/net/jwks_rt.h"
+import hal.{net}
 
 func verifyBearerToken(token: str, secret key: str) -> i64
     memory: noHeap
@@ -16,4 +18,32 @@ func signJwtHs256(headerJson: str, payloadJson: str, secret key: str) -> str
     allow: []
 {
     return mulk_auth_sign_jwt_hs256(headerJson, payloadJson, key)
+}
+
+func verifyJwtRsaJwk(token: str, nB64Url: str, eB64Url: str, expectedIss: str, expectedAud: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_auth_verify_jwt_rsa_jwk(token, nB64Url, eB64Url, expectedIss, expectedAud)
+}
+
+func verifyJwtEcP256Jwk(token: str, xB64Url: str, yB64Url: str, expectedIss: str, expectedAud: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_auth_verify_jwt_ec_p256_jwk(token, xB64Url, yB64Url, expectedIss, expectedAud)
+}
+
+func verifyOidcWithJwksJson(token: str, jwksJson: str, expectedIss: str, expectedAud: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_auth_verify_oidc_jwks_json(token, jwksJson, expectedIss, expectedAud)
+}
+
+func verifyOidcFromJwksUrl(token: str, jwksUrl: str, expectedIss: str, expectedAud: str) -> i64
+    allow: [net]
+{
+    let _ = net
+    return mulk_auth_verify_oidc_jwks_url(token, jwksUrl, expectedIss, expectedAud)
 }

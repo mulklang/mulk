@@ -6,6 +6,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
+#elif !defined(__MULK_BARE_METAL__)
+#include <stdatomic.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#elif (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__)
+#include <immintrin.h>
+#endif
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_SHA_UNUSED __attribute__((unused))
@@ -18,14 +33,33 @@ MULK_SHA_UNUSED static inline uint32_t mulk_rotr32(uint32_t x, uint32_t n) {
 }
 
 MULK_SHA_UNUSED static inline uint32_t mulk_load_be32(const uint8_t* p) {
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return v;
+#else
+    return __builtin_bswap32(v);
+#endif
+#else
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+#endif
 }
 
 MULK_SHA_UNUSED static inline void mulk_store_be32(uint8_t* p, uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t be = v;
+#else
+    uint32_t be = __builtin_bswap32(v);
+#endif
+    memcpy(p, &be, sizeof(be));
+#else
     p[0] = (uint8_t)(v >> 24);
     p[1] = (uint8_t)(v >> 16);
     p[2] = (uint8_t)(v >> 8);
     p[3] = (uint8_t)(v);
+#endif
 }
 
 typedef struct {
@@ -35,7 +69,154 @@ typedef struct {
     size_t buf_len;
 } MulkSha256Ctx;
 
+#if defined(__linux__) && defined(__aarch64__) && !defined(__MULK_BARE_METAL__)
+MULK_SHA_UNUSED static atomic_int mulk_hw_sha2_arm64 = -1;
+
+static inline int mulk_has_hw_sha2_arm64(void) {
+    int c = atomic_load_explicit(&mulk_hw_sha2_arm64, memory_order_relaxed);
+    if (c < 0) {
+        c = ((getauxval(AT_HWCAP) & HWCAP_SHA2) != 0) ? 1 : 0;
+        atomic_store_explicit(&mulk_hw_sha2_arm64, c, memory_order_relaxed);
+    }
+    return c;
+}
+
+__attribute__((target("+crypto")))
+static inline void mulk_sha256_transform_arm64(uint32_t state[8], const uint8_t blk[64]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32x4_t s0 = vld1q_u32(state);
+    uint32x4_t s1 = vld1q_u32(state + 4);
+    uint32x4_t s0_orig = s0;
+    uint32x4_t s1_orig = s1;
+    uint32x4_t msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk)));
+    uint32x4_t msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+    uint32x4_t msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+    uint32x4_t msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+
+    for (int r = 0; r < 64; r += 16) {
+        uint32x4_t t, tmp;
+        t = vaddq_u32(msg0, vld1q_u32(&K[r]));
+        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+        if (r < 48) msg0 = vsha256su1q_u32(vsha256su0q_u32(msg0, msg1), msg2, msg3);
+
+        t = vaddq_u32(msg1, vld1q_u32(&K[r + 4]));
+        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+        if (r < 48) msg1 = vsha256su1q_u32(vsha256su0q_u32(msg1, msg2), msg3, msg0);
+
+        t = vaddq_u32(msg2, vld1q_u32(&K[r + 8]));
+        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+        if (r < 48) msg2 = vsha256su1q_u32(vsha256su0q_u32(msg2, msg3), msg0, msg1);
+
+        t = vaddq_u32(msg3, vld1q_u32(&K[r + 12]));
+        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+        if (r < 48) msg3 = vsha256su1q_u32(vsha256su0q_u32(msg3, msg0), msg1, msg2);
+    }
+    vst1q_u32(state, vaddq_u32(s0_orig, s0));
+    vst1q_u32(state + 4, vaddq_u32(s1_orig, s1));
+}
+#endif
+
+#if (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__) && !defined(__MULK_BARE_METAL__)
+MULK_SHA_UNUSED static atomic_int mulk_hw_sha2_x86 = -1;
+
+static inline int mulk_has_hw_sha2_x86(void) {
+    int c = atomic_load_explicit(&mulk_hw_sha2_x86, memory_order_relaxed);
+    if (c < 0) {
+        c = (__builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3")) ? 1 : 0;
+        atomic_store_explicit(&mulk_hw_sha2_x86, c, memory_order_relaxed);
+    }
+    return c;
+}
+
+__attribute__((target("sha,sse4.1,ssse3")))
+static inline void mulk_sha256_transform_x86(uint32_t state[8], const uint8_t blk[64]) {
+    __m128i TMP = _mm_loadu_si128((const __m128i*)&state[0]);
+    __m128i STATE1 = _mm_loadu_si128((const __m128i*)&state[4]);
+    TMP = _mm_shuffle_epi32(TMP, 0xB1);
+    STATE1 = _mm_shuffle_epi32(STATE1, 0x1B);
+    __m128i STATE0 = _mm_alignr_epi8(TMP, STATE1, 8);
+    STATE1 = _mm_blend_epi16(STATE1, TMP, 0xF0);
+    const __m128i ABEF_SAVE = STATE0;
+    const __m128i CDGH_SAVE = STATE1;
+    const __m128i MASK = _mm_set_epi64x(0x0c0d0e0f08090a0bULL, 0x0405060700010203ULL);
+
+    __m128i MSG0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(blk)), MASK);
+    __m128i MSG1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(blk + 16)), MASK);
+    __m128i MSG2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(blk + 32)), MASK);
+    __m128i MSG3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(blk + 48)), MASK);
+
+#define MULK_SHA_RND(msg, k0, k1, k2, k3) do { \
+    __m128i M = _mm_add_epi32((msg), _mm_set_epi32((k3), (k2), (k1), (k0))); \
+    STATE1 = _mm_sha256rnds2_epu32(STATE1, STATE0, M); \
+    M = _mm_shuffle_epi32(M, 0x0E); \
+    STATE0 = _mm_sha256rnds2_epu32(STATE0, STATE1, M); \
+} while (0)
+
+    MULK_SHA_RND(MSG0, 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5);
+    MULK_SHA_RND(MSG1, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5);
+    MULK_SHA_RND(MSG2, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3);
+    MULK_SHA_RND(MSG3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174);
+
+    MSG0 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG0, MSG1), _mm_alignr_epi8(MSG3, MSG2, 4)), MSG3);
+    MULK_SHA_RND(MSG0, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc);
+    MSG1 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG1, MSG2), _mm_alignr_epi8(MSG0, MSG3, 4)), MSG0);
+    MULK_SHA_RND(MSG1, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da);
+    MSG2 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG2, MSG3), _mm_alignr_epi8(MSG1, MSG0, 4)), MSG1);
+    MULK_SHA_RND(MSG2, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7);
+    MSG3 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG3, MSG0), _mm_alignr_epi8(MSG2, MSG1, 4)), MSG2);
+    MULK_SHA_RND(MSG3, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967);
+
+    MSG0 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG0, MSG1), _mm_alignr_epi8(MSG3, MSG2, 4)), MSG3);
+    MULK_SHA_RND(MSG0, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13);
+    MSG1 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG1, MSG2), _mm_alignr_epi8(MSG0, MSG3, 4)), MSG0);
+    MULK_SHA_RND(MSG1, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85);
+    MSG2 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG2, MSG3), _mm_alignr_epi8(MSG1, MSG0, 4)), MSG1);
+    MULK_SHA_RND(MSG2, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3);
+    MSG3 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG3, MSG0), _mm_alignr_epi8(MSG2, MSG1, 4)), MSG2);
+    MULK_SHA_RND(MSG3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070);
+
+    MSG0 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG0, MSG1), _mm_alignr_epi8(MSG3, MSG2, 4)), MSG3);
+    MULK_SHA_RND(MSG0, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5);
+    MSG1 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG1, MSG2), _mm_alignr_epi8(MSG0, MSG3, 4)), MSG0);
+    MULK_SHA_RND(MSG1, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3);
+    MSG2 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG2, MSG3), _mm_alignr_epi8(MSG1, MSG0, 4)), MSG1);
+    MULK_SHA_RND(MSG2, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208);
+    MSG3 = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(MSG3, MSG0), _mm_alignr_epi8(MSG2, MSG1, 4)), MSG2);
+    MULK_SHA_RND(MSG3, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2);
+#undef MULK_SHA_RND
+
+    STATE0 = _mm_add_epi32(STATE0, ABEF_SAVE);
+    STATE1 = _mm_add_epi32(STATE1, CDGH_SAVE);
+    TMP = _mm_shuffle_epi32(STATE0, 0x1B);
+    STATE1 = _mm_shuffle_epi32(STATE1, 0xB1);
+    STATE0 = _mm_blend_epi16(TMP, STATE1, 0xF0);
+    STATE1 = _mm_alignr_epi8(STATE1, TMP, 8);
+    _mm_storeu_si128((__m128i*)&state[0], STATE0);
+    _mm_storeu_si128((__m128i*)&state[4], STATE1);
+}
+#endif
+
 MULK_SHA_UNUSED static inline void mulk_sha256_transform(MulkSha256Ctx* ctx, const uint8_t blk[64]) {
+#if defined(__linux__) && defined(__aarch64__) && !defined(__MULK_BARE_METAL__)
+    if (mulk_has_hw_sha2_arm64()) {
+        mulk_sha256_transform_arm64(ctx->state, blk);
+        return;
+    }
+#elif (defined(__linux__) || defined(__FreeBSD__)) && defined(__x86_64__) && !defined(__MULK_BARE_METAL__)
+    if (mulk_has_hw_sha2_x86()) {
+        mulk_sha256_transform_x86(ctx->state, blk);
+        return;
+    }
+#endif
     static const uint32_t K[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -111,15 +292,22 @@ MULK_SHA_UNUSED static inline void mulk_sha256_final(MulkSha256Ctx* ctx, uint8_t
 }
 
 MULK_SHA_UNUSED static inline void mulk_sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+    CC_SHA256(data ? data : (const uint8_t*)"", (CC_LONG)len, out);
+#else
     MulkSha256Ctx ctx;
     mulk_sha256_init(&ctx);
     if (data && len > 0) mulk_sha256_update(&ctx, data, len);
     mulk_sha256_final(&ctx, out);
+#endif
 }
 
 MULK_SHA_UNUSED static inline void mulk_hmac_sha256(
     const uint8_t* key, size_t klen, const uint8_t* data, size_t dlen, uint8_t out[32]
 ) {
+#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+    CCHmac(kCCHmacAlgSHA256, key ? key : (const uint8_t*)"", klen, data ? data : (const uint8_t*)"", dlen, out);
+#else
     uint8_t kblk[64];
     memset(kblk, 0, sizeof(kblk));
     if (klen > 64u) {
@@ -143,6 +331,7 @@ MULK_SHA_UNUSED static inline void mulk_hmac_sha256(
     mulk_sha256_update(&ctx, opad, 64u);
     mulk_sha256_update(&ctx, inner, 32u);
     mulk_sha256_final(&ctx, out);
+#endif
 }
 
 MULK_SHA_UNUSED static inline bool mulk_ct_memeq(const void* a, const void* b, size_t len) {
@@ -156,8 +345,8 @@ MULK_SHA_UNUSED static inline bool mulk_ct_memeq(const void* a, const void* b, s
 }
 
 MULK_SHA_UNUSED static inline const char* mulk_sha256_hex(const char* input) {
-    static char hex_slots[4][65];
-    static size_t hex_slot_idx = 0;
+    static _Thread_local char hex_slots[4][65];
+    static _Thread_local size_t hex_slot_idx = 0;
     char* hex_buf = hex_slots[hex_slot_idx];
     hex_slot_idx = (hex_slot_idx + 1u) % 4u;
     static const char HEX[] = "0123456789abcdef";
@@ -172,8 +361,8 @@ MULK_SHA_UNUSED static inline const char* mulk_sha256_hex(const char* input) {
 }
 
 MULK_SHA_UNUSED static inline const char* mulk_hmac_sha256_hex(const char* key, const char* msg) {
-    static char hex_slots[4][65];
-    static size_t hex_slot_idx = 0;
+    static _Thread_local char hex_slots[4][65];
+    static _Thread_local size_t hex_slot_idx = 0;
     char* hex_buf = hex_slots[hex_slot_idx];
     hex_slot_idx = (hex_slot_idx + 1u) % 4u;
     static const char HEX[] = "0123456789abcdef";

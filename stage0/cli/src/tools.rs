@@ -487,12 +487,79 @@ pub fn cmd_ci(args: &[String]) -> ExitCode {
     }
 }
 
+struct McpSessionGuard {
+    rate_limit_per_min: usize,
+    calls_in_window: usize,
+    window_start: std::time::Instant,
+    token_budget: usize,
+    tokens_used: usize,
+}
+
+impl McpSessionGuard {
+    fn new(rate_limit_per_min: usize, token_budget: usize) -> Self {
+        Self {
+            rate_limit_per_min,
+            calls_in_window: 0,
+            window_start: std::time::Instant::now(),
+            token_budget,
+            tokens_used: 0,
+        }
+    }
+
+    fn check_and_consume(&mut self, approx_tokens: usize) -> Result<(), String> {
+        if self.window_start.elapsed().as_secs() >= 60 {
+            self.calls_in_window = 0;
+            self.window_start = std::time::Instant::now();
+        }
+        if self.rate_limit_per_min > 0 && self.calls_in_window >= self.rate_limit_per_min {
+            return Err(format!(
+                "tool call rate limit exceeded ({} calls/min)",
+                self.rate_limit_per_min
+            ));
+        }
+        if self.token_budget > 0 && self.tokens_used.saturating_add(approx_tokens) > self.token_budget {
+            return Err(format!(
+                "token budget exceeded ({}/{} tokens)",
+                self.tokens_used, self.token_budget
+            ));
+        }
+        self.calls_in_window += 1;
+        self.tokens_used = self.tokens_used.saturating_add(approx_tokens);
+        Ok(())
+    }
+}
+
 pub fn cmd_mcp(args: &[String]) -> ExitCode {
+    let mut http_addr: Option<String> = None;
+    let mut rate_limit: usize = 120;
+    let mut token_budget: usize = 100_000;
     for arg in args {
         if arg == "--help" || arg == "-h" {
-            println!("mulk mcp — Model Context Protocol (MCP) JSON-RPC 2.0 compiler server over stdio");
+            println!("mulk mcp — Model Context Protocol (MCP) JSON-RPC 2.0 server (stdio or --http=<addr> HTTP+SSE)");
+            println!("Flags:");
+            println!("  --http=<host:port>       Serve HTTP+SSE (/sse, /messages, /healthz)");
+            println!("  --rate-limit=<n>         Max tools/call invocations per minute (default 120)");
+            println!("  --token-budget=<tokens>  Session token budget ceiling (default 100000)");
             return ExitCode::SUCCESS;
+        } else if let Some(addr) = arg.strip_prefix("--http=") {
+            http_addr = Some(addr.to_string());
+        } else if let Some(v) = arg.strip_prefix("--rate-limit=") {
+            rate_limit = v.parse().unwrap_or(120);
+        } else if let Some(v) = arg.strip_prefix("--token-budget=") {
+            token_budget = v.parse().unwrap_or(100_000);
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag `{}` for `mulk mcp`", arg);
+            return ExitCode::FAILURE;
         }
+    }
+
+    let mut guard = McpSessionGuard::new(rate_limit, token_budget);
+    if let Some(addr) = http_addr {
+        if let Err(e) = run_mcp_http_sse_server(&addr, &mut guard) {
+            eprintln!("error: mcp http+sse server failed on `{}`: {}", addr, e);
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
 
     let stdin = io::stdin();
@@ -500,7 +567,7 @@ pub fn cmd_mcp(args: &[String]) -> ExitCode {
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
 
-    if let Err(e) = run_mcp_loop(&mut reader, &mut writer) {
+    if let Err(e) = run_mcp_loop(&mut reader, &mut writer, &mut guard) {
         eprintln!("error: mcp server i/o failure: {}", e);
         return ExitCode::FAILURE;
     }
@@ -607,66 +674,153 @@ fn extract_json_raw(msg: &str, key: &str) -> Option<String> {
     }
 }
 
-fn run_mcp_loop<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
-    while let Some((msg, framed)) = read_mcp_message(reader)? {
-        let method = extract_json_str(&msg, "method").unwrap_or_default();
-        let id = extract_json_raw(&msg, "id");
+fn dispatch_mcp_rpc(msg: &str, guard: &mut McpSessionGuard) -> (Option<String>, bool) {
+    let method = extract_json_str(msg, "method").unwrap_or_default();
+    let id = extract_json_raw(msg, "id");
+    let mut should_exit = false;
 
-        match method.as_str() {
-            "initialize" => {
-                if let Some(req_id) = id {
-                    let body = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mulk-mcp\",\"version\":\"{}\"}}}}}}",
-                        req_id, VERSION
-                    );
-                    write_mcp_message(writer, &body, framed)?;
+    let resp = match method.as_str() {
+        "initialize" => id.map(|req_id| {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}},\"rateLimit\":{{\"requestsPerMinute\":{}}},\"tokenBudget\":{{\"maxTokens\":{},\"usedTokens\":{}}}}},\"serverInfo\":{{\"name\":\"mulk-mcp\",\"version\":\"{}\"}}}}}}",
+                req_id, guard.rate_limit_per_min, guard.token_budget, guard.tokens_used, VERSION
+            )
+        }),
+        "tools/list" => id.map(|req_id| {
+            let tools_json = concat!(
+                "[",
+                "{\"name\":\"check_file\",\"description\":\"Verify .mlk syntax, ownership, capabilities, secrets, SI units, tensors & RT rules\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
+                "{\"name\":\"inspect_ast\",\"description\":\"Return parsed AST dump for a .mlk module\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
+                "{\"name\":\"query_wcet_budget\",\"description\":\"Report static WCET and deadline status for every: / noHeap tasks\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
+                "{\"name\":\"list_approved_packages\",\"description\":\"List and verify zero-trust approved dependencies in Mulk.toml / Mulk.lock\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"manifest_path\":{\"type\":\"string\"}}}}",
+                "]"
+            );
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":{}}}}}", req_id, tools_json)
+        }),
+        "tools/call" => id.map(|req_id| {
+            let tool_name = extract_json_str(msg, "name").unwrap_or_default();
+            let req_toks = (msg.len() + 3) / 4;
+            if let Err(limit_err) = guard.check_and_consume(req_toks) {
+                return format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":true}}}}",
+                    req_id, json_escape_str(&limit_err)
+                );
+            }
+            let (text, is_error) = execute_mcp_tool(&tool_name, msg);
+            let out_toks = (text.len() + 3) / 4;
+            if guard.token_budget > 0 && guard.tokens_used.saturating_add(out_toks) > guard.token_budget {
+                let err_msg = format!(
+                    "token budget exceeded by tool response ({} + {} > {})",
+                    guard.tokens_used, out_toks, guard.token_budget
+                );
+                return format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":true}}}}",
+                    req_id, json_escape_str(&err_msg)
+                );
+            }
+            guard.tokens_used = guard.tokens_used.saturating_add(out_toks);
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":{},\"_meta\":{{\"tokensUsed\":{},\"tokenBudget\":{}}}}}}}",
+                req_id,
+                json_escape_str(&text),
+                is_error,
+                guard.tokens_used,
+                guard.token_budget
+            )
+        }),
+        "shutdown" | "exit" => {
+            if method == "exit" {
+                should_exit = true;
+            }
+            id.map(|req_id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", req_id))
+        }
+        _ => id.map(|req_id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", req_id)),
+    };
+    (resp, should_exit)
+}
+
+fn run_mcp_loop<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    guard: &mut McpSessionGuard,
+) -> io::Result<()> {
+    while let Some((msg, framed)) = read_mcp_message(reader)? {
+        let (resp, should_exit) = dispatch_mcp_rpc(&msg, guard);
+        if let Some(body) = resp {
+            write_mcp_message(writer, &body, framed)?;
+        }
+        if should_exit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn run_mcp_http_sse_server(addr: &str, guard: &mut McpSessionGuard) -> io::Result<()> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    println!("mulk mcp HTTP+SSE listening on http://{} (/sse, /messages, /healthz)", addr);
+    for stream in listener.incoming() {
+        let Ok(mut conn) = stream else { continue };
+        let mut rdr = BufReader::new(conn.try_clone()?);
+        let mut req_line = String::new();
+        if rdr.read_line(&mut req_line).unwrap_or(0) == 0 {
+            continue;
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("/");
+        let mut content_len = 0usize;
+        loop {
+            let mut hline = String::new();
+            if rdr.read_line(&mut hline).unwrap_or(0) == 0 {
+                break;
+            }
+            let t = hline.trim();
+            if t.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = t.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
                 }
             }
-            "tools/list" => {
-                if let Some(req_id) = id {
-                    let tools_json = concat!(
-                        "[",
-                        "{\"name\":\"check_file\",\"description\":\"Verify .mlk syntax, ownership, capabilities, secrets, SI units, tensors & RT rules\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
-                        "{\"name\":\"inspect_ast\",\"description\":\"Return parsed AST dump for a .mlk module\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
-                        "{\"name\":\"query_wcet_budget\",\"description\":\"Report static WCET and deadline status for every: / noHeap tasks\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
-                        "{\"name\":\"list_approved_packages\",\"description\":\"List and verify zero-trust approved dependencies in Mulk.toml / Mulk.lock\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"manifest_path\":{\"type\":\"string\"}}}}",
-                        "]"
-                    );
-                    let body = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":{}}}}}",
-                        req_id, tools_json
-                    );
-                    write_mcp_message(writer, &body, framed)?;
-                }
+        }
+        if method == "GET" && path == "/sse" {
+            let ev = format!(
+                "event: endpoint\ndata: /messages\n\nevent: ready\ndata: {{\"protocol\":\"2024-11-05\",\"rateLimit\":{},\"tokenBudget\":{}}}\n\n",
+                guard.rate_limit_per_min, guard.token_budget
+            );
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                ev.len(), ev
+            );
+            let _ = conn.write_all(hdr.as_bytes());
+        } else if method == "POST" && (path == "/messages" || path == "/") {
+            let mut body_buf = vec![0u8; content_len.min(1024 * 1024)];
+            if !body_buf.is_empty() && io::Read::read_exact(&mut rdr, &mut body_buf).is_err() {
+                continue;
             }
-            "tools/call" => {
-                if let Some(req_id) = id {
-                    let tool_name = extract_json_str(&msg, "name").unwrap_or_default();
-                    let (text, is_error) = execute_mcp_tool(&tool_name, &msg);
-                    let body = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":{}}}}}",
-                        req_id,
-                        json_escape_str(&text),
-                        is_error
-                    );
-                    write_mcp_message(writer, &body, framed)?;
-                }
+            let body_str = String::from_utf8_lossy(&body_buf);
+            let (resp, should_exit) = dispatch_mcp_rpc(&body_str, guard);
+            let json_out = resp.unwrap_or_else(|| "{\"jsonrpc\":\"2.0\",\"result\":null}".to_string());
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                json_out.len(), json_out
+            );
+            let _ = conn.write_all(http_resp.as_bytes());
+            if should_exit {
+                break;
             }
-            "shutdown" | "exit" => {
-                if let Some(req_id) = id {
-                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", req_id);
-                    write_mcp_message(writer, &body, framed)?;
-                }
-                if method == "exit" {
-                    break;
-                }
-            }
-            _ => {
-                if let Some(req_id) = id {
-                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", req_id);
-                    write_mcp_message(writer, &body, framed)?;
-                }
-            }
+        } else {
+            let hb = format!(
+                "{{\"ok\":true,\"transport\":\"http+sse\",\"rateLimitPerMin\":{},\"tokensUsed\":{},\"tokenBudget\":{}}}",
+                guard.rate_limit_per_min, guard.tokens_used, guard.token_budget
+            );
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                hb.len(), hb
+            );
+            let _ = conn.write_all(http_resp.as_bytes());
         }
     }
     Ok(())
@@ -1319,9 +1473,11 @@ pub(crate) fn cmd_monitor(args: &[String]) -> ExitCode {
 pub(crate) fn cmd_play(args: &[String]) -> ExitCode {
     let mut file_path: Option<String> = None;
     let mut diag_json = false;
+    let mut require_wasi = false;
     for arg in args {
         match arg.as_str() {
             "--diag=json" => diag_json = true,
+            "--wasi" => require_wasi = true,
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown flag `{}` for `mulk play`", flag);
                 return ExitCode::FAILURE;
@@ -1360,32 +1516,56 @@ pub(crate) fn cmd_play(args: &[String]) -> ExitCode {
     let _ = fs::write(&wat_path, &wat_text);
 
     let magic_ok = wasm_bytes.starts_with(b"\x00asm\x01\x00\x00\x00");
-    let sandbox_out = if super::probe_command("wasmtime", &["--version"]).is_some() {
-        Command::new("wasmtime")
+    let (runtime_used, sandbox_out) = if super::probe_command("wasmtime", &["--version"]).is_some() {
+        let out = Command::new("wasmtime")
+            .arg("run")
             .arg(&wasm_path)
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else if let Ok(bin) = super::build_native(&path, None, false, false, false, false, false, false, false, false, None, None) {
-        Command::new(&bin)
+            .unwrap_or_default();
+        ("wasmtime", out)
+    } else if super::probe_command("wasmer", &["--version"]).is_some() {
+        let out = Command::new("wasmer")
+            .arg("run")
+            .arg(&wasm_path)
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        ("wasmer", out)
+    } else if require_wasi {
+        eprintln!(
+            "error: `--wasi` requested but neither `wasmtime` nor `wasmer` was found in PATH (WASM written to `{}`)",
+            wasm_path.display()
+        );
+        return ExitCode::FAILURE;
+    } else if let Ok(bin) = super::build_native(&path, None, false, false, false, false, false, false, false, false, None, None) {
+        let out = Command::new(&bin)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        ("native-fallback", out)
     } else {
-        String::new()
+        ("none", String::new())
     };
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"play\",\"ok\":true,\"target\":\"wasm32-wasip3\",\"magic_valid\":{},\"wasm_bytes\":{},\"wasm_path\":\"{}\",\"output\":\"{}\"}}",
+            "{{\"tool\":\"mulk\",\"command\":\"play\",\"ok\":true,\"target\":\"wasm32-wasip3\",\"magic_valid\":{},\"wasm_bytes\":{},\"wasm_path\":\"{}\",\"output\":\"{}\",\"runtime\":\"{}\"}}",
             magic_ok,
             wasm_bytes.len(),
             json_escape_str(&wasm_path.display().to_string()),
-            json_escape_str(&sandbox_out)
+            json_escape_str(&sandbox_out),
+            runtime_used
         );
     } else {
         println!("MulkPlay Sandbox (wasm32-wasip3):");
-        println!("  Module : {} ({} bytes, valid_wasm={})", wasm_path.display(), wasm_bytes.len(), magic_ok);
+        println!(
+            "  Module : {} ({} bytes, valid_wasm={}, runtime={})",
+            wasm_path.display(),
+            wasm_bytes.len(),
+            magic_ok,
+            runtime_used
+        );
         if !sandbox_out.is_empty() {
             println!("  Output : {}", sandbox_out.replace('\n', " | "));
         }

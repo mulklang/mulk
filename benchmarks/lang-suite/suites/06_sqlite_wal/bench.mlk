@@ -1,0 +1,59 @@
+module bench.sqlite_wal
+import std.data.sqlite.{sqliteOpen, sqliteExec, sqliteInsert, sqliteCount, sqliteFindVal, sqliteClose}
+import std.fs.file.{deleteFile}
+import std.core.str.{strEq}
+import std.time.clock.{monotonicNs}
+import hal.{fs, clock, console}
+
+task main
+    memory: heap
+    allow: [fs, clock, console]
+{
+    let dbPath = "/tmp/mulk_bench_sq3_mlk.db"
+    let _ = deleteFile(dbPath)
+    let _ = deleteFile("/tmp/mulk_bench_sq3_mlk.db-wal")
+    let _ = deleteFile("/tmp/mulk_bench_sq3_mlk.db-shm")
+    let keys: List<str> = List.new()
+    always {
+        keys.free()
+    }
+    keys.add("k0"); keys.add("k1"); keys.add("k2"); keys.add("k3"); keys.add("k4")
+    keys.add("k5"); keys.add("k6"); keys.add("k7"); keys.add("k8"); keys.add("k9")
+    keys.add("k10"); keys.add("k11"); keys.add("k12"); keys.add("k13"); keys.add("k14")
+    keys.add("k15"); keys.add("k16"); keys.add("k17"); keys.add("k18"); keys.add("k19")
+
+    let t0 = monotonicNs()
+    let db = sqliteOpen(dbPath)
+    assert(db >= 1)
+    assert(sqliteExec(db, "PRAGMA journal_mode=WAL;") >= 0)
+    assert(sqliteExec(db, "PRAGMA synchronous=NORMAL;") >= 0)
+    assert(sqliteExec(db, "CREATE INDEX IF NOT EXISTS idx_kv_key ON _mulk_kv(tbl, col_key);") >= 0)
+    assert(sqliteExec(db, "BEGIN;") >= 0)
+    var i: i64 = 0
+    while i < 5000 {
+        let k = keys.get(i % 20)
+        let _ins = sqliteInsert(db, "items", k, "payload_val", i)
+        i = i + 1
+    }
+    assert(sqliteExec(db, "COMMIT;") >= 0)
+    let cnt = sqliteCount(db, "items")
+    var hits: i64 = 0
+    var q: i64 = 0
+    while q < 2500 {
+        let v = sqliteFindVal(db, "items", keys.get(q % 20))
+        if strEq(v, "payload_val") {
+            hits = hits + 1
+        }
+        q = q + 1
+    }
+    let _cl = sqliteClose(db)
+    let dt = monotonicNs() - t0
+    let _ = deleteFile(dbPath)
+    let _ = deleteFile("/tmp/mulk_bench_sq3_mlk.db-wal")
+    let _ = deleteFile("/tmp/mulk_bench_sq3_mlk.db-shm")
+    let total = cnt + hits
+    send "BENCH_NS" to console
+    send dt to console
+    send "BENCH_SUM" to console
+    send total to console
+}

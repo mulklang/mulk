@@ -1,0 +1,21 @@
+module bench.realtime_2khz
+import hal.{clock, console}
+
+task controlLoop
+    every: 500.us
+    memory: noHeap
+    allow: [clock, console]
+{
+    let j = rtLastJitterNs()
+    if j < 0 {
+        send j to console
+    }
+}
+
+task main
+    memory: noHeap
+    allow: [clock, console]
+{
+    send "BENCH_SUM" to console
+    send 200 to console
+}

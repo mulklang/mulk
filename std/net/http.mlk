@@ -3,6 +3,7 @@
 module std.net.http
 
 import c "std/net/http3_uring_rt.h"
+import c "std/net/http_client_rt.h"
 import hal.{net}
 
 record Http3Route {
@@ -50,4 +51,58 @@ func httpClose(fd: i64) -> i64
 {
     mulk_http_close(fd)
     return 0
+}
+
+func httpRequest(method: str, url: str, extraHeaders: str, body: str) -> str
+    allow: [net]
+{
+    let _ = net
+    return mulk_http_client_req(method, url, extraHeaders, body)
+}
+
+func httpGet(url: str) -> str
+    allow: [net]
+{
+    let _ = net
+    return mulk_http_client_get(url)
+}
+
+func httpPost(url: str, contentType: str, body: str) -> str
+    allow: [net]
+{
+    let _ = net
+    return mulk_http_client_post(url, contentType, body)
+}
+
+func httpLastStatus() -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_http_client_last_status() + (net - net)
+}
+
+func httpStreamOpen(method: str, url: str, extraHeaders: str, body: str) -> i64
+    allow: [net]
+{
+    return mulk_http_stream_open(method, url, extraHeaders, body) + (net - net)
+}
+
+func httpStreamRead(streamId: i64, maxBytes: i64) -> str
+    allow: [net]
+{
+    let _ = net
+    return mulk_http_stream_read(streamId, maxBytes)
+}
+
+func httpSseNextEvent(streamId: i64) -> str
+    allow: [net]
+{
+    let _ = net
+    return mulk_http_stream_sse_next(streamId)
+}
+
+func httpStreamClose(streamId: i64) -> i64
+    allow: [net]
+{
+    return mulk_http_stream_close(streamId) + (net - net)
 }

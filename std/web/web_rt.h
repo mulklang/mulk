@@ -13,6 +13,8 @@
 #include "std/web/ws_sse_rt.h"
 #include "std/web/http_multi_rt.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -23,6 +25,11 @@
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/event.h>
+#elif defined(__linux__)
+#include <sys/epoll.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_WEB_UNUSED __attribute__((unused))
@@ -779,7 +786,13 @@ static inline void mulk_web_exec_route_capture(
     MulkWebRoute* rt, const char* method, const char* path, char* out_json, size_t cap
 ) {
     if (!rt) {
-        snprintf(out_json, cap, "{\"error\":\"not_found\"}");
+        static const char NF[] = "{\"error\":\"not_found\"}";
+        size_t nl = sizeof(NF) - 1u;
+        if (cap > 1u) {
+            if (nl >= cap) nl = cap - 1u;
+            memcpy(out_json, NF, nl);
+            out_json[nl] = '\0';
+        }
         return;
     }
     mulk_route_capture_buf[0] = '\0';
@@ -790,7 +803,12 @@ static inline void mulk_web_exec_route_capture(
     }
     if (mulk_route_capture_buf[0]) {
         if (mulk_route_capture_buf[0] == '{' || mulk_route_capture_buf[0] == '[' || mulk_route_capture_buf[0] == '<') {
-            snprintf(out_json, cap, "%s", mulk_route_capture_buf);
+            size_t len = strlen(mulk_route_capture_buf);
+            if (cap > 1u) {
+                if (len >= cap) len = cap - 1u;
+                memcpy(out_json, mulk_route_capture_buf, len);
+                out_json[len] = '\0';
+            }
             return;
         }
         char esc_method[64];
@@ -806,7 +824,13 @@ static inline void mulk_web_exec_route_capture(
         );
         return;
     }
-    snprintf(out_json, cap, "%s", rt->body[0] ? rt->body : "{\"ok\":true}");
+    const char* fb = rt->body[0] ? rt->body : "{\"ok\":true}";
+    size_t flen = strlen(fb);
+    if (cap > 1u) {
+        if (flen >= cap) flen = cap - 1u;
+        memcpy(out_json, fb, flen);
+        out_json[flen] = '\0';
+    }
 }
 
 static inline void mulk_web_hpack_try_decode_huffman(const uint8_t* src, size_t slen, char* out, size_t cap) {
@@ -961,7 +985,10 @@ static inline int64_t mulk_web_mono_us(void) {
 }
 
 static inline void mulk_web_set_sock_timeouts(int fd, int timeout_ms) {
-    if (fd < 0 || timeout_ms <= 0) return;
+    if (fd < 0) return;
+    int yes = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    if (timeout_ms <= 0) return;
     struct timeval tv;
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
@@ -1032,11 +1059,24 @@ static inline ssize_t mulk_web_read_http_message(
     return (ssize_t)total;
 }
 
+MULK_WEB_UNUSED static atomic_int mulk_web_log_json_cached = -1;
+
+static inline void mulk_web_refresh_log_flag(void) {
+    const char* fmt = getenv("MULK_HTTP_LOG");
+    int on = (fmt && strcmp(fmt, "json") == 0) ? 1 : 0;
+    atomic_store_explicit(&mulk_web_log_json_cached, on, memory_order_release);
+}
+
 static inline void mulk_web_log_access_json(
     const char* method, const char* path, int status, int64_t duration_us, int keep_alive, int tls_on
 ) {
-    const char* fmt = getenv("MULK_HTTP_LOG");
-    if (!fmt || strcmp(fmt, "json") != 0) return;
+    int on = atomic_load_explicit(&mulk_web_log_json_cached, memory_order_relaxed);
+    if (on < 0) {
+        const char* fmt = getenv("MULK_HTTP_LOG");
+        on = (fmt && strcmp(fmt, "json") == 0) ? 1 : 0;
+        atomic_store_explicit(&mulk_web_log_json_cached, on, memory_order_relaxed);
+    }
+    if (!on) return;
     char em[64], ep[512];
     mulk_web_json_escape(method ? method : "GET", em, sizeof(em));
     mulk_web_json_escape(path ? path : "/", ep, sizeof(ep));
@@ -1049,13 +1089,50 @@ static inline void mulk_web_log_access_json(
     fflush(stderr);
 }
 
+static inline void mulk_web_parse_req_line(
+    const char* req, char* method, size_t mcap, char* path, size_t pcap, char* ver, size_t vcap
+) {
+    const char* sp1 = strchr(req, ' ');
+    if (!sp1) {
+        snprintf(method, mcap, "GET");
+        snprintf(path, pcap, "/");
+        snprintf(ver, vcap, "HTTP/1.1");
+        return;
+    }
+    size_t ml = (size_t)(sp1 - req);
+    if (ml >= mcap) ml = mcap - 1u;
+    memcpy(method, req, ml);
+    method[ml] = '\0';
+
+    const char* p = sp1 + 1;
+    while (*p == ' ') p++;
+    const char* sp2 = p;
+    while (*sp2 && *sp2 != ' ' && *sp2 != '\r' && *sp2 != '\n') sp2++;
+    size_t pl = (size_t)(sp2 - p);
+    if (pl >= pcap) pl = pcap - 1u;
+    memcpy(path, p, pl);
+    path[pl] = '\0';
+
+    while (*sp2 == ' ') sp2++;
+    const char* eol = sp2;
+    while (*eol && *eol != '\r' && *eol != '\n' && *eol != ' ') eol++;
+    size_t vl = (size_t)(eol - sp2);
+    if (vl == 0u) {
+        snprintf(ver, vcap, "HTTP/1.1");
+    } else {
+        if (vl >= vcap) vl = vcap - 1u;
+        memcpy(ver, sp2, vl);
+        ver[vl] = '\0';
+    }
+}
+
 static inline void mulk_web_handle_client(
     MulkWebConn* conn, const char* rx_backend, int workers, int route_count, int timeout_ms,
     char* req, size_t req_cap, char* body_buf, size_t body_cap, char* resp, size_t resp_cap
 ) {
     int ka_timeout_s = (timeout_ms + 999) / 1000;
     if (ka_timeout_s < 1) ka_timeout_s = 1;
-    const int ka_max = 100;
+    const int ka_max = 10000;
     const int is_tls = (conn && conn->tls != NULL) ? 1 : 0;
 
     size_t carry = 0;
@@ -1122,7 +1199,7 @@ static inline void mulk_web_handle_client(
 
         char method[16] = {0}, path[512] = {0}, ver[32] = "HTTP/1.1";
         char upgrade[64] = {0}, accept_hdr[128] = {0};
-        sscanf(req, "%15s %511s %31s", method, path, ver);
+        mulk_web_parse_req_line(req, method, sizeof(method), path, sizeof(path), ver, sizeof(ver));
         mulk_req_query_buf[0] = '\0';
         char* qm = strchr(path, '?');
         if (qm) {
@@ -1271,7 +1348,8 @@ static inline void mulk_web_handle_client(
     }
 }
 
-#define MULK_WEB_QUEUE_CAP 256
+#define MULK_WEB_QUEUE_CAP 1024
+#define MULK_WORKER_MAX_SLOTS 256
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
@@ -1286,6 +1364,712 @@ typedef struct {
     int timeout_ms;
     void* tls_ctx;
 } MulkServePool;
+
+static inline int mulk_web_send_fd_nb(int fd, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            if (poll(&pfd, 1, 200) <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static inline size_t mulk_web_u64_dec(char* out, uint64_t v) {
+    char rev[24];
+    size_t n = 0;
+    do {
+        rev[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    } while (v > 0ULL);
+    for (size_t i = 0; i < n; ++i) out[i] = rev[n - 1u - i];
+    return n;
+}
+
+static inline int mulk_web_format_h1_fast(
+    char* out, size_t cap, const char* version, int status, const char* status_txt,
+    const char* rx_backend, const char* receipt, const char* body, size_t blen,
+    int keep_alive, int ka_timeout_s, int ka_max
+) {
+    const char* ver = (version && version[0]) ? version : "HTTP/1.1";
+    const char* b = body ? body : "{\"ok\":true}";
+    int is_html = (blen >= 9u && memcmp(b, "<!DOCTYPE", 9) == 0) ||
+                  (blen >= 5u && (memcmp(b, "<html", 5) == 0 || memcmp(b, "<HTML", 5) == 0));
+
+    static const char SEC_JSON[] =
+        "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\n"
+        "Content-Security-Policy: default-src 'none'\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Permissions-Policy: geolocation=(), microphone=()\r\n"
+        "Cache-Control: no-store\r\n"
+        "Alt-Svc: h3=\":443\"; ma=86400\r\n";
+    static const char SEC_HTML[] =
+        "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\n"
+        "Content-Security-Policy: default-src 'self' 'unsafe-inline'\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Permissions-Policy: geolocation=(), microphone=()\r\n"
+        "Cache-Control: no-store\r\n"
+        "Alt-Svc: h3=\":443\"; ma=86400\r\n";
+    const char* sec = is_html ? SEC_HTML : SEC_JSON;
+    size_t sec_len = is_html ? (sizeof(SEC_HTML) - 1u) : (sizeof(SEC_JSON) - 1u);
+
+    const char* rx = rx_backend ? rx_backend : "poll";
+    const char* rcpt = receipt ? receipt : "none";
+    const char* ctype = is_html ? "text/html; charset=utf-8" : "application/json";
+    size_t ctype_len = is_html ? 24u : 16u;
+    size_t vlen = strlen(ver);
+    size_t stlen = strlen(status_txt);
+    size_t rxlen = strlen(rx);
+    size_t rcptlen = strlen(rcpt);
+
+    if (cap < 512u + vlen * 2u + stlen + sec_len + rxlen + rcptlen + blen) {
+        return mulk_web_format_http_response_ka(
+            out, cap, ver, status, status_txt, rx, rcpt, b, 1, keep_alive, ka_timeout_s, ka_max
+        );
+    }
+    char* p = out;
+    if (status == 200 && vlen == 8u && memcmp(ver, "HTTP/1.1", 8) == 0) {
+        memcpy(p, "HTTP/1.1 200 OK\r\n", 17); p += 17;
+    } else {
+        memcpy(p, ver, vlen); p += vlen;
+        *p++ = ' ';
+        p += mulk_web_u64_dec(p, (uint64_t)(status > 0 ? status : 200));
+        *p++ = ' ';
+        memcpy(p, status_txt, stlen); p += stlen;
+        *p++ = '\r'; *p++ = '\n';
+    }
+    memcpy(p, sec, sec_len); p += sec_len;
+
+    memcpy(p, "X-Mulk-Http-Version: ", 21); p += 21;
+    memcpy(p, ver, vlen); p += vlen;
+    memcpy(p, "\r\nX-Mulk-Reactor: ", 18); p += 18;
+    memcpy(p, rx, rxlen); p += rxlen;
+    memcpy(p, "\r\nX-SCITT-Receipt: ", 19); p += 19;
+    memcpy(p, rcpt, rcptlen); p += rcptlen;
+    memcpy(p, "\r\nContent-Type: ", 16); p += 16;
+    memcpy(p, ctype, ctype_len); p += ctype_len;
+    memcpy(p, "\r\nContent-Length: ", 18); p += 18;
+    p += mulk_web_u64_dec(p, (uint64_t)blen);
+
+    if (keep_alive) {
+        int to = ka_timeout_s > 0 ? ka_timeout_s : 5;
+        int mx = ka_max > 0 ? ka_max : 100;
+        if (to == 5 && mx == 10000) {
+            static const char KA_DEF[] = "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=10000\r\n\r\n";
+            memcpy(p, KA_DEF, sizeof(KA_DEF) - 1u); p += sizeof(KA_DEF) - 1u;
+        } else {
+            memcpy(p, "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=", 46); p += 46;
+            p += mulk_web_u64_dec(p, (uint64_t)to);
+            memcpy(p, ", max=", 6); p += 6;
+            p += mulk_web_u64_dec(p, (uint64_t)mx);
+            memcpy(p, "\r\n\r\n", 4); p += 4;
+        }
+    } else {
+        memcpy(p, "\r\nConnection: close\r\n\r\n", 23); p += 23;
+    }
+    if (blen > 0u) {
+        memcpy(p, b, blen);
+        p += blen;
+    }
+    *p = '\0';
+    return (int)(p - out);
+}
+
+typedef struct {
+    int valid;
+    int handoff;
+    int wants_close;
+    int wants_ka;
+    size_t hdr_bytes;
+    size_t content_len;
+    char method[16];
+    char path[512];
+    char ver[32];
+} MulkH1Parsed;
+
+static inline int mulk_web_contains_ci_n(const char* hay, size_t hlen, const char* needle, size_t nlen) {
+    if (nlen == 0u) return 1;
+    if (hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        size_t j = 0;
+        while (j < nlen) {
+            unsigned char ca = (unsigned char)hay[i + j];
+            unsigned char cb = (unsigned char)needle[j];
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+            if (ca != cb) break;
+            j++;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+/* Single-pass strict anti-smuggling parser + framing extractor:
+ * Returns 1 if complete header block found & parsed into `out` (check `out->valid`), 0 if incomplete headers. */
+static inline int mulk_web_scan_h1_fast(const char* buf, size_t fill, MulkH1Parsed* out) {
+    memset(out, 0, sizeof(*out));
+    const char* hdr_end = NULL;
+    size_t sep_len = 0u;
+    size_t scan_lim = (fill <= 16384u) ? fill : 16384u;
+    const char* scan_p = buf;
+    const char* scan_end = buf + scan_lim;
+    while (scan_p < scan_end) {
+        const char* nl = (const char*)memchr(scan_p, '\n', (size_t)(scan_end - scan_p));
+        if (!nl) break;
+        if (nl + 1 < buf + fill && nl[1] == '\n') {
+            hdr_end = nl;
+            sep_len = 2u;
+            break;
+        }
+        if (nl > buf && nl[-1] == '\r' && nl + 2 < buf + fill && nl[1] == '\r' && nl[2] == '\n') {
+            hdr_end = nl - 1;
+            sep_len = 4u;
+            break;
+        }
+        scan_p = nl + 1;
+    }
+    if (!hdr_end) {
+        if (fill > 16384u) {
+            out->valid = 0;
+            out->hdr_bytes = fill;
+            return 1;
+        }
+        return 0;
+    }
+
+    size_t hdr_len = (size_t)(hdr_end - buf);
+    out->hdr_bytes = hdr_len + sep_len;
+    if (hdr_len > 16384u) { out->valid = 0; return 1; }
+
+    int seen_cl = 0;
+    int seen_te = 0;
+    int line_no = 0;
+    size_t pos = 0;
+    memcpy(out->ver, "HTTP/1.1", 9);
+
+    while (pos < hdr_len) {
+        size_t line_start = pos;
+        const char* nl = (const char*)memchr(buf + pos, '\n', hdr_len - pos);
+        pos = nl ? (size_t)(nl - buf) : hdr_len;
+        size_t line_end = pos;
+        if (line_end > line_start && buf[line_end - 1u] == '\r') line_end--;
+        if (nl) pos++;
+
+        size_t len = line_end - line_start;
+        if (len == 0u) break;
+        const char* line = buf + line_start;
+        if (memchr(line, '\r', len) != NULL) { out->valid = 0; return 1; }
+
+        if (line_no == 0) {
+            const char* sp1 = (const char*)memchr(line, ' ', len);
+            if (!sp1 || sp1 == line) { out->valid = 0; return 1; }
+            size_t ml = (size_t)(sp1 - line);
+            if (ml >= sizeof(out->method)) ml = sizeof(out->method) - 1u;
+            memcpy(out->method, line, ml);
+            out->method[ml] = '\0';
+
+            const char* p = sp1 + 1;
+            const char* lend = line + len;
+            while (p < lend && *p == ' ') p++;
+            const char* sp2 = (const char*)memchr(p, ' ', (size_t)(lend - p));
+            if (!sp2 || sp2 == p) { out->valid = 0; return 1; }
+            size_t pl = (size_t)(sp2 - p);
+            if (pl >= sizeof(out->path)) pl = sizeof(out->path) - 1u;
+            memcpy(out->path, p, pl);
+            out->path[pl] = '\0';
+
+            const char* vp = sp2 + 1;
+            while (vp < lend && *vp == ' ') vp++;
+            const char* vend = vp;
+            while (vend < lend && *vend != ' ') vend++;
+            size_t vl = (size_t)(vend - vp);
+            if (vl > 0u) {
+                if (vl >= sizeof(out->ver)) vl = sizeof(out->ver) - 1u;
+                memcpy(out->ver, vp, vl);
+                out->ver[vl] = '\0';
+            }
+            line_no++;
+            continue;
+        }
+        line_no++;
+
+        if (line[0] == ' ' || line[0] == '\t') { out->valid = 0; return 1; }
+        const char* colon = (const char*)memchr(line, ':', len);
+        if (!colon || colon == line || colon[-1] == ' ' || colon[-1] == '\t') { out->valid = 0; return 1; }
+
+        size_t name_len = (size_t)(colon - line);
+        const char* v = colon + 1;
+        const char* vend = line + len;
+        while (v < vend && (*v == ' ' || *v == '\t')) v++;
+        size_t vlen = (size_t)(vend - v);
+
+        if (name_len == 14u && mulk_web_strncasecmp(line, "Content-Length", 14) == 0) {
+            seen_cl++;
+            if (seen_cl > 1 || v >= vend) { out->valid = 0; return 1; }
+            size_t cl = 0;
+            for (const char* p = v; p < vend; ++p) {
+                if (*p == ' ' || *p == '\t') continue;
+                if (*p < '0' || *p > '9') { out->valid = 0; return 1; }
+                cl = cl * 10u + (size_t)(*p - '0');
+            }
+            out->content_len = cl;
+        } else if (name_len == 17u && mulk_web_strncasecmp(line, "Transfer-Encoding", 17) == 0) {
+            seen_te++;
+        } else if (name_len == 10u && mulk_web_strncasecmp(line, "Connection", 10) == 0) {
+            if (mulk_web_contains_ci_n(v, vlen, "close", 5)) out->wants_close = 1;
+            else if (mulk_web_contains_ci_n(v, vlen, "keep-alive", 10)) out->wants_ka = 1;
+        } else if (name_len == 7u && mulk_web_strncasecmp(line, "Upgrade", 7) == 0) {
+            if (mulk_web_contains_ci_n(v, vlen, "h2c", 3) ||
+                mulk_web_contains_ci_n(v, vlen, "websocket", 9)) {
+                out->handoff = 1;
+            }
+        } else if (name_len == 6u && mulk_web_strncasecmp(line, "Accept", 6) == 0) {
+            if (mulk_web_contains_ci_n(v, vlen, "text/event-stream", 17)) {
+                out->handoff = 1;
+            }
+        }
+        if (seen_cl > 0 && seen_te > 0) { out->valid = 0; return 1; }
+    }
+    out->valid = (line_no >= 1) ? 1 : 0;
+    return 1;
+}
+
+static inline int mulk_web_serve_fast_h1(
+    int fd, char* req, size_t rn, const MulkH1Parsed* hp, const char* rx_backend, int workers, int route_count,
+    int ka_timeout_s, int ka_max, int req_idx,
+    char* body_buf, size_t body_cap, char* resp, size_t resp_cap,
+    int* out_keep_alive, int* out_handoff
+) {
+    *out_handoff = 0;
+    *out_keep_alive = 1;
+    if (rn >= 24u && memcmp(req, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0) {
+        *out_handoff = 1;
+        return 0;
+    }
+    int64_t t0 = atomic_load_explicit(&mulk_web_log_json_cached, memory_order_relaxed) == 1 ? mulk_web_mono_us() : 0;
+    if (!hp->valid) {
+        static const char BAD[] =
+            "HTTP/1.1 400 Bad Request\r\n"
+            "Connection: close\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "\r\n{\"error\":\"malformed_http_framing\"}";
+        (void)mulk_web_send_fd_nb(fd, BAD, sizeof(BAD) - 1u);
+        *out_keep_alive = 0;
+        return 0;
+    }
+    char path[512];
+    size_t plen0 = strlen(hp->path);
+    if (plen0 >= sizeof(path)) plen0 = sizeof(path) - 1u;
+    memcpy(path, hp->path, plen0 + 1u);
+    if (hp->handoff || mulk_web_match_route("SSE", path) != NULL) {
+        *out_handoff = 1;
+        return 0;
+    }
+    mulk_req_query_buf[0] = '\0';
+    char* qm = strchr(path, '?');
+    if (qm) {
+        size_t ql = strlen(qm + 1);
+        if (ql >= sizeof(mulk_req_query_buf)) ql = sizeof(mulk_req_query_buf) - 1u;
+        memcpy(mulk_req_query_buf, qm + 1, ql);
+        mulk_req_query_buf[ql] = '\0';
+        *qm = '\0';
+        plen0 = (size_t)(qm - path);
+    }
+    size_t rp_len = plen0 < sizeof(mulk_req_path_buf) ? plen0 : (sizeof(mulk_req_path_buf) - 1u);
+    memcpy(mulk_req_path_buf, path, rp_len);
+    mulk_req_path_buf[rp_len] = '\0';
+    if (hp->content_len > 0u && rn > hp->hdr_bytes) {
+        size_t bl = rn - hp->hdr_bytes;
+        if (bl >= sizeof(mulk_req_body_buf)) bl = sizeof(mulk_req_body_buf) - 1u;
+        memcpy(mulk_req_body_buf, req + hp->hdr_bytes, bl);
+        mulk_req_body_buf[bl] = '\0';
+    } else {
+        mulk_req_body_buf[0] = '\0';
+    }
+
+    MulkWebRoute* matched = mulk_web_match_route(hp->method, path);
+    int status = 404;
+    const char* receipt = "none";
+    if (matched) {
+        mulk_web_exec_route_capture(matched, hp->method, path, body_buf, body_cap);
+        status = matched->status;
+        if (matched->has_receipt) {
+            receipt = mulk_web_scitt_receipt(matched->pattern, body_buf);
+        }
+    } else if (!mulk_web_builtin_health(hp->method, path, rx_backend, workers, route_count, &status, body_buf, body_cap)) {
+        status = 404;
+        static const char NF[] = "{\"error\":\"not_found\"}";
+        memcpy(body_buf, NF, sizeof(NF));
+    }
+    size_t blen = strlen(body_buf);
+    const char* status_txt = mulk_web_status_text(status);
+    const char* wire_ver = (memcmp(hp->ver, "HTTP/", 5) == 0) ? hp->ver : "HTTP/1.1";
+    int keep_alive = hp->wants_close ? 0 : (hp->wants_ka ? 1 : (strcmp(wire_ver, "HTTP/1.0") == 0 ? 0 : 1));
+    if (atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire) || req_idx + 1 >= ka_max) {
+        keep_alive = 0;
+    }
+    int rn_out = mulk_web_format_h1_fast(
+        resp, resp_cap, wire_ver, status, status_txt, rx_backend, receipt, body_buf, blen,
+        keep_alive, ka_timeout_s, ka_max
+    );
+    if (rn_out > 0) {
+        size_t send_len = ((size_t)rn_out < resp_cap) ? (size_t)rn_out : (resp_cap - 1u);
+        if (mulk_web_send_fd_nb(fd, resp, send_len) < 0) keep_alive = 0;
+    }
+    if (t0 > 0) mulk_web_log_access_json(hp->method, path, status, mulk_web_mono_us() - t0, keep_alive, 0);
+    *out_keep_alive = keep_alive;
+    return 0;
+}
+
+typedef struct {
+    int in_use;
+    int fd;
+    char* req;
+    size_t cap;
+    size_t fill;
+    int reqs;
+    int64_t last_ms;
+} MulkMuxSlot;
+
+typedef struct {
+    int mux_fd;
+    int wake[2];
+    atomic_int wake_pending;
+    pthread_mutex_t mu;
+    int pending[512];
+    int phead;
+    int ptail;
+    int pcount;
+    int shutdown;
+    int drain_active;
+    const char* rx_backend;
+    int workers;
+    int route_count;
+    int timeout_ms;
+} MulkMuxWorker;
+
+static inline void mulk_mux_reg_fd(int mux_fd, int fd, intptr_t udata) {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void*)udata);
+    (void)kevent(mux_fd, &ev, 1, NULL, 0, NULL);
+#elif defined(__linux__)
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data.u64 = (uint64_t)udata;
+    (void)epoll_ctl(mux_fd, EPOLL_CTL_ADD, fd, &ev);
+#else
+    (void)mux_fd; (void)fd; (void)udata;
+#endif
+}
+
+static inline void mulk_mux_del_fd(int mux_fd, int fd) {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    (void)kevent(mux_fd, &ev, 1, NULL, 0, NULL);
+#elif defined(__linux__)
+    (void)epoll_ctl(mux_fd, EPOLL_CTL_DEL, fd, NULL);
+#else
+    (void)mux_fd; (void)fd;
+#endif
+}
+
+static inline void mulk_mux_close_slot(int mux_fd, MulkMuxSlot* s, int* active_count) {
+    if (!s->in_use) return;
+    if (s->fd >= 0) {
+        mulk_mux_del_fd(mux_fd, s->fd);
+        close(s->fd);
+    }
+    if (s->req) { free(s->req); s->req = NULL; }
+    s->in_use = 0;
+    s->fd = -1;
+    s->cap = 0;
+    s->fill = 0;
+    s->reqs = 0;
+    if (*active_count > 0) (*active_count)--;
+}
+
+static void* mulk_web_mux_worker_main(void* arg) {
+    MulkMuxWorker* w = (MulkMuxWorker*)arg;
+    MulkMuxSlot* slots = (MulkMuxSlot*)calloc(MULK_WORKER_MAX_SLOTS, sizeof(MulkMuxSlot));
+    char* body_buf = (char*)malloc(65536u);
+    char* resp = (char*)malloc(73728u);
+    char* handoff_req = (char*)malloc(65536u);
+    if (!slots || !body_buf || !resp || !handoff_req) {
+        free(slots); free(body_buf); free(resp); free(handoff_req);
+        return NULL;
+    }
+    int active = 0;
+    int ka_timeout_s = (w->timeout_ms + 999) / 1000;
+    if (ka_timeout_s < 1) ka_timeout_s = 1;
+    const int ka_max = 10000;
+
+    mulk_mux_reg_fd(w->mux_fd, w->wake[0], -1);
+
+    for (;;) {
+        int shut = 0;
+        int drain = 0;
+        pthread_mutex_lock(&w->mu);
+        while (w->pcount > 0 && active < MULK_WORKER_MAX_SLOTS) {
+            int cli = w->pending[w->phead];
+            w->phead = (w->phead + 1) % 512;
+            w->pcount--;
+            int found = -1;
+            for (int i = 0; i < MULK_WORKER_MAX_SLOTS; ++i) {
+                if (!slots[i].in_use) { found = i; break; }
+            }
+            if (found >= 0) {
+                char* sbuf = (char*)malloc(8192u);
+                if (!sbuf) {
+                    close(cli);
+                } else {
+                    slots[found].in_use = 1;
+                    slots[found].fd = cli;
+                    slots[found].req = sbuf;
+                    slots[found].cap = 8192u;
+                    slots[found].fill = 0;
+                    slots[found].reqs = 0;
+                    slots[found].last_ms = mulk_web_now_ms();
+                    active++;
+                    mulk_mux_reg_fd(w->mux_fd, cli, (intptr_t)found);
+                }
+            } else {
+                close(cli);
+            }
+        }
+        shut = w->shutdown;
+        drain = w->drain_active;
+        pthread_mutex_unlock(&w->mu);
+
+        if (atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire)) break;
+        if (shut && (!drain || active == 0)) break;
+
+#if defined(__APPLE__) || defined(__FreeBSD__)
+        struct kevent evs[64];
+        struct timespec ts = { 0, 50000000L };
+        int nev = kevent(w->mux_fd, NULL, 0, evs, 64, &ts);
+#elif defined(__linux__)
+        struct epoll_event evs[64];
+        int nev = epoll_wait(w->mux_fd, evs, 64, 50);
+#else
+        int nev = 0;
+#endif
+        int64_t now_ms = mulk_web_now_ms();
+        for (int e = 0; e < nev; ++e) {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            intptr_t tag = (intptr_t)evs[e].udata;
+            int eof_flag = (evs[e].flags & EV_EOF) != 0;
+#elif defined(__linux__)
+            intptr_t tag = (intptr_t)evs[e].data.u64;
+            int eof_flag = (evs[e].events & (EPOLLHUP | EPOLLERR)) != 0;
+#else
+            intptr_t tag = -1;
+            int eof_flag = 0;
+#endif
+            if (tag == -1) {
+                char drain_b[64];
+                while (read(w->wake[0], drain_b, sizeof(drain_b)) > 0) {}
+                atomic_store_explicit(&w->wake_pending, 0, memory_order_release);
+                continue;
+            }
+            if (tag < 0 || tag >= MULK_WORKER_MAX_SLOTS || !slots[tag].in_use) continue;
+            MulkMuxSlot* s = &slots[tag];
+            int closed_peer = 0;
+            for (;;) {
+                if (s->fill + 1u >= s->cap) {
+                    if (s->cap >= 65536u) break;
+                    size_t ncap = s->cap * 2u;
+                    char* nbuf = (char*)realloc(s->req, ncap);
+                    if (!nbuf) break;
+                    s->req = nbuf;
+                    s->cap = ncap;
+                }
+                ssize_t r = recv(s->fd, s->req + s->fill, s->cap - 1u - s->fill, 0);
+                if (r > 0) {
+                    s->fill += (size_t)r;
+                    s->last_ms = now_ms;
+                } else if (r == 0) {
+                    closed_peer = 1;
+                    break;
+                } else {
+                    if (errno == EINTR) continue;
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) closed_peer = 1;
+                    break;
+                }
+            }
+            while (s->in_use && s->fill > 0u) {
+                s->req[s->fill] = '\0';
+                if (s->fill >= 24u && memcmp(s->req, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0) {
+                    int hfd = s->fd;
+                    size_t hfill = s->fill;
+                    memcpy(handoff_req, s->req, hfill);
+                    handoff_req[hfill] = '\0';
+                    mulk_mux_del_fd(w->mux_fd, hfd);
+                    s->fd = -1;
+                    mulk_mux_close_slot(w->mux_fd, s, &active);
+                    int fl = fcntl(hfd, F_GETFL, 0);
+                    if (fl >= 0) (void)fcntl(hfd, F_SETFL, fl & ~O_NONBLOCK);
+                    mulk_web_set_sock_timeouts(hfd, w->timeout_ms);
+                    MulkWebConn hc = { hfd, NULL, w->timeout_ms };
+                    /* Re-run existing handler over buffered HTTP/2 bytes via fresh temp handle */
+                    if (hfill >= 24u) {
+                        uint32_t sid = 1u; int ack = 0; const char* h2m = "GET"; MulkWebRoute* h2r = NULL;
+                        size_t pos = 24u;
+                        while (pos + 9u <= hfill) {
+                            const uint8_t* fh = (const uint8_t*)(handoff_req + pos);
+                            uint32_t flen = ((uint32_t)fh[0] << 16) | ((uint32_t)fh[1] << 8) | (uint32_t)fh[2];
+                            if (pos + 9u + flen > hfill) break;
+                            if (fh[3] == 0x04u && (fh[4] & 0x01u) == 0u) ack = 1;
+                            if (fh[3] == 0x01u) {
+                                uint32_t fsid = (((uint32_t)fh[5] & 0x7Fu) << 24) | ((uint32_t)fh[6] << 16) | ((uint32_t)fh[7] << 8) | (uint32_t)fh[8];
+                                if (fsid > 0u) sid = fsid;
+                                h2r = mulk_web_match_h2_headers(fh + 9, flen, &h2m);
+                            }
+                            pos += 9u + flen;
+                        }
+                        if (!h2r) h2r = mulk_web_match_route("GET", "/health");
+                        if (!h2r) h2r = mulk_web_match_route("GET", "/");
+                        if (h2r) mulk_web_exec_route_capture(h2r, h2m, h2r->pattern, body_buf, 65536u);
+                        else snprintf(body_buf, 65536u, "{\"http2\":\"ok\",\"alpn\":\"h2\"}");
+                        (void)mulk_web_send_h2_conn(&hc, sid, body_buf, ack, 1);
+                        (void)shutdown(hfd, SHUT_WR);
+                    }
+                    close(hfd);
+                    break;
+                }
+                MulkH1Parsed hp;
+                if (!mulk_web_scan_h1_fast(s->req, s->fill, &hp)) break;
+                size_t msg_len = hp.valid ? (hp.hdr_bytes + hp.content_len) : hp.hdr_bytes;
+                if (hp.valid && msg_len > s->fill) break;
+                if (msg_len > s->fill) msg_len = s->fill;
+                char saved = s->req[msg_len];
+                s->req[msg_len] = '\0';
+                int ka = 1, handoff = 0;
+                (void)mulk_web_serve_fast_h1(
+                    s->fd, s->req, msg_len, &hp, w->rx_backend, w->workers, w->route_count,
+                    ka_timeout_s, ka_max, s->reqs++, body_buf, 65536u, resp, 73728u, &ka, &handoff
+                );
+                if (handoff) {
+                    int hfd = s->fd;
+                    size_t hfill = msg_len;
+                    s->req[msg_len] = saved;
+                    memcpy(handoff_req, s->req, s->fill);
+                    handoff_req[s->fill] = '\0';
+                    mulk_mux_del_fd(w->mux_fd, hfd);
+                    s->fd = -1;
+                    mulk_mux_close_slot(w->mux_fd, s, &active);
+                    int fl = fcntl(hfd, F_GETFL, 0);
+                    if (fl >= 0) (void)fcntl(hfd, F_SETFL, fl & ~O_NONBLOCK);
+                    mulk_web_set_sock_timeouts(hfd, w->timeout_ms);
+                    MulkWebConn hc = { hfd, NULL, w->timeout_ms };
+                    size_t carry_in = hfill;
+                    /* Fallback cleanly via handle_client style blocking protocol switch */
+                    char meth[16] = {0}, rpath[512] = {0}, rver[32] = "HTTP/1.1";
+                    char upg[64] = {0}, acc[128] = {0};
+                    mulk_web_parse_req_line(handoff_req, meth, sizeof(meth), rpath, sizeof(rpath), rver, sizeof(rver));
+                    char* rqm = strchr(rpath, '?');
+                    if (rqm) *rqm = '\0';
+                    int is_h2c = mulk_ws_extract_header(handoff_req, "Upgrade", upg, sizeof(upg)) && mulk_ws_find_ci(upg, "h2c") != NULL;
+                    int is_ws = mulk_ws_extract_header(handoff_req, "Upgrade", upg, sizeof(upg)) && mulk_ws_find_ci(upg, "websocket") != NULL;
+                    int is_sse = mulk_ws_extract_header(handoff_req, "Accept", acc, sizeof(acc)) && mulk_ws_find_ci(acc, "text/event-stream") != NULL;
+                    if (is_h2c) {
+                        MulkWebRoute* m2 = mulk_web_match_route(meth, rpath);
+                        if (m2) mulk_web_exec_route_capture(m2, meth, rpath, body_buf, 65536u);
+                        else snprintf(body_buf, 65536u, "{\"h2c\":\"upgraded\"}");
+                        static const char H2C_SW2[] = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nAlt-Svc: h3=\":443\"; ma=86400\r\n\r\n";
+                        (void)mulk_web_conn_send_all(&hc, H2C_SW2, sizeof(H2C_SW2) - 1u);
+                        (void)mulk_web_send_h2_conn(&hc, 1u, body_buf, 0, 1);
+                        (void)shutdown(hfd, SHUT_WR);
+                        close(hfd);
+                    } else if (is_ws) {
+                        const char* hs = mulk_ws_handshake_response(handoff_req);
+                        (void)mulk_web_conn_send_all(&hc, hs, strlen(hs));
+                        if (strstr(hs, "101 ") != NULL) {
+                            int64_t ch = mulk_ws_alloc_channel(rpath, hfd, 0);
+                            if (ch >= 0) {
+                                const char* inc = mulk_ws_recv_text(ch);
+                                MulkWebRoute* wr = mulk_web_match_route("WS", rpath);
+                                if (wr && wr->handler) wr->handler();
+                                char rep[640];
+                                if (inc[0]) {
+                                    char ep[256], ei[384];
+                                    mulk_web_json_escape(rpath, ep, sizeof(ep));
+                                    mulk_web_json_escape(inc, ei, sizeof(ei));
+                                    snprintf(rep, sizeof(rep), "{\"ws\":\"ok\",\"path\":\"%s\",\"echo\":\"%s\"}", ep, ei);
+                                } else snprintf(rep, sizeof(rep), "%s", (wr && wr->body[0]) ? wr->body : "{\"ws\":\"ok\"}");
+                                (void)mulk_ws_send_text(ch, rep);
+                                (void)mulk_ws_close(ch, 1000);
+                                hfd = -1;
+                            }
+                        }
+                        if (hfd >= 0) close(hfd);
+                    } else if (is_sse || mulk_web_match_route("SSE", rpath) != NULL) {
+                        MulkWebRoute* sr = mulk_web_match_route("SSE", rpath);
+                        char lhdr[64]; int64_t sid_since = 0;
+                        if (mulk_ws_extract_header(handoff_req, "Last-Event-ID", lhdr, sizeof(lhdr))) sid_since = strtoll(lhdr, NULL, 10);
+                        int64_t sid = sr ? sr->sse_stream : -1; int ts = 0;
+                        mulk_route_capture_buf[0] = '\0';
+                        if (sid < 0) { sid = mulk_sse_stream_open(rpath); ts = 1; if (sid >= 0) (void)mulk_sse_publish(sid, "ready", "{\"stream\":\"live\"}", 2500); }
+                        else if (sr && sr->handler) { mulk_route_capture_on = 1; sr->handler(); mulk_route_capture_on = 0; }
+                        const char* hdrs = mulk_sse_response_headers("");
+                        const char* evs = (mulk_route_capture_buf[0] && (strstr(mulk_route_capture_buf, "id:") || strstr(mulk_route_capture_buf, "event:") || strstr(mulk_route_capture_buf, "data:"))) ? mulk_route_capture_buf : ((sid >= 0) ? mulk_sse_poll_since(sid, sid_since) : "");
+                        (void)mulk_web_conn_send_all(&hc, hdrs, strlen(hdrs));
+                        if (evs[0]) (void)mulk_web_conn_send_all(&hc, evs, strlen(evs));
+                        if (ts && sid >= 0) (void)mulk_sse_stream_close(sid);
+                        close(hfd);
+                    } else {
+                        close(hfd);
+                    }
+                    (void)carry_in;
+                    break;
+                }
+                s->req[msg_len] = saved;
+                if (!ka) {
+                    mulk_mux_close_slot(w->mux_fd, s, &active);
+                    break;
+                }
+                if (s->fill > msg_len) {
+                    memmove(s->req, s->req + msg_len, s->fill - msg_len);
+                    s->fill -= msg_len;
+                } else {
+                    s->fill = 0;
+                }
+            }
+            if (s->in_use && (closed_peer || eof_flag)) {
+                mulk_mux_close_slot(w->mux_fd, s, &active);
+            }
+        }
+        if (active > 0 && w->timeout_ms > 0) {
+            for (int i = 0; i < MULK_WORKER_MAX_SLOTS; ++i) {
+                if (slots[i].in_use && (now_ms - slots[i].last_ms) > (int64_t)w->timeout_ms) {
+                    mulk_mux_close_slot(w->mux_fd, &slots[i], &active);
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < MULK_WORKER_MAX_SLOTS; ++i) {
+        if (slots[i].in_use) mulk_mux_close_slot(w->mux_fd, &slots[i], &active);
+    }
+    free(slots);
+    free(body_buf);
+    free(resp);
+    free(handoff_req);
+    return NULL;
+}
 
 static void* mulk_web_worker_main(void* arg) {
     MulkServePool* pool = (MulkServePool*)arg;
@@ -1357,8 +2141,11 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
     (void)signal(SIGTERM, mulk_web_on_signal);
     (void)signal(SIGINT, mulk_web_on_signal);
     (void)signal(SIGPIPE, SIG_IGN);
+    mulk_web_refresh_log_flag();
     int64_t srv = mulk_ws_listen_local(port);
     if (srv < 0) return -1;
+    int srv_fl = fcntl((int)srv, F_GETFL, 0);
+    if (srv_fl >= 0) (void)fcntl((int)srv, F_SETFL, srv_fl | O_NONBLOCK);
     int64_t actual_port = mulk_ws_bound_port(srv);
     const char* rx_backend = mulk_web_reactor_backend();
     const char* bind_host = getenv("MULK_HTTP_HOST");
@@ -1402,13 +2189,130 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
     );
     fflush(stdout);
 
+    int route_cnt = mulk_web_count_routes();
+    int64_t handled = 0;
+
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__linux__)
+    int use_mux = (tls_ctx == NULL);
+#else
+    int use_mux = 0;
+#endif
+
+    if (use_mux) {
+        MulkMuxWorker* mws = (MulkMuxWorker*)calloc((size_t)workers, sizeof(MulkMuxWorker));
+        pthread_t tids[64];
+        int spawned = 0;
+        for (int i = 0; i < workers; ++i) {
+            memset(&mws[i], 0, sizeof(MulkMuxWorker));
+#if defined(__APPLE__) || defined(__FreeBSD__)
+            mws[i].mux_fd = kqueue();
+#elif defined(__linux__)
+            mws[i].mux_fd = epoll_create1(EPOLL_CLOEXEC);
+#else
+            mws[i].mux_fd = -1;
+#endif
+            mws[i].wake[0] = -1; mws[i].wake[1] = -1;
+            if (mws[i].mux_fd < 0 || pipe(mws[i].wake) != 0) {
+                use_mux = 0;
+                break;
+            }
+            int f0 = fcntl(mws[i].wake[0], F_GETFL, 0); if (f0 >= 0) (void)fcntl(mws[i].wake[0], F_SETFL, f0 | O_NONBLOCK);
+            int f1 = fcntl(mws[i].wake[1], F_GETFL, 0); if (f1 >= 0) (void)fcntl(mws[i].wake[1], F_SETFL, f1 | O_NONBLOCK);
+            pthread_mutex_init(&mws[i].mu, NULL);
+            atomic_init(&mws[i].wake_pending, 0);
+            mws[i].rx_backend = rx_backend;
+            mws[i].workers = workers;
+            mws[i].route_count = route_cnt;
+            mws[i].timeout_ms = timeout_ms;
+            mws[i].drain_active = (max_conns > 0) ? 1 : 0;
+            if (pthread_create(&tids[i], NULL, mulk_web_mux_worker_main, &mws[i]) == 0) spawned++;
+        }
+        if (use_mux && spawned == workers) {
+            int rr = 0;
+            while (!atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire) &&
+                   (max_conns <= 0 || handled < max_conns)) {
+                int pr = mulk_reactor_wait_fd(mulk_web_reactor_handle, (int)srv, 100);
+                if (atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire)) break;
+                if (pr <= 0) continue;
+                int batch_fds[64][64];
+                int batch_cnt[64] = {0};
+                int total_batch = 0;
+                while ((max_conns <= 0 || handled < max_conns) && total_batch < 256) {
+                    int wi = rr % spawned;
+                    if (batch_cnt[wi] >= 64) break;
+                    int cli = accept((int)srv, NULL, NULL);
+                    if (cli < 0) break;
+                    int yes = 1;
+                    (void)setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+                    int cfl = fcntl(cli, F_GETFL, 0);
+                    if (cfl >= 0) (void)fcntl(cli, F_SETFL, cfl | O_NONBLOCK);
+                    rr++;
+                    batch_fds[wi][batch_cnt[wi]++] = cli;
+                    total_batch++;
+                    handled++;
+                }
+                for (int wi = 0; wi < spawned; ++wi) {
+                    int n = batch_cnt[wi];
+                    if (n == 0) continue;
+                    MulkMuxWorker* tw = &mws[wi];
+                    pthread_mutex_lock(&tw->mu);
+                    for (int k = 0; k < n; ++k) {
+                        if (tw->pcount >= 512) {
+                            close(batch_fds[wi][k]);
+                        } else {
+                            tw->pending[tw->ptail] = batch_fds[wi][k];
+                            tw->ptail = (tw->ptail + 1) % 512;
+                            tw->pcount++;
+                        }
+                    }
+                    pthread_mutex_unlock(&tw->mu);
+                    if (atomic_exchange_explicit(&tw->wake_pending, 1, memory_order_acq_rel) == 0) {
+                        char b = 1; (void)write(tw->wake[1], &b, 1);
+                    }
+                }
+            }
+            for (int i = 0; i < spawned; ++i) {
+                pthread_mutex_lock(&mws[i].mu);
+                mws[i].shutdown = 1;
+                pthread_mutex_unlock(&mws[i].mu);
+                char b = 1; (void)write(mws[i].wake[1], &b, 1);
+            }
+            for (int i = 0; i < spawned; ++i) pthread_join(tids[i], NULL);
+            for (int i = 0; i < workers; ++i) {
+                pthread_mutex_destroy(&mws[i].mu);
+                if (mws[i].wake[0] >= 0) close(mws[i].wake[0]);
+                if (mws[i].wake[1] >= 0) close(mws[i].wake[1]);
+                if (mws[i].mux_fd >= 0) close(mws[i].mux_fd);
+            }
+            free(mws);
+#ifdef MULK_TLS_RT_H
+            if (tls_ctx) mulk_tls_ctx_free((MulkTlsCtx*)tls_ctx);
+#endif
+            mulk_ws_close_listener(srv);
+            (void)mulk_web_reactor_close();
+            return handled;
+        }
+        for (int i = 0; i < spawned; ++i) {
+            pthread_mutex_lock(&mws[i].mu); mws[i].shutdown = 1; pthread_mutex_unlock(&mws[i].mu);
+            if (mws[i].wake[1] >= 0) { char b = 1; (void)write(mws[i].wake[1], &b, 1); }
+            pthread_join(tids[i], NULL);
+        }
+        for (int i = 0; i < workers; ++i) {
+            if (mws[i].wake[0] >= 0) close(mws[i].wake[0]);
+            if (mws[i].wake[1] >= 0) close(mws[i].wake[1]);
+            if (mws[i].mux_fd >= 0) close(mws[i].mux_fd);
+        }
+        free(mws);
+    }
+
+    if (srv_fl >= 0) (void)fcntl((int)srv, F_SETFL, srv_fl);
     MulkServePool pool;
     memset(&pool, 0, sizeof(pool));
     pthread_mutex_init(&pool.mu, NULL);
     pthread_cond_init(&pool.cv, NULL);
     pool.rx_backend = rx_backend;
     pool.workers = workers;
-    pool.route_count = mulk_web_count_routes();
+    pool.route_count = route_cnt;
     pool.timeout_ms = timeout_ms;
     pool.tls_ctx = tls_ctx;
 
@@ -1418,7 +2322,6 @@ MULK_WEB_UNUSED static inline int64_t mulk_web_serve_live(int64_t port, int64_t 
         if (pthread_create(&tids[i], NULL, mulk_web_worker_main, &pool) == 0) spawned++;
     }
 
-    int64_t handled = 0;
     while (!atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire) &&
            (max_conns <= 0 || handled < max_conns)) {
         int pr = mulk_reactor_wait_fd(mulk_web_reactor_handle, (int)srv, 100);

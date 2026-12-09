@@ -44,7 +44,7 @@ task main
     // 3. MongoDB OP_MSG + BSON document store
     let opHex = mongoEncodeOpMsgHex("insert", "devices", "fleet_db", 7)
     assertEq(mongoVerifyOpMsgHex(opHex), 1)
-    let mg = mongoConnect("mongodb://127.0.0.1:27017/fleet_db")
+    let mg = mongoConnect("local://mongodb/fleet_db")
     assert(mg >= 0)
     assertEq(mongoInsertOne(mg, "devices", "dev_1", "{\"kind\":\"lidar\",\"hz\":20}"), 1)
     assert(strContains(mongoFindOne(mg, "devices", "_id", "dev_1"), "lidar"))

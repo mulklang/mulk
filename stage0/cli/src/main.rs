@@ -1117,6 +1117,14 @@ fn triple_to_zig_target(triple: &str) -> Option<&'static str> {
     match triple {
         "x86_64-unknown-linux-gnu" => Some("x86_64-linux-gnu"),
         "aarch64-unknown-linux-gnu" => Some("aarch64-linux-gnu"),
+        "x86_64-unknown-linux-musl" => Some("x86_64-linux-musl"),
+        "aarch64-unknown-linux-musl" => Some("aarch64-linux-musl"),
+        "x86_64-unknown-freebsd" => Some("x86_64-freebsd"),
+        "aarch64-unknown-freebsd" => Some("aarch64-freebsd"),
+        "x86_64-pc-windows-msvc" => Some("x86_64-windows-msvc"),
+        "x86_64-pc-windows-gnu" => Some("x86_64-windows-gnu"),
+        "aarch64-pc-windows-msvc" => Some("aarch64-windows-msvc"),
+        "aarch64-pc-windows-gnu" => Some("aarch64-windows-gnu"),
         "riscv64-unknown-linux-gnu" => Some("riscv64-linux-gnu"),
         "thumbv8m.main-none-eabi" => Some("thumb-freestanding-eabi"),
         "riscv32-unknown-none-elf" => Some("riscv32-freestanding-none"),
@@ -1130,10 +1138,33 @@ fn triple_gcc_candidates(triple: &str) -> &'static [&'static str] {
     match triple {
         "x86_64-unknown-linux-gnu" => &["x86_64-linux-gnu-gcc", "x86_64-unknown-linux-gnu-gcc"],
         "aarch64-unknown-linux-gnu" => &["aarch64-linux-gnu-gcc", "aarch64-unknown-linux-gnu-gcc"],
+        "x86_64-unknown-linux-musl" => &["x86_64-linux-musl-gcc", "musl-gcc"],
+        "aarch64-unknown-linux-musl" => &["aarch64-linux-musl-gcc"],
+        "x86_64-unknown-freebsd" => &["x86_64-unknown-freebsd-gcc", "x86_64-freebsd-gcc"],
+        "aarch64-unknown-freebsd" => &["aarch64-unknown-freebsd-gcc", "aarch64-freebsd-gcc"],
+        "x86_64-pc-windows-gnu" => &["x86_64-w64-mingw32-gcc"],
+        "aarch64-pc-windows-gnu" => &["aarch64-w64-mingw32-gcc"],
         "riscv64-unknown-linux-gnu" => &["riscv64-linux-gnu-gcc", "riscv64-unknown-linux-gnu-gcc"],
         "thumbv8m.main-none-eabi" => &["arm-none-eabi-gcc"],
         "riscv32-unknown-none-elf" => &["riscv32-unknown-elf-gcc", "riscv64-unknown-elf-gcc"],
         _ => &[],
+    }
+}
+
+fn append_target_link_libs(cmd: &mut Command, triple: &str) {
+    if triple.contains("-none-") {
+        return;
+    }
+    if triple.contains("windows") {
+        if triple.contains("-gnu") {
+            cmd.arg("-lm").arg("-lpthread");
+        }
+        cmd.arg("-lws2_32").arg("-ladvapi32").arg("-lkernel32");
+        return;
+    }
+    cmd.arg("-lm").arg("-lpthread");
+    if triple.contains("linux") && !triple.contains("musl") {
+        cmd.arg("-ldl");
     }
 }
 
@@ -1487,15 +1518,68 @@ fn build_native_inner(
     let opt_flag = if release { "-O3" } else { "-O1" };
     let host_triple = resolve_target_triple(None);
     let requested_triple = target.map(|t| resolve_target_triple(Some(t)));
-    let is_cross = requested_triple.is_some_and(|t| t != host_triple);
     let env_linker = std::env::var("MULK_LINKER").ok();
-    let effective_linker = linker_opt.or(env_linker.as_deref());
+    let effective_linker = linker_opt.or(env_linker.as_deref()).filter(|s| !s.is_empty());
     let env_sysroot = std::env::var("MULK_SYSROOT").ok();
-    let effective_sysroot = sysroot_opt.or(env_sysroot.as_deref());
+    let effective_sysroot = sysroot_opt.or(env_sysroot.as_deref()).filter(|s| !s.is_empty());
+    let is_cross = requested_triple.is_some_and(|t| t != host_triple) || effective_linker.is_some();
 
     let mut compiler_label = cc.to_string();
-    let status = if is_cross {
-        let triple = requested_triple.unwrap();
+    let status = if requested_triple == Some("universal-apple-darwin") {
+        let has_lipo = Command::new("lipo")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok();
+        if !host_triple.contains("apple-darwin") || !has_lipo {
+            eprintln!(
+                "error: target `universal-apple-darwin` requires a macOS host with Xcode `lipo` (host is `{}`)",
+                host_triple
+            );
+            return Err(ExitCode::FAILURE);
+        }
+        let wants_obj_only = emit_llvm
+            || bin_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "o" || e == "obj");
+        let arm_out = cache_dir.join(format!("{}.arm64.slice", stem));
+        let x86_out = cache_dir.join(format!("{}.x86_64.slice", stem));
+        let build_slice = |slice_triple: &str, out_path: &Path| -> std::io::Result<std::process::ExitStatus> {
+            let mut cmd = Command::new(cc);
+            configure_common_c_flags(&mut cmd, opt_flag, debug_info, &search_roots);
+            cmd.arg(format!("--target={}", slice_triple));
+            if let Some(sr) = effective_sysroot {
+                cmd.arg(format!("--sysroot={}", sr));
+            }
+            if wants_obj_only {
+                cmd.arg("-c");
+            } else {
+                append_target_link_libs(&mut cmd, slice_triple);
+            }
+            cmd.arg(&c_compile_path).arg("-o").arg(out_path).status()
+        };
+        let s_arm = build_slice("arm64-apple-darwin", &arm_out);
+        let s_x86 = match s_arm {
+            Ok(st) if st.success() => build_slice("x86_64-apple-darwin", &x86_out),
+            other => other,
+        };
+        let res = match s_x86 {
+            Ok(st) if st.success() => Command::new("lipo")
+                .arg("-create")
+                .arg(&arm_out)
+                .arg(&x86_out)
+                .arg("-output")
+                .arg(&bin_path)
+                .status(),
+            other => other,
+        };
+        let _ = fs::remove_file(&arm_out);
+        let _ = fs::remove_file(&x86_out);
+        res
+    } else if is_cross {
+        let triple = requested_triple.unwrap_or(host_triple);
         let wants_obj_only = emit_llvm
             || bin_path
                 .extension()
@@ -1531,32 +1615,40 @@ fn build_native_inner(
                     let mut cmd = Command::new(&bin);
                     configure_common_c_flags(&mut cmd, opt_flag, debug_info, &search_roots);
                     cmd.arg(format!("--target={}", triple));
+                    let is_musl = triple.contains("musl");
+                    if is_musl {
+                        cmd.arg("-static");
+                    }
                     if let Some(sr) = effective_sysroot {
                         cmd.arg(format!("--sysroot={}", sr));
+                        if triple.contains("linux") && !triple.contains("-none-") && !is_musl {
+                            cmd.arg(format!("-Wl,-rpath,{}/usr/lib", sr))
+                                .arg(format!("-Wl,-rpath,{}/lib", sr));
+                        }
                     }
                     if use_lld {
                         cmd.arg("-fuse-ld=lld");
                     }
-                    if !triple.contains("-none-") {
-                        cmd.arg("-lm").arg("-lpthread");
-                        if triple.contains("linux") {
-                            cmd.arg("-ldl");
-                        }
-                    }
+                    append_target_link_libs(&mut cmd, triple);
                     cmd.arg(&c_compile_path).arg("-o").arg(&bin_path).status()
                 }
                 CrossLinkerSpec::TargetGcc { bin } => {
                     compiler_label = bin.clone();
                     let mut cmd = Command::new(&bin);
                     configure_common_c_flags(&mut cmd, opt_flag, debug_info, &search_roots);
+                    let is_musl = triple.contains("musl");
+                    if is_musl {
+                        cmd.arg("-static");
+                    }
                     if let Some(sr) = effective_sysroot {
                         cmd.arg(format!("--sysroot={}", sr));
+                        if triple.contains("linux") && !triple.contains("-none-") && !is_musl {
+                            cmd.arg(format!("-Wl,-rpath,{}/usr/lib", sr))
+                                .arg(format!("-Wl,-rpath,{}/lib", sr));
+                        }
                     }
                     if !triple.contains("-none-") {
-                        cmd.arg("-lm").arg("-lpthread");
-                        if triple.contains("linux") {
-                            cmd.arg("-ldl");
-                        }
+                        append_target_link_libs(&mut cmd, triple);
                     } else if effective_sysroot.is_none() {
                         cmd.arg("-nostdlib");
                     }
@@ -1567,15 +1659,14 @@ fn build_native_inner(
                     let mut cmd = Command::new(&bin);
                     cmd.arg("cc").arg("-target").arg(&zig_target);
                     configure_common_c_flags(&mut cmd, opt_flag, debug_info, &search_roots);
+                    let is_musl = triple.contains("musl");
+                    if is_musl {
+                        cmd.arg("-static");
+                    }
                     if let Some(sr) = effective_sysroot {
                         cmd.arg(format!("--sysroot={}", sr));
                     }
-                    if !triple.contains("-none-") {
-                        cmd.arg("-lm").arg("-lpthread");
-                        if triple.contains("linux") {
-                            cmd.arg("-ldl");
-                        }
-                    }
+                    append_target_link_libs(&mut cmd, triple);
                     cmd.arg(&c_compile_path).arg("-o").arg(&bin_path).status()
                 }
                 CrossLinkerSpec::RawLinker { bin } => {
@@ -1680,11 +1771,14 @@ fn build_native_inner(
                 }
                 if let Some(sr) = effective_sysroot {
                     link_cmd.arg(format!("--sysroot={}", sr));
+                    if cfg!(target_os = "linux") {
+                        link_cmd
+                            .arg(format!("-Wl,-rpath,{}/usr/lib", sr))
+                            .arg(format!("-Wl,-rpath,{}/lib", sr));
+                    }
                 }
-                link_cmd.arg(&cached_obj).arg("-lm").arg("-lpthread");
-                if cfg!(target_os = "linux") {
-                    link_cmd.arg("-ldl");
-                }
+                link_cmd.arg(&cached_obj);
+                append_target_link_libs(&mut link_cmd, host_triple);
                 link_cmd.arg("-o").arg(&bin_path).status()
             }
             Ok(()) => {
@@ -1692,15 +1786,18 @@ fn build_native_inner(
                 configure_common_c_flags(&mut cc_cmd, opt_flag, debug_info, &search_roots);
                 if let Some(sr) = effective_sysroot {
                     cc_cmd.arg(format!("--sysroot={}", sr));
+                    if cfg!(target_os = "linux") {
+                        cc_cmd
+                            .arg(format!("-Wl,-rpath,{}/usr/lib", sr))
+                            .arg(format!("-Wl,-rpath,{}/lib", sr));
+                    }
                 }
                 cc_cmd.arg("-Wall").arg("-Wextra");
                 if std::env::var_os("MULK_C_NO_WERROR").is_none() {
                     cc_cmd.arg("-Werror");
                 }
-                cc_cmd.arg(&c_compile_path).arg("-lm").arg("-lpthread");
-                if cfg!(target_os = "linux") {
-                    cc_cmd.arg("-ldl");
-                }
+                cc_cmd.arg(&c_compile_path);
+                append_target_link_libs(&mut cc_cmd, host_triple);
                 cc_cmd.arg("-o").arg(&bin_path).status()
             }
             Err(e) => Err(e),

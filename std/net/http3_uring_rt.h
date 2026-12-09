@@ -99,22 +99,25 @@ MULK_NET_UNUSED static inline int64_t mulk_auth_verify_bearer_hs256(
 MULK_NET_UNUSED static inline const char* mulk_auth_sign_jwt_hs256(
     const char* header_json, const char* payload_json, const char* secret_key
 ) {
-    static char token_slots[4][1024];
-    static size_t slot_idx = 0;
+    static _Thread_local char token_slots[4][1024];
+    static _Thread_local size_t slot_idx = 0;
     char* out = token_slots[slot_idx];
     slot_idx = (slot_idx + 1u) % 4u;
     out[0] = '\0';
     if (!header_json || !payload_json || !secret_key) return out;
 
-    char h64[256], p64[512], sig64[64];
-    mulk_b64url_encode((const uint8_t*)header_json, strlen(header_json), h64, sizeof(h64));
-    mulk_b64url_encode((const uint8_t*)payload_json, strlen(payload_json), p64, sizeof(p64));
-    snprintf(out, 900u, "%s.%s", h64, p64);
+    size_t hlen = mulk_b64url_encode((const uint8_t*)header_json, strlen(header_json), out, 400u);
+    if (hlen + 2u >= 1024u) return out;
+    out[hlen] = '.';
+    size_t plen = mulk_b64url_encode((const uint8_t*)payload_json, strlen(payload_json), out + hlen + 1u, 900u - hlen);
+    size_t slen = hlen + 1u + plen;
+    if (slen + 50u >= 1024u) { out[slen] = '\0'; return out; }
 
     uint8_t mac[32];
-    mulk_hmac_sha256((const uint8_t*)secret_key, strlen(secret_key), (const uint8_t*)out, strlen(out), mac);
-    mulk_b64url_encode(mac, 32u, sig64, sizeof(sig64));
-    snprintf(out, 1024u, "%s.%s.%s", h64, p64, sig64);
+    mulk_hmac_sha256((const uint8_t*)secret_key, strlen(secret_key), (const uint8_t*)out, slen, mac);
+    out[slen] = '.';
+    size_t siglen = mulk_b64url_encode(mac, 32u, out + slen + 1u, 1024u - (slen + 1u));
+    out[slen + 1u + siglen] = '\0';
     return out;
 }
 

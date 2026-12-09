@@ -15,6 +15,7 @@ enum Arch {
 enum ObjFormat {
     MachO,
     Elf,
+    Coff,
 }
 
 struct CodeSymbol {
@@ -40,6 +41,8 @@ pub fn emit_native_object(main_module: &Module, target: Option<&str>) -> Vec<u8>
     let arch = detect_arch(triple);
     let fmt = if triple.contains("darwin") || triple.contains("macos") {
         ObjFormat::MachO
+    } else if triple.contains("windows") {
+        ObjFormat::Coff
     } else {
         ObjFormat::Elf
     };
@@ -54,6 +57,7 @@ pub fn emit_native_object(main_module: &Module, target: Option<&str>) -> Vec<u8>
     match fmt {
         ObjFormat::MachO => build_macho_64(&text, &symbols, arch),
         ObjFormat::Elf => build_elf_64(&text, &symbols, arch),
+        ObjFormat::Coff => build_coff_64(&text, &symbols, arch),
     }
 }
 
@@ -1935,5 +1939,71 @@ fn build_elf_64_exec(text: &[u8], start_offset: usize, arch: Arch) -> Vec<u8> {
     out.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
 
     out.extend_from_slice(text);
+    out
+}
+
+/// Emits a standard 64-bit Windows PE/COFF relocatable object (`.obj`) for x86_64 or ARM64.
+fn build_coff_64(text: &[u8], symbols: &[CodeSymbol], arch: Arch) -> Vec<u8> {
+    let machine: u16 = match arch {
+        Arch::X86_64 => 0x8664,  // IMAGE_FILE_MACHINE_AMD64
+        Arch::Arm64 => 0xAA64,   // IMAGE_FILE_MACHINE_ARM64
+        Arch::RiscV64 => 0x5064, // IMAGE_FILE_MACHINE_RISCV64
+    };
+    let text_padded_len = align_up(text.len().max(4), 4);
+    let hdr_size = 20usize + 40usize;
+    let symtab_off = hdr_size + text_padded_len;
+
+    // COFF string table starts with a 4-byte total length (including those 4 bytes)
+    let mut strtab: Vec<u8> = vec![4, 0, 0, 0];
+    let mut sym_records: Vec<u8> = Vec::with_capacity(symbols.len() * 18);
+    for sym in symbols {
+        let name_bytes = sym.name.as_bytes();
+        if name_bytes.len() <= 8 {
+            let mut short = [0u8; 8];
+            short[..name_bytes.len()].copy_from_slice(name_bytes);
+            sym_records.extend_from_slice(&short);
+        } else {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(name_bytes);
+            strtab.push(0);
+            sym_records.extend_from_slice(&0u32.to_le_bytes());
+            sym_records.extend_from_slice(&off.to_le_bytes());
+        }
+        sym_records.extend_from_slice(&(sym.offset as u32).to_le_bytes());
+        let sect_num: i16 = if sym.is_undef { 0 } else { 1 };
+        sym_records.extend_from_slice(&sect_num.to_le_bytes());
+        sym_records.extend_from_slice(&0x0020u16.to_le_bytes()); // IMAGE_SYM_DTYPE_FUNCTION
+        sym_records.push(2); // IMAGE_SYM_CLASS_EXTERNAL
+        sym_records.push(0); // NumberOfAuxSymbols
+    }
+    let strtab_len = strtab.len() as u32;
+    strtab[0..4].copy_from_slice(&strtab_len.to_le_bytes());
+
+    let mut out = Vec::with_capacity(symtab_off + sym_records.len() + strtab.len());
+    // IMAGE_FILE_HEADER (20 bytes)
+    out.extend_from_slice(&machine.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    out.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    out.extend_from_slice(&(symtab_off as u32).to_le_bytes()); // PointerToSymbolTable
+    out.extend_from_slice(&(symbols.len() as u32).to_le_bytes()); // NumberOfSymbols
+    out.extend_from_slice(&0u16.to_le_bytes()); // SizeOfOptionalHeader
+    out.extend_from_slice(&0u16.to_le_bytes()); // Characteristics
+
+    // IMAGE_SECTION_HEADER ".text" (40 bytes)
+    out.extend_from_slice(b".text\0\0\0");
+    out.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
+    out.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes()); // SizeOfRawData
+    out.extend_from_slice(&(hdr_size as u32).to_le_bytes()); // PointerToRawData
+    out.extend_from_slice(&0u32.to_le_bytes()); // PointerToRelocations
+    out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
+    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfRelocations
+    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
+    out.extend_from_slice(&0x6050_0020u32.to_le_bytes()); // CODE | EXECUTE | READ | ALIGN_16BYTES
+
+    out.extend_from_slice(text);
+    out.resize(hdr_size + text_padded_len, 0);
+    out.extend_from_slice(&sym_records);
+    out.extend_from_slice(&strtab);
     out
 }

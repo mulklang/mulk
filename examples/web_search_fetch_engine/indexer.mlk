@@ -52,7 +52,7 @@ test "Hybrid indexer frontier deduplication, Mongo archive, BM25, VectorDB & sni
     let body = "Zero-heap real-time HTTP/3 QPACK framing with static WCET loops and CAN-FD motor actuation."
     let snip = buildSnippet(body, "QPACK loops")
     assert(strContains(snip, "QPACK"))
-    let m = mongoConnect("mongodb://127.0.0.1:27017/web_idx_test")
+    let m = mongoConnect("local://mongodb/web_idx_test")
     assert(m >= 0)
     assertEq(storeCrawledPage(m, "cid_robotics", "{\"url\":\"https://docs.mulklang.org/docs/robotics\",\"title\":\"Robotics HTTP/3\"}"), 1)
     assertEq(mongoCount(m, "pages"), 1)

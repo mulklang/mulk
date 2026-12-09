@@ -46,3 +46,25 @@ func deleteFile(path: str) -> bool
 {
     return mulk_fs_delete(path)
 }
+
+func fsMkdirAll(path: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_mkdir_all(path) + (fs - fs)
+}
+
+func fsRename(srcPath: str, dstPath: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_rename(srcPath, dstPath) + (fs - fs)
+}
+
+func fsListDir(path: str) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    let _ = fs
+    return mulk_fs_list_dir(path)
+}

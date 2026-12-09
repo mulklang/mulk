@@ -1,0 +1,6 @@
+suite,title,lang,compile_ms,binary_bytes,p50_ms,mean_ms,min_ms,p95_ms,p99_ms,rss_mb,val,unit,checksum
+08_parallel_sync,Multi-Core Parallel Fan-Out & Atomic Contention (8 workers),mulk_c23,138.7,52552,14.18,15.298,13.453,18.389,25.429,1.8,28208744.710860368,ops/s,400000
+08_parallel_sync,Multi-Core Parallel Fan-Out & Atomic Contention (8 workers),c,64.3,33760,18.115,19.18,16.551,22.341,23.695,1.77,19093078.8,ops/s,400000
+08_parallel_sync,Multi-Core Parallel Fan-Out & Atomic Contention (8 workers),rust,1929.5,514872,14.484,15.197,13.345,18.126,19.034,1.97,29050941.3,ops/s,400000
+08_parallel_sync,Multi-Core Parallel Fan-Out & Atomic Contention (8 workers),go,181.4,2510098,14.254,15.393,13.627,20.108,22.495,5.0,28421707.1,ops/s,400000
+08_parallel_sync,Multi-Core Parallel Fan-Out & Atomic Contention (8 workers),python,0.0,712,88.591,88.605,87.347,89.975,90.008,15.58,4567772.2,ops/s,400000

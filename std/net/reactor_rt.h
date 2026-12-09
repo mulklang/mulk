@@ -1,17 +1,25 @@
 // std/net/reactor_rt.h
-// Zero-heap OS-adaptive non-blocking reactor: io_uring / epoll (Linux) & kqueue (macOS/BSD)
+// Zero-heap OS-adaptive non-blocking reactor: io_uring / epoll (Linux), kqueue (macOS/FreeBSD), IOCP (Windows)
 #ifndef MULK_REACTOR_RT_H
 #define MULK_REACTOR_RT_H
 
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#define MULK_HAS_IOCP 1
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/event.h>
 #include <sys/time.h>
@@ -96,6 +104,7 @@ struct mulk_io_timespec {
 };
 #endif
 #endif
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_RX_UNUSED __attribute__((unused))
@@ -110,6 +119,7 @@ typedef struct {
     uint64_t ticks;
     uint64_t events_handled;
     int uses_uring;
+    void* win_iocp;
     void* sq_ptr;
     size_t sq_sz;
     void* cq_ptr;
@@ -240,6 +250,16 @@ MULK_RX_UNUSED static inline int64_t mulk_reactor_open(void) {
             mulk_reactor_slots[i].fd = ep;
             snprintf(mulk_reactor_slots[i].backend, sizeof(mulk_reactor_slots[i].backend), "epoll");
             return (ep >= 0) ? (int64_t)i : -1;
+#elif defined(MULK_HAS_IOCP)
+            HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+            if (!iocp) {
+                mulk_reactor_slots[i].in_use = 0;
+                return -1;
+            }
+            mulk_reactor_slots[i].win_iocp = (void*)iocp;
+            mulk_reactor_slots[i].fd = 0;
+            snprintf(mulk_reactor_slots[i].backend, sizeof(mulk_reactor_slots[i].backend), "iocp");
+            return (int64_t)i;
 #else
             mulk_reactor_slots[i].fd = 0;
             snprintf(mulk_reactor_slots[i].backend, sizeof(mulk_reactor_slots[i].backend), "poll");
@@ -289,6 +309,17 @@ MULK_RX_UNUSED static inline int64_t mulk_reactor_timer_ms(int64_t handle, int64
         return (int64_t)n;
     }
     return -1;
+#elif defined(MULK_HAS_IOCP)
+    DWORD bytes = 0;
+    ULONG_PTR key = 0;
+    LPOVERLAPPED ov = NULL;
+    BOOL ok = GetQueuedCompletionStatus((HANDLE)slot->win_iocp, &bytes, &key, &ov, (DWORD)timeout_ms);
+    slot->ticks += 1;
+    if (ok) {
+        slot->events_handled += 1;
+        return 1;
+    }
+    return 0;
 #else
     (void)timeout_ms;
     slot->ticks += 1;
@@ -380,15 +411,34 @@ MULK_RX_UNUSED static inline int mulk_reactor_wait_fd(int64_t handle, int fd, in
                 return n;
             }
         }
+#elif defined(MULK_HAS_IOCP)
+        WSAPOLLFD pfd;
+        pfd.fd = (SOCKET)(uintptr_t)fd;
+        pfd.events = POLLRDNORM;
+        pfd.revents = 0;
+        int n = WSAPoll(&pfd, 1, timeout_ms);
+        if (n >= 0) {
+            slot->ticks += 1;
+            slot->events_handled += (uint64_t)n;
+        }
+        return n;
 #else
         (void)slot;
 #endif
     }
+#if defined(_WIN32)
+    WSAPOLLFD pfd;
+    pfd.fd = (SOCKET)(uintptr_t)fd;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    return WSAPoll(&pfd, 1, timeout_ms);
+#else
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
     return poll(&pfd, 1, timeout_ms);
+#endif
 }
 
 MULK_RX_UNUSED static inline const char* mulk_reactor_backend_name(int64_t handle) {
@@ -396,6 +446,7 @@ MULK_RX_UNUSED static inline const char* mulk_reactor_backend_name(int64_t handl
     if (strcmp(mulk_reactor_slots[handle].backend, "kqueue") == 0) return "kqueue";
     if (strcmp(mulk_reactor_slots[handle].backend, "io_uring") == 0) return "io_uring";
     if (strcmp(mulk_reactor_slots[handle].backend, "epoll") == 0) return "epoll";
+    if (strcmp(mulk_reactor_slots[handle].backend, "iocp") == 0) return "iocp";
     return "poll";
 }
 
@@ -409,9 +460,16 @@ MULK_RX_UNUSED static inline int64_t mulk_reactor_close(int64_t handle) {
         if (slot->sq_ptr && slot->sq_ptr != MAP_FAILED) munmap(slot->sq_ptr, slot->sq_sz);
     }
 #endif
+#if defined(MULK_HAS_IOCP)
+    if (slot->win_iocp) {
+        CloseHandle((HANDLE)slot->win_iocp);
+        slot->win_iocp = NULL;
+    }
+#else
     if (slot->fd > 0) {
         close(slot->fd);
     }
+#endif
     memset(slot, 0, sizeof(MulkReactorSlot));
     return 0;
 }

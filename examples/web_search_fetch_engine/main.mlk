@@ -214,7 +214,7 @@ task main
     assert(strLen(sigV4) > 16)
     assertEq(dynamoClose(frontier), 0)
     // 5. Persist crawled documents in MongoDB archive
-    let mongo = mongoConnect("mongodb://127.0.0.1:27017/web_search_prod")
+    let mongo = mongoConnect("local://mongodb/web_search_prod")
     assert(mongo >= 0)
     assertEq(storeCrawledPage(mongo, idRob, "{\"url\":\"https://docs.mulklang.org/docs/robotics\",\"title\":\"Mulk Real-Time Robotics WCET\"}"), 1)
     assertEq(storeCrawledPage(mongo, idVec, "{\"url\":\"https://docs.mulklang.org/docs/vectordb\",\"title\":\"Zero-Heap VectorDB & Semantic Search\"}"), 1)

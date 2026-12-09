@@ -8,16 +8,33 @@ pub fn resolve_target_triple(target: Option<&str>) -> &'static str {
     match target {
         Some("x86_64-linux") | Some("x86_64-unknown-linux-gnu") => "x86_64-unknown-linux-gnu",
         Some("aarch64-linux") | Some("aarch64-unknown-linux-gnu") => "aarch64-unknown-linux-gnu",
+        Some("x86_64-linux-musl") | Some("x86_64-unknown-linux-musl") => "x86_64-unknown-linux-musl",
+        Some("aarch64-linux-musl") | Some("aarch64-unknown-linux-musl") => "aarch64-unknown-linux-musl",
+        Some("x86_64-freebsd") | Some("x86_64-unknown-freebsd") => "x86_64-unknown-freebsd",
+        Some("aarch64-freebsd") | Some("aarch64-unknown-freebsd") => "aarch64-unknown-freebsd",
+        Some("x86_64-windows") | Some("x86_64-pc-windows-msvc") => "x86_64-pc-windows-msvc",
+        Some("x86_64-windows-gnu") | Some("x86_64-pc-windows-gnu") => "x86_64-pc-windows-gnu",
+        Some("aarch64-windows") | Some("aarch64-pc-windows-msvc") => "aarch64-pc-windows-msvc",
+        Some("aarch64-windows-gnu") | Some("aarch64-pc-windows-gnu") => "aarch64-pc-windows-gnu",
         Some("thumbv8m") | Some("thumbv8m.main-none-eabi") => "thumbv8m.main-none-eabi",
         Some("riscv32") | Some("riscv32-unknown-none-elf") => "riscv32-unknown-none-elf",
         Some("riscv64") | Some("riscv64-unknown-linux-gnu") => "riscv64-unknown-linux-gnu",
         Some("aarch64-macos") | Some("arm64-apple-darwin") => "arm64-apple-darwin",
         Some("x86_64-macos") | Some("x86_64-apple-darwin") => "x86_64-apple-darwin",
+        Some("universal-macos") | Some("universal-apple-darwin") => "universal-apple-darwin",
         _ => {
             if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 "arm64-apple-darwin"
             } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
                 "x86_64-apple-darwin"
+            } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+                "aarch64-pc-windows-msvc"
+            } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+                "x86_64-pc-windows-msvc"
+            } else if cfg!(all(target_os = "freebsd", target_arch = "aarch64")) {
+                "aarch64-unknown-freebsd"
+            } else if cfg!(all(target_os = "freebsd", target_arch = "x86_64")) {
+                "x86_64-unknown-freebsd"
             } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
                 "aarch64-unknown-linux-gnu"
             } else {
@@ -254,7 +271,7 @@ impl LlvmGen {
         self.out.push_str("%MulkFn = type { ptr, ptr }\n");
         self.out.push_str("%MulkList = type { ptr, i64, i64 }\n");
         self.out
-            .push_str("%MulkMap = type { ptr, ptr, i64, i64 }\n");
+            .push_str("%MulkMap = type { ptr, ptr, i64, i64, ptr }\n");
         self.out.push_str("%MulkSet = type { ptr, i64, i64 }\n");
 
         // Emit MulkIR record struct and enum tagged-union types
@@ -733,35 +750,163 @@ entry:
         if self.needs_map_rt {
             h.push_str(
                 r#"
+define internal i64 @__mulk_map_hash(i64 %k, i1 %is_str) alwaysinline {
+entry:
+  br i1 %is_str, label %str_h, label %int_h
+str_h:
+  %sp = inttoptr i64 %k to ptr
+  %hp = alloca i64
+  store i64 -3750763034362895579, ptr %hp
+  %ip = alloca i64
+  store i64 0, ptr %ip
+  br label %sloop
+sloop:
+  %si = load i64, ptr %ip
+  %cp = getelementptr inbounds i8, ptr %sp, i64 %si
+  %cb = load i8, ptr %cp
+  %z = icmp eq i8 %cb, 0
+  br i1 %z, label %sdone, label %sstep
+sstep:
+  %ch = load i64, ptr %hp
+  %cb64 = zext i8 %cb to i64
+  %xh = xor i64 %ch, %cb64
+  %nh = mul i64 %xh, 1099511628211
+  store i64 %nh, ptr %hp
+  %nsi = add i64 %si, 1
+  store i64 %nsi, ptr %ip
+  br label %sloop
+sdone:
+  %fh = load i64, ptr %hp
+  ret i64 %fh
+int_h:
+  %s1 = lshr i64 %k, 30
+  %x1 = xor i64 %k, %s1
+  %m1 = mul i64 %x1, -4658895280553007687
+  %s2 = lshr i64 %m1, 27
+  %x2 = xor i64 %m1, %s2
+  ret i64 %x2
+}
+
 define internal ptr @__mulk_map_new() {
 entry:
-  %p = call ptr @calloc(i64 1, i64 32)
+  %p = call ptr @calloc(i64 1, i64 40)
   ret ptr %p
+}
+
+define internal void @__mulk_map_rehash(ptr %m, i64 %ncap, i1 %is_str) {
+entry:
+  %nk = call ptr @calloc(i64 %ncap, i64 8)
+  %nv = call ptr @calloc(i64 %ncap, i64 8)
+  %ns = call ptr @calloc(i64 %ncap, i64 1)
+  %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %cap_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 3
+  %sp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 4
+  %ok = load ptr, ptr %kp_p
+  %ov = load ptr, ptr %vp_p
+  %ocap = load i64, ptr %cap_p
+  %os = load ptr, ptr %sp_p
+  %mask = sub i64 %ncap, 1
+  %ip = alloca i64
+  store i64 0, ptr %ip
+  br label %rloop
+rloop:
+  %i = load i64, ptr %ip
+  %cond = icmp slt i64 %i, %ocap
+  br i1 %cond, label %rbody, label %rdone
+rbody:
+  %osp = getelementptr inbounds i8, ptr %os, i64 %i
+  %ost = load i8, ptr %osp
+  %occ = icmp eq i8 %ost, 1
+  br i1 %occ, label %rmove, label %rnext
+rmove:
+  %okp = getelementptr inbounds i64, ptr %ok, i64 %i
+  %ovp = getelementptr inbounds i64, ptr %ov, i64 %i
+  %mk = load i64, ptr %okp
+  %mv = load i64, ptr %ovp
+  %h0 = call i64 @__mulk_map_hash(i64 %mk, i1 %is_str)
+  %idxp = alloca i64
+  %idx0 = and i64 %h0, %mask
+  store i64 %idx0, ptr %idxp
+  br label %ploop
+ploop:
+  %pidx = load i64, ptr %idxp
+  %nsp = getelementptr inbounds i8, ptr %ns, i64 %pidx
+  %nst = load i8, ptr %nsp
+  %nocc = icmp eq i8 %nst, 1
+  br i1 %nocc, label %pnext, label %pwrite
+pnext:
+  %p1 = add i64 %pidx, 1
+  %p2 = and i64 %p1, %mask
+  store i64 %p2, ptr %idxp
+  br label %ploop
+pwrite:
+  %nkp = getelementptr inbounds i64, ptr %nk, i64 %pidx
+  %nvp = getelementptr inbounds i64, ptr %nv, i64 %pidx
+  store i64 %mk, ptr %nkp
+  store i64 %mv, ptr %nvp
+  store i8 1, ptr %nsp
+  br label %rnext
+rnext:
+  %ni = add i64 %i, 1
+  store i64 %ni, ptr %ip
+  br label %rloop
+rdone:
+  call void @free(ptr %ok)
+  call void @free(ptr %ov)
+  call void @free(ptr %os)
+  store ptr %nk, ptr %kp_p
+  store ptr %nv, ptr %vp_p
+  store ptr %ns, ptr %sp_p
+  store i64 %ncap, ptr %cap_p
+  ret void
 }
 
 define internal i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str) {
 entry:
-  %len_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 2
-  %len = load i64, ptr %len_p
+  %cap_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 3
+  %cap = load i64, ptr %cap_p
+  %empty_m = icmp sle i64 %cap, 0
+  br i1 %empty_m, label %miss, label %start
+start:
   %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %sp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 4
   %keys = load ptr, ptr %kp_p
-  %ip = alloca i64
-  store i64 0, ptr %ip
+  %states = load ptr, ptr %sp_p
+  %mask = sub i64 %cap, 1
+  %h = call i64 @__mulk_map_hash(i64 %k, i1 %is_str)
+  %idx0 = and i64 %h, %mask
+  %idxp = alloca i64
+  %cntp = alloca i64
+  store i64 %idx0, ptr %idxp
+  store i64 0, ptr %cntp
   br label %loop
 loop:
-  %i = load i64, ptr %ip
-  %cond = icmp slt i64 %i, %len
+  %cnt = load i64, ptr %cntp
+  %cond = icmp slt i64 %cnt, %cap
   br i1 %cond, label %body, label %miss
 body:
-  %slot = getelementptr inbounds i64, ptr %keys, i64 %i
+  %idx = load i64, ptr %idxp
+  %st_p = getelementptr inbounds i8, ptr %states, i64 %idx
+  %st = load i8, ptr %st_p
+  %is0 = icmp eq i8 %st, 0
+  br i1 %is0, label %miss, label %chk
+chk:
+  %is1 = icmp eq i8 %st, 1
+  br i1 %is1, label %cmpk, label %next
+cmpk:
+  %slot = getelementptr inbounds i64, ptr %keys, i64 %idx
   %ck = load i64, ptr %slot
   %eq = call i1 @__mulk_eq(i64 %ck, i64 %k, i1 %is_str)
   br i1 %eq, label %hit, label %next
 hit:
-  ret i64 %i
+  ret i64 %idx
 next:
-  %ni = add i64 %i, 1
-  store i64 %ni, ptr %ip
+  %nidx = add i64 %idx, 1
+  %midx = and i64 %nidx, %mask
+  store i64 %midx, ptr %idxp
+  %ncnt = add i64 %cnt, 1
+  store i64 %ncnt, ptr %cntp
   br label %loop
 miss:
   ret i64 -1
@@ -769,47 +914,77 @@ miss:
 
 define internal void @__mulk_map_set(ptr %m, i64 %k, i64 %v, i1 %is_str) {
 entry:
-  %idx = call i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str)
-  %found = icmp sge i64 %idx, 0
-  br i1 %found, label %upd, label %ins
-upd:
-  %vp_p0 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
-  %vals0 = load ptr, ptr %vp_p0
-  %vs0 = getelementptr inbounds i64, ptr %vals0, i64 %idx
-  store i64 %v, ptr %vs0
-  ret void
-ins:
   %len_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 2
   %cap_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 3
-  %len = load i64, ptr %len_p
-  %cap = load i64, ptr %cap_p
-  %full = icmp sge i64 %len, %cap
-  br i1 %full, label %grow, label %write
+  %len0 = load i64, ptr %len_p
+  %cap0 = load i64, ptr %cap_p
+  %l2 = mul i64 %len0, 2
+  %full = icmp sge i64 %l2, %cap0
+  br i1 %full, label %grow, label %probe_init
 grow:
-  %is0 = icmp eq i64 %cap, 0
-  %dcap = mul i64 %cap, 2
-  %ncap = select i1 %is0, i64 8, i64 %dcap
-  %bytes = mul i64 %ncap, 8
-  %kp_p0 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
-  %vp_p1 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
-  %ok = load ptr, ptr %kp_p0
-  %ov = load ptr, ptr %vp_p1
-  %nk = call ptr @realloc(ptr %ok, i64 %bytes)
-  %nv = call ptr @realloc(ptr %ov, i64 %bytes)
-  store ptr %nk, ptr %kp_p0
-  store ptr %nv, ptr %vp_p1
-  store i64 %ncap, ptr %cap_p
-  br label %write
-write:
-  %kp_p2 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
-  %vp_p2 = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
-  %keys2 = load ptr, ptr %kp_p2
-  %vals2 = load ptr, ptr %vp_p2
-  %ks = getelementptr inbounds i64, ptr %keys2, i64 %len
-  %vs = getelementptr inbounds i64, ptr %vals2, i64 %len
-  store i64 %k, ptr %ks
-  store i64 %v, ptr %vs
-  %nlen = add i64 %len, 1
+  %is0 = icmp eq i64 %cap0, 0
+  %dcap = mul i64 %cap0, 2
+  %ncap = select i1 %is0, i64 16, i64 %dcap
+  call void @__mulk_map_rehash(ptr %m, i64 %ncap, i1 %is_str)
+  br label %probe_init
+probe_init:
+  %cap = load i64, ptr %cap_p
+  %mask = sub i64 %cap, 1
+  %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
+  %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %sp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 4
+  %keys = load ptr, ptr %kp_p
+  %vals = load ptr, ptr %vp_p
+  %states = load ptr, ptr %sp_p
+  %h = call i64 @__mulk_map_hash(i64 %k, i1 %is_str)
+  %idx0 = and i64 %h, %mask
+  %idxp = alloca i64
+  %tombp = alloca i64
+  store i64 %idx0, ptr %idxp
+  store i64 -1, ptr %tombp
+  br label %loop
+loop:
+  %idx = load i64, ptr %idxp
+  %stp = getelementptr inbounds i8, ptr %states, i64 %idx
+  %st = load i8, ptr %stp
+  %eqz = icmp eq i8 %st, 0
+  br i1 %eqz, label %ins, label %chk_tomb
+chk_tomb:
+  %eq2 = icmp eq i8 %st, 2
+  br i1 %eq2, label %rec_tomb, label %chk_eq
+rec_tomb:
+  %ct = load i64, ptr %tombp
+  %has_t = icmp sge i64 %ct, 0
+  br i1 %has_t, label %step, label %set_t
+set_t:
+  store i64 %idx, ptr %tombp
+  br label %step
+chk_eq:
+  %kslot = getelementptr inbounds i64, ptr %keys, i64 %idx
+  %ck = load i64, ptr %kslot
+  %same = call i1 @__mulk_eq(i64 %ck, i64 %k, i1 %is_str)
+  br i1 %same, label %upd, label %step
+upd:
+  %vslot0 = getelementptr inbounds i64, ptr %vals, i64 %idx
+  store i64 %v, ptr %vslot0
+  ret void
+step:
+  %nidx = add i64 %idx, 1
+  %midx = and i64 %nidx, %mask
+  store i64 %midx, ptr %idxp
+  br label %loop
+ins:
+  %ft = load i64, ptr %tombp
+  %use_t = icmp sge i64 %ft, 0
+  %dst = select i1 %use_t, i64 %ft, i64 %idx
+  %dkp = getelementptr inbounds i64, ptr %keys, i64 %dst
+  %dvp = getelementptr inbounds i64, ptr %vals, i64 %dst
+  %dsp = getelementptr inbounds i8, ptr %states, i64 %dst
+  store i64 %k, ptr %dkp
+  store i64 %v, ptr %dvp
+  store i8 1, ptr %dsp
+  %cur_len = load i64, ptr %len_p
+  %nlen = add i64 %cur_len, 1
   store i64 %nlen, ptr %len_p
   ret void
 }
@@ -833,11 +1008,17 @@ some_bb:
 
 define internal i64 @__mulk_map_get_or(ptr %m, i64 %k, i64 %fb, i1 %is_str) {
 entry:
-  %o = call %MulkOpt @__mulk_map_get(ptr %m, i64 %k, i1 %is_str)
-  %hv = extractvalue %MulkOpt %o, 0
-  %ov = extractvalue %MulkOpt %o, 1
-  %res = select i1 %hv, i64 %ov, i64 %fb
-  ret i64 %res
+  %idx = call i64 @__mulk_map_find(ptr %m, i64 %k, i1 %is_str)
+  %miss = icmp slt i64 %idx, 0
+  br i1 %miss, label %miss_bb, label %hit_bb
+miss_bb:
+  ret i64 %fb
+hit_bb:
+  %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %vals = load ptr, ptr %vp_p
+  %vs = getelementptr inbounds i64, ptr %vals, i64 %idx
+  %val = load i64, ptr %vs
+  ret i64 %val
 }
 
 define internal i1 @__mulk_map_has(ptr %m, i64 %k, i1 %is_str) {
@@ -855,21 +1036,13 @@ entry:
 no:
   ret i1 false
 yes:
+  %sp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 4
+  %states = load ptr, ptr %sp_p
+  %stp = getelementptr inbounds i8, ptr %states, i64 %idx
+  store i8 2, ptr %stp
   %len_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 2
   %len = load i64, ptr %len_p
   %nlen = sub i64 %len, 1
-  %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
-  %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
-  %keys = load ptr, ptr %kp_p
-  %vals = load ptr, ptr %vp_p
-  %lk_p = getelementptr inbounds i64, ptr %keys, i64 %nlen
-  %lv_p = getelementptr inbounds i64, ptr %vals, i64 %nlen
-  %lk = load i64, ptr %lk_p
-  %lv = load i64, ptr %lv_p
-  %dk_p = getelementptr inbounds i64, ptr %keys, i64 %idx
-  %dv_p = getelementptr inbounds i64, ptr %vals, i64 %idx
-  store i64 %lk, ptr %dk_p
-  store i64 %lv, ptr %dv_p
   store i64 %nlen, ptr %len_p
   ret i1 true
 }
@@ -885,10 +1058,13 @@ define internal void @__mulk_map_free(ptr %m) {
 entry:
   %kp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 0
   %vp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 1
+  %sp_p = getelementptr inbounds %MulkMap, ptr %m, i32 0, i32 4
   %keys = load ptr, ptr %kp_p
   %vals = load ptr, ptr %vp_p
+  %states = load ptr, ptr %sp_p
   call void @free(ptr %keys)
   call void @free(ptr %vals)
+  call void @free(ptr %states)
   call void @free(ptr %m)
   ret void
 }

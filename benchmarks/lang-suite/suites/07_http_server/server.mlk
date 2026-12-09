@@ -1,0 +1,16 @@
+module bench.http_server
+import hal.{console, net}
+import std.web.web
+
+route GET "/json"
+    allow: [net, console]
+{
+    send "{\"message\":\"Hello, World!\"}" to console
+}
+
+task main
+    memory: noHeap
+    allow: [net, console]
+{
+    send "ready" to console
+}

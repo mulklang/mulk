@@ -1,0 +1,18 @@
+// std/net/otel.mlk
+// Vendor-Neutral OpenTelemetry OTLP/HTTP JSON Exporter (`std.net.otel`)
+module std.net.otel
+
+import c "std/net/otel_rt.h"
+import hal.{net}
+
+func otelExportSpan(endpoint: str, service: str, spanName: str, traceId: str, durationNs: i64, rtOverruns: i64) -> i64
+    allow: [net]
+{
+    return mulk_otel_export_span(endpoint, service, spanName, traceId, durationNs, rtOverruns) + (net - net)
+}
+
+func otelExportMetrics(endpoint: str, service: str, rtOverruns: i64, p99Us: i64, dbPoolActive: i64) -> i64
+    allow: [net]
+{
+    return mulk_otel_export_metrics(endpoint, service, rtOverruns, p99Us, dbPoolActive) + (net - net)
+}

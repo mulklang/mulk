@@ -1,0 +1,85 @@
+module bench.parallel_sync
+import std.time.clock.{monotonicNs}
+import hal.{clock, console}
+
+task main
+    memory: heap
+    allow: [clock, console]
+{
+    let hits: Atomic<i64> = Atomic.new(0)
+    let sums: Atomic<i64> = Atomic.new(0)
+    let t0 = monotonicNs()
+    parallel {
+        {
+            var s: i64 = 1
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+        {
+            var s: i64 = 2
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+        {
+            var s: i64 = 3
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+        {
+            var s: i64 = 4
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+        {
+            var s: i64 = 5
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+        {
+            var s: i64 = 6
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+        {
+            var s: i64 = 7
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+        {
+            var s: i64 = 8
+            for i in 0..<200000 {
+                s = wrappingAdd(s, (i * 17) + 31)
+                if (i % 4) == 0 { let _h = hits.add(1) }
+            }
+            let _a = sums.add(s)
+        }
+    }
+    let dt = monotonicNs() - t0
+    let _u = sums.get()
+    let totalHits = hits.get()
+    send "BENCH_NS" to console
+    send dt to console
+    send "BENCH_SUM" to console
+    send totalHits to console
+}

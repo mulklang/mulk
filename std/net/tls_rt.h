@@ -3,14 +3,22 @@
 #ifndef MULK_TLS_RT_H
 #define MULK_TLS_RT_H
 
-#include <dlfcn.h>
 #include <errno.h>
-#include <poll.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <poll.h>
+#include <pthread.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_TLS_UNUSED __attribute__((unused))
@@ -80,61 +88,83 @@ static void mulk_tls_load_once(void) {
         "/opt/homebrew/lib/libssl.dylib",
         "/usr/local/opt/openssl/lib/libssl.dylib",
         "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/lib/libssl.48.dylib",
+        "/usr/lib/libssl.46.dylib",
+        "/usr/local/lib/libssl.so",
         "libssl.so.3",
         "libssl.so",
         "libssl.4.dylib",
         "libssl.3.dylib",
-        "libssl.dylib"
+        "libssl.dylib",
+        "libssl-3-x64.dll",
+        "libssl-3-arm64.dll",
+        "libssl-3.dll",
+        "libssl-1_1-x64.dll"
     };
     memset(&mulk_tls_api, 0, sizeof(mulk_tls_api));
     mulk_tls_api.attempted = 1;
     void* lib = NULL;
+#if defined(_WIN32)
+    for (size_t i = 0; i < sizeof(LIBSSL_CANDS) / sizeof(LIBSSL_CANDS[0]); ++i) {
+        lib = (void*)LoadLibraryA(LIBSSL_CANDS[i]);
+        if (lib) break;
+    }
+    #define MULK_TLS_SYM(fn_t, libp, name) ((fn_t)(void*)(uintptr_t)GetProcAddress((HMODULE)(libp), (name)))
+    #define MULK_TLS_CLOSE(libp) FreeLibrary((HMODULE)(libp))
+#else
     for (size_t i = 0; i < sizeof(LIBSSL_CANDS) / sizeof(LIBSSL_CANDS[0]); ++i) {
         lib = dlopen(LIBSSL_CANDS[i], RTLD_LAZY | RTLD_LOCAL);
         if (lib) break;
     }
+    #define MULK_TLS_SYM(fn_t, libp, name) ((fn_t)dlsym((libp), (name)))
+    #define MULK_TLS_CLOSE(libp) dlclose((libp))
+#endif
     if (!lib) return;
 
     mulk_tls_api.lib = lib;
-    mulk_tls_api.init_ssl = (int (*)(uint64_t, const void*))dlsym(lib, "OPENSSL_init_ssl");
-    mulk_tls_api.tls_server_method = (const void* (*)(void))dlsym(lib, "TLS_server_method");
-    mulk_tls_api.tls_client_method = (const void* (*)(void))dlsym(lib, "TLS_client_method");
-    mulk_tls_api.ctx_new = (void* (*)(const void*))dlsym(lib, "SSL_CTX_new");
-    mulk_tls_api.ctx_free = (void (*)(void*))dlsym(lib, "SSL_CTX_free");
-    mulk_tls_api.ctx_ctrl = (long (*)(void*, int, long, void*))dlsym(lib, "SSL_CTX_ctrl");
-    mulk_tls_api.ctx_use_cert_chain = (int (*)(void*, const char*))dlsym(lib, "SSL_CTX_use_certificate_chain_file");
-    mulk_tls_api.ctx_use_cert_file = (int (*)(void*, const char*, int))dlsym(lib, "SSL_CTX_use_certificate_file");
-    mulk_tls_api.ctx_use_key_file = (int (*)(void*, const char*, int))dlsym(lib, "SSL_CTX_use_PrivateKey_file");
-    mulk_tls_api.ctx_check_key = (int (*)(const void*))dlsym(lib, "SSL_CTX_check_private_key");
-    mulk_tls_api.ctx_set_def_verify = (int (*)(void*))dlsym(lib, "SSL_CTX_set_default_verify_paths");
-    mulk_tls_api.ctx_load_verify = (int (*)(void*, const char*, const char*))dlsym(lib, "SSL_CTX_load_verify_locations");
-    mulk_tls_api.ctx_set_verify = (void (*)(void*, int, void*))dlsym(lib, "SSL_CTX_set_verify");
-    mulk_tls_api.ctx_set_alpn_protos = (int (*)(void*, const unsigned char*, unsigned int))dlsym(lib, "SSL_CTX_set_alpn_protos");
-    mulk_tls_api.ctx_set_alpn_select_cb = (void (*)(void*, mulk_alpn_select_cb_t, void*))dlsym(lib, "SSL_CTX_set_alpn_select_cb");
-    mulk_tls_api.ssl_new = (void* (*)(void*))dlsym(lib, "SSL_new");
-    mulk_tls_api.ssl_free = (void (*)(void*))dlsym(lib, "SSL_free");
-    mulk_tls_api.ssl_set_fd = (int (*)(void*, int))dlsym(lib, "SSL_set_fd");
-    mulk_tls_api.ssl_ctrl = (long (*)(void*, int, long, void*))dlsym(lib, "SSL_ctrl");
-    mulk_tls_api.ssl_accept = (int (*)(void*))dlsym(lib, "SSL_accept");
-    mulk_tls_api.ssl_connect = (int (*)(void*))dlsym(lib, "SSL_connect");
-    mulk_tls_api.ssl_read = (int (*)(void*, void*, int))dlsym(lib, "SSL_read");
-    mulk_tls_api.ssl_write = (int (*)(void*, const void*, int))dlsym(lib, "SSL_write");
-    mulk_tls_api.ssl_pending = (int (*)(const void*))dlsym(lib, "SSL_pending");
-    mulk_tls_api.ssl_shutdown = (int (*)(void*))dlsym(lib, "SSL_shutdown");
-    mulk_tls_api.ssl_get_error = (int (*)(const void*, int))dlsym(lib, "SSL_get_error");
-    mulk_tls_api.ssl_get_version = (const char* (*)(const void*))dlsym(lib, "SSL_get_version");
-    mulk_tls_api.ssl_get_verify_result = (long (*)(const void*))dlsym(lib, "SSL_get_verify_result");
-    mulk_tls_api.ssl_get0_alpn = (void (*)(const void*, const unsigned char**, unsigned int*))dlsym(lib, "SSL_get0_alpn_selected");
+    mulk_tls_api.init_ssl = MULK_TLS_SYM(int (*)(uint64_t, const void*), lib, "OPENSSL_init_ssl");
+    mulk_tls_api.tls_server_method = MULK_TLS_SYM(const void* (*)(void), lib, "TLS_server_method");
+    mulk_tls_api.tls_client_method = MULK_TLS_SYM(const void* (*)(void), lib, "TLS_client_method");
+    mulk_tls_api.ctx_new = MULK_TLS_SYM(void* (*)(const void*), lib, "SSL_CTX_new");
+    mulk_tls_api.ctx_free = MULK_TLS_SYM(void (*)(void*), lib, "SSL_CTX_free");
+    mulk_tls_api.ctx_ctrl = MULK_TLS_SYM(long (*)(void*, int, long, void*), lib, "SSL_CTX_ctrl");
+    mulk_tls_api.ctx_use_cert_chain = MULK_TLS_SYM(int (*)(void*, const char*), lib, "SSL_CTX_use_certificate_chain_file");
+    mulk_tls_api.ctx_use_cert_file = MULK_TLS_SYM(int (*)(void*, const char*, int), lib, "SSL_CTX_use_certificate_file");
+    mulk_tls_api.ctx_use_key_file = MULK_TLS_SYM(int (*)(void*, const char*, int), lib, "SSL_CTX_use_PrivateKey_file");
+    mulk_tls_api.ctx_check_key = MULK_TLS_SYM(int (*)(const void*), lib, "SSL_CTX_check_private_key");
+    mulk_tls_api.ctx_set_def_verify = MULK_TLS_SYM(int (*)(void*), lib, "SSL_CTX_set_default_verify_paths");
+    mulk_tls_api.ctx_load_verify = MULK_TLS_SYM(int (*)(void*, const char*, const char*), lib, "SSL_CTX_load_verify_locations");
+    mulk_tls_api.ctx_set_verify = MULK_TLS_SYM(void (*)(void*, int, void*), lib, "SSL_CTX_set_verify");
+    mulk_tls_api.ctx_set_alpn_protos = MULK_TLS_SYM(int (*)(void*, const unsigned char*, unsigned int), lib, "SSL_CTX_set_alpn_protos");
+    mulk_tls_api.ctx_set_alpn_select_cb = MULK_TLS_SYM(void (*)(void*, mulk_alpn_select_cb_t, void*), lib, "SSL_CTX_set_alpn_select_cb");
+    mulk_tls_api.ssl_new = MULK_TLS_SYM(void* (*)(void*), lib, "SSL_new");
+    mulk_tls_api.ssl_free = MULK_TLS_SYM(void (*)(void*), lib, "SSL_free");
+    mulk_tls_api.ssl_set_fd = MULK_TLS_SYM(int (*)(void*, int), lib, "SSL_set_fd");
+    mulk_tls_api.ssl_ctrl = MULK_TLS_SYM(long (*)(void*, int, long, void*), lib, "SSL_ctrl");
+    mulk_tls_api.ssl_accept = MULK_TLS_SYM(int (*)(void*), lib, "SSL_accept");
+    mulk_tls_api.ssl_connect = MULK_TLS_SYM(int (*)(void*), lib, "SSL_connect");
+    mulk_tls_api.ssl_read = MULK_TLS_SYM(int (*)(void*, void*, int), lib, "SSL_read");
+    mulk_tls_api.ssl_write = MULK_TLS_SYM(int (*)(void*, const void*, int), lib, "SSL_write");
+    mulk_tls_api.ssl_pending = MULK_TLS_SYM(int (*)(const void*), lib, "SSL_pending");
+    mulk_tls_api.ssl_shutdown = MULK_TLS_SYM(int (*)(void*), lib, "SSL_shutdown");
+    mulk_tls_api.ssl_get_error = MULK_TLS_SYM(int (*)(const void*, int), lib, "SSL_get_error");
+    mulk_tls_api.ssl_get_version = MULK_TLS_SYM(const char* (*)(const void*), lib, "SSL_get_version");
+    mulk_tls_api.ssl_get_verify_result = MULK_TLS_SYM(long (*)(const void*), lib, "SSL_get_verify_result");
+    mulk_tls_api.ssl_get0_alpn = MULK_TLS_SYM(void (*)(const void*, const unsigned char**, unsigned int*), lib, "SSL_get0_alpn_selected");
 
     if (!mulk_tls_api.tls_server_method || !mulk_tls_api.tls_client_method ||
         !mulk_tls_api.ctx_new || !mulk_tls_api.ctx_free || !mulk_tls_api.ctx_ctrl ||
         !mulk_tls_api.ssl_new || !mulk_tls_api.ssl_free || !mulk_tls_api.ssl_set_fd ||
         !mulk_tls_api.ssl_accept || !mulk_tls_api.ssl_connect ||
         !mulk_tls_api.ssl_read || !mulk_tls_api.ssl_write || !mulk_tls_api.ssl_get_error) {
-        dlclose(lib);
+        MULK_TLS_CLOSE(lib);
         mulk_tls_api.lib = NULL;
+        #undef MULK_TLS_SYM
+        #undef MULK_TLS_CLOSE
         return;
     }
+    #undef MULK_TLS_SYM
+    #undef MULK_TLS_CLOSE
     if (mulk_tls_api.init_ssl) (void)mulk_tls_api.init_ssl(0, NULL);
     mulk_tls_api.ready = 1;
 }
@@ -180,6 +210,17 @@ static int mulk_tls_server_alpn_cb(
 }
 
 static inline int mulk_tls_wait_rw(int fd, int want_write, int timeout_ms) {
+#if defined(_WIN32)
+    WSAPOLLFD pfd;
+    pfd.fd = (SOCKET)(uintptr_t)fd;
+    pfd.events = want_write ? POLLWRNORM : POLLRDNORM;
+    pfd.revents = 0;
+    int r;
+    do {
+        r = WSAPoll(&pfd, 1, timeout_ms);
+    } while (r < 0 && WSAGetLastError() == WSAEINTR);
+    return r;
+#else
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = want_write ? POLLOUT : POLLIN;
@@ -189,6 +230,7 @@ static inline int mulk_tls_wait_rw(int fd, int want_write, int timeout_ms) {
         r = poll(&pfd, 1, timeout_ms);
     } while (r < 0 && errno == EINTR);
     return r;
+#endif
 }
 
 MULK_TLS_UNUSED static inline MulkTlsCtx* mulk_tls_server_ctx_new(const char* cert_pem, const char* key_pem) {

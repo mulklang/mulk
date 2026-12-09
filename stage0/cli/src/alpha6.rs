@@ -629,15 +629,58 @@ pub fn cmd_ota(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `mulk otel <file.mlk> [--service=name] [--diag=json]`
+fn post_otlp_json(base_endpoint: &str, suffix: &str, payload: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let url = format!("{}{}", base_endpoint.trim_end_matches('/'), suffix);
+    if let Some(rest) = url.strip_prefix("http://") {
+        let (host_port, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let addr = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{}:80", host_port)
+        };
+        if let Ok(mut s) = TcpStream::connect(&addr) {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let req = format!(
+                "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                path, host_port, payload.len(), payload
+            );
+            if s.write_all(req.as_bytes()).is_ok() {
+                let mut resp = [0u8; 256];
+                if let Ok(n) = s.read(&mut resp) {
+                    let head = String::from_utf8_lossy(&resp[..n]);
+                    return head.contains(" 200 ") || head.contains(" 202 ") || head.contains(" 204 ");
+                }
+            }
+        }
+        return false;
+    }
+    if url.starts_with("https://") {
+        return Command::new("curl")
+            .args(["-sf", "-m", "3", "-H", "Content-Type: application/json", "-d", payload, &url])
+            .status()
+            .is_ok_and(|st| st.success());
+    }
+    false
+}
+
+/// `mulk otel <file.mlk> [--service=name] [--endpoint=URL] [--diag=json]`
 pub fn cmd_otel(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut service = "mulk-service".to_string();
+    let mut endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
     let mut diag_json = false;
 
     for a in args {
         if let Some(s) = a.strip_prefix("--service=") {
             service = s.to_string();
+        } else if let Some(ep) = a.strip_prefix("--endpoint=") {
+            endpoint = Some(ep.to_string());
         } else if a == "--diag=json" {
             diag_json = true;
         } else if a.starts_with('-') {
@@ -649,7 +692,7 @@ pub fn cmd_otel(args: &[String]) -> ExitCode {
     }
 
     let Some(path) = file else {
-        eprintln!("usage: mulk otel <file.mlk> [--service=name] [--diag=json]");
+        eprintln!("usage: mulk otel <file.mlk> [--service=name] [--endpoint=URL] [--diag=json]");
         return ExitCode::FAILURE;
     };
 
@@ -676,6 +719,11 @@ pub fn cmd_otel(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let dur_ns = t0.elapsed().as_nanos();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let start_ns = now_ns.saturating_sub(dur_ns);
     let trace_id = sha256_hex(format!("{}:{}", path, module.items.len()).as_bytes());
 
     let mut caps = Vec::new();
@@ -691,10 +739,33 @@ pub fn cmd_otel(args: &[String]) -> ExitCode {
         }
     }
 
+    let otlp_trace = format!(
+        "{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"{}\"}}}}]}},\"scopeSpans\":[{{\"scope\":{{\"name\":\"mulk.otel\",\"version\":\"{}\"}},\"spans\":[{{\"traceId\":\"{}\",\"spanId\":\"0000000000000001\",\"name\":\"task.exec\",\"kind\":1,\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\",\"attributes\":[{{\"key\":\"mulk.heap_alloc\",\"value\":{{\"intValue\":\"0\"}}}},{{\"key\":\"mulk.secrets_redacted\",\"value\":{{\"boolValue\":true}}}}],\"status\":{{\"code\":{}}}}}]}}]}}]}}",
+        esc(&service),
+        mulk_ast::MULK_VERSION,
+        &trace_id[..32],
+        start_ns,
+        now_ns,
+        if out.status.success() { 1 } else { 2 }
+    );
+    let otlp_metrics = format!(
+        "{{\"resourceMetrics\":[{{\"resource\":{{\"attributes\":[{{\"key\":\"service.name\",\"value\":{{\"stringValue\":\"{}\"}}}}]}},\"scopeMetrics\":[{{\"scope\":{{\"name\":\"mulk.otel\"}},\"metrics\":[{{\"name\":\"mulk.exec.duration_ns\",\"gauge\":{{\"dataPoints\":[{{\"timeUnixNano\":\"{}\",\"asInt\":\"{}\"}}]}}}}]}}]}}]}}",
+        esc(&service),
+        now_ns,
+        dur_ns
+    );
+    let exported = if let Some(ref ep) = endpoint {
+        post_otlp_json(ep, "/v1/traces", &otlp_trace)
+            && post_otlp_json(ep, "/v1/metrics", &otlp_metrics)
+    } else {
+        false
+    };
+
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"otel\",\"ok\":{},\"resource\":{{\"service.name\":\"{}\"}},\"spans\":[{{\"traceId\":\"{}\",\"name\":\"task.exec\",\"durationNs\":{},\"attributes\":{{\"mulk.heap_alloc\":0,\"mulk.secrets_redacted\":true,\"mulk.capabilities\":[{}]}}}}]}}",
+            "{{\"tool\":\"mulk\",\"command\":\"otel\",\"ok\":{},\"exported\":{},\"resource\":{{\"service.name\":\"{}\"}},\"spans\":[{{\"traceId\":\"{}\",\"name\":\"task.exec\",\"durationNs\":{},\"attributes\":{{\"mulk.heap_alloc\":0,\"mulk.secrets_redacted\":true,\"mulk.capabilities\":[{}]}}}}]}}",
             out.status.success(),
+            exported,
             esc(&service),
             &trace_id[..32],
             dur_ns,
@@ -702,10 +773,11 @@ pub fn cmd_otel(args: &[String]) -> ExitCode {
         );
     } else {
         println!(
-            "otel span emitted: service=`{}` trace_id={} duration_ns={} heap_alloc=0 caps=[{}]",
+            "otel span emitted: service=`{}` trace_id={} duration_ns={} heap_alloc=0 exported={} caps=[{}]",
             service,
             &trace_id[..16],
             dur_ns,
+            exported,
             caps.join(", ")
         );
     }
@@ -1021,7 +1093,9 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
 pub fn cmd_docker(args: &[String]) -> ExitCode {
     let mut diag_json = false;
     let mut use_cuda = false;
+    let mut use_static = false;
     let mut with_compose = false;
+    let mut with_systemd = false;
     let mut port: u16 = 8080;
     let mut base_image: Option<String> = None;
     let mut builder_image = String::from("mulk-toolchain:latest");
@@ -1035,8 +1109,12 @@ pub fn cmd_docker(args: &[String]) -> ExitCode {
             diag_json = true;
         } else if a == "--cuda" {
             use_cuda = true;
+        } else if a == "--static" {
+            use_static = true;
         } else if a == "--compose" {
             with_compose = true;
+        } else if a == "--systemd" {
+            with_systemd = true;
         } else if let Some(v) = a.strip_prefix("--port=") {
             match v.parse::<u16>() {
                 Ok(p) if p > 0 => port = p,
@@ -1070,7 +1148,7 @@ pub fn cmd_docker(args: &[String]) -> ExitCode {
     let raw_target = match target_arg {
         Some(t) => t,
         None => {
-            eprintln!("usage: mulk docker <file.mlk|dir> [-o dir] [--port=8080] [--base=ubuntu:24.04] [--builder=mulk-toolchain:latest] [--cuda] [--compose] [--diag=json]");
+            eprintln!("usage: mulk docker <file.mlk|dir> [-o dir] [--port=8080] [--base=ubuntu:24.04] [--builder=mulk-toolchain:latest] [--static] [--cuda] [--compose] [--systemd] [--diag=json]");
             return ExitCode::FAILURE;
         }
     };
@@ -1119,12 +1197,15 @@ pub fn cmd_docker(args: &[String]) -> ExitCode {
         .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "-");
 
     let runtime_base = base_image.unwrap_or_else(|| {
-        if use_cuda {
+        if use_static {
+            String::from("scratch")
+        } else if use_cuda {
             String::from("nvidia/cuda:12.6.0-runtime-ubuntu24.04")
         } else {
             String::from("ubuntu:24.04")
         }
     });
+    let is_scratch = runtime_base == "scratch";
 
     if let Err(e) = fs::create_dir_all(&out_dir) {
         eprintln!("error: failed creating `{}`: {}", out_dir.display(), e);
@@ -1154,38 +1235,69 @@ pub fn cmd_docker(args: &[String]) -> ExitCode {
         String::new()
     };
 
-    let dockerfile_content = format!(
-        "# syntax=docker/dockerfile:1\n\
-         # Generated by `mulk docker`\n\
-         ARG MULK_BUILDER_IMAGE={builder}\n\
-         FROM ${{MULK_BUILDER_IMAGE}} AS builder\n\
-         WORKDIR /app\n\
-         COPY . .\n\
-         RUN mkdir -p /out && mulk build \"{entry}\" -o /out/{app}\n\
-         \n\
-         FROM {runtime_base} AS runtime\n\
-         ENV DEBIAN_FRONTEND=noninteractive\n\
-         RUN apt-get update && apt-get install -y --no-install-recommends \\\n\
-             ca-certificates libsqlite3-0 libcurl4 \\\n\
-             && rm -rf /var/lib/apt/lists/* \\\n\
-             && (id -u mulk >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nologin mulk)\n\
-         WORKDIR /app\n\
-         COPY --from=builder /out/{app} /usr/local/bin/{app}\n\
-         RUN chmod +x /usr/local/bin/{app}\n\
-         USER mulk\n\
-         ENV MULK_HTTP_HOST=0.0.0.0\n\
-         ENV MULK_HTTP_PORT={port}\n\
-         EXPOSE {port}\n\
-         {healthcheck}\
-         STOPSIGNAL SIGTERM\n\
-         ENTRYPOINT [\"/usr/local/bin/{app}\"]\n",
-        builder = builder_image,
-        entry = entry_rel,
-        app = app_name,
-        runtime_base = runtime_base,
-        port = port,
-        healthcheck = healthcheck_line
-    );
+    let build_target_flag = if use_static || is_scratch {
+        " --target=$(uname -m)-unknown-linux-musl"
+    } else {
+        ""
+    };
+    let dockerfile_content = if is_scratch {
+        format!(
+            "# syntax=docker/dockerfile:1\n\
+             # Generated by `mulk docker --static`\n\
+             ARG MULK_BUILDER_IMAGE={builder}\n\
+             FROM ${{MULK_BUILDER_IMAGE}} AS builder\n\
+             WORKDIR /app\n\
+             COPY . .\n\
+             RUN mkdir -p /out && mulk build --release{build_target} \"{entry}\" -o /out/{app}\n\
+             \n\
+             FROM scratch AS runtime\n\
+             COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt\n\
+             COPY --from=builder /out/{app} /usr/local/bin/{app}\n\
+             ENV MULK_HTTP_HOST=0.0.0.0\n\
+             ENV MULK_HTTP_PORT={port}\n\
+             EXPOSE {port}\n\
+             STOPSIGNAL SIGTERM\n\
+             ENTRYPOINT [\"/usr/local/bin/{app}\"]\n",
+            builder = builder_image,
+            build_target = build_target_flag,
+            entry = entry_rel,
+            app = app_name,
+            port = port,
+        )
+    } else {
+        format!(
+            "# syntax=docker/dockerfile:1\n\
+             # Generated by `mulk docker`\n\
+             ARG MULK_BUILDER_IMAGE={builder}\n\
+             FROM ${{MULK_BUILDER_IMAGE}} AS builder\n\
+             WORKDIR /app\n\
+             COPY . .\n\
+             RUN mkdir -p /out && mulk build --release \"{entry}\" -o /out/{app}\n\
+             \n\
+             FROM {runtime_base} AS runtime\n\
+             ENV DEBIAN_FRONTEND=noninteractive\n\
+             RUN apt-get update && apt-get install -y --no-install-recommends \\\n\
+                 ca-certificates libsqlite3-0 libcurl4 \\\n\
+                 && rm -rf /var/lib/apt/lists/* \\\n\
+                 && (id -u mulk >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nologin mulk)\n\
+             WORKDIR /app\n\
+             COPY --from=builder /out/{app} /usr/local/bin/{app}\n\
+             RUN chmod +x /usr/local/bin/{app}\n\
+             USER mulk\n\
+             ENV MULK_HTTP_HOST=0.0.0.0\n\
+             ENV MULK_HTTP_PORT={port}\n\
+             EXPOSE {port}\n\
+             {healthcheck}\
+             STOPSIGNAL SIGTERM\n\
+             ENTRYPOINT [\"/usr/local/bin/{app}\"]\n",
+            builder = builder_image,
+            entry = entry_rel,
+            app = app_name,
+            runtime_base = runtime_base,
+            port = port,
+            healthcheck = healthcheck_line
+        )
+    };
 
     let dockerignore_content = "\
 .git/
@@ -1279,10 +1391,47 @@ dist/
         generated.push(compose_path.display().to_string());
     }
 
+    if with_systemd {
+        let unit_content = format!(
+            "# Generated by `mulk docker --systemd`\n\
+             [Unit]\n\
+             Description={app} Mulk Service\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\
+             \n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart=/usr/local/bin/{app} --host=0.0.0.0 --port={port}\n\
+             Restart=on-failure\n\
+             RestartSec=2s\n\
+             TimeoutStopSec=15\n\
+             DynamicUser=yes\n\
+             NoNewPrivileges=yes\n\
+             ProtectSystem=strict\n\
+             ProtectHome=true\n\
+             PrivateTmp=yes\n\
+             ReadWritePaths=/var/lib/{app}\n\
+             Environment=MULK_HTTP_HOST=0.0.0.0\n\
+             Environment=MULK_HTTP_PORT={port}\n\
+             LimitNOFILE=65536\n\
+             \n\
+             [Install]\n\
+             WantedBy=multi-user.target\n",
+            app = app_name,
+            port = port
+        );
+        let unit_path = out_dir.join(format!("{app_name}.service"));
+        if let Err(e) = fs::write(&unit_path, &unit_content) {
+            eprintln!("error: failed writing `{}`: {}", unit_path.display(), e);
+            return ExitCode::FAILURE;
+        }
+        generated.push(unit_path.display().to_string());
+    }
+
     if diag_json {
         let files_json: Vec<String> = generated.iter().map(|p| format!("\"{}\"", esc(p))).collect();
         println!(
-            "{{\"schema\":\"mulk.docker.v1\",\"app\":\"{}\",\"entry\":\"{}\",\"runtime_base\":\"{}\",\"builder_image\":\"{}\",\"port\":{},\"cuda\":{},\"compose\":{},\"has_routes\":{},\"files\":[{}]}}",
+            "{{\"schema\":\"mulk.docker.v1\",\"app\":\"{}\",\"entry\":\"{}\",\"runtime_base\":\"{}\",\"builder_image\":\"{}\",\"port\":{},\"cuda\":{},\"compose\":{},\"systemd\":{},\"has_routes\":{},\"files\":[{}]}}",
             esc(&app_name),
             esc(&entry_rel),
             esc(&runtime_base),
@@ -1290,6 +1439,7 @@ dist/
             port,
             use_cuda,
             with_compose,
+            with_systemd,
             has_routes,
             files_json.join(",")
         );

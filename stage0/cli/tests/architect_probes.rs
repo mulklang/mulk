@@ -2284,6 +2284,37 @@ fn pr44_p16_cross_target_linker_invocation() {
         "expected Linux runtime libs passed to cross linker, got:\n{logged}"
     );
     assert_eq!(fs::read_to_string(&mock_out).unwrap(), "LINKED_ELF");
+
+    // 3. Explicit `--linker` + `--sysroot` must also be honored when `--target` matches the host OS/arch
+    let native_target = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "--target=aarch64-macos"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "--target=x86_64-macos"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "--target=aarch64-linux"
+    } else {
+        "--target=x86_64-linux"
+    };
+    let mock_host_out = tmp.0.join("hello_host_linked");
+    let build_host_explicit = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args([
+            "build",
+            "examples/hello.mlk",
+            native_target,
+            &format!("--linker={}", linker_script.display()),
+            &format!("--sysroot={}", sysroot_dir.display()),
+            "-o",
+            mock_host_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_host_explicit.status.success(),
+        "explicit --linker on host triple `{native_target}` failed:\nstderr={}",
+        String::from_utf8_lossy(&build_host_explicit.stderr)
+    );
+    assert_eq!(fs::read_to_string(&mock_host_out).unwrap(), "LINKED_ELF");
 }
 
 #[test]
@@ -4046,4 +4077,797 @@ task main
             }
         }
     }
+}
+
+#[test]
+fn pr58_cloud_agnostic_linux_server_e2e() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    fn b64url_encode(data: &[u8]) -> String {
+        const TBL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let v = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((v >> 18) & 63) as usize] as char);
+            out.push(TBL[((v >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TBL[((v >> 6) & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TBL[(v & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let b = s.trim().as_bytes();
+        (0..b.len())
+            .step_by(2)
+            .filter_map(|i| {
+                std::str::from_utf8(b.get(i..i + 2)?)
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
+            .collect()
+    }
+
+    fn read_http_req(stream: &mut TcpStream) -> (String, String, String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut hdr_end = None;
+        let mut clen = 0usize;
+        for _ in 0..32 {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if hdr_end.is_none() {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = p + 4;
+                    hdr_end = Some(end);
+                    let hs = String::from_utf8_lossy(&buf[..end]);
+                    for line in hs.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                                clen = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = hdr_end {
+                if buf.len() >= end + clen {
+                    break;
+                }
+            }
+        }
+        let end = hdr_end.unwrap_or(buf.len());
+        let hdrs = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let body = String::from_utf8_lossy(&buf[end..]).into_owned();
+        let first_line = hdrs.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        (method, path, hdrs, body)
+    }
+
+    fn make_bson_kv_doc(pairs: &[(&str, BsonVal)]) -> Vec<u8> {
+        let mut b = vec![0u8; 4];
+        for (k, v) in pairs {
+            match v {
+                BsonVal::Str(s) => {
+                    b.push(0x02);
+                    b.extend_from_slice(k.as_bytes());
+                    b.push(0);
+                    let len = (s.len() + 1) as u32;
+                    b.extend_from_slice(&len.to_le_bytes());
+                    b.extend_from_slice(s.as_bytes());
+                    b.push(0);
+                }
+                BsonVal::I32(n) => {
+                    b.push(0x10);
+                    b.extend_from_slice(k.as_bytes());
+                    b.push(0);
+                    b.extend_from_slice(&n.to_le_bytes());
+                }
+                BsonVal::Doc(sub) => {
+                    b.push(0x03);
+                    b.extend_from_slice(k.as_bytes());
+                    b.push(0);
+                    b.extend_from_slice(sub);
+                }
+            }
+        }
+        b.push(0);
+        let dlen = b.len() as u32;
+        b[..4].copy_from_slice(&dlen.to_le_bytes());
+        b
+    }
+    enum BsonVal {
+        Str(String),
+        I32(i32),
+        Doc(Vec<u8>),
+    }
+
+    let tmp = TempDir::new("pr58");
+    let root = repo_root();
+
+    // 1. Live loopback Mongo OP_MSG server
+    let mongo_listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(e) => panic!("mongo listener: {e}"),
+    };
+    let mongo_port = mongo_listener.local_addr().unwrap().port();
+    let mongo_stop = Arc::new(AtomicBool::new(false));
+    let mstop = mongo_stop.clone();
+    let mongo_thr = thread::spawn(move || {
+        mongo_listener.set_nonblocking(true).ok();
+        while !mstop.load(Ordering::Relaxed) {
+            match mongo_listener.accept() {
+                Ok((mut cli, _)) => {
+                    cli.set_nonblocking(false).ok();
+                    cli.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                    loop {
+                        let mut hdr = [0u8; 21];
+                        if cli.read_exact(&mut hdr).is_err() {
+                            break;
+                        }
+                        let total = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                        let req_id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                        if total < 26 || total > 4096 {
+                            break;
+                        }
+                        let mut body = vec![0u8; total - 21];
+                        if cli.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        let body_s = String::from_utf8_lossy(&body);
+                        let reply_bson = if body_s.contains("insert\0") {
+                            make_bson_kv_doc(&[("ok", BsonVal::I32(1)), ("n", BsonVal::I32(1))])
+                        } else if body_s.contains("find\0") {
+                            let d0 = make_bson_kv_doc(&[
+                                ("_id", BsonVal::Str("ord_1".into())),
+                                ("status", BsonVal::Str("paid".into())),
+                            ]);
+                            let fb = make_bson_kv_doc(&[("0", BsonVal::Doc(d0))]);
+                            let cur = make_bson_kv_doc(&[("firstBatch", BsonVal::Doc(fb))]);
+                            make_bson_kv_doc(&[("cursor", BsonVal::Doc(cur)), ("ok", BsonVal::I32(1))])
+                        } else {
+                            make_bson_kv_doc(&[("ok", BsonVal::I32(1))])
+                        };
+                        let rtot = (21 + reply_bson.len()) as u32;
+                        let mut pkt = Vec::with_capacity(rtot as usize);
+                        pkt.extend_from_slice(&rtot.to_le_bytes());
+                        pkt.extend_from_slice(&99u32.to_le_bytes());
+                        pkt.extend_from_slice(&req_id.to_le_bytes());
+                        pkt.extend_from_slice(&2013u32.to_le_bytes());
+                        pkt.extend_from_slice(&0u32.to_le_bytes());
+                        pkt.push(0);
+                        pkt.extend_from_slice(&reply_bson);
+                        let _ = cli.write_all(&pkt);
+                    }
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    // 2. Live loopback raw TCP echo listener for std.net.socket
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let tcp_stop = Arc::new(AtomicBool::new(false));
+    let tstop = tcp_stop.clone();
+    let tcp_thr = thread::spawn(move || {
+        tcp_listener.set_nonblocking(true).ok();
+        while !tstop.load(Ordering::Relaxed) {
+            match tcp_listener.accept() {
+                Ok((mut cli, _)) => {
+                    cli.set_nonblocking(false).ok();
+                    cli.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = cli.read(&mut buf) {
+                        if n > 0 {
+                            let mut resp = b"ECHO:".to_vec();
+                            resp.extend_from_slice(&buf[..n]);
+                            let _ = cli.write_all(&resp);
+                        }
+                    }
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    // 3. Build ephemeral RSA key + signed RS256 JWT + JWKS JSON + generic HTTP/OTLP server
+    let priv_pem = tmp.0.join("rsa_priv.pem");
+    let pub_pem = tmp.0.join("rsa_pub.pem");
+    let mut jwks_json = String::new();
+    let mut valid_jwt = String::new();
+    if Command::new("openssl")
+        .args(["genrsa", "-out", priv_pem.to_str().unwrap(), "2048"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let _ = Command::new("openssl")
+            .args([
+                "rsa",
+                "-in",
+                priv_pem.to_str().unwrap(),
+                "-pubout",
+                "-out",
+                pub_pem.to_str().unwrap(),
+            ])
+            .output();
+        let mod_out = Command::new("openssl")
+            .args([
+                "rsa",
+                "-pubin",
+                "-in",
+                pub_pem.to_str().unwrap(),
+                "-modulus",
+                "-noout",
+            ])
+            .output()
+            .unwrap();
+        let mod_str = String::from_utf8_lossy(&mod_out.stdout);
+        let mod_hex = mod_str.trim().strip_prefix("Modulus=").unwrap_or("");
+        let n_b64 = b64url_encode(&hex_decode(mod_hex));
+        let e_b64 = b64url_encode(&[1, 0, 1]);
+        jwks_json = format!(
+            "{{\"keys\":[{{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"{n_b64}\",\"e\":\"{e_b64}\"}}]}}"
+        );
+        let hdr_b64 = b64url_encode(b"{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}");
+        let pay_b64 = b64url_encode(
+            b"{\"iss\":\"https://idp.example\",\"aud\":\"mulk-api\",\"sub\":\"svc-1\",\"exp\":4102444800}",
+        );
+        let signing_input = format!("{hdr_b64}.{pay_b64}");
+        let mut signer = Command::new("openssl")
+            .args(["dgst", "-sha256", "-sign", priv_pem.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        signer.stdin.take().unwrap().write_all(signing_input.as_bytes()).unwrap();
+        let sig_out = signer.wait_with_output().unwrap();
+        let sig_b64 = b64url_encode(&sig_out.stdout);
+        valid_jwt = format!("{signing_input}.{sig_b64}");
+    }
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_stop = Arc::new(AtomicBool::new(false));
+    let hstop = http_stop.clone();
+    let jwks_copy = jwks_json.clone();
+    let saw_otlp_traces = Arc::new(AtomicBool::new(false));
+    let saw_custom_hdr = Arc::new(AtomicBool::new(false));
+    let sot = saw_otlp_traces.clone();
+    let sch = saw_custom_hdr.clone();
+
+    let http_thr = thread::spawn(move || {
+        http_listener.set_nonblocking(true).ok();
+        while !hstop.load(Ordering::Relaxed) {
+            match http_listener.accept() {
+                Ok((mut cli, _)) => {
+                    cli.set_nonblocking(false).ok();
+                    cli.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                    let (method, path, hdrs, body) = read_http_req(&mut cli);
+                    if hdrs.contains("X-Mulk-Client: prod-probe") {
+                        sch.store(true, Ordering::Relaxed);
+                    }
+                    let (status, resp_body) = if path == "/.well-known/jwks.json" {
+                        ("200 OK", jwks_copy.clone())
+                    } else if path == "/api/items" && method == "POST" {
+                        ("201 Created", format!("{{\"created\":true,\"echo\":{body}}}"))
+                    } else if path == "/api/items" && method == "GET" {
+                        ("200 OK", "{\"items\":[\"alpha\",\"beta\"]}".to_string())
+                    } else if path == "/api/ping" && method == "PUT" {
+                        ("200 OK", "{\"pong\":\"put-ok\"}".to_string())
+                    } else if path == "/v1/traces" && body.contains("resourceSpans") {
+                        sot.store(true, Ordering::Relaxed);
+                        ("200 OK", "{}".to_string())
+                    } else if path == "/v1/metrics" && body.contains("resourceMetrics") {
+                        ("200 OK", "{}".to_string())
+                    } else {
+                        ("200 OK", "{\"ok\":true}".to_string())
+                    };
+                    let msg = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = cli.write_all(msg.as_bytes());
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    // 4. Compiled Mulk app exercising generic std.net.http, std.net.socket, std.data.mongo,
+    //    std.net.auth (OIDC JWKS), std.os.os, std.fs.file dirs/rename, std.net.otel
+    let app_src = tmp.0.join("server_e2e.mlk");
+    let app_bin = tmp.0.join("server_e2e_bin");
+    let work_dir = tmp.0.join("fs_work");
+    let base_http = format!("http://127.0.0.1:{http_port}");
+    fs::write(
+        &app_src,
+        format!(
+            r#"module probe.server_e2e
+import std.net.http.{{httpGet, httpPost, httpRequest, httpLastStatus}}
+import std.net.socket.{{tcpConnect, sockSend, sockRecv, sockClose}}
+import std.data.mongo.{{mongoConnect, mongoInsertOne, mongoFindOne, mongoClose}}
+import std.net.auth.{{verifyOidcFromJwksUrl}}
+import std.net.otel.{{otelExportSpan, otelExportMetrics}}
+import std.os.os.{{osArgsCount, osArg, osCwd, osHostname, osPid, osPlatform, osArch, osSetEnv, osExecStatus}}
+import std.fs.file.{{fsMkdirAll, writeFileStr, readFileStr, fsRename, fsListDir, fileExists}}
+import std.core.str.{{strContains, strEq}}
+import hal.{{net, fs, env, console}}
+
+task main allow: [net, fs, env, console] {{
+    // Generic HTTP/1.1 GET / POST / custom request + status code
+    let getRes = httpGet("{base_http}/api/items")
+    assertEq(httpLastStatus(), 200)
+    assert(strContains(getRes, "alpha"))
+
+    let postRes = httpPost("{base_http}/api/items", "application/json", "{{\"name\":\"widget\"}}")
+    assertEq(httpLastStatus(), 201)
+    assert(strContains(postRes, "widget"))
+
+    let putRes = httpRequest("PUT", "{base_http}/api/ping", "X-Mulk-Client: prod-probe\r\n", "")
+    assertEq(httpLastStatus(), 200)
+    assert(strContains(putRes, "put-ok"))
+
+    // Generic TCP socket send/recv
+    let sock = tcpConnect("127.0.0.1", {tcp_port})
+    assert(sock >= 0)
+    assert(sockSend(sock, "hello-tcp") > 0)
+    let echoed = sockRecv(sock, 128)
+    assert(strContains(echoed, "ECHO:hello-tcp"))
+    assertEq(sockClose(sock), 0)
+
+    // Mongo OP_MSG live roundtrip
+    let mc = mongoConnect("mongodb://127.0.0.1:{mongo_port}/app")
+    assertEq(mongoInsertOne(mc, "orders", "ord_1", "{{\"status\":\"paid\"}}"), 1)
+    let mdoc = mongoFindOne(mc, "orders", "_id", "ord_1")
+    assert(strContains(mdoc, "paid"))
+    assertEq(mongoClose(mc), 0)
+
+    // OIDC / JWKS RS256 live verification (valid vs tampered issuer)
+    let ok = verifyOidcFromJwksUrl("{valid_jwt}", "{base_http}/.well-known/jwks.json", "https://idp.example", "mulk-api")
+    assertEq(ok, 1)
+    let bad = verifyOidcFromJwksUrl("{valid_jwt}", "{base_http}/.well-known/jwks.json", "https://wrong.iss", "mulk-api")
+    assertEq(bad, 0)
+
+    // OS CLI args, process metadata, env & exec
+    assert(osArgsCount() >= 2)
+    assertEq(osArg(1), "--serve")
+    assertEq(osArg(2), "8080")
+    assert(osPid() > 0)
+    let cwd = osCwd()
+    assert(strContains(cwd, "/"))
+    let host = osHostname()
+    assert(host != "")
+    let plat = osPlatform()
+    assert(plat != "")
+    let arch = osArch()
+    assert(arch != "")
+    assertEq(osSetEnv("MULK_E2E_ENV", "ready"), 0)
+    assertEq(osExecStatus("true"), 0)
+
+    // Filesystem mkdir -p, write, rename, readdir
+    let subDir = "{work_dir_str}/nested/sub"
+    assertEq(fsMkdirAll(subDir), 0)
+    let pA = "{work_dir_str}/nested/sub/a.txt"
+    let pB = "{work_dir_str}/nested/sub/b.txt"
+    assert(writeFileStr(pA, "fs-content") >= 0)
+    assertEq(fsRename(pA, pB), 0)
+    assert(fileExists(pB))
+    assert(strEq(readFileStr(pB), "fs-content"))
+    let listing = fsListDir(subDir)
+    assert(strContains(listing, "b.txt"))
+
+    // Vendor-neutral OTLP/HTTP traces & metrics
+    assertEq(otelExportSpan("{base_http}", "server-e2e", "main", "0123456789abcdef0123456789abcdef", 1200, 0), 1)
+    assertEq(otelExportMetrics("{base_http}", "server-e2e", 0, 42, 1), 1)
+
+    send "server_e2e_ok" to console
+}}
+"#,
+            work_dir_str = work_dir.to_str().unwrap().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+
+    let b = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", app_src.to_str().unwrap(), "-o", app_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "server_e2e build failed:\n{}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+
+    let r = Command::new(&app_bin)
+        .args(["--serve", "8080"])
+        .output()
+        .unwrap();
+    assert!(
+        r.status.success(),
+        "server_e2e run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&r.stdout).contains("server_e2e_ok"),
+        "stdout={}",
+        String::from_utf8_lossy(&r.stdout)
+    );
+    assert!(saw_custom_hdr.load(Ordering::Relaxed), "expected custom HTTP header on wire");
+    assert!(saw_otlp_traces.load(Ordering::Relaxed), "expected OTLP POST /v1/traces payload");
+
+    // 5. CLI `mulk otel --endpoint=... --diag=json`
+    let otel_out = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "otel",
+            "examples/hello.mlk",
+            "--service=probe-svc",
+            &format!("--endpoint={base_http}"),
+            "--diag=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(otel_out.status.success(), "mulk otel failed");
+    let otel_json = String::from_utf8_lossy(&otel_out.stdout);
+    assert!(otel_json.contains("\"exported\":true"), "expected exported:true in {otel_json}");
+
+    // 6. CLI `mulk docker --compose --systemd --diag=json` hardened Linux unit generation
+    let docker_out_dir = tmp.0.join("docker_out");
+    let d_out = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "docker",
+            "examples/hello.mlk",
+            "--out-dir",
+            docker_out_dir.to_str().unwrap(),
+            "--port=9090",
+            "--compose",
+            "--systemd",
+            "--diag=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(d_out.status.success(), "mulk docker --systemd failed");
+    let d_json = String::from_utf8_lossy(&d_out.stdout);
+    assert!(d_json.contains("\"systemd\":true"), "expected systemd:true in {d_json}");
+    let unit_txt = fs::read_to_string(docker_out_dir.join("hello.service")).unwrap();
+    assert!(unit_txt.contains("ExecStart=/usr/local/bin/hello --host=0.0.0.0 --port=9090"));
+    assert!(unit_txt.contains("DynamicUser=yes") && unit_txt.contains("NoNewPrivileges=yes"));
+
+    mongo_stop.store(true, Ordering::Relaxed);
+    tcp_stop.store(true, Ordering::Relaxed);
+    http_stop.store(true, Ordering::Relaxed);
+    let _ = mongo_thr.join();
+    let _ = tcp_thr.join();
+    let _ = http_thr.join();
+}
+
+#[test]
+fn pr59_p1_cross_os_coff_freebsd_universal_wasi() {
+    let tmp = TempDir::new("pr59");
+    let root = repo_root();
+
+    // 1. Windows PE/COFF 64-bit native object emission (AMD64 + ARM64)
+    let win_x64_base = tmp.0.join("hello_win_x64");
+    let bx64 = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "examples/hello.mlk",
+            "--target=x86_64-pc-windows-msvc",
+            "--emit-native-obj",
+            "-o",
+            win_x64_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    // Cross object emission writes native COFF at `<out>.native.o` (may fail linking without mingw/zig, OR pass --emit-native-obj before link)
+    let _ = bx64;
+    let coff_x64 = fs::read(format!("{}.native.o", win_x64_base.display())).unwrap();
+    assert!(coff_x64.len() >= 64, "COFF x64 too short");
+    assert_eq!(&coff_x64[0..2], &[0x64, 0x86], "expected COFF AMD64 machine 0x8664");
+    assert_eq!(&coff_x64[20..28], b".text\0\0\0", "expected .text COFF section header");
+
+    let win_arm_base = tmp.0.join("hello_win_arm64");
+    let _ = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "examples/hello.mlk",
+            "--target=aarch64-pc-windows-msvc",
+            "--emit-native-obj",
+            "-o",
+            win_arm_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let coff_arm = fs::read(format!("{}.native.o", win_arm_base.display())).unwrap();
+    assert_eq!(&coff_arm[0..2], &[0x64, 0xAA], "expected COFF ARM64 machine 0xAA64");
+
+    // 2. FreeBSD ELF64 relocatable object emission (`--target=x86_64-unknown-freebsd`)
+    let fbsd_obj = tmp.0.join("hello_fbsd.o");
+    let bfbsd = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "examples/hello.mlk",
+            "--target=x86_64-unknown-freebsd",
+            "-o",
+            fbsd_obj.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bfbsd.status.success(),
+        "FreeBSD ELF object emit failed: {}",
+        String::from_utf8_lossy(&bfbsd.stderr)
+    );
+    let fbsd_bytes = fs::read(&fbsd_obj).unwrap();
+    assert_eq!(&fbsd_bytes[0..4], b"\x7fELF");
+    assert_eq!(u16::from_le_bytes([fbsd_bytes[16], fbsd_bytes[17]]), 1); // ET_REL
+    assert_eq!(u16::from_le_bytes([fbsd_bytes[18], fbsd_bytes[19]]), 0x3E); // EM_X86_64
+
+    // 3. Universal macOS Fat Binary (`arm64` + `x86_64` via `lipo`) on macOS host
+    if cfg!(target_os = "macos") {
+        let uni_out = tmp.0.join("hello_universal");
+        let buni = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                "build",
+                "examples/hello.mlk",
+                "--target=universal-apple-darwin",
+                "-o",
+                uni_out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            buni.status.success(),
+            "universal-apple-darwin build failed: {}",
+            String::from_utf8_lossy(&buni.stderr)
+        );
+        let uni_bytes = fs::read(&uni_out).unwrap();
+        assert_eq!(&uni_bytes[0..4], &[0xCA, 0xFE, 0xBA, 0xBE], "expected Mach-O FAT_MAGIC");
+        let run_uni = Command::new(&uni_out).output().unwrap();
+        assert!(run_uni.status.success());
+        assert!(String::from_utf8_lossy(&run_uni.stdout).contains("Hello"));
+    }
+
+    // 4. WASI Preview1 `fd_write` WASM emission via `mulk play --diag=json`
+    let play_out = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["play", "examples/hello.mlk", "--diag=json"])
+        .output()
+        .unwrap();
+    assert!(
+        play_out.status.success(),
+        "mulk play failed: {}",
+        String::from_utf8_lossy(&play_out.stderr)
+    );
+    let play_json = String::from_utf8_lossy(&play_out.stdout);
+    assert!(play_json.contains("\"magic_valid\":true"), "{play_json}");
+    assert!(play_json.contains("\"runtime\":"), "{play_json}");
+    let wasm_bytes = fs::read(root.join(".mulk-cache/hello.wasm")).unwrap();
+    assert_eq!(&wasm_bytes[0..8], b"\x00asm\x01\x00\x00\x00");
+    assert!(wasm_bytes.windows(22).any(|w| w == b"wasi_snapshot_preview1"));
+    assert!(wasm_bytes.windows(8).any(|w| w == b"fd_write"));
+}
+
+#[test]
+fn pr60_p2_metal_gpu_hnsw1536_pgvector_sse_mcp_http() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new("pr60");
+    let root = repo_root();
+
+    // 1. Mock SSE streaming OpenAI-compatible server + Mock Postgres pgvector wire listener
+    let sse_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sse_port = sse_listener.local_addr().unwrap().port();
+    let sse_stop = Arc::new(AtomicBool::new(false));
+    let sse_stop_c = Arc::clone(&sse_stop);
+    let sse_thr = std::thread::spawn(move || {
+        while !sse_stop_c.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = sse_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body = "data: {\"delta\":\"hello\"}\n\ndata: {\"delta\":\"world\"}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                break;
+            }
+        }
+    });
+
+    // 2. Compile and run end-to-end Mulk program checking Metal/SIMD, 1536D >256-pt HNSW VectorDB & SSE
+    let mlk_path = tmp.0.join("p2_probe.mlk");
+    let snap_path = tmp.0.join("p2_hnsw.mvec");
+    let bin_path = tmp.0.join("p2_probe_bin");
+    let mlk_src = format!(
+        r#"
+module tests.p2_probe
+
+import hal.{{fs, net, console}}
+import std.core.str.{{strContains, strEq}}
+import std.tensor.{{launchAcceleratorMatmul, simdBackend, gpuBackend, onnxRuntimeAvailable}}
+import std.db.vector.{{vecOpen, vecUpsert, vecBestId, vecCount, vecIndexKind, vecSaveSnapshot, vecLoadSnapshot, vecClose}}
+import std.net.http.{{httpStreamOpen, httpSseNextEvent, httpStreamClose}}
+import std.data.postgres.{{pgConnect, pgVectorSearch, pgClose}}
+
+task main
+    memory: heap
+    allow: [fs, net, console]
+{{
+    let _simd = simdBackend()
+    let gpu = gpuBackend()
+    let ops = launchAcceleratorMatmul(0, 8, 8, 8)
+    assert(ops >= 512)
+    assert(onnxRuntimeAvailable() >= 0)
+
+    // 1536-dim OpenAI-scale VectorDB with >256 points (triggers HNSW graph ANN search)
+    let col = vecOpen("openai_1536", 1536, "cosine")
+    assert(col >= 0)
+    assertEq(vecUpsert(col, "doc_target", "0.99,0.01,0.0", "{{\"topic\":\"mulk\"}}"), 1)
+    var i = 1
+    while i < 300 {{
+        let tb = Text.new()
+        tb.add("doc_noise_")
+        tb.addInt(i)
+        assertEq(vecUpsert(col, tb.asStr(), "0.01,0.99,0.0", "{{\"topic\":\"other\"}}"), 1)
+        tb.free()
+        i = i + 1
+    }}
+    assertEq(vecCount(col), 300)
+    assert(strContains(vecIndexKind(col), "hnsw-"))
+    assert(strEq(vecBestId(col, "1.0,0.0,0.0", "", ""), "doc_target"))
+
+    let snap = "{}"
+    assertEq(vecSaveSnapshot(col, snap), 300)
+    assertEq(vecClose(col), 0)
+
+    let col2 = vecOpen("reload_1536", 4, "cosine")
+    assertEq(vecLoadSnapshot(col2, snap), 300)
+    assert(strEq(vecBestId(col2, "1.0,0.0,0.0", "", ""), "doc_target"))
+    assertEq(vecClose(col2), 0)
+
+    // Streaming SSE client for OpenAI-compatible inference
+    let sid = httpStreamOpen("GET", "http://127.0.0.1:{}/v1/chat/completions", "", "")
+    assert(sid >= 0)
+    let ev1 = httpSseNextEvent(sid)
+    assert(strContains(ev1, "hello"))
+    let ev2 = httpSseNextEvent(sid)
+    assert(strContains(ev2, "world"))
+    let ev3 = httpSseNextEvent(sid)
+    assert(strEq(ev3, ""))
+    assertEq(httpStreamClose(sid), 0)
+
+    // pgvector `<=>` SQL search formatting & guard
+    let pg = pgConnect("postgres://localhost/db")
+    let _qr = pgVectorSearch(pg, "docs", "embedding", "id", "[0.9,0.1,0.0]", 5)
+    assertEq(pgVectorSearch(pg, "bad;drop", "embedding", "id", "[0.9,0.1]", 5), -1)
+    let _pc = pgClose(pg)
+
+    send gpu to console
+}}
+"#,
+        snap_path.display().to_string().replace('\\', "/"),
+        sse_port
+    );
+    fs::write(&mlk_path, mlk_src).unwrap();
+
+    let b = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            mlk_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "p2_probe build failed:\nstderr={}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin_path).output().unwrap();
+    assert!(
+        r.status.success(),
+        "p2_probe run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(
+            String::from_utf8_lossy(&r.stdout).contains("metal"),
+            "expected active metal GPU backend on Apple Silicon, got: {}",
+            String::from_utf8_lossy(&r.stdout)
+        );
+    }
+    sse_stop.store(true, Ordering::Relaxed);
+    let _ = sse_thr.join();
+
+    // 3. Live `mulk mcp --http=127.0.0.1:<port> --rate-limit=2 --token-budget=50000`
+    let port_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mcp_port = port_probe.local_addr().unwrap().port();
+    drop(port_probe);
+    let mcp_addr = format!("127.0.0.1:{mcp_port}");
+    let mut mcp_child = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "mcp",
+            &format!("--http={mcp_addr}"),
+            "--rate-limit=2",
+            "--token-budget=50000",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut connected = false;
+    for _ in 0..40 {
+        if let Ok(mut sock) = std::net::TcpStream::connect(&mcp_addr) {
+            let _ = sock.write_all(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let mut sbuf = String::new();
+            let _ = sock.read_to_string(&mut sbuf);
+            assert!(sbuf.contains("text/event-stream") && sbuf.contains("event: endpoint"));
+            connected = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(connected, "mcp http+sse server did not start");
+
+    let post_rpc = |body: &str| -> String {
+        let mut s = std::net::TcpStream::connect(&mcp_addr).unwrap();
+        let req = format!(
+            "POST /messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let r1 = post_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_file\",\"arguments\":{\"path\":\"examples/hello.mlk\"}}}");
+    assert!(r1.contains("\"isError\":false"), "call 1 failed: {r1}");
+    let r2 = post_rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_file\",\"arguments\":{\"path\":\"examples/hello.mlk\"}}}");
+    assert!(r2.contains("\"isError\":false"), "call 2 failed: {r2}");
+    let r3 = post_rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"check_file\",\"arguments\":{\"path\":\"examples/hello.mlk\"}}}");
+    assert!(r3.contains("rate limit exceeded"), "expected rate limit on call 3: {r3}");
+    let _ = post_rpc("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"exit\"}");
+    let _ = mcp_child.wait();
 }

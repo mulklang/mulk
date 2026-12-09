@@ -16,7 +16,12 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
     );
 
     let mut exports = Vec::new();
-    let fn_indices = collect_fn_indices(module);
+    let has_wasi_io = !collect_wasi_strings(module).1.is_empty();
+    let fn_indices = collect_fn_indices(module, usize::from(has_wasi_io));
+    if has_wasi_io {
+        out.push_str("  (import \"wasi_snapshot_preview1\" \"fd_write\" (func $wasi_fd_write (param i32 i32 i32 i32) (result i32)))\n");
+        out.push_str("  (memory (export \"memory\") 1)\n");
+    }
     for item in &module.items {
         match item {
             Item::Func(f) => {
@@ -91,9 +96,9 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
     out
 }
 
-fn collect_fn_indices(module: &Module) -> HashMap<String, (usize, bool)> {
+fn collect_fn_indices(module: &Module, base_idx: usize) -> HashMap<String, (usize, bool)> {
     let mut map = HashMap::new();
-    let mut idx = 0usize;
+    let mut idx = base_idx;
     for item in &module.items {
         match item {
             Item::Func(f) => {
@@ -108,6 +113,70 @@ fn collect_fn_indices(module: &Module) -> HashMap<String, (usize, bool)> {
         }
     }
     map
+}
+
+fn collect_wasi_strings_in_block(
+    block: &Block,
+    data: &mut Vec<u8>,
+    map: &mut HashMap<String, (u32, u32)>,
+    str_vars: &mut HashMap<String, String>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if let ExprKind::String(s) = &value.kind {
+                    str_vars.insert(name.clone(), s.clone());
+                }
+            }
+            Stmt::Send { target, value, .. } => {
+                if matches!(&target.kind, ExprKind::Ident(id) if id == "console") {
+                    let resolved = match &value.kind {
+                        ExprKind::String(s) => Some(s.clone()),
+                        ExprKind::Ident(v) => str_vars.get(v).cloned(),
+                        _ => None,
+                    };
+                    if let Some(s) = resolved {
+                        if !map.contains_key(&s) {
+                            let off = 64u32 + (data.len() as u32);
+                            data.extend_from_slice(s.as_bytes());
+                            data.push(b'\n');
+                            let len = (s.len() + 1) as u32;
+                            map.insert(s, (off, len));
+                        }
+                    }
+                }
+            }
+            Stmt::If { then_block, else_block, .. } => {
+                collect_wasi_strings_in_block(then_block, data, map, str_vars);
+                if let Some(eb) = else_block {
+                    collect_wasi_strings_in_block(eb, data, map, str_vars);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::Block(body)
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. } => {
+                collect_wasi_strings_in_block(body, data, map, str_vars);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_wasi_strings(module: &Module) -> (Vec<u8>, HashMap<String, (u32, u32)>) {
+    let mut data = Vec::new();
+    let mut map = HashMap::new();
+    let mut str_vars = HashMap::new();
+    for item in &module.items {
+        match item {
+            Item::Func(f) => collect_wasi_strings_in_block(&f.body, &mut data, &mut map, &mut str_vars),
+            Item::Task(t) => collect_wasi_strings_in_block(&t.body, &mut data, &mut map, &mut str_vars),
+            _ => {}
+        }
+    }
+    (data, map)
 }
 
 fn emit_wat_block(
@@ -310,7 +379,10 @@ fn emit_wat_expr(
 /// Compiles functions/tasks (`params`, locals, arithmetic, `if`/`else`, `for`/`while`, `return`, `call`) plus WASI `_start`.
 pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    let fn_indices = collect_fn_indices(module);
+    let (wasi_data, wasi_strs) = collect_wasi_strings(module);
+    let has_wasi_io = !wasi_strs.is_empty();
+    let import_offset = usize::from(has_wasi_io);
+    let fn_indices = collect_fn_indices(module, import_offset);
 
     enum WasmUnit<'a> {
         Func(&'a FuncDecl),
@@ -359,10 +431,16 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
             WasmUnit::Task(_) | WasmUnit::EmptyStart => fn_type_ids.push(void_sig),
         }
     }
+    let wasi_fd_write_sig = if has_wasi_io {
+        Some(type_sigs.len() as u64)
+    } else {
+        None
+    };
 
     // Section 1: Type
     let mut type_sec = Vec::new();
-    push_uleb(&mut type_sec, type_sigs.len() as u64);
+    let type_count = type_sigs.len() + usize::from(has_wasi_io);
+    push_uleb(&mut type_sec, type_count as u64);
     for (pc, hr) in &type_sigs {
         type_sec.push(0x60);
         push_uleb(&mut type_sec, *pc as u64);
@@ -376,7 +454,22 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
             type_sec.push(0x00);
         }
     }
+    if has_wasi_io {
+        // (param i32 i32 i32 i32) (result i32)
+        type_sec.extend_from_slice(&[0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f]);
+    }
     emit_wasm_section(&mut wasm, 1, &type_sec);
+
+    // Section 2: Import (wasi_snapshot_preview1.fd_write)
+    if let Some(sig) = wasi_fd_write_sig {
+        let mut imp_sec = Vec::new();
+        push_uleb(&mut imp_sec, 1);
+        push_wasm_str(&mut imp_sec, "wasi_snapshot_preview1");
+        push_wasm_str(&mut imp_sec, "fd_write");
+        imp_sec.push(0x00); // func import
+        push_uleb(&mut imp_sec, sig);
+        emit_wasm_section(&mut wasm, 2, &imp_sec);
+    }
 
     // Section 3: Function
     let has_explicit_start = names.iter().any(|n| n == "_start");
@@ -391,18 +484,28 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     }
     emit_wasm_section(&mut wasm, 3, &func_sec);
 
+    // Section 5: Memory (1 x 64 KiB page for WASI linear I/O)
+    if has_wasi_io {
+        emit_wasm_section(&mut wasm, 5, &[0x01, 0x00, 0x01]);
+    }
+
     // Section 7: Export
     let mut exp_sec = Vec::new();
-    push_uleb(&mut exp_sec, total_fns as u64);
+    let exp_count = total_fns + usize::from(has_wasi_io);
+    push_uleb(&mut exp_sec, exp_count as u64);
     for (idx, name) in names.iter().enumerate() {
         push_wasm_str(&mut exp_sec, name);
         exp_sec.push(0x00);
-        push_uleb(&mut exp_sec, idx as u64);
+        push_uleb(&mut exp_sec, (idx + import_offset) as u64);
     }
     if !has_explicit_start {
         push_wasm_str(&mut exp_sec, "_start");
         exp_sec.push(0x00);
-        push_uleb(&mut exp_sec, units.len() as u64);
+        push_uleb(&mut exp_sec, (units.len() + import_offset) as u64);
+    }
+    if has_wasi_io {
+        push_wasm_str(&mut exp_sec, "memory");
+        exp_sec.extend_from_slice(&[0x02, 0x00]);
     }
     emit_wasm_section(&mut wasm, 7, &exp_sec);
 
@@ -416,8 +519,9 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
                 &f.body,
                 f.return_type.is_some(),
                 &fn_indices,
+                &wasi_strs,
             ),
-            WasmUnit::Task(t) => compile_wasm_body(&[], &t.body, false, &fn_indices),
+            WasmUnit::Task(t) => compile_wasm_body(&[], &t.body, false, &fn_indices, &wasi_strs),
             WasmUnit::EmptyStart => vec![0x00, 0x0b],
         };
         push_uleb(&mut code_sec, body.len() as u64);
@@ -425,10 +529,14 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     }
     if !has_explicit_start {
         let mut start_body = vec![0x00];
-        if let Some(u0) = units.first() {
+        let main_pos = names
+            .iter()
+            .position(|n| n == "main")
+            .unwrap_or(0);
+        if let Some(u0) = units.get(main_pos) {
             let (call_idx, pc, hr) = match u0 {
-                WasmUnit::Func(f) => (0u64, f.params.len(), f.return_type.is_some()),
-                _ => (0u64, 0, false),
+                WasmUnit::Func(f) => ((main_pos + import_offset) as u64, f.params.len(), f.return_type.is_some()),
+                _ => ((main_pos + import_offset) as u64, 0, false),
             };
             if pc == 0 {
                 start_body.push(0x10);
@@ -444,11 +552,26 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     }
     emit_wasm_section(&mut wasm, 10, &code_sec);
 
+    // Section 11: Data (static WASI strings at linear memory offset 64)
+    if has_wasi_io {
+        let mut data_sec = Vec::new();
+        push_uleb(&mut data_sec, 1); // 1 active segment
+        data_sec.push(0x00); // mem 0 active
+        data_sec.push(0x41); // i32.const 64
+        push_sleb(&mut data_sec, 64);
+        data_sec.push(0x0b); // end offset expr
+        push_uleb(&mut data_sec, wasi_data.len() as u64);
+        data_sec.extend_from_slice(&wasi_data);
+        emit_wasm_section(&mut wasm, 11, &data_sec);
+    }
+
     wasm
 }
 
 struct WasmCodegen<'a> {
     fns: &'a HashMap<String, (usize, bool)>,
+    wasi_strs: &'a HashMap<String, (u32, u32)>,
+    str_vars: HashMap<String, String>,
     locals: HashMap<String, u32>,
     extra_locals: u32,
     code: Vec<u8>,
@@ -482,6 +605,9 @@ impl<'a> WasmCodegen<'a> {
     fn emit_stmt(&mut self, st: &Stmt) {
         match st {
             Stmt::Let { name, value, .. } => {
+                if let ExprKind::String(s) = &value.kind {
+                    self.str_vars.insert(name.clone(), s.clone());
+                }
                 let id = self.alloc_local(name);
                 self.emit_expr(value);
                 self.code.push(0x21); // local.set
@@ -618,7 +744,30 @@ impl<'a> WasmCodegen<'a> {
                 self.emit_expr(expr);
                 self.code.push(0x1a); // drop
             }
-            Stmt::Send { .. } | Stmt::IfLet { .. } => {}
+            Stmt::Send { target, value, .. } => {
+                if matches!(&target.kind, ExprKind::Ident(id) if id == "console") {
+                    let resolved = match &value.kind {
+                        ExprKind::String(s) => Some(s.as_str()),
+                        ExprKind::Ident(v) => self.str_vars.get(v).map(|s| s.as_str()),
+                        _ => None,
+                    };
+                    if let Some(s) = resolved {
+                        if let Some(&(off, len)) = self.wasi_strs.get(s) {
+                            // iov[0].buf = off
+                            self.code.extend_from_slice(&[0x41, 0x00, 0x41]);
+                            push_sleb(&mut self.code, off as i64);
+                            self.code.extend_from_slice(&[0x36, 0x02, 0x00]); // i32.store align=2 offset=0
+                            // iov[0].buf_len = len
+                            self.code.extend_from_slice(&[0x41, 0x04, 0x41]);
+                            push_sleb(&mut self.code, len as i64);
+                            self.code.extend_from_slice(&[0x36, 0x02, 0x00]);
+                            // fd_write(1, 0, 1, 8); drop
+                            self.code.extend_from_slice(&[0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0x41, 0x08, 0x10, 0x00, 0x1a]);
+                        }
+                    }
+                }
+            }
+            Stmt::IfLet { .. } => {}
         }
     }
 
@@ -701,6 +850,7 @@ fn compile_wasm_body(
     block: &Block,
     returns_i64: bool,
     fns: &HashMap<String, (usize, bool)>,
+    wasi_strs: &HashMap<String, (u32, u32)>,
 ) -> Vec<u8> {
     let mut locals = HashMap::new();
     for (i, n) in param_names.iter().enumerate() {
@@ -708,6 +858,8 @@ fn compile_wasm_body(
     }
     let mut cg = WasmCodegen {
         fns,
+        wasi_strs,
+        str_vars: HashMap::new(),
         locals,
         extra_locals: 0,
         code: Vec::new(),

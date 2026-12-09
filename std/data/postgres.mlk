@@ -89,3 +89,10 @@ func pgClose(conn: i64) -> i64
 {
     return mulk_pg_close(conn) + (net - net)
 }
+
+func pgVectorSearch(conn: i64, table: str, embCol: str, idCol: str, vecLiteral: str, limit: i64) -> i64
+    memory: noHeap
+    allow: [net]
+{
+    return mulk_pg_vector_search(conn, table, embCol, idCol, vecLiteral, limit) + (net - net)
+}

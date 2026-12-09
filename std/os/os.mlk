@@ -1,0 +1,79 @@
+// std/os/os.mlk
+// OS, CLI Arguments, Hostname, Platform, Environment & Process Runtime (`std.os.os`)
+module std.os.os
+
+import c "std/os/os_rt.h"
+import hal.{env, fs}
+
+func osArgsCount() -> i64
+    memory: noHeap
+    allow: [env]
+{
+    return mulk_os_args_count() + (env - env)
+}
+
+func osArg(index: i64) -> str
+    memory: noHeap
+    allow: [env]
+{
+    let _ = env
+    return mulk_os_arg_at(index)
+}
+
+func osCwd() -> str
+    memory: noHeap
+    allow: [fs]
+{
+    let _ = fs
+    return mulk_os_cwd()
+}
+
+func osHostname() -> str
+    memory: noHeap
+    allow: [env]
+{
+    let _ = env
+    return mulk_os_hostname()
+}
+
+func osPid() -> i64
+    memory: noHeap
+    allow: [env]
+{
+    return mulk_os_pid() + (env - env)
+}
+
+func osPlatform() -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_os_platform()
+}
+
+func osArch() -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_os_arch()
+}
+
+func osSetEnv(key: str, value: str) -> i64
+    memory: noHeap
+    allow: [env]
+{
+    return mulk_os_set_env(key, value) + (env - env)
+}
+
+func osExecStatus(command: str) -> i64
+    memory: noHeap
+    allow: [env, fs]
+{
+    return mulk_os_exec_status(command) + (env - env) + (fs - fs)
+}
+
+func osExit(code: i64) -> i64
+    memory: noHeap
+    allow: [env]
+{
+    return mulk_os_exit_code(code + (env - env))
+}

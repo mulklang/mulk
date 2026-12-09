@@ -7,6 +7,7 @@
 
 #include "std/crypto/sha256_rt.h"
 #include "std/net/tls_rt.h"
+#include "std/net/http_client_rt.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -110,6 +111,349 @@ static inline int mulk_mongo_write_le32(uint8_t* dst, uint32_t v) {
     dst[2] = (uint8_t)((v >> 16) & 0xFFu);
     dst[3] = (uint8_t)((v >> 24) & 0xFFu);
     return 4;
+}
+
+static inline uint32_t mulk_mongo_read_le32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline int64_t mulk_mongo_read_le64(const uint8_t* p) {
+    uint64_t u = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24)
+               | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+    return (int64_t)u;
+}
+
+static inline int mulk_bson_put_cstr(uint8_t* b, size_t cap, size_t* pos, const char* s) {
+    size_t len = strlen(s) + 1u;
+    if (*pos + len > cap) return -1;
+    memcpy(b + *pos, s, len);
+    *pos += len;
+    return 0;
+}
+
+static inline int mulk_bson_put_str(uint8_t* b, size_t cap, size_t* pos, const char* key, const char* val) {
+    if (*pos + 1u > cap) return -1;
+    b[(*pos)++] = 0x02u;
+    if (mulk_bson_put_cstr(b, cap, pos, key) != 0) return -1;
+    size_t vlen = strlen(val ? val : "") + 1u;
+    if (*pos + 4u + vlen > cap) return -1;
+    mulk_mongo_write_le32(b + *pos, (uint32_t)vlen);
+    *pos += 4u;
+    if (vlen > 1u) memcpy(b + *pos, val, vlen - 1u);
+    b[*pos + vlen - 1u] = 0x00u;
+    *pos += vlen;
+    return 0;
+}
+
+static inline int mulk_bson_put_i32(uint8_t* b, size_t cap, size_t* pos, const char* key, int32_t val) {
+    if (*pos + 1u > cap) return -1;
+    b[(*pos)++] = 0x10u;
+    if (mulk_bson_put_cstr(b, cap, pos, key) != 0) return -1;
+    if (*pos + 4u > cap) return -1;
+    mulk_mongo_write_le32(b + *pos, (uint32_t)val);
+    *pos += 4u;
+    return 0;
+}
+
+static inline int mulk_bson_put_i64(uint8_t* b, size_t cap, size_t* pos, const char* key, int64_t val) {
+    if (*pos + 1u > cap) return -1;
+    b[(*pos)++] = 0x12u;
+    if (mulk_bson_put_cstr(b, cap, pos, key) != 0) return -1;
+    if (*pos + 8u > cap) return -1;
+    uint64_t u = (uint64_t)val;
+    for (int i = 0; i < 8; ++i) b[*pos + (size_t)i] = (uint8_t)((u >> (i * 8)) & 0xFFu);
+    *pos += 8u;
+    return 0;
+}
+
+/* Parse top-level key/value pairs from JSON object into BSON elements */
+static inline void mulk_bson_append_json_obj(uint8_t* b, size_t cap, size_t* pos, const char* json) {
+    if (!json) return;
+    const char* p = json;
+    while (*p && *p != '{') p++;
+    if (*p == '{') p++;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (!*p || *p == '}') break;
+        if (*p != '"') break;
+        p++;
+        char key[64];
+        size_t kw = 0;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            if (kw + 1u < sizeof(key)) key[kw++] = *p;
+            p++;
+        }
+        key[kw] = '\0';
+        if (*p == '"') p++;
+        while (*p == ' ' || *p == '\t' || *p == ':') p++;
+        if (strcmp(key, "_id") == 0) {
+            /* Caller writes _id explicitly or skip dup */
+        }
+        if (*p == '"') {
+            p++;
+            char val[512];
+            size_t vw = 0;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p++;
+                if (vw + 1u < sizeof(val)) val[vw++] = *p;
+                p++;
+            }
+            val[vw] = '\0';
+            if (*p == '"') p++;
+            if (strcmp(key, "_id") != 0) (void)mulk_bson_put_str(b, cap, pos, key, val);
+        } else if (strncmp(p, "true", 4) == 0 || strncmp(p, "false", 5) == 0) {
+            int bv = (*p == 't') ? 1 : 0;
+            p += bv ? 4 : 5;
+            if (*pos + 1u + strlen(key) + 2u <= cap) {
+                b[(*pos)++] = 0x08u;
+                (void)mulk_bson_put_cstr(b, cap, pos, key);
+                b[(*pos)++] = (uint8_t)bv;
+            }
+        } else if (*p == '-' || (*p >= '0' && *p <= '9')) {
+            char* endp = NULL;
+            long long nval = strtoll(p, &endp, 10);
+            if (*endp == '.' || *endp == 'e' || *endp == 'E') {
+                double dv = strtod(p, &endp);
+                if (*pos + 1u + strlen(key) + 9u <= cap) {
+                    b[(*pos)++] = 0x01u;
+                    (void)mulk_bson_put_cstr(b, cap, pos, key);
+                    uint64_t du = 0;
+                    memcpy(&du, &dv, 8);
+                    for (int k = 0; k < 8; ++k) b[*pos + (size_t)k] = (uint8_t)((du >> (k * 8)) & 0xFFu);
+                    *pos += 8u;
+                }
+            } else {
+                (void)mulk_bson_put_i64(b, cap, pos, key, (int64_t)nval);
+            }
+            if (endp && endp > p) p = endp; else break;
+        } else {
+            break;
+        }
+    }
+}
+
+static inline size_t mulk_bson_to_json(const uint8_t* doc, size_t doc_len, char* out, size_t cap) {
+    if (!doc || doc_len < 5u || !out || cap < 4u) {
+        if (out && cap > 0u) out[0] = '\0';
+        return 0;
+    }
+    uint32_t dlen = mulk_mongo_read_le32(doc);
+    if (dlen < 5u || (size_t)dlen > doc_len) dlen = (uint32_t)doc_len;
+    size_t pos = 4u, w = 0u;
+    out[w++] = '{';
+    int first = 1;
+    while (pos < (size_t)dlen - 1u && w + 8u < cap) {
+        uint8_t tag = doc[pos++];
+        if (tag == 0x00u) break;
+        const char* name = (const char*)(doc + pos);
+        size_t nlen = strnlen(name, (size_t)dlen - pos);
+        if (pos + nlen >= (size_t)dlen) break;
+        pos += nlen + 1u;
+
+        if (!first && w + 2u < cap) out[w++] = ',';
+        first = 0;
+        int kn = snprintf(out + w, cap - w, "\"%s\":", name);
+        if (kn > 0 && w + (size_t)kn < cap) w += (size_t)kn;
+
+        if (tag == 0x02u && pos + 4u <= (size_t)dlen) {
+            uint32_t sl = mulk_mongo_read_le32(doc + pos); pos += 4u;
+            if (sl > 0u && pos + sl <= (size_t)dlen) {
+                size_t text_len = sl - 1u;
+                out[w++] = '"';
+                for (size_t j = 0; j < text_len && w + 3u < cap; ++j) {
+                    char ch = (char)doc[pos + j];
+                    if (ch == '"' || ch == '\\') { out[w++] = '\\'; }
+                    out[w++] = ch;
+                }
+                out[w++] = '"';
+                pos += sl;
+            } else break;
+        } else if (tag == 0x10u && pos + 4u <= (size_t)dlen) {
+            int32_t iv = (int32_t)mulk_mongo_read_le32(doc + pos); pos += 4u;
+            int wn = snprintf(out + w, cap - w, "%d", iv);
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if (tag == 0x12u && pos + 8u <= (size_t)dlen) {
+            int64_t lv = mulk_mongo_read_le64(doc + pos); pos += 8u;
+            int wn = snprintf(out + w, cap - w, "%lld", (long long)lv);
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if (tag == 0x08u && pos + 1u <= (size_t)dlen) {
+            int bv = doc[pos++];
+            int wn = snprintf(out + w, cap - w, "%s", bv ? "true" : "false");
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if (tag == 0x01u && pos + 8u <= (size_t)dlen) {
+            double dv = 0.0;
+            memcpy(&dv, doc + pos, 8); pos += 8u;
+            int wn = snprintf(out + w, cap - w, "%g", dv);
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if ((tag == 0x03u || tag == 0x04u) && pos + 4u <= (size_t)dlen) {
+            uint32_t subl = mulk_mongo_read_le32(doc + pos);
+            if (subl < 5u || pos + subl > (size_t)dlen) break;
+            char sub_buf[1024];
+            (void)mulk_bson_to_json(doc + pos, subl, sub_buf, sizeof(sub_buf));
+            int wn = snprintf(out + w, cap - w, "%s", sub_buf);
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+            pos += subl;
+        } else if (tag == 0x05u && pos + 5u <= (size_t)dlen) {
+            uint32_t bl = mulk_mongo_read_le32(doc + pos); pos += 5u;
+            if (pos + bl > (size_t)dlen) break;
+            pos += bl;
+            int wn = snprintf(out + w, cap - w, "\"<bin:%u>\"", bl);
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if (tag == 0x07u && pos + 12u <= (size_t)dlen) {
+            pos += 12u;
+            int wn = snprintf(out + w, cap - w, "\"<oid>\"");
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if ((tag == 0x09u || tag == 0x11u) && pos + 8u <= (size_t)dlen) {
+            int64_t lv = mulk_mongo_read_le64(doc + pos); pos += 8u;
+            int wn = snprintf(out + w, cap - w, "%lld", (long long)lv);
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if (tag == 0x0Au || tag == 0x06u || tag == 0x7Fu || tag == 0xFFu) {
+            int wn = snprintf(out + w, cap - w, "null");
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else if (tag == 0x13u && pos + 16u <= (size_t)dlen) {
+            pos += 16u;
+            int wn = snprintf(out + w, cap - w, "0");
+            if (wn > 0 && w + (size_t)wn < cap) w += (size_t)wn;
+        } else {
+            break;
+        }
+    }
+    if (w + 2u <= cap) {
+        out[w++] = '}';
+        out[w] = '\0';
+    }
+    return w;
+}
+
+static inline size_t mulk_bson_elem_payload_size(uint8_t tag, const uint8_t* p, size_t rem) {
+    if (tag == 0x01u || tag == 0x09u || tag == 0x11u || tag == 0x12u) return rem >= 8u ? 8u : rem + 1u;
+    if (tag == 0x02u || tag == 0x0Du || tag == 0x0Eu) {
+        if (rem < 4u) return rem + 1u;
+        uint32_t sl = mulk_mongo_read_le32(p);
+        return (4u + (size_t)sl <= rem) ? (4u + (size_t)sl) : rem + 1u;
+    }
+    if (tag == 0x03u || tag == 0x04u) {
+        if (rem < 4u) return rem + 1u;
+        uint32_t subl = mulk_mongo_read_le32(p);
+        return (subl >= 5u && (size_t)subl <= rem) ? (size_t)subl : rem + 1u;
+    }
+    if (tag == 0x05u) {
+        if (rem < 5u) return rem + 1u;
+        uint32_t bl = mulk_mongo_read_le32(p);
+        return (5u + (size_t)bl <= rem) ? (5u + (size_t)bl) : rem + 1u;
+    }
+    if (tag == 0x06u || tag == 0x0Au || tag == 0x7Fu || tag == 0xFFu) return 0u;
+    if (tag == 0x07u) return rem >= 12u ? 12u : rem + 1u;
+    if (tag == 0x08u) return rem >= 1u ? 1u : rem + 1u;
+    if (tag == 0x10u) return rem >= 4u ? 4u : rem + 1u;
+    if (tag == 0x13u) return rem >= 16u ? 16u : rem + 1u;
+    return rem + 1u;
+}
+
+static inline int mulk_bson_find_num_field_depth(
+    const uint8_t* doc, size_t doc_len, const char* target, int64_t* out_val, int depth
+) {
+    if (!doc || doc_len < 5u || !target || depth > 4) return 0;
+    size_t pos = 4u;
+    /* Pass 1: top-level keys first; Pass 2 (when depth == 0..3): recurse into 0x03/0x04 */
+    while (pos + 1u < doc_len) {
+        uint8_t tag = doc[pos++];
+        if (tag == 0x00u) break;
+        const char* name = (const char*)(doc + pos);
+        size_t nlen = strnlen(name, doc_len - pos);
+        if (pos + nlen >= doc_len) break;
+        pos += nlen + 1u;
+        int match = (strcmp(name, target) == 0);
+        size_t rem = doc_len - pos;
+        size_t step = mulk_bson_elem_payload_size(tag, doc + pos, rem);
+        if (step > rem) break;
+        if (match) {
+            if (tag == 0x10u) { *out_val = (int64_t)(int32_t)mulk_mongo_read_le32(doc + pos); return 1; }
+            if (tag == 0x12u) { *out_val = mulk_mongo_read_le64(doc + pos); return 1; }
+            if (tag == 0x01u) { double dv = 0.0; memcpy(&dv, doc + pos, 8); *out_val = (int64_t)dv; return 1; }
+        }
+        pos += step;
+    }
+    if (depth < 4) {
+        pos = 4u;
+        while (pos + 1u < doc_len) {
+            uint8_t tag = doc[pos++];
+            if (tag == 0x00u) break;
+            const char* name = (const char*)(doc + pos);
+            size_t nlen = strnlen(name, doc_len - pos);
+            if (pos + nlen >= doc_len) break;
+            pos += nlen + 1u;
+            size_t rem = doc_len - pos;
+            size_t step = mulk_bson_elem_payload_size(tag, doc + pos, rem);
+            if (step > rem) break;
+            if ((tag == 0x03u || tag == 0x04u) &&
+                mulk_bson_find_num_field_depth(doc + pos, step, target, out_val, depth + 1)) {
+                return 1;
+            }
+            pos += step;
+        }
+    }
+    return 0;
+}
+
+static inline int mulk_bson_find_num_field(const uint8_t* doc, size_t doc_len, const char* target, int64_t* out_val) {
+    return mulk_bson_find_num_field_depth(doc, doc_len, target, out_val, 0);
+}
+
+static inline bool mulk_mongo_io_send(MulkMongoConn* c, const uint8_t* buf, size_t len) {
+    if (!c || c->sock_fd < 0) return false;
+    if (c->tls_conn) return mulk_tls_write_all_conn(c->tls_conn, buf, len) == (ssize_t)len;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(c->sock_fd, buf + sent, len - sent, 0);
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static inline bool mulk_mongo_io_recv_exact(MulkMongoConn* c, uint8_t* buf, size_t need) {
+    if (!c || c->sock_fd < 0) return false;
+    size_t got = 0;
+    while (got < need) {
+        ssize_t n = c->tls_conn ? mulk_tls_read_conn(c->tls_conn, buf + got, need - got)
+                                : recv(c->sock_fd, buf + got, need - got, 0);
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+/* Dispatch live OP_MSG (opcode 2013) section-0 BSON command and receive section-0 reply BSON */
+static inline int mulk_mongo_wire_rpc(
+    MulkMongoConn* c, const uint8_t* cmd_bson, size_t cmd_len,
+    uint8_t* resp_bson, size_t resp_cap, size_t* out_resp_len
+) {
+    if (!c || !c->tcp_live || !cmd_bson || cmd_len < 5u) return -1;
+    uint8_t wire[2048];
+    if (21u + cmd_len > sizeof(wire)) return -1;
+    uint32_t req_id = (uint32_t)c->next_req_id++;
+    uint32_t total = (uint32_t)(21u + cmd_len);
+    mulk_mongo_write_le32(wire + 0, total);
+    mulk_mongo_write_le32(wire + 4, req_id);
+    mulk_mongo_write_le32(wire + 8, 0u);
+    mulk_mongo_write_le32(wire + 12, 2013u);
+    mulk_mongo_write_le32(wire + 16, 0u);
+    wire[20] = 0u;
+    memcpy(wire + 21, cmd_bson, cmd_len);
+
+    if (!mulk_mongo_io_send(c, wire, total)) return -1;
+    uint8_t hdr[21];
+    if (!mulk_mongo_io_recv_exact(c, hdr, 21u)) return -1;
+    uint32_t rtotal = mulk_mongo_read_le32(hdr + 0);
+    uint32_t rop = mulk_mongo_read_le32(hdr + 12);
+    if (rtotal < 26u || rop != 2013u || hdr[20] != 0u) return -1;
+    size_t body_len = (size_t)(rtotal - 21u);
+    if (body_len > resp_cap) return -1;
+    if (!mulk_mongo_io_recv_exact(c, resp_bson, body_len)) return -1;
+    if (out_resp_len) *out_resp_len = body_len;
+    return 0;
 }
 
 /* Build genuine MongoDB OP_MSG (opCode=2013, section kind=0, BSON document {cmd: col, $db: db}) */
@@ -230,36 +574,7 @@ static inline int mulk_mongo_connect_tcp_tls(
         memcpy(host, rest, span);
     }
 
-    char ps[16];
-    snprintf(ps, sizeof(ps), "%d", port);
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = NULL;
-    if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) return 0;
-    int fd = -1;
-    for (struct addrinfo* it = res; it; it = it->ai_next) {
-        int s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (s < 0) continue;
-        int flags = fcntl(s, F_GETFL, 0);
-        if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
-        int rc = connect(s, it->ai_addr, it->ai_addrlen);
-        if (rc == 0 || (rc < 0 && errno == EINPROGRESS)) {
-            struct pollfd pfd = { s, POLLOUT, 0 };
-            if (poll(&pfd, 1, 80) > 0) {
-                int so_err = 0;
-                socklen_t slen = sizeof(so_err);
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                    if (flags >= 0) fcntl(s, F_SETFL, flags);
-                    fd = s;
-                    break;
-                }
-            }
-        }
-        close(s);
-    }
-    freeaddrinfo(res);
+    int fd = mulk_http_tcp_connect(host, port, 250);
     if (fd < 0) return 0;
 
     if (use_tls) {
@@ -317,6 +632,36 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_insert_one(
     if (conn < 0 || conn >= MULK_MONGO_MAX_CONNS || !mulk_mongo_conns[conn].open) return -1;
     if (!collection || !id || !id[0] || !doc_json) return -1;
     MulkMongoConn* c = &mulk_mongo_conns[conn];
+    if (c->tcp_live) {
+        uint8_t cmd[1536];
+        size_t pos = 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "insert", collection);
+        /* Build BSON array "documents": [ { "_id": id, ...fields } ] */
+        cmd[pos++] = 0x04u;
+        (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "documents");
+        size_t arr_start = pos; pos += 4u;
+        cmd[pos++] = 0x03u;
+        (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "0");
+        size_t doc_start = pos; pos += 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "_id", id);
+        (void)mulk_bson_put_i64(cmd, sizeof(cmd), &pos, "_v", 1);
+        mulk_bson_append_json_obj(cmd, sizeof(cmd), &pos, doc_json);
+        cmd[pos++] = 0x00u;
+        mulk_mongo_write_le32(cmd + doc_start, (uint32_t)(pos - doc_start));
+        cmd[pos++] = 0x00u;
+        mulk_mongo_write_le32(cmd + arr_start, (uint32_t)(pos - arr_start));
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "$db", c->db_name);
+        cmd[pos++] = 0x00u;
+        mulk_mongo_write_le32(cmd, (uint32_t)pos);
+
+        uint8_t resp[2048];
+        size_t rlen = 0;
+        if (mulk_mongo_wire_rpc(c, cmd, pos, resp, sizeof(resp), &rlen) != 0) return -1;
+        int64_t code = 0, ok = 0, n = 0;
+        if (mulk_bson_find_num_field(resp, rlen, "code", &code) && code == 11000) return -2;
+        if (mulk_bson_find_num_field(resp, rlen, "ok", &ok) && ok == 0) return -1;
+        return mulk_bson_find_num_field(resp, rlen, "n", &n) ? n : 1;
+    }
     for (int i = 0; i < MULK_MONGO_MAX_DOCS; ++i) {
         if (c->docs[i].in_use && strcmp(c->docs[i].collection, collection) == 0 && strcmp(c->docs[i].id, id) == 0) {
             return -2; /* Duplicate _id E11000 */
@@ -342,6 +687,40 @@ MULK_NOSQL_UNUSED static inline const char* mulk_mongo_find_one(
     if (conn < 0 || conn >= MULK_MONGO_MAX_CONNS || !mulk_mongo_conns[conn].open) return out;
     if (!collection) return out;
     MulkMongoConn* c = &mulk_mongo_conns[conn];
+    if (c->tcp_live) {
+        uint8_t cmd[1024];
+        size_t pos = 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "find", collection);
+        cmd[pos++] = 0x03u;
+        (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "filter");
+        size_t fstart = pos; pos += 4u;
+        if (filter_key && filter_key[0] && filter_val) {
+            (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, filter_key, filter_val);
+        }
+        cmd[pos++] = 0x00u;
+        mulk_mongo_write_le32(cmd + fstart, (uint32_t)(pos - fstart));
+        (void)mulk_bson_put_i32(cmd, sizeof(cmd), &pos, "limit", 1);
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "$db", c->db_name);
+        cmd[pos++] = 0x00u;
+        mulk_mongo_write_le32(cmd, (uint32_t)pos);
+
+        uint8_t resp[2048];
+        size_t rlen = 0;
+        if (mulk_mongo_wire_rpc(c, cmd, pos, resp, sizeof(resp), &rlen) == 0) {
+            char full_json[2048];
+            (void)mulk_bson_to_json(resp, rlen, full_json, sizeof(full_json));
+            const char* fb = strstr(full_json, "\"firstBatch\"");
+            const char* docp = fb ? strstr(fb, "\"0\":{") : NULL;
+            if (!docp && fb) docp = strchr(fb, '{');
+            if (docp) {
+                const char* obj = (docp[0] == '"') ? (docp + 4) : docp;
+                snprintf(out, 2048u, "%s", obj);
+            } else {
+                snprintf(out, 2048u, "%s", full_json);
+            }
+        }
+        return out;
+    }
     for (int i = 0; i < MULK_MONGO_MAX_DOCS; ++i) {
         if (!c->docs[i].in_use || strcmp(c->docs[i].collection, collection) != 0) continue;
         if (!filter_key || !filter_key[0]) {
@@ -371,6 +750,38 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_update_one(
     if (conn < 0 || conn >= MULK_MONGO_MAX_CONNS || !mulk_mongo_conns[conn].open) return -1;
     if (!collection || !id || !new_doc_json) return -1;
     MulkMongoConn* c = &mulk_mongo_conns[conn];
+    if (c->tcp_live) {
+        uint8_t cmd[1536];
+        size_t pos = 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "update", collection);
+        cmd[pos++] = 0x04u;
+        (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "updates");
+        size_t arr_s = pos; pos += 4u;
+        cmd[pos++] = 0x03u;
+        (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "0");
+        size_t u0_s = pos; pos += 4u;
+        cmd[pos++] = 0x03u; (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "q");
+        size_t qs = pos; pos += 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "_id", id);
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + qs, (uint32_t)(pos - qs));
+        cmd[pos++] = 0x03u; (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "u");
+        size_t us = pos; pos += 4u;
+        cmd[pos++] = 0x03u; (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "$set");
+        size_t ss = pos; pos += 4u;
+        mulk_bson_append_json_obj(cmd, sizeof(cmd), &pos, new_doc_json);
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + ss, (uint32_t)(pos - ss));
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + us, (uint32_t)(pos - us));
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + u0_s, (uint32_t)(pos - u0_s));
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + arr_s, (uint32_t)(pos - arr_s));
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "$db", c->db_name);
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd, (uint32_t)pos);
+
+        uint8_t resp[1024]; size_t rlen = 0;
+        if (mulk_mongo_wire_rpc(c, cmd, pos, resp, sizeof(resp), &rlen) != 0) return -1;
+        int64_t nmod = 0, n = 0;
+        if (mulk_bson_find_num_field(resp, rlen, "nModified", &nmod)) return nmod;
+        return mulk_bson_find_num_field(resp, rlen, "n", &n) ? n : 1;
+    }
     for (int i = 0; i < MULK_MONGO_MAX_DOCS; ++i) {
         if (c->docs[i].in_use && strcmp(c->docs[i].collection, collection) == 0 && strcmp(c->docs[i].id, id) == 0) {
             c->docs[i].version++;
@@ -386,6 +797,29 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_delete_one(
 ) {
     if (conn < 0 || conn >= MULK_MONGO_MAX_CONNS || !mulk_mongo_conns[conn].open) return -1;
     MulkMongoConn* c = &mulk_mongo_conns[conn];
+    if (c->tcp_live && id) {
+        uint8_t cmd[768];
+        size_t pos = 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "delete", collection);
+        cmd[pos++] = 0x04u; (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "deletes");
+        size_t as = pos; pos += 4u;
+        cmd[pos++] = 0x03u; (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "0");
+        size_t ds = pos; pos += 4u;
+        cmd[pos++] = 0x03u; (void)mulk_bson_put_cstr(cmd, sizeof(cmd), &pos, "q");
+        size_t qs = pos; pos += 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "_id", id);
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + qs, (uint32_t)(pos - qs));
+        (void)mulk_bson_put_i32(cmd, sizeof(cmd), &pos, "limit", 1);
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + ds, (uint32_t)(pos - ds));
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd + as, (uint32_t)(pos - as));
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "$db", c->db_name);
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd, (uint32_t)pos);
+
+        uint8_t resp[512]; size_t rlen = 0;
+        if (mulk_mongo_wire_rpc(c, cmd, pos, resp, sizeof(resp), &rlen) != 0) return -1;
+        int64_t n = 0;
+        return mulk_bson_find_num_field(resp, rlen, "n", &n) ? n : 1;
+    }
     for (int i = 0; i < MULK_MONGO_MAX_DOCS; ++i) {
         if (c->docs[i].in_use && strcmp(c->docs[i].collection, collection) == 0 && strcmp(c->docs[i].id, id) == 0) {
             c->docs[i].in_use = 0;
@@ -398,6 +832,17 @@ MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_delete_one(
 MULK_NOSQL_UNUSED static inline int64_t mulk_mongo_count(int64_t conn, const char* collection) {
     if (conn < 0 || conn >= MULK_MONGO_MAX_CONNS || !mulk_mongo_conns[conn].open || !collection) return -1;
     MulkMongoConn* c = &mulk_mongo_conns[conn];
+    if (c->tcp_live) {
+        uint8_t cmd[512];
+        size_t pos = 4u;
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "count", collection);
+        (void)mulk_bson_put_str(cmd, sizeof(cmd), &pos, "$db", c->db_name);
+        cmd[pos++] = 0x00u; mulk_mongo_write_le32(cmd, (uint32_t)pos);
+        uint8_t resp[512]; size_t rlen = 0;
+        if (mulk_mongo_wire_rpc(c, cmd, pos, resp, sizeof(resp), &rlen) != 0) return -1;
+        int64_t n = 0;
+        return mulk_bson_find_num_field(resp, rlen, "n", &n) ? n : 0;
+    }
     int64_t cnt = 0;
     for (int i = 0; i < MULK_MONGO_MAX_DOCS; ++i) {
         if (c->docs[i].in_use && strcmp(c->docs[i].collection, collection) == 0) cnt++;

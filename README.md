@@ -224,8 +224,9 @@ mulk build examples/hello.mlk --emit-standalone-elf --target=aarch64-linux -o /t
 mulk audit --diag=json examples/first_loop.mlk
 mulk bindgen std/units/units.mlk -o /tmp/bindings
 mulk db verify examples/orm_fullstack_app.mlk
-mulk docker examples/orm_web_fullstack.mlk --port=8080 --compose -o /tmp/docker_app
+mulk docker examples/orm_web_fullstack.mlk --port=8080 --compose --systemd -o /tmp/docker_app
 mulk serve examples/05_domains/01_mulk_web_framework.mlk --host=0.0.0.0 --port=8080
+./scripts/build-deb.sh --stage-only --skip-build
 mulk mcp
 
 # 4. Run full verification suites in this repository
@@ -239,9 +240,9 @@ bash examples/guarantee_rover/verify.sh
 ```
 
 ### Verification Snapshot (`0.1.0-alpha-4`)
-- **Stage-0 crates:** all `cargo test --workspace` suites pass (`mulk_lexer` 54, `mulk_sema` 43, `mulk_codegen` 13, `mulk_parser` 7, `mulk_lsp` 6).
+- **Stage-0 crates:** all `cargo test --workspace` suites pass (`mulk_lexer` 54, `mulk_sema` 43, `mulk_codegen` 13, `mulk_parser` 7, `mulk_lsp` 7, `mulk` unit 2).
 - **End-to-end suites:**
-  - `architect_probes` **56/56** (Docker generator, Phase F1–F3 features, `#line` DWARF debugging, LLVM parity, and Round 6 soundness gates `pr56`)
+  - `architect_probes` **58/58** (cloud-agnostic HTTP/TLS 1.3 client & sockets, live Mongo `OP_MSG`, OIDC/JWKS `RS256`/`ES256`, OS/FS server APIs, `mulk otel`, `mulk docker --systemd`, Phase F1–F3 features, LLVM parity)
   - parallel `dod_v01` **48/48**
   - native `tests/*.mlk` **9/9**
   - `examples/` CI gate **76/76** (`mulk fmt --check` clean across all examples & tests)

@@ -46,3 +46,24 @@ func launchAcceleratorMatmul(deviceId: i64, m: i64, k: i64, n: i64) -> i64
 {
     return mulk_accelerator_launch_matmul(deviceId, m, k, n)
 }
+
+func simdBackend() -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_simd_backend_name()
+}
+
+func gpuBackend() -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_gpu_backend_name()
+}
+
+func onnxRuntimeAvailable() -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_onnx_available()
+}

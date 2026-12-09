@@ -103,3 +103,10 @@ func vecClose(col: i64) -> i64
 {
     return mulk_vec_close(col)
 }
+
+func vecIndexKind(col: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_vec_index_kind(col)
+}

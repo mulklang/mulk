@@ -1,0 +1,33 @@
+module bench.crypto_jwt
+import std.net.auth.{signJwtHs256, verifyBearerToken}
+import std.crypto.{sha256Hex}
+import std.core.str.{strLen}
+import std.time.clock.{monotonicNs}
+import hal.{clock, console}
+
+task main
+    memory: heap
+    allow: [clock, console]
+{
+    let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let pay = "{\"sub\":\"u1\",\"role\":\"admin\",\"exp\":4102444800}"
+    let iters: i64 = 10000
+    let t0 = monotonicNs()
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < iters {
+        let tok = signJwtHs256(hdr, pay, secret "bench-hmac-secret-key-2026")
+        let ok = verifyBearerToken(tok, secret "bench-hmac-secret-key-2026")
+        let dig = sha256Hex(tok)
+        let validTok = declassify(ok == 1 && strLen(dig) == 64, "benchmark checksum counter")
+        if validTok {
+            acc = acc + 1
+        }
+        i = i + 1
+    }
+    let dt = monotonicNs() - t0
+    send "BENCH_NS" to console
+    send dt to console
+    send "BENCH_SUM" to console
+    send acc to console
+}

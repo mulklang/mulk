@@ -1,0 +1,34 @@
+module bench.collections_map
+import hal.{console}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let n: i64 = 20000
+    let xs: List<i64> = List.new()
+    let mp: Map<i64, i64> = Map.new()
+    always {
+        xs.free()
+        mp.free()
+    }
+    var i: i64 = 0
+    while i < n {
+        let k = ((i * 2654435761) % 100000007)
+        xs.add(k)
+        mp.set(k, (i * 3) + 7)
+        i = i + 1
+    }
+    var acc: i64 = 0
+    var q: i64 = 0
+    while q < 40000 {
+        let probe = xs.get(q % n)
+        acc = acc + mp.getOr(probe, 0)
+        q = q + 1
+    }
+    for v in xs {
+        acc = acc + (v % 97)
+    }
+    send "BENCH_SUM" to console
+    send acc to console
+}

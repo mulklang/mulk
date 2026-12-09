@@ -914,4 +914,44 @@ MULK_PG_UNUSED static inline int64_t mulk_pg_close(int64_t handle) {
     return 1;
 }
 
+static inline int mulk_pg_safe_ident(const char* s) {
+    if (!s || !s[0]) return 0;
+    for (size_t i = 0; s[i]; ++i) {
+        char ch = s[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_')) return 0;
+    }
+    return 1;
+}
+
+static inline int mulk_pg_safe_vec_lit(const char* s) {
+    if (!s || !s[0]) return 0;
+    for (size_t i = 0; s[i]; ++i) {
+        char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || ch == '[' || ch == ']' ||
+              ch == ',' || ch == '.' || ch == '-' || ch == '+' ||
+              ch == 'e' || ch == 'E' || ch == ' ')) return 0;
+    }
+    return 1;
+}
+
+MULK_PG_UNUSED static inline int64_t mulk_pg_vector_search(
+    int64_t handle, const char* table, const char* emb_col,
+    const char* id_col, const char* vec_literal, int64_t limit_k
+) {
+    if (!mulk_pg_safe_ident(table) || !mulk_pg_safe_ident(emb_col) ||
+        !mulk_pg_safe_ident(id_col) || !mulk_pg_safe_vec_lit(vec_literal)) {
+        return -1;
+    }
+    int64_t k = (limit_k <= 0) ? 5 : (limit_k > 100 ? 100 : limit_k);
+    char sql[8192];
+    int n = snprintf(
+        sql, sizeof(sql),
+        "SELECT %s, 1 - (%s <=> '%s'::vector) AS score FROM %s ORDER BY %s <=> '%s'::vector LIMIT %lld",
+        id_col, emb_col, vec_literal, table, emb_col, vec_literal, (long long)k
+    );
+    if (n <= 0 || (size_t)n >= sizeof(sql)) return -1;
+    return mulk_pg_query(handle, sql);
+}
+
 #endif // MULK_PG_RT_H

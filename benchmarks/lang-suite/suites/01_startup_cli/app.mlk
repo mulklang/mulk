@@ -1,0 +1,16 @@
+module bench.startup_cli
+import std.os.os.{osArgsCount, osArg}
+import std.core.str.{strLen, parseI64}
+import hal.{env, console}
+
+task main
+    memory: noHeap
+    allow: [env, console]
+{
+    let argc = osArgsCount()
+    let a1 = osArg(1)
+    let a2 = osArg(2)
+    let val = parseI64(a2, 0) + strLen(a1) + argc
+    send "BENCH_SUM" to console
+    send val to console
+}

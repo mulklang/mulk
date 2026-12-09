@@ -17,7 +17,7 @@ test "MongoDB BSON OP_MSG wire protocol, document CRUD, _id duplicate check & JS
     assert(strLen(opHex) >= 52)
     assertEq(mongoVerifyOpMsgHex(opHex), 1)
     assertEq(mongoVerifyOpMsgHex("deadbeef"), 0)
-    let m = mongoConnect("mongodb://127.0.0.1:27017/shop_prod")
+    let m = mongoConnect("local://mongodb/shop_prod")
     assert(m >= 0)
     assertEq(mongoCreateIndex(m, "products", "sku"), 1)
     let id1 = muidNewTyped("prod")

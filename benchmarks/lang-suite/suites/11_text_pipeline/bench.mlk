@@ -1,0 +1,40 @@
+module bench.text_pipeline
+import std.core.str.{strLen, strContains}
+import std.time.clock.{monotonicNs}
+import hal.{clock, console}
+
+task main
+    memory: heap
+    allow: [clock, console]
+{
+    let tb = Text.new()
+    always {
+        tb.free()
+    }
+    let t0 = monotonicNs()
+    var acc: i64 = 0
+    var r: i64 = 0
+    while r < 5 {
+        let _c = tb.clear()
+        var i: i64 = 0
+        while i < 10000 {
+            let _a1 = tb.add("id=")
+            let _a2 = tb.addInt(i)
+            let _a3 = tb.add(",val=")
+            let _a4 = tb.addInt(i * 7 + r)
+            let _a5 = tb.add("\n")
+            i = i + 1
+        }
+        let s = tb.asStr()
+        acc = acc + strLen(s)
+        if strContains(s, "id=9999,") {
+            acc = acc + 1
+        }
+        r = r + 1
+    }
+    let dt = monotonicNs() - t0
+    send "BENCH_NS" to console
+    send dt to console
+    send "BENCH_SUM" to console
+    send acc to console
+}

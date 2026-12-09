@@ -1,0 +1,44 @@
+module bench.file_io_hash
+import std.fs.file.{writeFileStr, readFileStr, deleteFile}
+import std.crypto.{sha256Hex}
+import std.core.str.{strLen}
+import std.time.clock.{monotonicNs}
+import hal.{fs, clock, console}
+
+task main
+    memory: heap
+    allow: [fs, clock, console]
+{
+    let tb = Text.new()
+    always {
+        tb.free()
+    }
+    var j: i64 = 0
+    while j < 512 {
+        let _a = tb.add("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n")
+        j = j + 1
+    }
+    let payload = tb.asStr()
+    let path = "/tmp/mulk_bench_io_mlk.dat"
+    let _d0 = deleteFile(path)
+
+    let t0 = monotonicNs()
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 400 {
+        let wn = writeFileStr(path, payload)
+        let got = readFileStr(path)
+        let dig = sha256Hex(got)
+        if wn > 0 && strLen(got) == 32768 && strLen(dig) == 64 {
+            acc = acc + strLen(got) + strLen(dig)
+        }
+        i = i + 1
+    }
+    let dt = monotonicNs() - t0
+    let _d1 = deleteFile(path)
+
+    send "BENCH_NS" to console
+    send dt to console
+    send "BENCH_SUM" to console
+    send acc to console
+}

@@ -3,10 +3,21 @@
 #ifndef MULK_FS_RT_H
 #define MULK_FS_RT_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_FS_UNUSED __attribute__((unused))
@@ -73,6 +84,76 @@ MULK_FS_UNUSED static inline int64_t mulk_fs_append_str(const char* path, const 
 MULK_FS_UNUSED static inline bool mulk_fs_delete(const char* path) {
     if (!path || !*path) return false;
     return remove(path) == 0;
+}
+
+MULK_FS_UNUSED static inline int64_t mulk_fs_mkdir_all(const char* path) {
+    if (!path || !path[0]) return -1;
+    char tmp[1024];
+    size_t len = strlen(path);
+    if (len >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, len + 1u);
+    while (len > 1u && (tmp[len - 1u] == '/' || tmp[len - 1u] == '\\')) tmp[--len] = '\0';
+    for (size_t i = 1u; i < len; ++i) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+#if defined(_WIN32)
+            if (i == 2u && tmp[1] == ':') continue;
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            if (_mkdir(tmp) != 0 && errno != EEXIST) return -1;
+            tmp[i] = saved;
+#else
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            tmp[i] = '/';
+#endif
+        }
+    }
+#if defined(_WIN32)
+    if (_mkdir(tmp) != 0 && errno != EEXIST) return -1;
+#else
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+#endif
+    return 0;
+}
+
+MULK_FS_UNUSED static inline int64_t mulk_fs_rename(const char* src, const char* dst) {
+    if (!src || !src[0] || !dst || !dst[0]) return -1;
+    return rename(src, dst) == 0 ? 0 : -1;
+}
+
+MULK_FS_UNUSED static inline const char* mulk_fs_list_dir(const char* path) {
+    char* buf = mulk_fs_read_slots[mulk_fs_slot_idx];
+    mulk_fs_slot_idx = (mulk_fs_slot_idx + 1u) % MULK_FS_SLOTS;
+    buf[0] = '\0';
+    if (!path || !path[0]) return buf;
+    size_t pos = 0u;
+#if defined(_WIN32)
+    char pattern[1024];
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) return buf;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return buf;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        int n = snprintf(buf + pos, MULK_FS_READ_BUF_CAP - pos, "%s%s", pos > 0u ? "\n" : "", fd.cFileName);
+        if (n <= 0 || pos + (size_t)n >= MULK_FS_READ_BUF_CAP - 1u) break;
+        pos += (size_t)n;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* d = opendir(path);
+    if (!d) return buf;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        int n = snprintf(buf + pos, MULK_FS_READ_BUF_CAP - pos, "%s%s", pos > 0u ? "\n" : "", ent->d_name);
+        if (n <= 0 || pos + (size_t)n >= MULK_FS_READ_BUF_CAP - 1u) break;
+        pos += (size_t)n;
+    }
+    closedir(d);
+#endif
+    return buf;
 }
 
 #endif // MULK_FS_RT_H
