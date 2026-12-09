@@ -20,6 +20,14 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#endif
+
 #if defined(__linux__)
 #include <linux/can.h>
 #include <linux/can/raw.h>
@@ -45,9 +53,19 @@ typedef struct MulkEcatPdoStats {
 } MulkEcatPdoStats;
 
 static inline uint64_t mulk_fb_now_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, cnt;
+    if (QueryPerformanceFrequency(&freq) && QueryPerformanceCounter(&cnt) && freq.QuadPart > 0) {
+        uint64_t f = (uint64_t)freq.QuadPart;
+        uint64_t c = (uint64_t)cnt.QuadPart;
+        return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
+    }
+    return 0ULL;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static inline int mulk_canfd_open(const char* ifname) {

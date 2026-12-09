@@ -205,6 +205,7 @@ pub fn emit_llvm_ir(
         needs_rw_rt: false,
         needs_atom_rt: false,
         needs_pthread: false,
+        is_windows: false,
     };
     e.emit(&ir, main_module, imported_modules);
     e.out
@@ -248,6 +249,7 @@ struct LlvmGen {
     needs_rw_rt: bool,
     needs_atom_rt: bool,
     needs_pthread: bool,
+    is_windows: bool,
 }
 
 impl LlvmGen {
@@ -261,7 +263,23 @@ impl LlvmGen {
         format!("{}_{}", prefix, self.lbl)
     }
 
+    fn emit_stderr_trap(&mut self, fmt_sym: &str, args_ir: &str) -> String {
+        if self.is_windows {
+            let buf = self.next_reg();
+            let len = self.next_reg();
+            let w = self.next_reg();
+            format!(
+                "  {buf} = alloca [256 x i8]\n  {len} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {buf}, i64 256, ptr {fmt_sym}, {args_ir})\n  {w} = call i32 @_write(i32 2, ptr {buf}, i32 {len})\n  call void @exit(i32 1)\n  unreachable\n"
+            )
+        } else {
+            format!(
+                "  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr {fmt_sym}, {args_ir})\n  call void @exit(i32 1)\n  unreachable\n"
+            )
+        }
+    }
+
     fn emit(&mut self, ir: &IrModule, main_module: &Module, imported_modules: &[Module]) {
+        self.is_windows = ir.target_triple.contains("windows");
         self.out.push_str(&format!("; ModuleID = '{}'\n", ir.name));
         self.out
             .push_str(&format!("target triple = \"{}\"\n\n", ir.target_triple));
@@ -531,19 +549,26 @@ impl LlvmGen {
             d.push_str("declare ptr @realloc(ptr, i64)\n");
             d.push_str("declare void @free(ptr)\n");
         }
-        if self.needs_str_rt
+        let needs_str_helpers = self.needs_str_rt
             || self.needs_list_rt
             || self.needs_map_rt
             || self.needs_set_rt
-            || self.needs_textbuf_rt
-        {
+            || self.needs_textbuf_rt;
+        if needs_str_helpers {
             d.push_str("declare i32 @strcmp(ptr, ptr)\n");
             d.push_str("declare i64 @strlen(ptr)\n");
             d.push_str("declare ptr @memcpy(ptr, ptr, i64)\n");
             d.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
         }
         if self.needs_arith_rt {
-            d.push_str("declare i32 @dprintf(i32, ptr, ...)\n");
+            if self.is_windows {
+                if !needs_str_helpers {
+                    d.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
+                }
+                d.push_str("declare i32 @_write(i32, ptr, i32)\n");
+            } else {
+                d.push_str("declare i32 @dprintf(i32, ptr, ...)\n");
+            }
             d.push_str("declare void @exit(i32) noreturn\n");
             d.push_str("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n");
             d.push_str("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n");
@@ -2489,9 +2514,10 @@ entry:
                         let is_min = self.next_reg();
                         let trap_lbl = self.next_lbl("neg_trap");
                         let ok_lbl = self.next_lbl("neg_ok");
+                        let trap_ir = self.emit_stderr_trap("@.mulk_neg_fmt", &format!("i32 {}", expr.span.line));
                         self.out.push_str(&format!(
-                            "  {} = icmp eq i64 {}, -9223372036854775808\n  br i1 {}, label %{}, label %{}\n{}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_neg_fmt, i32 {})\n  call void @exit(i32 1)\n  unreachable\n{}:\n",
-                            is_min, r64, is_min, trap_lbl, ok_lbl, trap_lbl, expr.span.line, ok_lbl
+                            "  {} = icmp eq i64 {}, -9223372036854775808\n  br i1 {}, label %{}, label %{}\n{}:\n{}{}:\n",
+                            is_min, r64, is_min, trap_lbl, ok_lbl, trap_lbl, trap_ir, ok_lbl
                         ));
                         self.out
                             .push_str(&format!("  {} = sub i64 0, {}\n", out_r, r64));
@@ -2617,21 +2643,24 @@ entry:
                         let obit = self.next_reg();
                         let trap_lbl = self.next_lbl("ovf_trap");
                         let ok_lbl = self.next_lbl("ovf_ok");
+                        let trap_ir = self.emit_stderr_trap(
+                            "@.mulk_ovf_fmt",
+                            &format!("ptr {}, i32 {}", op_sym, expr.span.line),
+                        );
                         self.out.push_str(&format!(
                             "  {} = call {{ i64, i1 }} @{}(i64 {}, i64 {})\n\
                              \x20 {} = extractvalue {{ i64, i1 }} {}, 0\n\
                              \x20 {} = extractvalue {{ i64, i1 }} {}, 1\n\
                              \x20 br i1 {}, label %{}, label %{}\n\
                              {}:\n\
-                             \x20 call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_ovf_fmt, ptr {}, i32 {})\n\
-                             \x20 call void @exit(i32 1)\n\
-                             \x20 unreachable\n\
+                             {}\
                              {}:\n",
                             pair_r, intrinsic, li, ri,
                             out_r, pair_r,
                             obit, pair_r,
                             obit, trap_lbl, ok_lbl,
-                            trap_lbl, op_sym, expr.span.line,
+                            trap_lbl,
+                            trap_ir,
                             ok_lbl
                         ));
                         return (out_r, LlType::I64);
@@ -2643,9 +2672,10 @@ entry:
                         let ok_lbl = self.next_lbl("idiv_ok");
                         self.out
                             .push_str(&format!("  {} = icmp eq i64 {}, 0\n", zero_cmp, ri));
+                        let trap_ir = self.emit_stderr_trap("@.mulk_div_fmt", &format!("i32 {}", expr.span.line));
                         self.out.push_str(&format!(
-                            "  br i1 {}, label %{}, label %{}\n{}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_div_fmt, i32 {})\n  call void @exit(i32 1)\n  unreachable\n{}:\n",
-                            zero_cmp, trap_lbl, ok_lbl, trap_lbl, expr.span.line, ok_lbl
+                            "  br i1 {}, label %{}, label %{}\n{}:\n{}{}:\n",
+                            zero_cmp, trap_lbl, ok_lbl, trap_lbl, trap_ir, ok_lbl
                         ));
                         if *op == BinaryOp::Div {
                             let is_min = self.next_reg();
@@ -2653,9 +2683,13 @@ entry:
                             let both = self.next_reg();
                             let ov_trap = self.next_lbl("div_ovf_trap");
                             let ov_ok = self.next_lbl("div_ovf_ok");
+                            let ov_trap_ir = self.emit_stderr_trap(
+                                "@.mulk_ovf_fmt",
+                                &format!("ptr @.mulk_op_div, i32 {}", expr.span.line),
+                            );
                             self.out.push_str(&format!(
-                                "  {} = icmp eq i64 {}, -9223372036854775808\n  {} = icmp eq i64 {}, -1\n  {} = and i1 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.mulk_ovf_fmt, ptr @.mulk_op_div, i32 {})\n  call void @exit(i32 1)\n  unreachable\n{}:\n",
-                                is_min, li, is_neg1, ri, both, is_min, is_neg1, both, ov_trap, ov_ok, ov_trap, expr.span.line, ov_ok
+                                "  {} = icmp eq i64 {}, -9223372036854775808\n  {} = icmp eq i64 {}, -1\n  {} = and i1 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n{}{}:\n",
+                                is_min, li, is_neg1, ri, both, is_min, is_neg1, both, ov_trap, ov_ok, ov_trap, ov_trap_ir, ov_ok
                             ));
                         }
                     }

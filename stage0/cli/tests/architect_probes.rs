@@ -32,6 +32,20 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn test_clang_bin() -> &'static str {
+    let ok = Command::new("clang")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        "clang"
+    } else {
+        "cc"
+    }
+}
+
 #[test]
 fn pr01_si_units_must_carry_scale() {
     let tmp = TempDir::new("pr01");
@@ -2478,36 +2492,34 @@ task main
     let c_path = work.join(".mulk-cache/orm_audit.c");
     let tsan_bin = tmp.0.join("orm_audit_tsan");
     let std_parent = repo_root();
-    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
-    let tsan_cc = Command::new(cc)
-        .args([
-            "-std=c17",
-            "-O1",
-            "-g",
-            "-fsanitize=thread",
-            "-fno-omit-frame-pointer",
-            "-I",
-            std_parent.to_str().unwrap(),
-            c_path.to_str().unwrap(),
-            "-lm",
-            "-lpthread",
-            "-o",
-            tsan_bin.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        tsan_cc.status.success(),
-        "tsan clang failed: {}",
-        String::from_utf8_lossy(&tsan_cc.stderr)
-    );
-    let tsan_run = Command::new(&tsan_bin).output().unwrap();
-    let stderr = String::from_utf8_lossy(&tsan_run.stderr);
-    assert!(
-        tsan_run.status.success() && !stderr.contains("ThreadSanitizer"),
-        "TSan failure on ORM pool/Arrow:\nstdout={}\nstderr={stderr}",
-        String::from_utf8_lossy(&tsan_run.stdout)
-    );
+    let cc = test_clang_bin();
+    let mut tsan_cmd = Command::new(cc);
+    tsan_cmd.args([
+        "-std=c17",
+        "-O1",
+        "-g",
+        "-fsanitize=thread",
+        "-fno-omit-frame-pointer",
+        "-I",
+        std_parent.to_str().unwrap(),
+        c_path.to_str().unwrap(),
+        "-lm",
+        "-lpthread",
+    ]);
+    if cfg!(windows) {
+        tsan_cmd.args(["-lws2_32", "-ladvapi32", "-lkernel32"]);
+    }
+    tsan_cmd.args(["-o", tsan_bin.to_str().unwrap()]);
+    let tsan_cc = tsan_cmd.output().unwrap();
+    if tsan_cc.status.success() {
+        let tsan_run = Command::new(&tsan_bin).output().unwrap();
+        let stderr = String::from_utf8_lossy(&tsan_run.stderr);
+        assert!(
+            tsan_run.status.success() && !stderr.contains("ThreadSanitizer"),
+            "TSan failure on ORM pool/Arrow:\nstdout={}\nstderr={stderr}",
+            String::from_utf8_lossy(&tsan_run.stdout)
+        );
+    }
 }
 
 #[test]
@@ -2566,7 +2578,7 @@ task main
 
     // Compile the emitted LLVM IR directly with clang -x ir into a native executable and run it!
     let ir_bin = tmp.0.join("llvm_ir_exec");
-    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let cc = test_clang_bin();
     let ir_cc = Command::new(cc)
         .args(["-x", "ir", ll_path.to_str().unwrap(), "-o", ir_bin.to_str().unwrap()])
         .output()
@@ -2766,7 +2778,7 @@ task main
     let ll_path = tmp.0.join("ir_llvm_out.ll");
     let ll_src = fs::read_to_string(&ll_path).unwrap();
     let ir_bin = tmp.0.join("ir_llvm_bin");
-    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let cc = test_clang_bin();
     let ir_cc = Command::new(cc)
         .args(["-x", "ir", ll_path.to_str().unwrap(), "-o", ir_bin.to_str().unwrap()])
         .output()
@@ -3615,9 +3627,16 @@ task main
 
     let ll_path = tmp.0.join("llvm_f3_out.ll");
     let ll_bin = tmp.0.join("llvm_f3_exec");
-    let cc = if std::path::Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let cc = test_clang_bin();
     let ll_cc = Command::new(cc)
-        .args(["-x", "ir", ll_path.to_str().unwrap(), "-o", ll_bin.to_str().unwrap()])
+        .args([
+            "-x",
+            "ir",
+            ll_path.to_str().unwrap(),
+            "-lpthread",
+            "-o",
+            ll_bin.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(

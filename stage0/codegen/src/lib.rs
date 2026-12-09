@@ -861,9 +861,11 @@ impl CGen {
         self.out.push_str("#include <stdio.h>\n");
         self.out.push_str("#include <stdlib.h>\n");
         self.out.push_str("#include <string.h>\n");
-        self.out.push_str("#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)\n");
+        self.out.push_str("#if defined(_WIN32)\n");
         self.out.push_str("#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n");
         self.out.push_str("#include <winsock2.h>\n#include <windows.h>\n#include <process.h>\n");
+        self.out.push_str("#endif\n");
+        self.out.push_str("#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)\n");
         self.out.push_str("typedef struct { volatile LONG inited; CRITICAL_SECTION cs; } pthread_mutex_t;\n");
         self.out.push_str("typedef struct { CONDITION_VARIABLE cv; } pthread_cond_t;\n");
         self.out.push_str("typedef struct { SRWLOCK lock; int excl; } pthread_rwlock_t;\n");
@@ -979,7 +981,28 @@ impl CGen {
                  \x20   memcpy(cp, s, n + 1u);\n\
                  \x20   return cp;\n\
                  }\n\
-                 MULK_UNUSED static inline void mulk_heap_free(void* p) { free(p); }\n\n",
+                 MULK_UNUSED static inline void mulk_heap_free(void* p) { free(p); }\n\
+                 typedef struct MulkClosNode { struct MulkClosNode* next; _Alignas(16) uint8_t data[]; } MulkClosNode;\n\
+                 MULK_UNUSED static MulkClosNode* mulk_clos_head = NULL;\n\
+                 MULK_UNUSED static pthread_mutex_t mulk_clos_mu = PTHREAD_MUTEX_INITIALIZER;\n\
+                 MULK_UNUSED static int mulk_clos_atexit_reg = 0;\n\
+                 MULK_UNUSED static void mulk_clos_free_all(void) {\n\
+                 \x20   pthread_mutex_lock(&mulk_clos_mu);\n\
+                 \x20   MulkClosNode* cur = mulk_clos_head;\n\
+                 \x20   mulk_clos_head = NULL;\n\
+                 \x20   pthread_mutex_unlock(&mulk_clos_mu);\n\
+                 \x20   while (cur) { MulkClosNode* nxt = cur->next; free(cur); cur = nxt; }\n\
+                 }\n\
+                 MULK_UNUSED static inline void* mulk_clos_env_alloc(size_t sz) {\n\
+                 \x20   MulkClosNode* n = (MulkClosNode*)calloc(1u, sizeof(MulkClosNode) + (sz ? sz : 1u));\n\
+                 \x20   if (!n) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); }\n\
+                 \x20   pthread_mutex_lock(&mulk_clos_mu);\n\
+                 \x20   if (!mulk_clos_atexit_reg) { atexit(mulk_clos_free_all); mulk_clos_atexit_reg = 1; }\n\
+                 \x20   n->next = mulk_clos_head;\n\
+                 \x20   mulk_clos_head = n;\n\
+                 \x20   pthread_mutex_unlock(&mulk_clos_mu);\n\
+                 \x20   return (void*)n->data;\n\
+                 }\n\n",
             );
         }
 
@@ -7328,7 +7351,7 @@ impl CGen {
             let env_var = self.next_tmp("cenv");
             self.indent(level);
             self.out.push_str(&format!(
-                "{}* {} = ({}*)mulk_heap_alloc(sizeof({}));\n",
+                "{}* {} = ({}*)mulk_clos_env_alloc(sizeof({}));\n",
                 env_struct, env_var, env_struct, env_struct
             ));
             for (cname, _) in &captures {

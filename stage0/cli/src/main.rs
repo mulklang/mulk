@@ -1461,9 +1461,23 @@ fn build_native_inner(
         }
     }
 
+    let cc = if probe_command("clang", &["--version"]).is_some() {
+        "clang"
+    } else {
+        "cc"
+    };
+    let host_triple = resolve_target_triple(None);
+    let llvm_target = target.or_else(|| {
+        if cfg!(target_os = "windows") {
+            Some(detect_effective_c_host_triple(cc, host_triple))
+        } else {
+            None
+        }
+    });
+
     if emit_llvm {
         let ll_path = PathBuf::from(format!("{}.ll", bin_path.display()));
-        let ll_code = emit_llvm_ir(&module, &imported_modules, target);
+        let ll_code = emit_llvm_ir(&module, &imported_modules, llvm_target);
         if let Err(e) = fs::write(&ll_path, ll_code) {
             eprintln!("error: failed to write `{}`: {}", ll_path.display(), e);
             return Err(ExitCode::FAILURE);
