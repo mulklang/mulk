@@ -1,18 +1,23 @@
-// examples/01_basics/04_records_and_methods.mlk
-// Lesson 1.4: Structured data with `record` and attached behavior with `impl`
-// Run:  mulk run examples/01_basics/04_records_and_methods.mlk
-// Test: mulk test examples/01_basics/04_records_and_methods.mlk
+//! Lesson 1.4: Structured data with `record` and attached methods via `impl`.
+//!
+//! Run:  `mulk run examples/01_basics/04_records_and_methods.mlk`
+//! Test: `mulk test examples/01_basics/04_records_and_methods.mlk`
 module examples.basics.records_and_methods
 
 import hal.{console}
 
+/// 2D + altitude waypoint coordinates allocated strictly on the stack.
 record Waypoint {
+    /// Horizontal X offset in meters.
     x: i64
+    /// Horizontal Y offset in meters.
     y: i64
+    /// Elevation above ground in meters.
     altitudeM: i64
 }
 
 impl Waypoint {
+    /// Computes `|x| + |y|` Manhattan distance from origin.
     func manhattanDistance(read self: Waypoint) -> i64
         memory: noHeap
         allow: []
@@ -28,6 +33,7 @@ impl Waypoint {
         return dx + dy
     }
 
+    /// Returns a new `Waypoint` with `altitudeM + deltaM`.
     func climbBy(read self: Waypoint, deltaM: i64) -> Waypoint
         memory: noHeap
         allow: []
@@ -36,6 +42,7 @@ impl Waypoint {
     }
 }
 
+/// Constructs waypoints on the stack and invokes immutable `read self` methods.
 task main
     memory: noHeap
     allow: [console]

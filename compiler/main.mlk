@@ -1,5 +1,8 @@
-// compiler/main.mlk
-// Stage-1 Self-Hosted Mulk Compiler Driver (bootstrapped via stage0)
+//! `compiler.main` — Stage-1 Self-Hosted Mulk Compiler Driver (bootstrapped via `stage0/`).
+//!
+//! Executes zero-heap lexical scanning, AST declaration counting, `[E0501]` capability
+//! verification, `[E0510]` secret-taint analysis, C23 lowering (`mulk_s1_compile_to_c`),
+//! and native AArch64 Mach-O / ELF64 emission (`mulk selfhost` differential suite).
 module compiler.main
 
 import compiler.ast
@@ -13,6 +16,7 @@ import compiler.cli
 import c "std/core/io_rt.h"
 import hal.{console, fs}
 
+/// Runs Stage-1 compiler self-tests (lexer, Pratt parser, capability/taint guards, MulkIR, ARM64 encoding); returns failure count.
 func runSelfCheckSuite() -> u32
     memory: noHeap
     allow: []
@@ -55,6 +59,7 @@ func runSelfCheckSuite() -> u32
     return failures
 }
 
+/// Counts total lines across the loaded source buffer up to `byteLen` (`1 MiB` max).
 func scanSourceLines(byteLen: i64) -> u32
     memory: noHeap
     allow: [fs, ffi]
@@ -72,6 +77,7 @@ func scanSourceLines(byteLen: i64) -> u32
     return lines
 }
 
+/// Counts lexical tokens across `byteLen` bytes of loaded source input.
 func countLexTokens(byteLen: i64) -> u32
     memory: noHeap
     allow: [fs, ffi]
@@ -107,6 +113,7 @@ func countLexTokens(byteLen: i64) -> u32
     return tokens
 }
 
+/// Returns net `{` vs `}` brace balance across `byteLen` source bytes (ignoring comments and strings).
 func checkBraceBalance(byteLen: i64) -> i64
     memory: noHeap
     allow: [fs, ffi]
@@ -147,6 +154,7 @@ func checkBraceBalance(byteLen: i64) -> i64
     return depth
 }
 
+/// Returns `true` when `[idx, idx + wordLen)` sits on identifier word boundaries inside `byteLen`.
 func isWordBoundary(idx: i64, wordLen: i64, byteLen: i64) -> bool
     memory: noHeap
     allow: [fs, ffi]
@@ -167,7 +175,7 @@ func isWordBoundary(idx: i64, wordLen: i64, byteLen: i64) -> bool
     return true
 }
 
-// Identifies known capability symbols at `idx` -> power-of-2 bitmask
+/// Identifies known capability symbols (`console`, `canBus`, `npu0`, `radio`, `net`, `fs`, `log`) at `idx` as a power-of-2 bitmask.
 func matchCapBitAt(idx: i64, byteLen: i64) -> u64
     memory: noHeap
     allow: [fs, ffi]
@@ -210,7 +218,7 @@ func matchCapBitAt(idx: i64, byteLen: i64) -> u64
     return 0
 }
 
-// Pure .mlk Stage-1 Capability Verifier [E0501]: verifies allow: [...] covers all body capability uses
+/// Stage-1 capability verifier (`[E0501]`): validates `allow: [...]` headers cover every capability used in function/task bodies.
 func verifyCapabilitiesStage1(byteLen: i64) -> bool
     memory: noHeap
     allow: [fs, ffi]
@@ -307,7 +315,7 @@ func verifyCapabilitiesStage1(byteLen: i64) -> bool
     return true
 }
 
-// Pure .mlk + io_rt Stage-1 C23 compiler: lowers full func/task/let/var/if/for/while/send programs
+/// Invokes zero-heap Stage-1 C23 lowering (`mulk_s1_compile_to_c`) over `byteLen` source bytes.
 func emitStage1CProgram(byteLen: i64) -> i64
     memory: noHeap
     allow: [fs, ffi]
@@ -315,6 +323,7 @@ func emitStage1CProgram(byteLen: i64) -> i64
     return mulk_s1_compile_to_c(byteLen)
 }
 
+/// Emits a 32-bit unsigned integer `v` in little-endian byte order into the output buffer.
 func emitLe32(v: u64)
     memory: noHeap
     allow: [fs, ffi]
@@ -329,6 +338,7 @@ func emitLe32(v: u64)
     mulk_io_out_byte(b3)
 }
 
+/// Emits a 64-bit value `(lo32, hi32)` in little-endian byte order into the output buffer.
 func emitLe64(lo32: u64, hi32: u64)
     memory: noHeap
     allow: [fs, ffi]
@@ -337,7 +347,7 @@ func emitLe64(lo32: u64, hi32: u64)
     emitLe32(hi32)
 }
 
-// Pure .mlk ARM64 Mach-O 64 relocatable object emitter using encodeArm64Word
+/// Emits an AArch64 Mach-O 64-bit relocatable object (`MH_OBJECT`) via `MULK_STAGE1_OBJ`.
 func emitStage1Arm64MachoObj() -> i64
     memory: noHeap
     allow: [fs, ffi]
@@ -415,7 +425,7 @@ func emitStage1Arm64MachoObj() -> i64
     return mulk_io_out_flush_env_name("MULK_STAGE1_OBJ")
 }
 
-// Pure .mlk Stage-1 Secret Taint Verifier [E0510]: rejects unencrypted `secret` in `send` or `log`
+/// Stage-1 secret-taint verifier (`[E0510]`): rejects unencrypted `secret` values reaching `send` or `log` sinks.
 func verifySecretsStage1(byteLen: i64) -> bool
     memory: noHeap
     allow: [fs, ffi]
@@ -479,7 +489,7 @@ func verifySecretsStage1(byteLen: i64) -> bool
     return true
 }
 
-// Pure .mlk ELF64 AArch64 relocatable object emitter (flushed to MULK_STAGE1_ELF)
+/// Emits an AArch64 ELF64 relocatable object (`ET_REL`) via `MULK_STAGE1_ELF`.
 func emitStage1Elf64Obj() -> i64
     memory: noHeap
     allow: [fs, ffi]
@@ -528,7 +538,7 @@ func emitStage1Elf64Obj() -> i64
     return mulk_io_out_flush_env_name("MULK_STAGE1_ELF")
 }
 
-// Pure .mlk standalone ET_EXEC ELF64 AArch64 executable emitter (PT_LOAD at 0x400000 + sys_exit)
+/// Emits a standalone AArch64 ELF64 `ET_EXEC` binary (`_start` -> Linux `sys_exit(0)`) via `MULK_STAGE1_ELF_EXEC`.
 func emitStage1Elf64Exec() -> i64
     memory: noHeap
     allow: [fs, ffi]
@@ -576,6 +586,7 @@ func emitStage1Elf64Exec() -> i64
     return mulk_io_out_flush_env_name("MULK_STAGE1_ELF_EXEC")
 }
 
+/// Counts top-level AST declarations (`task`, `func`, `enum`, `test`, `impl`, `record`, `trait`, `route`) for Stage-0 differential parity.
 func countAstDeclarationsStage1(byteLen: i64) -> u32
     memory: noHeap
     allow: [fs, ffi]
@@ -664,6 +675,7 @@ func countAstDeclarationsStage1(byteLen: i64) -> u32
     return decls
 }
 
+/// Stage-1 compiler entrypoint: runs internal checks, verifies source input, and emits requested artifacts/JSON diagnostics.
 task main
     memory: noHeap
     allow: [console, fs, ffi]

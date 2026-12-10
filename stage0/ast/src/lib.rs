@@ -1,10 +1,15 @@
 pub mod diag;
+pub mod doc;
 pub mod fmt;
 pub mod span;
 
 use std::fmt as std_fmt;
 
 pub use diag::{Diagnostic, Severity, format_diagnostics_human, format_diagnostics_json};
+pub use doc::{
+    doc_example_blocks, doc_sections, extract_module_docs, first_summary_line, format_type_expr,
+    has_doc_section, ModuleDocs, DOC_SECTIONS,
+};
 pub use fmt::format_module;
 pub use span::{SourceFile, Span};
 

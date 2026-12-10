@@ -1,10 +1,13 @@
-// std/id/id.mlk
-// `std.id`: Native Zero-Heap Post-Quantum MUID-256 & MUID-128s (UUIDv7) Standard Library
+//! `std.id` — Zero-heap Post-Quantum `MUID-256 PQ` and UUIDv7-compatible `MUID-128s` identifiers.
+//!
+//! Uses monotonic nanosecond timestamps, Crockford Base32 encoding, CRC-16-CCITT typo checks,
+//! phantom entity typing (`Muid<Record>`), and keyed cryptographic blinding (`muidMask`).
 module std.id
 
 import c "std/id/muid_rt.h"
 import hal.{clock}
 
+/// Generates a new 256-bit monotonic `MUID-256 PQ` identifier string (`allow: [clock]`).
 func muidNew() -> str
     memory: noHeap
     allow: [clock]
@@ -12,6 +15,7 @@ func muidNew() -> str
     return mulk_muid_new()
 }
 
+/// Generates a 256-bit monotonic `MUID-256 PQ` prefixed with `<prefix>_`.
 func muidNewTyped(prefix: str) -> str
     memory: noHeap
     allow: [clock]
@@ -19,6 +23,7 @@ func muidNewTyped(prefix: str) -> str
     return mulk_muid_new_prefixed(prefix)
 }
 
+/// Generates a compact 128-bit UUIDv7-compatible monotonic `MUID-128s` string.
 func muidNewUuidV7() -> str
     memory: noHeap
     allow: [clock]
@@ -26,6 +31,7 @@ func muidNewUuidV7() -> str
     return mulk_muid_new_uuid_v7()
 }
 
+/// Computes a deterministic SHA-256 content-addressed `MUID-256 PQ` (`cid_...`) from `ns` and `payload`.
 func muidFrom(ns: str, payload: str) -> str
     memory: noHeap
     allow: []
@@ -33,6 +39,11 @@ func muidFrom(ns: str, payload: str) -> str
     return mulk_muid_from_content(ns, payload)
 }
 
+/// Blinds timestamp and internal node bits of `id` under `secret key` for public API export (`@declassifies`).
+///
+/// # Security
+/// `@declassifies`: the returned masked ID is public and may leave the program; the key never does.
+/// Anyone holding the key can unmask IDs with `muidUnmask`, so rotate it like any other secret.
 @declassifies
 func muidMask(id: str, secret key: str) -> str
     memory: noHeap
@@ -41,6 +52,12 @@ func muidMask(id: str, secret key: str) -> str
     return mulk_muid_mask(id, key)
 }
 
+/// Unmasks a blinded MUID back into its canonical `<prefix>_...` form using `secret key`.
+///
+/// # Security
+/// The unmasked ID reveals the timestamp and node bits that `muidMask` hid.
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
 func muidUnmask(maskedId: str, secret key: str, prefix: str) -> str
     memory: noHeap
     allow: []
@@ -48,6 +65,7 @@ func muidUnmask(maskedId: str, secret key: str, prefix: str) -> str
     return mulk_muid_unmask(maskedId, key, prefix)
 }
 
+/// Validates Crockford Base32 structure and CRC-16-CCITT checksum of `id`.
 func muidIsValid(id: str) -> bool
     memory: noHeap
     allow: []
@@ -55,6 +73,7 @@ func muidIsValid(id: str) -> bool
     return mulk_muid_is_valid(id)
 }
 
+/// Extracts the embedded creation timestamp in Unix epoch milliseconds from `id`.
 func muidTimestampMs(id: str) -> i64
     memory: noHeap
     allow: []
@@ -62,6 +81,7 @@ func muidTimestampMs(id: str) -> i64
     return mulk_muid_timestamp_ms(id)
 }
 
+/// Seeds deterministic ID generation for reproducible offline tests.
 func muidSeedDeterministic(seed: i64) -> i64
     memory: noHeap
     allow: []

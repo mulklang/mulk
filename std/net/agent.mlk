@@ -1,10 +1,10 @@
-// std/net/agent.mlk
-// Zero-trust AI Agent structured tool-loop framing
+//! `std.net.agent` — Zero-trust structured AI agent tool dispatch (`allow: [npu0]`).
 module std.net.agent
 
 import c "std/net/http3_uring_rt.h"
 import hal.{npu0}
 
+/// Dispatches an authorized agent tool call named `toolName` with `argCount` parameters.
 func dispatchAgentTool(toolName: str, argCount: i64) -> i64
     memory: noHeap
     allow: [npu0]

@@ -1,46 +1,79 @@
-// compiler/ast.mlk
+//! `compiler.ast` — Stage-1 self-hosted AST node definitions and span/diagnostic structures.
 module compiler.ast
 
+/// Byte-offset source location span anchored to a workspace `fileId`.
 record SourceSpan {
+    /// Numeric file identifier.
     fileId: u32
+    /// Zero-based UTF-8 byte offset from start of file.
     offset: u64
+    /// One-based source line number.
     line: u32
+    /// One-based column offset.
     col: u32
+    /// Span byte length.
     len: u32
 }
 
+/// Compact diagnostic payload produced during Stage-1 frontend checks.
 record DiagEntry {
+    /// Numeric diagnostic code (e.g., `501` for `E0501`).
     code: u32
+    /// Severity tag (`0` info, `1` warning, `2` error).
     severity: u8
+    /// Byte offset of primary offending token.
     spanOffset: u64
+    /// One-based line of primary diagnostic span.
     spanLine: u32
+    /// One-based column of primary diagnostic span.
     spanCol: u32
 }
 
+/// Discriminated AST node categories handled by the Stage-1 parser & differential parity suite.
 enum AstNodeKind {
+    /// `module <path>` declaration.
     ModuleDecl
+    /// `import <path>` or `import c "..."` declaration.
     ImportDecl
+    /// Executable/periodic `task` declaration.
     TaskDecl
+    /// Function `func` declaration.
     FuncDecl
+    /// Schema/struct `record` declaration.
     RecordDecl
+    /// Relational ORM `table record` declaration.
     TableRecordDecl
+    /// Web/RPC `route` endpoint declaration.
     RouteDecl
+    /// Native unit `test` declaration.
     TestDecl
+    /// Post-quantum `Muid<T>` type reference.
     MuidType
+    /// Algebraic `enum` declaration.
     EnumDecl
+    /// Immutable or mutable local binding (`let`/`var`).
     LetStmt
+    /// Channel/capability sink `send <val> to <target>` statement.
     SendStmt
+    /// Bounded/collection `for` statement.
     ForStmt
+    /// Conditional `if`/`else` statement.
     IfStmt
+    /// Function `return` statement.
     ReturnStmt
 }
 
+/// Real-time execution and zero-trust policy summary attached to a `task` header.
 record TaskHeader {
+    /// Periodic trigger interval in nanoseconds (`0` if one-shot).
     everyNs: u64
+    /// True when `memory: noHeap` is active.
     noHeap: bool
+    /// Capability bitmask decoded from `allow: [...]`.
     allowMask: u64
 }
 
+/// Computes merged span length spanning from `startOffset` through `endOffset + endLen`.
 func mergeSpanLen(startOffset: u64, endOffset: u64, endLen: u32) -> u64
     memory: noHeap
     allow: []

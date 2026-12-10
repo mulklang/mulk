@@ -1,11 +1,14 @@
-// std/db/db.mlk
-// `mulk.db` Zero-GC Compile-Time Relational Layer Runtime Wrapper
+//! `mulk.db` — Zero-GC compile-time relational ORM runtime backed by `libsqlite3`, PostgreSQL v3, and Apache Arrow.
+//!
+//! Paired with compiler passes (`[E0601]`–`[E0605]`) that enforce parameterized binds,
+//! `@tenantScoped` isolation, `@foreign` keys, optimistic `@version`, and `@encrypted(.aead)` columns.
 module mulk.db
 
 import c "std/db/db_rt.h"
 import c "std/crypto/pq_aead_rt.h"
 import hal.{fs, net}
 
+/// Opens a file or `:memory:` SQLite3 database handle for ORM operations (`allow: [fs]`).
 func dbOpenSqlite(path: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -13,6 +16,7 @@ func dbOpenSqlite(path: str) -> i64
     return mulk_db_open_sqlite(path) + (fs - fs)
 }
 
+/// Opens a PostgreSQL connection from DSN for ORM queries (`allow: [net]`).
 func dbOpenPostgres(dsn: str) -> i64
     memory: noHeap
     allow: [net]
@@ -20,6 +24,7 @@ func dbOpenPostgres(dsn: str) -> i64
     return mulk_db_open_postgres(dsn) + (net - net)
 }
 
+/// Closes an open database handle cleanly (`0` on success).
 func dbClose(conn: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -27,6 +32,7 @@ func dbClose(conn: i64) -> i64
     return mulk_db_close(conn) + (fs - fs)
 }
 
+/// Executes a SQL statement on `conn`.
 func dbSql(conn: i64, queryText: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -34,6 +40,7 @@ func dbSql(conn: i64, queryText: str) -> i64
     return mulk_db_exec(conn, queryText) + (fs - fs)
 }
 
+/// Prepares a parameterized SQL statement handle on `conn`.
 func dbPrepare(conn: i64, queryText: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -41,6 +48,7 @@ func dbPrepare(conn: i64, queryText: str) -> i64
     return mulk_db_prep_query(conn, queryText) + (fs - fs)
 }
 
+/// Binds string `value` to 1-based parameter slot `pos1` on prepared `stmt`.
 func dbBindStr(stmt: i64, pos1: i64, value: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -48,6 +56,7 @@ func dbBindStr(stmt: i64, pos1: i64, value: str) -> i64
     return mulk_db_bind_str(stmt, pos1, value) + (fs - fs)
 }
 
+/// Binds 64-bit integer `value` to 1-based parameter slot `pos1` on prepared `stmt`.
 func dbBindI64(stmt: i64, pos1: i64, value: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -55,6 +64,7 @@ func dbBindI64(stmt: i64, pos1: i64, value: i64) -> i64
     return mulk_db_bind_i64(stmt, pos1, value) + (fs - fs)
 }
 
+/// Binds 64-bit float `value` to 1-based parameter slot `pos1` on prepared `stmt`.
 func dbBindF64(stmt: i64, pos1: i64, value: f64) -> i64
     memory: noHeap
     allow: [fs]
@@ -62,6 +72,7 @@ func dbBindF64(stmt: i64, pos1: i64, value: f64) -> i64
     return mulk_db_bind_f64(stmt, pos1, value) + (fs - fs)
 }
 
+/// Advances prepared statement `stmt` by one row (`100` for row ready, `101` for done).
 func dbStep(stmt: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -69,6 +80,7 @@ func dbStep(stmt: i64) -> i64
     return mulk_db_step(stmt) + (fs - fs)
 }
 
+/// Reads 0-based text column `col0` from the current row of `stmt`.
 func dbColStr(stmt: i64, col0: i64) -> str
     memory: noHeap
     allow: [fs]
@@ -76,6 +88,7 @@ func dbColStr(stmt: i64, col0: i64) -> str
     return mulk_db_col_str(stmt, col0)
 }
 
+/// Reads 0-based `i64` column `col0` from the current row of `stmt`.
 func dbColI64(stmt: i64, col0: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -83,6 +96,7 @@ func dbColI64(stmt: i64, col0: i64) -> i64
     return mulk_db_col_i64(stmt, col0) + (fs - fs)
 }
 
+/// Reads 0-based `f64` column `col0` from the current row of `stmt`.
 func dbColF64(stmt: i64, col0: i64) -> f64
     memory: noHeap
     allow: [fs]
@@ -90,6 +104,7 @@ func dbColF64(stmt: i64, col0: i64) -> f64
     return mulk_db_col_f64(stmt, col0)
 }
 
+/// Finalizes and frees prepared statement `stmt`.
 func dbFinish(stmt: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -97,6 +112,7 @@ func dbFinish(stmt: i64) -> i64
     return mulk_db_finish(stmt) + (fs - fs)
 }
 
+/// Returns rows modified by the most recent DML operation on `conn`.
 func dbChanges(conn: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -104,6 +120,7 @@ func dbChanges(conn: i64) -> i64
     return mulk_db_changes(conn) + (fs - fs)
 }
 
+/// Returns the most recent database error message without touching FS capabilities.
 func dbLastError() -> str
     memory: noHeap
     allow: []
@@ -111,6 +128,7 @@ func dbLastError() -> str
     return mulk_db_last_error()
 }
 
+/// Executes a parameterized row insert into `tableName`.
 func dbInsertRow(conn: i64, tableName: str, key: str, value: str, revOrAmount: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -118,6 +136,7 @@ func dbInsertRow(conn: i64, tableName: str, key: str, value: str, revOrAmount: i
     return mulk_db_exec_param2(conn, tableName, key, value, revOrAmount) + (fs - fs)
 }
 
+/// Updates a row guarded by optimistic concurrency revision `expectedRev` (`-2` on version conflict).
 func dbUpdateVersioned(conn: i64, tableName: str, key: str, expectedRev: i64, newValue: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -125,6 +144,7 @@ func dbUpdateVersioned(conn: i64, tableName: str, key: str, expectedRev: i64, ne
     return mulk_db_update_versioned(conn, tableName, key, expectedRev, newValue) + (fs - fs)
 }
 
+/// Looks up a single value by key in `tableName`.
 func dbFindValue(conn: i64, tableName: str, key: str) -> str
     memory: noHeap
     allow: [fs]
@@ -132,6 +152,7 @@ func dbFindValue(conn: i64, tableName: str, key: str) -> str
     return mulk_db_find_val(conn, tableName, key)
 }
 
+/// Counts rows in `tableName`.
 func dbCountRows(conn: i64, tableName: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -139,6 +160,7 @@ func dbCountRows(conn: i64, tableName: str) -> i64
     return mulk_db_count(conn, tableName) + (fs - fs)
 }
 
+/// Begins a database transaction on `conn`.
 func dbBeginTx(conn: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -146,6 +168,7 @@ func dbBeginTx(conn: i64) -> i64
     return mulk_db_tx_begin(conn) + (fs - fs)
 }
 
+/// Commits the active database transaction on `conn`.
 func dbCommitTx(conn: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -153,6 +176,7 @@ func dbCommitTx(conn: i64) -> i64
     return mulk_db_tx_commit(conn) + (fs - fs)
 }
 
+/// Rolls back the active database transaction on `conn`.
 func dbRollbackTx(conn: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -160,6 +184,7 @@ func dbRollbackTx(conn: i64) -> i64
     return mulk_db_tx_rollback(conn) + (fs - fs)
 }
 
+/// Creates a nested SQL `SAVEPOINT` after validating `name` is a safe identifier.
 func dbSavepoint(conn: i64, name: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -167,6 +192,7 @@ func dbSavepoint(conn: i64, name: str) -> i64
     return mulk_db_savepoint(conn, name) + (fs - fs)
 }
 
+/// Releases a nested SQL `SAVEPOINT` named `name`.
 func dbReleaseSavepoint(conn: i64, name: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -174,6 +200,7 @@ func dbReleaseSavepoint(conn: i64, name: str) -> i64
     return mulk_db_release_savepoint(conn, name) + (fs - fs)
 }
 
+/// Rolls back transaction state to nested `SAVEPOINT` `name`.
 func dbRollbackTo(conn: i64, name: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -181,6 +208,7 @@ func dbRollbackTo(conn: i64, name: str) -> i64
     return mulk_db_rollback_to(conn, name) + (fs - fs)
 }
 
+/// Encrypts a column value via ChaCha20-Poly1305 AEAD for `@encrypted(.aead)` storage.
 func dbSealEncryptedCol(keyHex: str, nonceHex: str, plaintext: str) -> str
     memory: noHeap
     allow: []
@@ -188,6 +216,7 @@ func dbSealEncryptedCol(keyHex: str, nonceHex: str, plaintext: str) -> str
     return mulk_chacha20_seal_str(keyHex, nonceHex, plaintext)
 }
 
+/// Verifies an AEAD-encrypted column payload against `expected` plaintext.
 func dbVerifyEncryptedCol(keyHex: str, nonceHex: str, sealedHex: str, expected: str) -> bool
     memory: noHeap
     allow: []
@@ -195,6 +224,7 @@ func dbVerifyEncryptedCol(keyHex: str, nonceHex: str, sealedHex: str, expected: 
     return mulk_chacha20_open_verify_str(keyHex, nonceHex, sealedHex, expected)
 }
 
+/// Computes cosine distance between two 4D vectors (pgvector `<=>` semantics).
 func dbVectorCosineDist(a0: f64, a1: f64, a2: f64, a3: f64, b0: f64, b1: f64, b2: f64, b3: f64) -> f64
     memory: noHeap
     allow: []
@@ -202,6 +232,7 @@ func dbVectorCosineDist(a0: f64, a1: f64, a2: f64, a3: f64, b0: f64, b1: f64, b2
     return mulk_db_vector_cosine_dist4(a0, a1, a2, a3, b0, b1, b2, b3)
 }
 
+/// Appends an atomic event into the `_mulk_outbox` transactional outbox table.
 func dbOutboxPush(conn: i64, topic: str, payload: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -209,6 +240,7 @@ func dbOutboxPush(conn: i64, topic: str, payload: str) -> i64
     return mulk_db_outbox_push(conn, topic, payload) + (fs - fs)
 }
 
+/// Encodes and verifies a PostgreSQL Wire v3 `Parse` + `Bind` frame for `queryText` and `orgId`.
 func dbPgWireCheck(queryText: str, orgId: str) -> i64
     memory: noHeap
     allow: [net]
@@ -216,6 +248,7 @@ func dbPgWireCheck(queryText: str, orgId: str) -> i64
     return mulk_db_pg_wire_selftest(queryText, orgId) + (net - net)
 }
 
+/// Computes a zero-copy 4-lane Apache Arrow `i64` columnar sum.
 func dbArrowSumI64(a0: i64, a1: i64, a2: i64, a3: i64) -> i64
     memory: noHeap
     allow: []
@@ -223,6 +256,7 @@ func dbArrowSumI64(a0: i64, a1: i64, a2: i64, a3: i64) -> i64
     return mulk_db_arrow_sum_i64(a0, a1, a2, a3)
 }
 
+/// Computes a zero-copy Apache Arrow 2D `f64` columnar dot product.
 func dbArrowDotF64(a0: f64, a1: f64, b0: f64, b1: f64) -> f64
     memory: noHeap
     allow: []
@@ -230,6 +264,7 @@ func dbArrowDotF64(a0: f64, a1: f64, b0: f64, b1: f64) -> f64
     return mulk_db_arrow_dot_f64(a0, a1, b0, b1)
 }
 
+/// Registers connection `conn` with the lock-free C11 `_Atomic` primary/replica pool.
 func dbPoolRegister(conn: i64, isReplica: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -237,6 +272,7 @@ func dbPoolRegister(conn: i64, isReplica: i64) -> i64
     return mulk_db_pool_register(conn, isReplica) + (fs - fs)
 }
 
+/// Acquires an idle connection handle from the lock-free pool (`preferReplica != 0` prefers read replicas).
 func dbPoolAcquire(preferReplica: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -244,6 +280,7 @@ func dbPoolAcquire(preferReplica: i64) -> i64
     return mulk_db_pool_acquire(preferReplica) + (fs - fs)
 }
 
+/// Returns `conn` cleanly back to the lock-free connection pool.
 func dbPoolRelease(conn: i64) -> i64
     memory: noHeap
     allow: [fs]

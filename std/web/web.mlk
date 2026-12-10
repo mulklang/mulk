@@ -1,5 +1,4 @@
-// std/web/web.mlk
-// `mulk.web` Zero-GC 7-Layer Continuum Web Framework Runtime Wrapper
+//! `mulk.web` — Zero-GC 7-layer HTTP/1.0..HTTP/3, WebSocket (RFC 6455), SSE, ALPN, Reactor, Durable Actor & MOQT runtime.
 module mulk.web
 
 import c "std/web/web_rt.h"
@@ -7,6 +6,7 @@ import c "std/web/ws_sse_rt.h"
 import c "std/web/http_multi_rt.h"
 import hal.{net}
 
+/// Resets the per-request zero-GC scratch arena, returning `0`.
 func webArenaReset() -> i64
     memory: noHeap
     allow: []
@@ -15,6 +15,7 @@ func webArenaReset() -> i64
     return 0
 }
 
+/// Allocates `bytes` from the current per-request scratch arena (`0` on success/offset).
 func webArenaAlloc(bytes: i64) -> i64
     memory: noHeap
     allow: []
@@ -22,6 +23,7 @@ func webArenaAlloc(bytes: i64) -> i64
     return mulk_web_arena_alloc(bytes)
 }
 
+/// Returns remaining free bytes in the per-request scratch arena.
 func webArenaRemaining() -> i64
     memory: noHeap
     allow: []
@@ -29,6 +31,7 @@ func webArenaRemaining() -> i64
     return mulk_web_arena_remaining()
 }
 
+/// Registers an explicit CORS allowed origin (`origin`).
 func webCorsAllowOrigin(origin: str) -> i64
     memory: noHeap
     allow: []
@@ -37,6 +40,7 @@ func webCorsAllowOrigin(origin: str) -> i64
     return 0
 }
 
+/// Checks whether request `origin` matches the registered CORS policy (`1` allowed, `0` rejected).
 func webCorsCheckOrigin(origin: str) -> i64
     memory: noHeap
     allow: []
@@ -44,6 +48,7 @@ func webCorsCheckOrigin(origin: str) -> i64
     return mulk_web_cors_check_origin(origin)
 }
 
+/// Registers an in-process HTTP route `(method, pattern, status, body)` (`allow: [net]`).
 func webRegisterRoute(method: str, pattern: str, status: i64, body: str) -> i64
     memory: noHeap
     allow: [net]
@@ -51,6 +56,7 @@ func webRegisterRoute(method: str, pattern: str, status: i64, body: str) -> i64
     return mulk_web_register_route(method, pattern, status, body) + (net - net)
 }
 
+/// Validates a raw HTTP/1.1 request against smuggling, bare CR, and malformed length rules (`>= 0` valid).
 func webValidateHttp1(rawReq: str) -> i64
     memory: noHeap
     allow: []
@@ -58,6 +64,7 @@ func webValidateHttp1(rawReq: str) -> i64
     return mulk_web_validate_h1_request(rawReq)
 }
 
+/// Enforces HTTP/2 HPACK header count and decompressed byte bounds (`1` ok, `< 0` rejected).
 func webCheckHttp2Headers(headerCount: i64, decompressedBytes: i64) -> i64
     memory: noHeap
     allow: []
@@ -65,6 +72,7 @@ func webCheckHttp2Headers(headerCount: i64, decompressedBytes: i64) -> i64
     return mulk_web_h2_check_bounds(headerCount, decompressedBytes)
 }
 
+/// Dispatches an in-process raw HTTP/1.1 request string through `mulk.web` security headers and routing.
 func webTestRequest(rawHttp1: str) -> str
     memory: noHeap
     allow: [net]
@@ -72,6 +80,7 @@ func webTestRequest(rawHttp1: str) -> str
     return mulk_web_test_dispatch(rawHttp1)
 }
 
+/// Emits a SHA-256 SCITT transparency receipt for `endpointName` and `payload`.
 func webScittReceipt(endpointName: str, payload: str) -> str
     memory: noHeap
     allow: []
@@ -79,6 +88,11 @@ func webScittReceipt(endpointName: str, payload: str) -> str
     return mulk_web_scitt_receipt(endpointName, payload)
 }
 
+/// Verifies an RFC 9421 agent HTTP message signature over `(method, path)` using `secret key`.
+///
+/// # Security
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
 func webVerifyAgentRfc9421(method: str, path: str, sigHex: str, secret key: str) -> i64
     memory: noHeap
     allow: []
@@ -86,6 +100,7 @@ func webVerifyAgentRfc9421(method: str, path: str, sigHex: str, secret key: str)
     return mulk_web_verify_agent_rfc9421(method, path, sigHex, key)
 }
 
+/// Publishes a Media over QUIC Transport (`MOQT`) object frame for `(trackName, seq, payload)`.
 func webMoqPublish(trackName: str, seq: i64, payload: str) -> str
     memory: noHeap
     allow: [net]
@@ -93,6 +108,7 @@ func webMoqPublish(trackName: str, seq: i64, payload: str) -> str
     return mulk_web_moq_pack_object(trackName, seq, payload)
 }
 
+/// Records an idempotent durable execution WAL step `(stepName, val)`.
 func webDurableStep(stepName: str, val: str) -> i64
     memory: noHeap
     allow: []
@@ -100,6 +116,7 @@ func webDurableStep(stepName: str, val: str) -> i64
     return mulk_web_durable_step(stepName, val)
 }
 
+/// Delivers serialized state update `(delta, tag)` to virtual actor `actorKey`.
 func webActorSend(actorKey: str, delta: i64, tag: str) -> i64
     memory: noHeap
     allow: []
@@ -107,7 +124,7 @@ func webActorSend(actorKey: str, delta: i64, tag: str) -> i64
     return mulk_web_actor_send(actorKey, delta, tag)
 }
 
-/* Native RFC 6455 WebSocket & Server-Sent Events (SSE) Zero-Heap APIs */
+/// Computes RFC 6455 `Sec-WebSocket-Accept` from `clientKey` using SHA-1 + Base64.
 func webWsAcceptKey(clientKey: str) -> str
     memory: noHeap
     allow: []
@@ -115,6 +132,7 @@ func webWsAcceptKey(clientKey: str) -> str
     return mulk_ws_accept_key(clientKey)
 }
 
+/// Validates an HTTP WebSocket Upgrade request and generates the `101 Switching Protocols` response.
 func webWsHandshake(rawHttpReq: str) -> str
     memory: noHeap
     allow: []
@@ -122,6 +140,7 @@ func webWsHandshake(rawHttpReq: str) -> str
     return mulk_ws_handshake_response(rawHttpReq)
 }
 
+/// Verifies a server `101` WebSocket handshake response against the client nonce `clientKey`.
 func webWsVerifyHandshake(clientKey: str, rawResp: str) -> i64
     memory: noHeap
     allow: []
@@ -129,6 +148,7 @@ func webWsVerifyHandshake(clientKey: str, rawResp: str) -> i64
     return mulk_ws_verify_handshake_resp(clientKey, rawResp)
 }
 
+/// Encodes an RFC 6455 WebSocket binary frame (`opcode`, `fin`, `maskKey`, `payload`) as hex.
 func webWsEncodeFrameHex(opcode: i64, fin: i64, maskKey: i64, payload: str) -> str
     memory: noHeap
     allow: []
@@ -136,6 +156,7 @@ func webWsEncodeFrameHex(opcode: i64, fin: i64, maskKey: i64, payload: str) -> s
     return mulk_ws_encode_frame_hex(opcode, fin, maskKey, payload)
 }
 
+/// Encodes an RFC 6455 WebSocket Close (`0x8`) frame with status `code` and `reason` as hex.
 func webWsBuildCloseHex(code: i64, reason: str, maskKey: i64) -> str
     memory: noHeap
     allow: []
@@ -143,6 +164,7 @@ func webWsBuildCloseHex(code: i64, reason: str, maskKey: i64) -> str
     return mulk_ws_build_close_hex(code, reason, maskKey)
 }
 
+/// Decodes and unmasks a hex-encoded RFC 6455 WebSocket frame into `ok|opcode|fin|masked|payload`.
 func webWsDecodeFrameHex(frameHex: str) -> str
     memory: noHeap
     allow: []
@@ -150,6 +172,7 @@ func webWsDecodeFrameHex(frameHex: str) -> str
     return mulk_ws_decode_frame_hex(frameHex)
 }
 
+/// Opens an in-memory WebSocket loopback channel bound to `routePath`.
 func webWsChannelOpen(routePath: str) -> i64
     memory: noHeap
     allow: []
@@ -157,6 +180,7 @@ func webWsChannelOpen(routePath: str) -> i64
     return mulk_ws_channel_open(routePath)
 }
 
+/// Sends an RFC 6455 text frame on WebSocket `channel`.
 func webWsSendText(channel: i64, text: str) -> i64
     memory: noHeap
     allow: []
@@ -164,6 +188,7 @@ func webWsSendText(channel: i64, text: str) -> i64
     return mulk_ws_send_text(channel, text)
 }
 
+/// Receives and unmasks the next text frame on `channel` (auto-replying Pong to Pings).
 func webWsRecvText(channel: i64) -> str
     memory: noHeap
     allow: []
@@ -171,6 +196,7 @@ func webWsRecvText(channel: i64) -> str
     return mulk_ws_recv_text(channel)
 }
 
+/// Sends an RFC 6455 Ping (`0x9`) control frame with `nonce` on `channel`.
 func webWsPing(channel: i64, nonce: str) -> i64
     memory: noHeap
     allow: []
@@ -178,6 +204,7 @@ func webWsPing(channel: i64, nonce: str) -> i64
     return mulk_ws_ping(channel, nonce)
 }
 
+/// Returns total Pong responses observed on WebSocket `channel`.
 func webWsPongCount(channel: i64) -> i64
     memory: noHeap
     allow: []
@@ -185,6 +212,7 @@ func webWsPongCount(channel: i64) -> i64
     return mulk_ws_pong_count(channel)
 }
 
+/// Sends a Close (`0x8`) frame with `code` and closes WebSocket `channel`.
 func webWsClose(channel: i64, code: i64) -> i64
     memory: noHeap
     allow: []
@@ -192,6 +220,7 @@ func webWsClose(channel: i64, code: i64) -> i64
     return mulk_ws_close(channel, code)
 }
 
+/// Binds a non-blocking TCP WebSocket listener on `127.0.0.1:<port>` (`0` selects an ephemeral port).
 func webWsListenLocal(port: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -199,6 +228,7 @@ func webWsListenLocal(port: i64) -> i64
     return mulk_ws_listen_local(port + (net - net))
 }
 
+/// Returns the local TCP port bound to WebSocket listener `listenFd`.
 func webWsBoundPort(listenFd: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -206,6 +236,7 @@ func webWsBoundPort(listenFd: i64) -> i64
     return mulk_ws_bound_port(listenFd + (net - net))
 }
 
+/// Accepts a TCP WebSocket client on `listenFd`, verifies Upgrade handshake, and returns channel handle.
 func webWsAcceptClient(listenFd: i64, timeoutMs: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -213,6 +244,7 @@ func webWsAcceptClient(listenFd: i64, timeoutMs: i64) -> i64
     return mulk_ws_accept_client(listenFd + (net - net), timeoutMs)
 }
 
+/// Connects to local WebSocket server `127.0.0.1:<port><path>`, verifies `101`, and returns channel handle.
 func webWsConnectLocal(port: i64, path: str, clientKey: str) -> i64
     memory: noHeap
     allow: [net]
@@ -220,6 +252,7 @@ func webWsConnectLocal(port: i64, path: str, clientKey: str) -> i64
     return mulk_ws_connect_local(port + (net - net), path, clientKey)
 }
 
+/// Closes TCP WebSocket listener `listenFd`, returning `0`.
 func webWsCloseListener(listenFd: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -228,6 +261,7 @@ func webWsCloseListener(listenFd: i64) -> i64
     return 0
 }
 
+/// Formats `200 OK` HTTP headers for `text/event-stream` Server-Sent Events (`SSE`) with `corsOrigin`.
 func webSseHeaders(corsOrigin: str) -> str
     memory: noHeap
     allow: []
@@ -235,6 +269,7 @@ func webSseHeaders(corsOrigin: str) -> str
     return mulk_sse_response_headers(corsOrigin)
 }
 
+/// Formats a complete SSE event block (`id:`, `event:`, `retry:`, multiline `data:`).
 func webSseFormatEvent(id: i64, eventName: str, data: str, retryMs: i64) -> str
     memory: noHeap
     allow: []
@@ -242,6 +277,7 @@ func webSseFormatEvent(id: i64, eventName: str, data: str, retryMs: i64) -> str
     return mulk_sse_format_event(id, eventName, data, retryMs)
 }
 
+/// Opens a ring-buffered SSE stream supporting `Last-Event-ID` replay for `topic`.
 func webSseStreamOpen(topic: str) -> i64
     memory: noHeap
     allow: []
@@ -249,6 +285,7 @@ func webSseStreamOpen(topic: str) -> i64
     return mulk_sse_stream_open(topic)
 }
 
+/// Publishes a monotonic SSE event into `streamId` and returns its assigned sequence ID.
 func webSsePublish(streamId: i64, eventName: str, data: str, retryMs: i64) -> i64
     memory: noHeap
     allow: []
@@ -256,6 +293,7 @@ func webSsePublish(streamId: i64, eventName: str, data: str, retryMs: i64) -> i6
     return mulk_sse_publish(streamId, eventName, data, retryMs)
 }
 
+/// Returns total published event count on SSE `streamId`.
 func webSseStreamCount(streamId: i64) -> i64
     memory: noHeap
     allow: []
@@ -263,6 +301,7 @@ func webSseStreamCount(streamId: i64) -> i64
     return mulk_sse_stream_count(streamId)
 }
 
+/// Renders buffered SSE events with ID greater than `lastEventId`.
 func webSsePollSince(streamId: i64, lastEventId: i64) -> str
     memory: noHeap
     allow: []
@@ -270,6 +309,7 @@ func webSsePollSince(streamId: i64, lastEventId: i64) -> str
     return mulk_sse_poll_since(streamId, lastEventId)
 }
 
+/// Serves one live SSE client connection on `listenFd`, honoring `Last-Event-ID` replay.
 func webSseServeOnce(listenFd: i64, streamId: i64, timeoutMs: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -277,6 +317,7 @@ func webSseServeOnce(listenFd: i64, streamId: i64, timeoutMs: i64) -> i64
     return mulk_sse_serve_once(listenFd + (net - net), streamId, timeoutMs)
 }
 
+/// Fetches SSE wire frames over TCP from `127.0.0.1:<port><path>` starting after `lastEventId`.
 func webSseFetchLocal(port: i64, path: str, lastEventId: i64) -> str
     memory: noHeap
     allow: [net]
@@ -284,6 +325,7 @@ func webSseFetchLocal(port: i64, path: str, lastEventId: i64) -> str
     return mulk_sse_fetch_local(port + (net - net), path, lastEventId)
 }
 
+/// Closes SSE replay stream `streamId`.
 func webSseStreamClose(streamId: i64) -> i64
     memory: noHeap
     allow: []
@@ -291,7 +333,7 @@ func webSseStreamClose(streamId: i64) -> i64
     return mulk_sse_stream_close(streamId)
 }
 
-/* TLS 1.3 ALPN Policy Helper (simulation), Reactor & Live Server APIs */
+/// Negotiates TLS 1.3 ALPN protocol token from comma-separated `offers`.
 func webAlpnSelect(offers: str) -> str
     memory: noHeap
     allow: []
@@ -299,6 +341,7 @@ func webAlpnSelect(offers: str) -> str
     return mulk_web_alpn_select(offers)
 }
 
+/// Validates TLS 1.3 SNI, ALPN selection, and 0-RTT idempotency posture (`routeIdempotent != 0`).
 func webTlsHandshake(sni: str, offers: str, zeroRtt: i64, routeIdempotent: i64) -> str
     memory: noHeap
     allow: []
@@ -306,6 +349,7 @@ func webTlsHandshake(sni: str, offers: str, zeroRtt: i64, routeIdempotent: i64) 
     return mulk_web_tls13_handshake(sni, offers, zeroRtt, routeIdempotent)
 }
 
+/// Opens the built-in `mulk.web` OS kernel event reactor.
 func webReactorOpen() -> i64
     memory: noHeap
     allow: [net]
@@ -314,6 +358,7 @@ func webReactorOpen() -> i64
     return mulk_web_reactor_open()
 }
 
+/// Polls readiness/timers on the built-in `mulk.web` reactor up to `timeoutMs`.
 func webReactorPoll(timeoutMs: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -322,6 +367,7 @@ func webReactorPoll(timeoutMs: i64) -> i64
     return mulk_web_reactor_poll(timeoutMs)
 }
 
+/// Returns active backend name (`kqueue`, `io_uring`, or `epoll`) for the `mulk.web` reactor.
 func webReactorBackend() -> str
     memory: noHeap
     allow: [net]
@@ -330,6 +376,7 @@ func webReactorBackend() -> str
     return mulk_web_reactor_backend()
 }
 
+/// Closes the built-in `mulk.web` OS reactor.
 func webReactorClose() -> i64
     memory: noHeap
     allow: [net]
@@ -338,6 +385,7 @@ func webReactorClose() -> i64
     return mulk_web_reactor_close()
 }
 
+/// Starts the live HTTP/1.1 keep-alive, HTTP/2, WS, SSE & TLS 1.3 server on `port` up to `maxConns` (`0` = unbounded).
 func webServeLive(port: i64, maxConns: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -345,7 +393,7 @@ func webServeLive(port: i64, maxConns: i64) -> i64
     return mulk_web_serve_live(port + (net - net), maxConns)
 }
 
-/* Multi-Version HTTP (1.0/1.1/h2c/h2/h3 framing & extensible custom ALPN registry) */
+/// Registers an extensible HTTP protocol version (`alpn`, `label`, `major`, `minor`) into ALPN dispatch.
 func webProtoRegister(alpn: str, label: str, major: i64, minor: i64) -> i64
     memory: noHeap
     allow: []
@@ -353,6 +401,7 @@ func webProtoRegister(alpn: str, label: str, major: i64, minor: i64) -> i64
     return mulk_hm_register_proto(alpn, label, major, minor)
 }
 
+/// Negotiates the highest-supported HTTP protocol across client `offers`.
 func webProtoNegotiate(offers: str) -> str
     memory: noHeap
     allow: []
@@ -360,6 +409,7 @@ func webProtoNegotiate(offers: str) -> str
     return mulk_hm_negotiate_proto(offers)
 }
 
+/// Detects HTTP wire version (`HTTP/1.0`..`HTTP/4.0`) from raw packet bytes.
 func webHttpDetectVersion(rawPacket: str) -> str
     memory: noHeap
     allow: []
@@ -367,6 +417,7 @@ func webHttpDetectVersion(rawPacket: str) -> str
     return mulk_hm_detect_version(rawPacket)
 }
 
+/// Encodes an RFC 9113 HTTP/2 binary 9-byte header + payload frame as hex.
 func webH2EncodeFrameHex(frameType: i64, flags: i64, streamId: i64, payload: str) -> str
     memory: noHeap
     allow: []
@@ -374,6 +425,7 @@ func webH2EncodeFrameHex(frameType: i64, flags: i64, streamId: i64, payload: str
     return mulk_hm_h2_encode_frame_hex(frameType, flags, streamId, payload)
 }
 
+/// Decodes a hex-encoded RFC 9113 HTTP/2 binary frame into `ok|type|flags|stream|len|payload`.
 func webH2DecodeFrameHex(frameHex: str) -> str
     memory: noHeap
     allow: []
@@ -381,6 +433,7 @@ func webH2DecodeFrameHex(frameHex: str) -> str
     return mulk_hm_h2_decode_frame_hex(frameHex)
 }
 
+/// Encodes RFC 9114 HTTP/3 QUIC varint HEADERS + QPACK fields as hex.
 func webH3EncodeHeadersHex(method: str, path: str, authority: str) -> str
     memory: noHeap
     allow: []
@@ -388,6 +441,7 @@ func webH3EncodeHeadersHex(method: str, path: str, authority: str) -> str
     return mulk_hm_h3_encode_headers_hex(method, path, authority)
 }
 
+/// Decodes a hex-encoded RFC 9114 HTTP/3 QUIC varint frame.
 func webH3DecodeFrameHex(frameHex: str) -> str
     memory: noHeap
     allow: []
@@ -395,6 +449,7 @@ func webH3DecodeFrameHex(frameHex: str) -> str
     return mulk_hm_h3_decode_frame_hex(frameHex)
 }
 
+/// Dispatches a version-agnostic request across HTTP/1.x, HTTP/2, HTTP/3, or registered custom ALPN protocols.
 func webDispatchVersioned(protoOffers: str, method: str, path: str, authority: str) -> str
     memory: noHeap
     allow: []
@@ -402,6 +457,7 @@ func webDispatchVersioned(protoOffers: str, method: str, path: str, authority: s
     return mulk_web_dispatch_versioned(protoOffers, method, path, authority)
 }
 
+/// Reads the normalized request path inside an active `mulk.web` route handler.
 func webReqPath() -> str
     memory: noHeap
     allow: []
@@ -409,6 +465,7 @@ func webReqPath() -> str
     return mulk_web_req_path()
 }
 
+/// Reads URL-decoded query parameter `key` inside an active `mulk.web` route handler.
 func webReqQueryParam(key: str) -> str
     memory: noHeap
     allow: []
@@ -416,6 +473,7 @@ func webReqQueryParam(key: str) -> str
     return mulk_web_req_query_param(key)
 }
 
+/// Reads the raw HTTP request payload body inside an active `mulk.web` route handler.
 func webReqBody() -> str
     memory: noHeap
     allow: []

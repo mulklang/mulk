@@ -60,6 +60,16 @@ echo "Recursive mulk check: PASS"
 
 "$MULK_BIN" lint --strict --diag=json examples std tests compiler >/dev/null
 echo "Strict mulk lint (--strict): PASS"
+"$MULK_BIN" doc --check std compiler
+"$MULK_BIN" doc --test std compiler
+echo "Docstring coverage & doc examples (std + compiler): PASS"
+bash scripts/check-version-sync.sh
+"$MULK_BIN" doc std -o "$WORK/std-reference.md" >/dev/null
+if ! cmp -s "$WORK/std-reference.md" docs/std-reference.md; then
+  echo "docs/std-reference.md is out of date; regenerate with: mulk doc std -o docs/std-reference.md" >&2
+  exit 1
+fi
+echo "Version sync & generated std reference: PASS"
 
 section "4/9 Strict C17 Runtime Header Torture Matrix (Normal & -DMULK_NO_HEAP)"
 CC_BIN="${CC:-clang}"
@@ -142,6 +152,9 @@ test -s "$WORK/bindgen/first_loop.py"
 test -s "$WORK/bindgen/first_loop.d.ts"
 "$MULK_BIN" doc examples/first_loop.mlk -o "$WORK/first_loop_doc.md" >/dev/null
 test -s "$WORK/first_loop_doc.md"
+"$MULK_BIN" doc --json std > "$WORK/std_doc.json"
+test -s "$WORK/std_doc.json"
+bash course/check_snippets.sh "$MULK_BIN" README.md docs.md SKILLS.md docs/enterprise.md
 
 "$MULK_BIN" bench --diag=json >/dev/null
 for bfile in benchmarks/lang-suite/suites/*/bench.mlk benchmarks/lang-suite/suites/01_startup_cli/app.mlk; do

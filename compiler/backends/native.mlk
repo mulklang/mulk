@@ -1,24 +1,37 @@
-// compiler/backends/native.mlk
+//! `compiler.backends.native` — Stage-1 ARM64 instruction encoding and constant-time selection helpers.
 module compiler.backends.native
 
+/// Abstract machine opcode emitted before binary word encoding.
 enum MachineOp {
+    /// Move immediate integer into register.
     MovImm
+    /// Integer register addition.
     AddReg
+    /// Integer register subtraction.
     SubReg
+    /// Integer register multiplication.
     MulReg
+    /// Branchless constant-time select (`CSEL` / `CMOV`).
     CmovSecret
+    /// Subroutine return.
     Ret
 }
 
+/// Encoded 32-bit native machine instruction record.
 record EncodedInstr {
+    /// Symbolic machine opcode.
     opcode: MachineOp
+    /// Destination register index.
     rd: u8
+    /// First source register index.
     rn: u8
+    /// Second source register index.
     rm: u8
+    /// Final encoded 32-bit machine instruction word.
     word: u32
 }
 
-// Constant-time select encoding check [E0510]: ensures secret values emit branchless cmov
+/// Returns `true` when `opTag == 4` (`CmovSecret`), enforcing branchless constant-time lowering (`[E0510]`).
 func usesBranchlessEncoding(opTag: u8) -> bool
     memory: noHeap
     allow: []
@@ -26,6 +39,7 @@ func usesBranchlessEncoding(opTag: u8) -> bool
     return opTag == 4
 }
 
+/// Encodes an AArch64 3-register instruction word from `opBits`, destination `rd`, and sources `(rn, rm)`.
 func encodeArm64Word(opBits: u32, rd: u8, rn: u8, rm: u8) -> u32
     memory: noHeap
     allow: []
@@ -34,7 +48,7 @@ func encodeArm64Word(opBits: u32, rd: u8, rn: u8, rm: u8) -> u32
     return opBits + r1
 }
 
-// ARM64 constant-time CSEL (0x9A800000 | (rm<<16) | (cond<<12) | (rn<<5) | rd)
+/// Encodes an AArch64 constant-time `CSEL` instruction (`0x9A800000 | rm<<16 | cond<<12 | rn<<5 | rd`).
 func encodeArm64Csel(rd: u8, rn: u8, rm: u8, cond: u8) -> u32
     memory: noHeap
     allow: []

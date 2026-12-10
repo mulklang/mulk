@@ -1,10 +1,12 @@
-// std/data/dynamo.mlk
-// Zero-heap Amazon DynamoDB (PK/SK Partition Engine + Conditional Writes + Change Streams + SigV4)
+//! `std.data.dynamo` — Zero-heap DynamoDB PK/SK partition engine, conditional writes, streams & SigV4.
+//!
+//! Network operations require `allow: [net]`; request signing (`dynamoSignSigV4`) is pure (`allow: []`).
 module std.data.dynamo
 
 import c "std/data/nosql_rt.h"
 import hal.{net}
 
+/// Opens a DynamoDB table session for `tableName` at `endpoint`.
 func dynamoOpen(tableName: str, endpoint: str) -> i64
     memory: noHeap
     allow: [net]
@@ -12,6 +14,7 @@ func dynamoOpen(tableName: str, endpoint: str) -> i64
     return mulk_dynamo_open(tableName, endpoint) + (net - net)
 }
 
+/// Unconditionally writes or overwrites item `(pk, sk)` with `attrsJson`.
 func dynamoPutItem(table: i64, pk: str, sk: str, attrsJson: str) -> i64
     memory: noHeap
     allow: [net]
@@ -19,6 +22,7 @@ func dynamoPutItem(table: i64, pk: str, sk: str, attrsJson: str) -> i64
     return mulk_dynamo_put_item(table, pk, sk, attrsJson, 0) + (net - net)
 }
 
+/// Conditionally inserts item `(pk, sk)` (`attribute_not_exists(pk)`); returns `-2` on conflict.
 func dynamoPutIfAbsent(table: i64, pk: str, sk: str, attrsJson: str) -> i64
     memory: noHeap
     allow: [net]
@@ -26,6 +30,7 @@ func dynamoPutIfAbsent(table: i64, pk: str, sk: str, attrsJson: str) -> i64
     return mulk_dynamo_put_item(table, pk, sk, attrsJson, 1) + (net - net)
 }
 
+/// Updates item `(pk, sk)` only if its revision equals `expectedRev`; returns `-2` on conflict.
 func dynamoUpdateConditional(table: i64, pk: str, sk: str, expectedRev: i64, attrsJson: str) -> i64
     memory: noHeap
     allow: [net]
@@ -33,6 +38,7 @@ func dynamoUpdateConditional(table: i64, pk: str, sk: str, expectedRev: i64, att
     return mulk_dynamo_update_conditional(table, pk, sk, expectedRev, attrsJson) + (net - net)
 }
 
+/// Reads an item JSON payload by primary key `(pk, sk)`.
 func dynamoGetItem(table: i64, pk: str, sk: str) -> str
     memory: noHeap
     allow: [net]
@@ -40,6 +46,7 @@ func dynamoGetItem(table: i64, pk: str, sk: str) -> str
     return mulk_dynamo_get_item(table + (net - net), pk, sk)
 }
 
+/// Queries items under partition key `pk` matching sort-key prefix `skPrefix` (`begins_with`).
 func dynamoQueryPkPrefix(table: i64, pk: str, skPrefix: str) -> str
     memory: noHeap
     allow: [net]
@@ -47,6 +54,7 @@ func dynamoQueryPkPrefix(table: i64, pk: str, skPrefix: str) -> str
     return mulk_dynamo_query_pk_prefix(table + (net - net), pk, skPrefix)
 }
 
+/// Deletes item `(pk, sk)` from `table`.
 func dynamoDeleteItem(table: i64, pk: str, sk: str) -> i64
     memory: noHeap
     allow: [net]
@@ -54,6 +62,7 @@ func dynamoDeleteItem(table: i64, pk: str, sk: str) -> i64
     return mulk_dynamo_delete_item(table, pk, sk) + (net - net)
 }
 
+/// Polls DynamoDB change-stream records emitted since sequence number `sinceSeq`.
 func dynamoStreamPoll(table: i64, sinceSeq: i64) -> str
     memory: noHeap
     allow: [net]
@@ -61,6 +70,12 @@ func dynamoStreamPoll(table: i64, sinceSeq: i64) -> str
     return mulk_dynamo_stream_poll(table + (net - net), sinceSeq)
 }
 
+/// Computes an AWS Signature Version 4 (HMAC-SHA256) request signature using `secretKey`.
+///
+/// # Security
+/// `secretKey` is the AWS secret access key; load it from the environment or a secret store, never from source.
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
 func dynamoSignSigV4(secret secretKey: str, dateYyyymmdd: str, region: str, targetOp: str, payloadJson: str) -> str
     memory: noHeap
     allow: []
@@ -68,6 +83,7 @@ func dynamoSignSigV4(secret secretKey: str, dateYyyymmdd: str, region: str, targ
     return mulk_dynamo_sign_sigv4(secretKey, dateYyyymmdd, region, targetOp, payloadJson)
 }
 
+/// Closes a DynamoDB table handle and releases resources.
 func dynamoClose(table: i64) -> i64
     memory: noHeap
     allow: [net]

@@ -1,16 +1,27 @@
-// std/crypto/aead.mlk
-// Genuine constant-time RFC 8439 ChaCha20-Poly1305, SHA-256, X25519 & branchless helpers
+//! `std.crypto` — Constant-time RFC 8439 ChaCha20-Poly1305 AEAD, SHA-256, and X25519 primitives.
+//!
+//! Executes in `memory: noHeap` with `allow: []`. Functions annotated `@declassifies`
+//! live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=json`.
 module std.crypto
 
 import c "std/crypto/sha256_rt.h"
 import c "std/crypto/pq_aead_rt.h"
 
+/// Fixed metadata frame holding an AEAD authentication tag and sealed ciphertext word.
 record SealedFrame {
+    /// 64-bit Poly1305 authentication tag prefix.
     tag: u64
+    /// Sealed ciphertext payload word.
     ciphertext: u64
 }
 
-// Branchless constant-time selector [E0510]: zero secret-dependent control flow
+/// Selects `ifOne` when `maskZeroOrOne == 1` or `ifZero` when `maskZeroOrOne == 0` without branches (`[E0510]` safe).
+///
+/// # Security
+/// Runs without branches on the secret mask. `maskZeroOrOne` must be exactly `0` or `1`;
+/// any other value gives a meaningless result.
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
 func ctSelectU64(secret maskZeroOrOne: u64, ifOne: u64, ifZero: u64) -> u64
     memory: noHeap
     allow: []
@@ -19,7 +30,12 @@ func ctSelectU64(secret maskZeroOrOne: u64, ifOne: u64, ifZero: u64) -> u64
     return (maskZeroOrOne * ifOne) + (inv * ifZero)
 }
 
-// Constant-time difference accumulator (no secret-dependent branches)
+/// Computes constant-time modular difference (`wrappingSub(a, b)`) on `secret` values without branching.
+///
+/// # Security
+/// Runs without branches and wraps on overflow instead of trapping, so timing does not depend on the inputs.
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
 func ctDiffU64(secret a: u64, secret b: u64) -> u64
     memory: noHeap
     allow: []
@@ -27,6 +43,11 @@ func ctDiffU64(secret a: u64, secret b: u64) -> u64
     return wrappingSub(a, b)
 }
 
+/// Seals a public `f64` telemetry reading using `secret` 64-bit `key` into a `Sealed` envelope.
+///
+/// # Security
+/// `@declassifies`: the returned `Sealed` envelope is public and may leave the program; the key never does.
+/// The key is only 64 bits: use this for telemetry framing, and `chachaSealStr` for general encryption.
 @declassifies
 func sealTelemetry(payload: f64, secret key: u64) -> Sealed
     memory: noHeap
@@ -35,6 +56,7 @@ func sealTelemetry(payload: f64, secret key: u64) -> Sealed
     return mulk_encrypt_f64_u64(payload, key)
 }
 
+/// Extracts the 64-bit authentication tag prefix from a `Sealed` value.
 func sealedTagU64(s: Sealed) -> u64
     memory: noHeap
     allow: []
@@ -42,6 +64,7 @@ func sealedTagU64(s: Sealed) -> u64
     return mulk_sealed_tag_u64(s)
 }
 
+/// Formats a `Sealed` payload and authentication tag as a lowercase hex string.
 func sealedHex(s: Sealed) -> str
     memory: noHeap
     allow: []
@@ -49,6 +72,7 @@ func sealedHex(s: Sealed) -> str
     return mulk_sealed_hex(s)
 }
 
+/// Computes a FIPS 180-4 SHA-256 digest of `input` as a 64-character lowercase hex string.
 func sha256Hex(input: str) -> str
     memory: noHeap
     allow: []
@@ -56,6 +80,10 @@ func sha256Hex(input: str) -> str
     return mulk_sha256_hex(input)
 }
 
+/// Computes an RFC 2104 HMAC-SHA256 authentication code for `msg` under `secret key` as hex.
+///
+/// # Security
+/// `@declassifies`: the returned MAC is public and may leave the program; the key never does.
 @declassifies
 func hmacSha256Hex(secret key: str, msg: str) -> str
     memory: noHeap
@@ -64,6 +92,7 @@ func hmacSha256Hex(secret key: str, msg: str) -> str
     return mulk_hmac_sha256_hex(key, msg)
 }
 
+/// Encrypts `plaintext` with RFC 8439 ChaCha20-Poly1305 using `key` and `nonce`, returning hex ciphertext+tag.
 @declassifies
 func chachaSealStr(key: str, nonce: str, plaintext: str) -> str
     memory: noHeap
@@ -72,6 +101,7 @@ func chachaSealStr(key: str, nonce: str, plaintext: str) -> str
     return mulk_chacha20_seal_str(key, nonce, plaintext)
 }
 
+/// Verifies `sealedHex` against `expectedPt` under `key` and `nonce` in constant time.
 func chachaOpenVerifyStr(key: str, nonce: str, sealedHex: str, expectedPt: str) -> bool
     memory: noHeap
     allow: []
@@ -79,6 +109,7 @@ func chachaOpenVerifyStr(key: str, nonce: str, sealedHex: str, expectedPt: str) 
     return mulk_chacha20_open_verify_str(key, nonce, sealedHex, expectedPt)
 }
 
+/// Derives the RFC 7748 Curve25519 public key hex string from a 32-byte private scalar hex string.
 @declassifies
 func x25519PublicHex(secretKeyHex: str) -> str
     memory: noHeap
@@ -87,6 +118,8 @@ func x25519PublicHex(secretKeyHex: str) -> str
     return mulk_x25519_shared_hex(secretKeyHex, "")
 }
 
+/// Performs RFC 7748 Curve25519 ECDH key agreement between `secretKeyHex` and `peerPubHex`.
+/// Result remains tainted if derived from a `secret` key.
 func x25519SharedHex(secretKeyHex: str, peerPubHex: str) -> str
     memory: noHeap
     allow: []

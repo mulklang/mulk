@@ -64,7 +64,7 @@ pub fn parse_manifest(src: &str) -> Result<Manifest, String> {
                     let ed = strip_quotes(val);
                     if !is_supported_edition(&ed) {
                         return Err(format!(
-                            "Mulk.toml:{}: unsupported edition `{}` (supported LTS editions: 2027 onward, e.g. {})",
+                            "Mulk.toml:{}: unsupported edition `{}` (supported editions: 2027 onward, e.g. {})",
                             line_idx + 1,
                             ed,
                             SUPPORTED_EDITIONS.join(", ")

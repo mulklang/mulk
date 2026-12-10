@@ -1,5 +1,5 @@
 // examples/alpha6_stage2_ecosystem.mlk
-// v0.1-alpha-6: @abi(stable) versioned native exports, Multi-Edition 2027 LTS,
+// v0.1-alpha-6: @abi(stable) versioned native exports, Multi-Edition 2027,
 // MulkDbg secret redaction, deterministic sim/ota/otel & Stage-2 self-hosting parity
 module examples.alpha6_stage2_ecosystem
 

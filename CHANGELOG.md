@@ -2,11 +2,70 @@
 
 All notable changes to **Mulk** (`.mlk`, `mulk` CLI, `mulkc`, and `mulk-lsp`) are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following the unified **Mulk** release train (`v0.1-alpha` → `v0.1-alpha-1`, `v0.1-alpha-2`, `v0.1-alpha-3`, ...).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following the **Mulk** release progression from early internal milestones (`v0.1-alpha` .. `v0.1-alpha-6`) to public semantic pre-releases (`v0.1.0-alpha-4`+).
 
 ---
 
 ## [Unreleased]
+
+- **Documentation, Governance & Enterprise Standards:**
+  - Overhauled [ROADMAP.md](ROADMAP.md) for external/enterprise evaluation (removed obsolete Day-1 scratch notes; added Tier-1/2 platform support matrix and post-`alpha-4` milestones `v0.1.0-beta.1` → `v0.1.0` → `v1.0.0 LTS`).
+  - Established contributor Zero-Drift rules, Conventional Commits, and pre-push/deep-CI checklists in [CONTRIBUTING.md](CONTRIBUTING.md), [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md), `.github/ISSUE_TEMPLATE/`, [CODEOWNERS](.github/CODEOWNERS), [scripts/pre-push-check.sh](scripts/pre-push-check.sh), and [.githooks/pre-push](.githooks/pre-push).
+  - Added Enterprise Trust & Operations documentation ([docs/enterprise.md](docs/enterprise.md)), centralized documentation hub ([docs/README.md](docs/README.md)), and generated standard library reference ([docs/std-reference.md](docs/std-reference.md)).
+- **Mulk Docstrings (`//!` & `///`) & Toolchain Support:**
+  - Specified `//!` module docstrings and `///` declaration/field/variant docstrings in [spec/01-lexical-and-syntax.md](spec/01-lexical-and-syntax.md).
+  - Implemented `mulk_ast::doc` (`extract_module_docs`), upgraded `mulk doc` with directory scanning, Markdown/`--json` rendering, and `--check` enforcement, and wired `//!`/`///` docstrings into `mulk-lsp` Hover and Completion (`stage0/lsp/`).
+  - Annotated all `37` `std/*/*.mlk` modules, all `9` `compiler/*.mlk` files, and starter `examples/` (`hello.mlk`, `first_loop.mlk`, `examples/01_basics/*`), and added CI docstring/snippet/link gates to [scripts/ci-deep.sh](scripts/ci-deep.sh) and [.github/workflows/ci.yml](.github/workflows/ci.yml).
+- **Project Standards:**
+  - Added [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1), [SUPPORT.md](SUPPORT.md), [RELEASING.md](RELEASING.md), [CITATION.cff](CITATION.cff) and `.github/release.yml` release-note categories.
+  - Changes to `master` go through pull requests; PR titles are checked against Conventional Commits (`.github/workflows/pr-title.yml`).
+  - Releases after `v0.1.0-alpha-4` use SemVer dotted pre-release names (`v0.1.0-alpha.5`, `v0.1.0-beta.1`). Editions are previews until `1.0.0`; "LTS" wording was removed from docs and from `mulk new` output.
+  - Renamed `CHANGELOGS.md` to `CHANGELOG.md` and updated every reference, including the release archive.
+  - Evergreen docs no longer hard-code test or file counts; per-release results live in this changelog.
+- **CI & Supply Chain:**
+  - `scripts/check-version-sync.sh` fails CI when the version in `stage0/Cargo.toml` and `Cargo.lock` differs from `CITATION.cff`, the Homebrew formula, `README.md`, `llms.txt`, `SECURITY.md`, `ROADMAP.md` or `CHANGELOG.md`; the release workflow also rejects a tag that does not match.
+  - CI fails when `docs/std-reference.md` differs from `mulk doc std` output.
+  - Added Dependabot (Cargo and GitHub Actions) and CodeQL scanning (Rust and workflows).
+  - Fixed the Homebrew formula: correct version, SHA-256 checksums for every archive, and a clear error on Intel macOS, which has no prebuilt archive yet.
+- **Structured Doc Comments:**
+  - Doc comments support `# Parameters`, `# Returns`, `# Errors`, `# Traps`, `# Security` and `# Example` sections ([spec/01 §1.1](spec/01-lexical-and-syntax.md#11-doc-comment-standard)); `mulk doc` renders them as labelled blocks.
+  - `mulk doc --check` now also requires `# Errors` on `throws` functions and `# Security` on functions with `secret` parameters.
+  - New `mulk doc --test [--json]` type-checks every `# Example` block (` ```mulk,ignore ` skips one).
+  - Added `# Security` sections to all 11 std functions that take `secret` parameters, and checked examples to `std.net.auth`.
+- **Open Carry-Over Items:**
+  - Windows CI job temporarily paused in `.github/workflows/ci.yml` while SQLite AV isolation in `pr12` / `pr46` on Windows runners is stabilized.
+  - Open architectural & tooling follow-ups tracked in [feedback.md](feedback.md):
+    - `P1-29`: include transitive `#include` header contents in `.mulk-cache/objects/` dependency keys.
+    - Physical Jetson `PREEMPT_RT` + ROS 2 CAN-FD hardware-in-the-loop benchmark run (pending hardware attach).
+
+---
+
+## [v0.1.0-alpha-4] - 2026-12-10
+
+First public release (`tag: v0.1.0-alpha-4`), unifying the compiler (`0.1.0-alpha-4`, Edition `2027` LTS), documentation, cross-platform CI, and binary release artifacts.
+
+### Added — Documentation, Benchmarks & Public Distribution
+- **Kickstart Documentation & AI Index:**
+  - Rewrote [README.md](README.md) with a plain-English kickstart guide, key-facts summary, platform support matrix, verified release installer steps (`https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh`), AI agent workflow, and FAQ.
+  - Added [llms.txt](llms.txt) providing a compact machine-readable overview of Mulk for LLMs and search agents.
+- **Language Benchmark Suite (`benchmarks/lang-suite/`):**
+  - Added cross-language performance benchmarks comparing `mulk` (C23/LLVM), C, Rust, Go, and Python (including multi-core atomic sync contention in [benchmarks/lang-suite/RESULTS.md](benchmarks/lang-suite/RESULTS.md)) and streamlined 2 kHz torque/velocity limits (`benchmarks/ros2-vs-mulk/`).
+- **Deep 9-Phase CI & Multi-Arch Release Packaging:**
+  - Added [scripts/ci-deep.sh](scripts/ci-deep.sh) covering `clippy -D warnings`, debug/release workspace tests, recursive `.mlk` checking, `--strict` linting, `-std=c17 -Wall -Wextra -Werror` normal + `-DMULK_NO_HEAP` header matrix, `guarantee_rover/verify.sh` (`114/114`), ASan+UBSan+TSan suites, install/uninstall smoke tests, and Debian `.deb` packaging (`scripts/build-deb.sh`).
+  - Updated [scripts/install.sh](scripts/install.sh) to enforce SHA-256 verification on downloaded release archives and updated `.github/workflows/release.yml` + `scripts/build-deb.sh` so `.deb` filenames (`mulk_0.1.0-alpha-4_amd64.deb` / `arm64.deb`) match `.sha256` assets on GitHub Releases while preserving `~` sorting in `DEBIAN/control`.
+
+### Fixed — Cross-Platform Portability, Soundness & Backend Parity (Round 5–6 Closures)
+- **Guarantee Rover `114/114` & Phase F Soundness (`pr56`, [RFC 0004](spec/rfcs/0004-heap-memory-and-own.md)–[0006](spec/rfcs/0006-containers-and-sync.md)):**
+  - Closed `P0-20`–`P0-26`, `P1-22`–`P1-28`, and `P2-7`: heap UAF/double-free (`Own.free` -> `E0301`), dangling `Text.asStr()` (`E0302`), parallel `List`/collection data races & SPSC single-producer checks (`E0303`), polymorphic/container/closure/trait `secret` taint propagation (`E0510`), closure effect-row capability checks (`E0501`), labelled call validation/reordering (`E0318`), `[T; N]` length checks (`E0316`), local `Channel` escape checks (`E0302`), runtime traps for computed `limit` / `Bytes.addByte` / `Atomic.add`, enum payload field names in `mulk fmt`, and C-keyword identifier mangling.
+  - Brought the LLVM IR backend (`stage0/codegen/src/llvm.rs`) into verified parity across `guarantee_rover/differential/llvm_core.mlk`, `llvm_phase_f.mlk`, and `llvm_traps.mlk`.
+- **Cross-Platform Runtime & Compiler Fixes:**
+  - Replaced GCC `__builtin_cpu_supports("sha")` with portable CPUID intrinsics (`std/crypto/sha256_rt.h`), added conditional `#ifdef`/`#if` preprocessor tracking during C header symbol extraction in `sema`, added MinGW/Windows OpenSSL + LLVM target/linker support (`lld`), portable wall-clock helpers, closure exit cleanup (`mulk_clos_env_alloc`), incomplete SQLite library detection on Windows, and strict `-std=c17 -Werror` header cleanliness across `std/*/*.h`.
+
+### Verification Snapshot (`v0.1.0-alpha-4`)
+- `stage0` workspace suites: `60/60` `architect_probes` (`pr01`–`pr60`) + `50/50` `dod_v01` + `mulk_cli` unit tests & `mulk_lsp` workspace tests.
+- Native & examples suites: `76/76` checked `.mlk` example files (`mulk ci examples`), `9/9` native `tests/*.mlk` suites, `114/114` `guarantee_rover/verify.sh` proofs, `11/11` self-checked course labs, and `0` failed docs snippets (`course/check_snippets.sh`).
+
+### Earlier `0.1.0-alpha-4` Foundation & Ecosystem Additions (Pre-Tag)
 
 ### Added & Hardened (Foundational Language Completeness)
 - **Cross-Module Verification, Type/Arity Checks & Record Literals (`stage0/sema`, `stage0/parser`, `stage0/codegen`, `stage0/lsp`):**

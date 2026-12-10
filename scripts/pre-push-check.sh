@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# scripts/pre-push-check.sh
+# Fast local verification gate to catch compiler, formatting, docstring, snippet,
+# and broken-link drift before pushing commits.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT" || exit 1
+
+echo "==> 1/6 Rust Clippy (-D warnings)"
+cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
+
+echo "==> 2/6 Ensure release mulk binary is up to date"
+cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+MULK_BIN="$ROOT/stage0/target/release/mulk"
+
+echo "==> 3/6 Lockfile policy & canonical Mulk formatting"
+"$MULK_BIN" approve --check
+while IFS= read -r mlk_file; do
+  "$MULK_BIN" fmt --check "$mlk_file" >/dev/null || {
+    echo "FAIL mulk fmt --check: $mlk_file" >&2
+    echo "Run: $MULK_BIN fmt $mlk_file" >&2
+    exit 1
+  }
+done < <(find std compiler examples tests -name '*.mlk' | sort)
+
+echo "==> 4/6 Module checks & stdlib/compiler docstring coverage"
+"$MULK_BIN" lint --strict examples std tests compiler >/dev/null
+"$MULK_BIN" doc --check std compiler
+"$MULK_BIN" doc --test std compiler
+bash "$ROOT/scripts/check-version-sync.sh"
+STD_REF_TMP="$(mktemp)"
+"$MULK_BIN" doc std -o "$STD_REF_TMP" >/dev/null
+if ! cmp -s "$STD_REF_TMP" docs/std-reference.md; then
+  rm -f "$STD_REF_TMP"
+  echo "FAIL docs/std-reference.md is out of date; run: $MULK_BIN doc std -o docs/std-reference.md" >&2
+  exit 1
+fi
+rm -f "$STD_REF_TMP"
+
+echo "==> 5/6 Docs-as-code snippet verification"
+bash course/check_snippets.sh "$MULK_BIN" README.md docs.md SKILLS.md docs/enterprise.md
+
+echo "==> 6/6 Markdown relative link verification"
+python3 - <<'PY'
+import glob, os, re
+
+patterns = [
+    "*.md",
+    "docs/*.md",
+    "docs/architecture/*.md",
+    "spec/*.md",
+    "spec/rfcs/*.md",
+    "book/*.md",
+    "course/*.md",
+    "course/labs/*.md",
+    "examples/*.md",
+    "editors/*.md",
+    "editors/vscode-mulk/*.md",
+]
+files = sorted({p for pat in patterns for p in glob.glob(pat)})
+broken = []
+for f in files:
+    base = os.path.dirname(f) or "."
+    with open(f, encoding="utf-8") as fh:
+        txt = fh.read()
+    # Skip fenced code blocks
+    cleaned = re.sub(r"```.*?```", "", txt, flags=re.S)
+    for m in re.finditer(r"\[[^\]]+\]\(([^)#]+)", cleaned):
+        target = m.group(1).strip()
+        if not target or target.startswith(("http://", "https://", "mailto:", "file://", "conversation://", "#")):
+            continue
+        resolved = os.path.normpath(os.path.join(base, target))
+        if not os.path.exists(resolved):
+            broken.append((f, target, resolved))
+
+if broken:
+    for f, t, r in broken:
+        print(f"BROKEN LINK: {f} -> {t} (resolved: {r})")
+    raise SystemExit(1)
+print(f"links: {len(files)} markdown files checked, 0 broken")
+PY
+
+echo "pre-push-check: PASS"

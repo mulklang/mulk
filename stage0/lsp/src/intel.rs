@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use mulk_ast::{
-    Block, Diagnostic, EnumDecl, Expr, ExprKind, FuncDecl, Item, Module, RecordDecl, Severity,
-    SourceFile, Span, Stmt, TaskDecl, TraitDecl, TypeExpr, format_module,
+    Block, Diagnostic, EnumDecl, Expr, ExprKind, FuncDecl, Item, Module, ModuleDocs, RecordDecl,
+    Severity, SourceFile, Span, Stmt, TaskDecl, TraitDecl, TypeExpr, first_summary_line,
+    format_module,
 };
 use mulk_lexer::{TokenKind, tokenize};
 
@@ -11,7 +12,9 @@ pub struct DocState {
     pub uri: String,
     pub text: String,
     pub module: Module,
+    pub module_docs: ModuleDocs,
     pub imported: Vec<(String, Module)>,
+    pub imported_docs: Vec<ModuleDocs>,
     pub diags: Vec<Diagnostic>,
 }
 
@@ -725,36 +728,78 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
     }
 
     // 5. General completions: AST declarations + imported module symbols + stdlib + snippets + keywords
-    for (_, imp_mod) in &doc.imported {
+    for (m_idx, (_, imp_mod)) in doc.imported.iter().enumerate() {
+        let imp_docs = doc.imported_docs.get(m_idx);
         let imp_mod_name = imp_mod.path.as_ref().map(|p| p.path.join(".")).unwrap_or_else(|| "imported".to_string());
-        for item in &imp_mod.items {
+        for (i_idx, item) in imp_mod.items.iter().enumerate() {
+            let item_doc_summary = imp_docs
+                .and_then(|d| d.doc_for_item(imp_mod, i_idx))
+                .map(first_summary_line)
+                .filter(|s| !s.is_empty());
             match item {
                 Item::Func(f) => {
                     let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type(&p.ty))).collect();
                     let ret = f.return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
                     let sig = format!("func {}({}) -> {}", f.name, ps.join(", "), ret);
-                    push_comp_json(&mut items, &f.name, 3, &sig, &format!("Imported from `{}`", imp_mod_name), None, false);
+                    let desc = item_doc_summary.unwrap_or_else(|| format!("Imported from `{}`", imp_mod_name));
+                    push_comp_json(&mut items, &f.name, 3, &sig, &desc, None, false);
                 }
-                Item::Record(r) => push_comp_json(&mut items, &r.name, 7, "record", &format!("Imported record from `{}`", imp_mod_name), None, false),
-                Item::Enum(e) => push_comp_json(&mut items, &e.name, 13, "enum", &format!("Imported enum from `{}`", imp_mod_name), None, false),
-                Item::Trait(tr) => push_comp_json(&mut items, &tr.name, 8, "trait", &format!("Imported trait from `{}`", imp_mod_name), None, false),
+                Item::Record(r) => {
+                    let desc = item_doc_summary.unwrap_or_else(|| format!("Imported record from `{}`", imp_mod_name));
+                    push_comp_json(&mut items, &r.name, 7, "record", &desc, None, false);
+                }
+                Item::Enum(e) => {
+                    let desc = item_doc_summary.unwrap_or_else(|| format!("Imported enum from `{}`", imp_mod_name));
+                    push_comp_json(&mut items, &e.name, 13, "enum", &desc, None, false);
+                }
+                Item::Trait(tr) => {
+                    let desc = item_doc_summary.unwrap_or_else(|| format!("Imported trait from `{}`", imp_mod_name));
+                    push_comp_json(&mut items, &tr.name, 8, "trait", &desc, None, false);
+                }
                 _ => {}
             }
         }
     }
-    for item in &doc.module.items {
+    for (i_idx, item) in doc.module.items.iter().enumerate() {
+        let item_doc_summary = doc
+            .module_docs
+            .doc_for_item(&doc.module, i_idx)
+            .map(first_summary_line)
+            .filter(|s| !s.is_empty());
         match item {
             Item::Func(f) => {
                 let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type(&p.ty))).collect();
                 let sig = format!("func {}({})", f.name, ps.join(", "));
-                push_comp_json(&mut items, &f.name, 3, &sig, "Function declared in current module", None, false);
+                let desc = item_doc_summary.as_deref().unwrap_or("Function declared in current module");
+                push_comp_json(&mut items, &f.name, 3, &sig, desc, None, false);
             }
-            Item::Task(t) => push_comp_json(&mut items, &t.name, 3, "task", "Task declared in current module", None, false),
-            Item::Record(r) => push_comp_json(&mut items, &r.name, 7, "record", "Record schema/struct", None, false),
+            Item::Task(t) => {
+                let desc = item_doc_summary.as_deref().unwrap_or("Task declared in current module");
+                push_comp_json(&mut items, &t.name, 3, "task", desc, None, false);
+            }
+            Item::Record(r) => {
+                let desc = item_doc_summary.as_deref().unwrap_or("Record schema/struct");
+                push_comp_json(&mut items, &r.name, 7, "record", desc, None, false);
+            }
             Item::Enum(e) => {
-                push_comp_json(&mut items, &e.name, 13, "enum", "Algebraic enum", None, false);
+                let desc = item_doc_summary.as_deref().unwrap_or("Algebraic enum");
+                push_comp_json(&mut items, &e.name, 13, "enum", desc, None, false);
                 for v in &e.variants {
-                    push_comp_json(&mut items, &v.name, 20, &format!("{}.{}", e.name, v.name), "Enum variant", None, false);
+                    let vdesc = doc
+                        .module_docs
+                        .variant_docs
+                        .get(&(e.name.clone(), v.name.clone()))
+                        .map(|s| first_summary_line(s))
+                        .filter(|s| !s.is_empty());
+                    push_comp_json(
+                        &mut items,
+                        &v.name,
+                        20,
+                        &format!("{}.{}", e.name, v.name),
+                        vdesc.as_deref().unwrap_or("Enum variant"),
+                        None,
+                        false,
+                    );
                 }
             }
             _ => {}
@@ -985,11 +1030,16 @@ pub fn handle_hover(doc: &DocState, line0: usize, char0: usize) -> String {
         return "null".to_string();
     }
 
-    let md = lookup_ast_hover(doc, &doc.module, &word)
+    let md = lookup_ast_hover(doc, &doc.module, &doc.module_docs, &word)
         .or_else(|| {
             doc.imported
                 .iter()
-                .find_map(|(_, imp)| lookup_ast_hover(doc, imp, &word))
+                .enumerate()
+                .find_map(|(idx, (_, imp))| {
+                    let empty = ModuleDocs::default();
+                    let imp_docs = doc.imported_docs.get(idx).unwrap_or(&empty);
+                    lookup_ast_hover(doc, imp, imp_docs, &word)
+                })
         })
         .or_else(|| builtin_hover_doc(&word).map(str::to_string));
     match md {
@@ -1145,10 +1195,18 @@ fn find_local_var_doc_in_block(doc: &DocState, block: &Block, name: &str) -> Opt
     None
 }
 
-fn lookup_ast_hover(doc: &DocState, module: &Module, word: &str) -> Option<String> {
-    for item in &module.items {
+fn with_leading_doc(sig_md: String, doc_opt: Option<&str>) -> String {
+    match doc_opt {
+        Some(d) if !d.trim().is_empty() => format!("{}\n\n---\n\n{}", sig_md, d),
+        _ => sig_md,
+    }
+}
+
+fn lookup_ast_hover(doc: &DocState, module: &Module, mod_docs: &ModuleDocs, word: &str) -> Option<String> {
+    for (idx, item) in module.items.iter().enumerate() {
+        let item_doc = mod_docs.doc_for_item(module, idx);
         match item {
-            Item::Func(f) if f.name == word => return Some(format_func_doc(f)),
+            Item::Func(f) if f.name == word => return Some(with_leading_doc(format_func_doc(f), item_doc)),
             Item::Func(f) => {
                 for p in &f.params {
                     if p.name == word {
@@ -1164,19 +1222,21 @@ fn lookup_ast_hover(doc: &DocState, module: &Module, word: &str) -> Option<Strin
                     return Some(d);
                 }
             }
-            Item::Task(t) if t.name == word => return Some(format_task_doc(t)),
+            Item::Task(t) if t.name == word => return Some(with_leading_doc(format_task_doc(t), item_doc)),
             Item::Task(t) => {
                 if let Some(d) = find_local_var_doc_in_block(doc, &t.body, word) {
                     return Some(d);
                 }
             }
-            Item::Record(r) if r.name == word => return Some(format_record_doc(r)),
-            Item::Enum(e) if e.name == word => return Some(format_enum_doc(e)),
-            Item::Trait(tr) if tr.name == word => return Some(format_trait_doc(tr)),
+            Item::Record(r) if r.name == word => return Some(with_leading_doc(format_record_doc(r), item_doc)),
+            Item::Enum(e) if e.name == word => return Some(with_leading_doc(format_enum_doc(e), item_doc)),
+            Item::Trait(tr) if tr.name == word => return Some(with_leading_doc(format_trait_doc(tr), item_doc)),
             Item::Impl(im) => {
+                let owner = im.trait_name.clone().unwrap_or_else(|| im.target.name.clone());
                 for m in &im.methods {
                     if m.name == word {
-                        return Some(format_func_doc(m));
+                        let mdoc = mod_docs.method_docs.get(&(owner, m.name.clone())).map(String::as_str);
+                        return Some(with_leading_doc(format_func_doc(m), mdoc));
                     }
                     if let Some(d) = find_local_var_doc_in_block(doc, &m.body, word) {
                         return Some(d);

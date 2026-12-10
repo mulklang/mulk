@@ -1,10 +1,12 @@
-// std/time/clock.mlk
-// Deterministic monotonic and wall-clock utilities (`allow: [clock]`)
+//! `std.time.clock` — Monotonic nanosecond clock, epoch timestamps, and sleep helpers.
+//!
+//! Requires explicit `allow: [clock]` so ambient wall-clock reads stay visible.
 module std.time.clock
 
 import c "std/time/clock_rt.h"
 import hal.{clock}
 
+/// Reads the OS monotonic clock in nanoseconds (`CLOCK_MONOTONIC` / `QueryPerformanceCounter`).
 func monotonicNs() -> i64
     memory: noHeap
     allow: [clock]
@@ -12,6 +14,7 @@ func monotonicNs() -> i64
     return mulk_clock_monotonic_ns()
 }
 
+/// Reads the current Unix UTC timestamp in milliseconds since 1970-01-01T00:00:00Z.
 func unixMs() -> i64
     memory: noHeap
     allow: [clock]
@@ -19,6 +22,7 @@ func unixMs() -> i64
     return mulk_clock_unix_ms()
 }
 
+/// Suspends execution for approximately `ms` milliseconds, returning `0` on success.
 func sleepMs(ms: i64) -> i64
     memory: noHeap
     allow: [clock]

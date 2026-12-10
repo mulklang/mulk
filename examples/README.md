@@ -1,6 +1,6 @@
-# Mulk Examples (`70` Checked `.mlk` Files: Step-by-Step Curriculum, Domain Guides, Showcases & Multi-Module Projects)
+# Mulk Examples (Checked `.mlk` Files: Step-by-Step Curriculum, Domain Guides, Showcases & Multi-Module Projects)
 
-Run every example individually, follow the 4-stage curriculum, inspect domain blueprints, or verify the entire suite (`mulk 0.1.0-alpha-4`, Edition `2027` LTS):
+Run every example individually, follow the 4-stage curriculum, inspect domain blueprints, or verify the entire suite (`mulk 0.1.0-alpha-4`, Edition `2027` preview):
 
 ```bash
 mulk test examples/01_basics
@@ -99,7 +99,7 @@ New to Mulk? Work through these four stages in order—every lesson includes bot
 | **`mulk.db` ORM & `mulk.web`** | [multi_tenant_saas_ledger.mlk](multi_tenant_saas_ledger.mlk) | Multi-tenant FinTech SaaS ledger combining `mulk.schema`, composite `@primaryKey`, `db.only(...)`, `@systemAdmin` & AEAD encrypted columns |
 | **`mulk.db` ORM & `mulk.web`** | [orm_web_fullstack.mlk](orm_web_fullstack.mlk) | `mulk.db` ORM + `mulk.web` 7-layer HTTP/MOQT/durable engine, `kqueue`/`epoll` reactor, POSIX supervisor & `bf16`/`int8`/`int4` |
 | **`mulk.db` ORM & `mulk.web`** | [ws_sse_realtime_stream.mlk](ws_sse_realtime_stream.mlk) | Native RFC 6455 WebSocket (`Sec-WebSocket-Accept`, XOR masked frames, ping/pong, close) + Server-Sent Events (`text/event-stream`, `Last-Event-ID` replay) |
-| **Compiler & Stage-2** | [alpha6_stage2_ecosystem.mlk](alpha6_stage2_ecosystem.mlk) | `@abi(stable)`, Edition 2027 LTS, `MulkDbg`/sim/ota/otel & Stage-2 bootstrap parity |
+| **Compiler & Stage-2** | [alpha6_stage2_ecosystem.mlk](alpha6_stage2_ecosystem.mlk) | `@abi(stable)`, Edition 2027, `MulkDbg`/sim/ota/otel & Stage-2 bootstrap parity |
 | **Industry Data Formats (`std.fmt`)** | [formats_polyglot_pipeline.mlk](formats_polyglot_pipeline.mlk) | Zero-heap JSON/JSONC/NDJSON, TOML v1.0, YAML 1.2, RFC 4180 CSV/TSV, XML, INI, MessagePack, CBOR, Protobuf wire, `MZCF` zero-copy frames, HuggingFace `safetensors` & Arrow IPC |
 
 ---
@@ -112,5 +112,5 @@ New to Mulk? Work through these four stages in order—every lesson includes bot
 | **Autonomous Drone Fleet** | [examples/autonomous_drone_fleet/](autonomous_drone_fleet/README.md) | [kinematics.mlk](autonomous_drone_fleet/kinematics.mlk) · [main.mlk](autonomous_drone_fleet/main.mlk) — 2 kHz `noHeap` stabilizer, SI units, `int8`/`bf16` NPU scoring, CAN-FD/EtherCAT, SPSC ring, `@outbox`, WS/SSE |
 | **AI Gateway & Vector RAG** | [examples/ai_gateway_rag_service/](ai_gateway_rag_service/README.md) | [embeddings.mlk](ai_gateway_rag_service/embeddings.mlk) · [main.mlk](ai_gateway_rag_service/main.mlk) — Cosine `<=>` search, Arrow rerank, Redis/BullMQ, OpenAPI/MCP/A2A routes, SCITT, SSE token streaming |
 | **NoSQL + VectorDB Hybrid** | [examples/nosql_vector_hybrid_app/](nosql_vector_hybrid_app/README.md) | [catalog.mlk](nosql_vector_hybrid_app/catalog.mlk) · [main.mlk](nosql_vector_hybrid_app/main.mlk) — MongoDB `OP_MSG`/BSON catalog + DynamoDB PK/SK & AWS SigV4 carts + Native VectorDB filtered search |
-| **Guarantee Verification Suite** | [examples/guarantee_rover/](guarantee_rover/verify.sh) | [link.mlk](guarantee_rover/link.mlk) · [nav.mlk](guarantee_rover/nav.mlk) · [main.mlk](guarantee_rover/main.mlk) · [vault.mlk](guarantee_rover/vault.mlk) · [verify.sh](guarantee_rover/verify.sh) — Multi-module rover telemetry + `42/42` positive & negative soundness proofs (`n01`–`n39` + `n20`) |
+| **Guarantee Verification Suite** | [examples/guarantee_rover/](guarantee_rover/verify.sh) | [link.mlk](guarantee_rover/link.mlk) · [nav.mlk](guarantee_rover/nav.mlk) · [main.mlk](guarantee_rover/main.mlk) · [vault.mlk](guarantee_rover/vault.mlk) · [thermal.mlk](guarantee_rover/thermal.mlk) · [registry.mlk](guarantee_rover/registry.mlk) · [buffers.mlk](guarantee_rover/buffers.mlk) · [fleet.mlk](guarantee_rover/fleet.mlk) · [verify.sh](guarantee_rover/verify.sh) — Multi-module rover telemetry + `114/114` positive, negative (`n01`–`n102`), ASan/UBSan & LLVM differential soundness proofs |
 | **Web Search & Fetch Engine** | [examples/web_search_fetch_engine/](web_search_fetch_engine/README.md) | [crawler.mlk](web_search_fetch_engine/crawler.mlk) · [indexer.mlk](web_search_fetch_engine/indexer.mlk) · [main.mlk](web_search_fetch_engine/main.mlk) — Multi-version HTTP (`1.0`/`1.1`/`h2c`/`h2`/`h3` framing + custom ALPN), RFC 9309 `robots.txt` + URL resolver, HTML/snippet parser, DynamoDB frontier, MongoDB archive, Okapi BM25 + VectorDB ranking, HTTP/MCP/WS/SSE routes |

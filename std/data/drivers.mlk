@@ -1,16 +1,20 @@
-// std/data/drivers.mlk
-// Zero-heap Mulk.Data drivers (ADBC, Kafka, RESP3, MQTT 5, Postgres wire v3)
+//! `std.data.drivers` — Zero-heap multi-protocol streaming drivers (`ADBC`, `Kafka`, `RESP3`, `MQTT 5`, `PG3`).
 module std.data.drivers
 
 import c "std/data/data_rt.h"
 import hal.{net}
 
+/// Validated streaming event metadata record with compile-time range constraints.
 record DataEvent {
+    /// Target stream/topic name.
     topic: str
+    /// Zero-based partition ID (`0..1024`).
     partition: i64 limit 0..1024
+    /// Bounded payload size in bytes (`1..1048576`).
     bytes: i64 limit 1..1048576
 }
 
+/// Emits a unified multi-protocol data pipeline batch across ADBC, Kafka, RESP3, MQTT 5, and PG3.
 func emitDataPipeline(topic: str, sql: str, qos: i64) -> i64
     memory: noHeap
     allow: [net]

@@ -10,9 +10,31 @@
 |---|---|---|
 | **Encoding** | All `.mlk` files must be valid UTF-8 | `E0100` |
 | **Line comments** | `//` through end of line `\n` | — |
+| **Module docstrings** | `//!` at module top (documents module purpose, guarantees, capabilities, usage) | — |
+| **Item docstrings** | `///` directly above `func`, `task`, `record`, `table record`, `enum`, `trait`, `impl`, fields, or variants (may precede `@` attributes) | — |
 | **Block comments** | `/* ... */` **nest arbitrarily** (`/* outer /* inner */ outer */`) | `E0101` (unterminated) |
 | **Strings** | Double-quoted UTF-8; valid escapes: `\n`, `\r`, `\t`, `\0`, `\\`, `\"` | `E0102` (unterminated), `E0103` (bad escape) |
 | **Single `&`** | Logical AND must be `&&` | `E0105` |
+
+### 1.1 Doc Comment Standard
+
+Doc comments are Markdown. `mulk doc` renders them, `mulk-lsp` shows them on hover, and CI enforces the rules below on `std/` and `compiler/`.
+
+1. **Every `.mlk` file starts with a `//!` header** naming the module and saying what it is for in one line, for example ``//! `std.net.auth` — HS256 and RS256 JWT signing and verification.``
+2. **Every public item has a `///` summary**: one sentence, present tense, ending with a period (`Signs a token.`, not `This function signs`).
+3. **Optional sections follow the summary**, each a level-1 heading inside the comment, in this order:
+
+| Section | Write it when | `mulk doc --check` |
+|---|---|---|
+| `# Parameters` | A parameter's meaning or valid range is not obvious from its name and type | — |
+| `# Returns` | The result encodes status (`1`/`0`, `-1` on failure) or has a format | — |
+| `# Errors` | The function is `throws(...)`: list each failure and when it happens | **Required** for `throws` functions |
+| `# Traps` | A runtime trap is possible (overflow, out-of-bounds, failed `requires:`) | — |
+| `# Security` | Any parameter is `secret`, or the item is `@declassifies`: say what stays secret and what becomes public | **Required** for `secret` parameters |
+| `# Example` | Almost always: a complete program in a ` ```mulk ` block | Checked by `mulk doc --test` |
+
+4. **Do not repeat the signature in prose.** Capabilities (`allow:`), memory policy, timing budgets and `secret` markers are rendered from the code by `mulk doc`, so they can never drift.
+5. **Examples are complete modules** (`module demo.x`, imports, then `func` or `test` items). `mulk doc --test` type-checks every ` ```mulk ` and bare ` ``` ` block in an `# Example` section. Tag a block ` ```mulk,ignore ` or ` ```text ` to skip it.
 
 ## 2. Identifiers, Keywords & Literals
 

@@ -1,10 +1,10 @@
-// std/net/websearch.mlk
-// Zero-heap Real Web Fetch (POSIX HTTP/1.1 + libcurl HTTPS via dlopen), HTML Parser & Okapi BM25 Search Index
+//! `std.net.websearch` — Zero-heap HTTP/HTTPS fetcher, RFC 9309 `robots.txt` evaluator, HTML extractor & Okapi BM25 search engine.
 module std.net.websearch
 
 import c "std/net/websearch_rt.h"
 import hal.{net}
 
+/// Fetches a web document from `url` over POSIX HTTP or `libcurl` HTTPS (`allow: [net]`).
 func webFetch(url: str) -> str
     memory: noHeap
     allow: [net]
@@ -13,6 +13,7 @@ func webFetch(url: str) -> str
     return mulk_web_fetch_url(url)
 }
 
+/// Fetches `url` negotiating a specific HTTP protocol (`"1.0"`, `"1.1"`, `"1.2"`, `"1.3"`, `"h2c"`, `"h2"`, `"h3"`).
 func webFetchWithProto(url: str, proto: str) -> str
     memory: noHeap
     allow: [net]
@@ -21,6 +22,7 @@ func webFetchWithProto(url: str, proto: str) -> str
     return mulk_web_fetch_url_proto(url, proto)
 }
 
+/// Returns the HTTP status code recorded by the most recent `webFetch*` call.
 func webFetchStatus() -> i64
     memory: noHeap
     allow: [net]
@@ -28,6 +30,7 @@ func webFetchStatus() -> i64
     return mulk_web_fetch_last_status() + (net - net)
 }
 
+/// Constructs a local `http://127.0.0.1:<port><path>` URL cleanly.
 func webBuildLocalUrl(port: i64, path: str) -> str
     memory: noHeap
     allow: []
@@ -35,6 +38,7 @@ func webBuildLocalUrl(port: i64, path: str) -> str
     return mulk_web_build_local_url(port, path)
 }
 
+/// Accepts one connection on `listenFd` and responds with HTML `htmlBody`.
 func webServeHtmlOnce(listenFd: i64, htmlBody: str, timeoutMs: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -42,6 +46,7 @@ func webServeHtmlOnce(listenFd: i64, htmlBody: str, timeoutMs: i64) -> i64
     return mulk_web_serve_html_once(listenFd + (net - net), htmlBody, timeoutMs)
 }
 
+/// Applies RFC 3986 percent-encoding to raw query/path text `raw`.
 func webUrlEncode(raw: str) -> str
     memory: noHeap
     allow: []
@@ -49,6 +54,7 @@ func webUrlEncode(raw: str) -> str
     return mulk_web_url_encode(raw)
 }
 
+/// Extracts `<title>` text from raw HTML bytes without heap allocation.
 func webExtractTitle(html: str) -> str
     memory: noHeap
     allow: []
@@ -56,6 +62,7 @@ func webExtractTitle(html: str) -> str
     return mulk_web_extract_title(html)
 }
 
+/// Strips HTML tags, scripts, and styles and decodes entities into clean body text.
 func webHtmlToText(html: str) -> str
     memory: noHeap
     allow: []
@@ -63,6 +70,7 @@ func webHtmlToText(html: str) -> str
     return mulk_web_html_to_text(html)
 }
 
+/// Extracts newline-separated `<a href="...">` targets from HTML.
 func webExtractLinks(html: str) -> str
     memory: noHeap
     allow: []
@@ -70,6 +78,7 @@ func webExtractLinks(html: str) -> str
     return mulk_web_extract_links(html)
 }
 
+/// Opens a zero-heap in-memory Okapi BM25 inverted search index named `name`.
 func searchIndexOpen(name: str) -> i64
     memory: noHeap
     allow: []
@@ -77,6 +86,7 @@ func searchIndexOpen(name: str) -> i64
     return mulk_search_index_open(name)
 }
 
+/// Indexes a crawled document `(docId, url, title, cleanText)` into BM25 index `idx`.
 func searchIndexAdd(idx: i64, docId: str, url: str, title: str, cleanText: str) -> i64
     memory: noHeap
     allow: []
@@ -84,6 +94,7 @@ func searchIndexAdd(idx: i64, docId: str, url: str, title: str, cleanText: str) 
     return mulk_search_index_add(idx, docId, url, title, cleanText)
 }
 
+/// Executes an Okapi BM25 query returning top-K formatted hits.
 func searchQueryBM25(idx: i64, query: str, topK: i64) -> str
     memory: noHeap
     allow: []
@@ -91,6 +102,7 @@ func searchQueryBM25(idx: i64, query: str, topK: i64) -> str
     return mulk_search_query_bm25(idx, query, topK)
 }
 
+/// Returns the top-scoring document URL for `query` inside index `idx`.
 func searchBestUrl(idx: i64, query: str) -> str
     memory: noHeap
     allow: []
@@ -98,6 +110,7 @@ func searchBestUrl(idx: i64, query: str) -> str
     return mulk_search_best_url(idx, query)
 }
 
+/// Returns the top-scoring document title for `query` inside index `idx`.
 func searchBestTitle(idx: i64, query: str) -> str
     memory: noHeap
     allow: []
@@ -105,6 +118,7 @@ func searchBestTitle(idx: i64, query: str) -> str
     return mulk_search_best_title(idx, query)
 }
 
+/// Returns total document count indexed inside `idx`.
 func searchIndexCount(idx: i64) -> i64
     memory: noHeap
     allow: []
@@ -112,6 +126,7 @@ func searchIndexCount(idx: i64) -> i64
     return mulk_search_count(idx)
 }
 
+/// Closes Okapi BM25 search index handle `idx`.
 func searchIndexClose(idx: i64) -> i64
     memory: noHeap
     allow: []
@@ -119,6 +134,7 @@ func searchIndexClose(idx: i64) -> i64
     return mulk_search_index_close(idx)
 }
 
+/// Evaluates RFC 9309 `robots.txt` Allow/Disallow rules (`1` = allowed, `0` = disallowed).
 func webRobotsAllowed(robotsTxt: str, userAgent: str, path: str) -> i64
     memory: noHeap
     allow: []
@@ -126,6 +142,7 @@ func webRobotsAllowed(robotsTxt: str, userAgent: str, path: str) -> i64
     return mulk_web_robots_allowed(robotsTxt, userAgent, path)
 }
 
+/// Resolves relative or root-relative `href` against canonical `baseUrl`.
 func webResolveUrl(baseUrl: str, href: str) -> str
     memory: noHeap
     allow: []
@@ -133,6 +150,7 @@ func webResolveUrl(baseUrl: str, href: str) -> str
     return mulk_web_resolve_url(baseUrl, href)
 }
 
+/// Extracts a query-centered context snippet up to `maxLen` bytes around matching terms.
 func webSearchSnippet(cleanText: str, query: str, maxLen: i64) -> str
     memory: noHeap
     allow: []
@@ -140,6 +158,7 @@ func webSearchSnippet(cleanText: str, query: str, maxLen: i64) -> str
     return mulk_web_search_snippet(cleanText, query, maxLen)
 }
 
+/// Resets the local test-origin route registry.
 func webOriginReset() -> i64
     memory: noHeap
     allow: []
@@ -147,6 +166,7 @@ func webOriginReset() -> i64
     return mulk_web_origin_reset()
 }
 
+/// Registers a response `(contentType, body)` at `path` on the local loopback origin server.
 func webOriginRoute(path: str, contentType: str, body: str) -> i64
     memory: noHeap
     allow: []
@@ -154,6 +174,7 @@ func webOriginRoute(path: str, contentType: str, body: str) -> i64
     return mulk_web_origin_route(path, contentType, body)
 }
 
+/// Serves up to `maxReqs` requests on `listenFd` across HTTP/1.0..1.3, `Upgrade: h2c`, and binary `h2`.
 func webOriginServeN(listenFd: i64, maxReqs: i64, timeoutMs: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -161,6 +182,7 @@ func webOriginServeN(listenFd: i64, maxReqs: i64, timeoutMs: i64) -> i64
     return mulk_web_origin_serve_n(listenFd + (net - net), maxReqs, timeoutMs)
 }
 
+/// Runs an Okapi BM25 query and formats results + snippets as structured JSON.
 func searchQueryJson(idx: i64, query: str, topK: i64) -> str
     memory: noHeap
     allow: []
@@ -168,6 +190,7 @@ func searchQueryJson(idx: i64, query: str, topK: i64) -> str
     return mulk_search_query_json(idx, query, topK)
 }
 
+/// Fetches `url` over `proto` and emits a JSON summary containing HTTP status, extracted title, and snippet.
 func webFetchGatewayJson(url: str, proto: str) -> str
     memory: noHeap
     allow: [net]

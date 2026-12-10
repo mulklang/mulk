@@ -1,20 +1,31 @@
-// compiler/parser.mlk
+//! `compiler.parser` — Stage-1 Pratt precedence tables, synchronization predicates, and keyword classification.
 module compiler.parser
 
+/// Binary operator precedence tier classes.
 enum PrecedenceOp {
+    /// Logical OR (`||`).
     OrOp
+    /// Logical AND (`&&`).
     AndOp
+    /// Relational comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`).
     CmpOp
+    /// Additive arithmetic (`+`, `-`).
     AddOp
+    /// Multiplicative arithmetic (`*`, `/`, `%`).
     MulOp
 }
 
+/// Recursive-descent parser recovery cursor state.
 record ParseState {
+    /// Current token stream index.
     tokenIndex: u32
+    /// Number of syntax diagnostics recorded.
     errorCount: u32
+    /// Whether error recovery synchronization mode is active.
     panicMode: bool
 }
 
+/// Returns Pratt left binding power (`1..5`) for binary operator `opTag`, or `0` if non-binary.
 func infixLeftBp(opTag: u8) -> u8
     memory: noHeap
     allow: []
@@ -37,6 +48,7 @@ func infixLeftBp(opTag: u8) -> u8
     return 0
 }
 
+/// Returns left-associative Pratt right binding power (`lbp + 1`) for `opTag`.
 func infixRightBp(opTag: u8) -> u8
     memory: noHeap
     allow: []
@@ -48,6 +60,7 @@ func infixRightBp(opTag: u8) -> u8
     return lbp + 1
 }
 
+/// Returns `true` when `tokTag` begins or closes a statement recovery boundary.
 func isStmtSyncBoundary(tokTag: u8) -> bool
     memory: noHeap
     allow: []
@@ -62,8 +75,7 @@ func isStmtSyncBoundary(tokTag: u8) -> bool
     return false
 }
 
-// Classifies top-level declaration kind from ASCII keyword prefix bytes:
-// 1=module, 2=import, 3=task, 4=func, 5=let, 6=send, 0=other
+/// Classifies top-level declaration kind from the first 3–4 ASCII bytes (`1=module`, `2=import`, ..., `11=route/endpoint`).
 func classifyKeywordPrefix(b0: u8, b1: u8, b2: u8, b3: u8) -> u8
     memory: noHeap
     allow: []

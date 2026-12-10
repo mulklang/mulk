@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use Mulk in research, please cite it using the metadata below."
+type: software
+title: "Mulk Programming Language"
+abstract: >-
+  Mulk is an open-source, compiled, memory-safe systems programming language
+  for robotics, real-time control, edge AI and zero-trust services. It has no
+  garbage collector and checks capabilities, timing budgets, memory policies,
+  SI units and secret data flow at compile time.
+authors:
+  - given-names: Tayyab
+    family-names: Mughal
+  - name: "Mulk contributors"
+repository-code: "https://github.com/mulklang/mulk"
+url: "https://www.mulklang.org"
+license:
+  - Apache-2.0
+  - MIT
+version: "0.1.0-alpha-4"
+date-released: "2026-12-10"
+keywords:
+  - programming language
+  - compiler
+  - systems programming
+  - robotics
+  - real-time
+  - memory safety
+  - edge AI
+  - zero trust

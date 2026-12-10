@@ -1,4 +1,4 @@
-# *The Mulk Book* (`0.1.0-alpha-4` · Edition `2027` LTS)
+# *The Mulk Book* (`0.1.0-alpha-4` · Edition `2027` preview)
 
 Welcome to *The Mulk Book*—the complete standalone guide to **Mulk** (`.mlk`), designed for engineers and AI agents building deterministic robotics, edge AI, cryptography, and zero-trust backend systems.
 

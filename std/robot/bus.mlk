@@ -1,20 +1,29 @@
-// std/robot/bus.mlk
+//! `std.robot` — Zero-heap actuator command records, fault states, and bounded CAN torque dispatch.
 module std.robot
 
 import hal.{canBus}
 
+/// Single joint torque command sent over the robot fieldbus.
 record JointCommand {
+    /// Hardware actuator ID on the bus (`0..255`).
     jointId: u8
+    /// Target joint torque in Newton-meters.
     torqueNm: f64
+    /// Monotonic microsecond dispatch timestamp.
     timestampUs: u64
 }
 
+/// Actuator supervisor operational health state.
 enum SupervisorState {
+    /// Normal closed-loop control active.
     Nominal
+    /// Safe zero-velocity damping pose active.
     SafeHold
+    /// Latching fault condition with diagnostic code.
     Fault(i32)
 }
 
+/// Clamps scalar `torque` to safe range `[-40.0, 40.0]` and transmits it on `canBus`.
 func dispatchTorque(torque: f64)
     memory: noHeap
     allow: [canBus]

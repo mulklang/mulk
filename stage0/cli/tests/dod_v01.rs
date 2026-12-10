@@ -1207,6 +1207,45 @@ fn bench_audit_and_doc_commands_work_end_to_end() {
     assert!(doc_text.contains("Module `robot.actuator`"));
     assert!(doc_text.contains("task balanceRobot"));
 
+    // 2b. Verify `mulk doc` extracts //! / /// docstrings, supports --json, and enforces --check
+    let documented_file = tmp.0.join("documented.mlk");
+    fs::write(
+        &documented_file,
+        "//! Math helper module.\nmodule test.docmod\n\n/// Adds one to `x` cleanly.\nfunc inc(x: i64) -> i64\n    memory: noHeap\n    allow: []\n{\n    return x + 1\n}\n",
+    )
+    .unwrap();
+    let undocumented_file = tmp.0.join("undocumented.mlk");
+    fs::write(
+        &undocumented_file,
+        "module test.nodoc\n\nfunc inc(x: i64) -> i64\n    memory: noHeap\n    allow: []\n{\n    return x + 1\n}\n",
+    )
+    .unwrap();
+
+    let doc_json = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["doc", "--json", documented_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(doc_json.status.success());
+    let doc_json_stdout = String::from_utf8_lossy(&doc_json.stdout);
+    assert!(doc_json_stdout.contains("\"schema\":\"mulk.doc.v1\""));
+    assert!(doc_json_stdout.contains("Math helper module."));
+    assert!(doc_json_stdout.contains("Adds one to `x` cleanly."));
+
+    let check_pass = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["doc", "--check", documented_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(check_pass.status.success());
+
+    let check_fail = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["doc", "--check", undocumented_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!check_fail.status.success());
+
     // 3. mulk bench on examples/hello.mlk
     let bench_out = Command::new(mulk_bin())
         .current_dir(&tmp.0)
@@ -3472,3 +3511,57 @@ fn formats_groups_a_b_c_end_to_end() {
 
 
 
+#[test]
+fn doc_sections_and_doc_tests_are_enforced() {
+    let tmp = TempDirGuard::new("doc_sections");
+
+    // A `secret` parameter without a `# Security` section fails `--check`.
+    let secret_file = tmp.0.join("secret_doc.mlk");
+    fs::write(
+        &secret_file,
+        "//! Signing helpers.\nmodule test.secretdoc\n\n/// Mixes `key` into `x`.\nfunc mix(x: u64, secret key: u64) -> u64\n    memory: noHeap\n    allow: []\n{\n    return x + key\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(mulk_bin())
+        .args(["doc", "--check", secret_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "missing # Security must fail --check");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no `# Security` section"));
+
+    // Adding the section, plus a valid and an ignored example, passes `--check` and `--test`.
+    fs::write(
+        &secret_file,
+        "//! Signing helpers.\nmodule test.secretdoc\n\n/// Mixes `key` into `x`.\n///\n/// # Security\n/// The result stays `secret`.\n///\n/// # Example\n/// ```mulk\n/// module demo.mix\n///\n/// func one() -> i64\n///     allow: []\n/// {\n///     return 1\n/// }\n/// ```\n/// ```mulk,ignore\n/// not compiled\n/// ```\nfunc mix(x: u64, secret key: u64) -> u64\n    memory: noHeap\n    allow: []\n{\n    return x + key\n}\n",
+    )
+    .unwrap();
+    for flag in ["--check", "--test"] {
+        let out = Command::new(mulk_bin())
+            .args(["doc", flag, secret_file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mulk doc {} failed: stdout={} stderr={}",
+            flag,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // A broken example fails `--test` and names the diagnostic.
+    let bad_file = tmp.0.join("bad_example.mlk");
+    fs::write(
+        &bad_file,
+        "//! Bad example.\nmodule test.badexample\n\n/// Returns one.\n///\n/// # Example\n/// ```mulk\n/// module demo.bad\n///\n/// func f() -> i64\n///     allow: []\n/// {\n///     return missingName\n/// }\n/// ```\nfunc one() -> i64\n    allow: []\n{\n    return 1\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(mulk_bin())
+        .args(["doc", "--test", "--json", bad_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "broken example must fail --test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(r#""schema":"mulk.doc.test.v1","ok":false"#), "{}", stdout);
+    assert!(stdout.contains("E0305"), "{}", stdout);
+}

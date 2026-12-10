@@ -434,11 +434,13 @@ Recommended agent loop: edit → `mulk fmt` → `mulk check --diag=json` → fix
 
 ---
 
-## Verification Snapshot (`0.1.0-alpha-4`)
+## How Mulk Is Verified
 
-- **Stage-0 compiler:** all `cargo test --workspace` suites pass, including the `architect_probes` end-to-end suite (**60/60**) and `dod_v01` (**48/48**).
-- **Language suites:** native `tests/*.mlk` **9/9**; `mulk ci examples` **76/76** (`mulk fmt --check` clean); course labs self-check **11/11**; docs snippet gate **0 failed**.
-- **Acceptance gate:** [`examples/guarantee_rover/verify.sh`](examples/guarantee_rover/) **114 passed, 0 failed** — negative and trap proofs `n01`–`n102`, an ASan + UBSan run, and C-vs-LLVM differential checks.
+Every pull request and release must pass all of these; the exact results for each release are recorded in [CHANGELOG.md](CHANGELOG.md).
+
+- **Stage-0 compiler:** `cargo clippy -D warnings` and every `cargo test --workspace` suite, including the `architect_probes` end-to-end suite and `dod_v01`.
+- **Language suites:** native `tests/*.mlk`, `mulk ci examples` over every example (`mulk fmt --check` clean), the course lab self-check, doc-comment coverage (`mulk doc --check`) and the docs snippet gate.
+- **Acceptance gate:** [`examples/guarantee_rover/verify.sh`](examples/guarantee_rover/) — positive programs, negative and trap proofs that must fail with the right diagnostic, an ASan + UBSan run, and C-vs-LLVM differential checks.
 - **Release pipeline:** every tagged release runs clippy, the full test suite and the deep CI script on each platform before publishing archives, `.deb` packages and SHA-256 checksums.
 - **Maturity notes:**
   - Simulated host fallbacks (`mulk_canbus_joint_angles`, `mulk_aipolicy_predict`) print explicit `simulated` notices on `stderr`.
@@ -452,7 +454,7 @@ The full review ledger, including open issues, is in [feedback.md](feedback.md).
 
 ## Curated Examples & Multi-Module Projects
 
-Browse all **76 checked `.mlk` files** in [examples/README.md](examples/README.md):
+Browse every checked `.mlk` example in [examples/README.md](examples/README.md):
 
 - **Learn Step-by-Step:** [01_basics/](examples/01_basics/) · [02_intermediate/](examples/02_intermediate/) · [03_advanced/](examples/03_advanced/) · [04_enterprise/](examples/04_enterprise/)
 - **Domain Blueprints:** [01_mulk_web_framework.mlk](examples/05_domains/01_mulk_web_framework.mlk) · [02_databases_sql_nosql_vector.mlk](examples/05_domains/02_databases_sql_nosql_vector.mlk) · [03_queues_bullmq_and_streams.mlk](examples/05_domains/03_queues_bullmq_and_streams.mlk) · [04_iot_mqtt_quic_edge.mlk](examples/05_domains/04_iot_mqtt_quic_edge.mlk) · [05_ai_npu_rag_and_agents.mlk](examples/05_domains/05_ai_npu_rag_and_agents.mlk) · [06_infra_reactor_supervisor_env.mlk](examples/05_domains/06_infra_reactor_supervisor_env.mlk) · [07_cloud_sigv4_http3_pq.mlk](examples/05_domains/07_cloud_sigv4_http3_pq.mlk)
@@ -469,14 +471,18 @@ Browse all **76 checked `.mlk` files** in [examples/README.md](examples/README.m
 
 | Document | Purpose |
 | :--- | :--- |
+| **[Documentation Hub](docs/README.md)** | Unified navigation across guides, specifications, generated API docs, and architecture notes |
+| **[Enterprise Trust & Operations](docs/enterprise.md)** | Zero-trust architecture, CycloneDX Multi-BOM provenance, compliance alignment, and cloud deployment |
 | **[Zero-to-Hero Handbook](docs.md)** | Complete walkthrough from basics, ownership, SI units, real-time WCET and AEAD security to `mulk.db`, `mulk.web`, and comparisons with C++, Rust, Go, Python and TypeScript |
+| **[Stdlib API Reference](docs/std-reference.md)** | Auto-generated API, capability, and docstring reference for all `std/` modules via `mulk doc` |
 | **[Mulk Professional Engineer Course](course/README.md)** | Outcome-based curriculum (Associate → Engineer → Professional → Enterprise Architect) aligned to SWEBOK, NIST SSDF and safety-critical engineering practice, with auto-graded [labs](course/labs/README.md) |
 | **[SKILLS.md](SKILLS.md)** | Verified operating manual for AI code agents |
-| **[The Mulk Book](book/README.md)** | Structured Edition `2027` LTS chapters and migration guides |
-| **[Language Specification & RFCs](spec/)** | Constitutional laws, lexical / ownership / security / real-time / arithmetic specs (`spec/00`–`05`) and RFCs [0001](spec/rfcs/0001-match-and-enum-syntax.md)–[0006](spec/rfcs/0006-containers-and-sync.md) |
+| **[The Mulk Book](book/README.md)** | Structured Edition `2027` chapters and migration guides |
+| **[Language Specification & RFCs](spec/)** | Constitutional laws, lexical / docstring / ownership / security / real-time / arithmetic specs (`spec/00`–`05`) and RFCs [0001](spec/rfcs/0001-match-and-enum-syntax.md)–[0006](spec/rfcs/0006-containers-and-sync.md) |
 | **[IDE Extension & LSP](editors/vscode-mulk/README.md)** | VS Code, Cursor and Antigravity extension (`mulk-lsp` + Tree-sitter grammar) |
 | **[Architect Review Log](feedback.md)** | Living security and soundness review ledger, with open issues |
-| **[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOGS.md) · [Roadmap](ROADMAP.md)** | Contributor workflow, vulnerability reporting, version history and long-term plan |
+| **[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md)** | Contributor Zero-Drift workflow, vulnerability reporting, version history and public roadmap |
+| **[Governance](GOVERNANCE.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Support](SUPPORT.md) · [Releasing](RELEASING.md)** | How decisions are made, community standards, where to get help, and the release checklist |
 
 ---
 
@@ -486,7 +492,7 @@ Browse all **76 checked `.mlk` files** in [examples/README.md](examples/README.m
 Mulk is an open-source, compiled systems language (`.mlk`) for robotics, real-time control, edge AI and zero-trust services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities, timing budgets, memory policies, physical units and secret data flow at compile time.
 
 **Is Mulk ready for production?**
-Not yet. Mulk is at `0.1.0-alpha-4`. The compiler, standard library and tooling are tested continuously (see the [verification snapshot](#verification-snapshot-010-alpha-4)), but syntax and APIs can still change before `1.0`. It is ready for learning, prototypes and evaluation.
+Not yet. Mulk is at `0.1.0-alpha-4`. The compiler, standard library and tooling are tested continuously (see the [verification gates](#how-mulk-is-verified)), but syntax and APIs can still change before `1.0`. It is ready for learning, prototypes and evaluation.
 
 **How is Mulk different from Rust?**
 Both are memory-safe without a garbage collector. Mulk adds language-level capabilities (`allow: [...]`, so a function cannot do I/O it did not declare), real-time contracts (`every:`, `memory: noHeap`, `@wcet`), built-in SI units and coordinate frames, and compile-time `secret` taint tracking. Mulk avoids macros and lifetime annotations to keep code short and easy to review. Rust has a far larger ecosystem today.
@@ -513,7 +519,7 @@ Robot and drone controllers, PLC and medical-device logic, edge AI inference pip
 Yes, dual-licensed under Apache-2.0 or MIT.
 
 **How do I contribute or report a security issue?**
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for code and [SECURITY.md](SECURITY.md) for vulnerabilities (never public issues). For questions, see [SUPPORT.md](SUPPORT.md).
 
 ---
 
@@ -523,7 +529,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 | :--- | :--- |
 | [stage0/](stage0/) | Primary Rust compiler workspace (`ast`, `lexer`, `parser`, `sema`, `codegen`, `cli`, `lsp`) |
 | [std/](std/) | Canonical zero-GC `.mlk` standard library & C runtime headers (`core`, `crypto`, `data`, `db`, `fmt`, `fs`, `id`, `math`, `net`, `robot`, `schema`, `sync`, `tensor`, `time`, `units`, `web`) |
-| [examples/](examples/) | 76 checked `.mlk` files: the learning track, 7 domain blueprints, showcases, multi-module projects and `guarantee_rover/` |
+| [examples/](examples/) | Checked `.mlk` programs: the learning track, 7 domain blueprints, showcases, multi-module projects and `guarantee_rover/` |
 | [tests/](tests/) | 9 native `test "..."` suites covering stdlib, crypto, ORM, web/WS/SSE, NoSQL/VectorDB, formats and MUID |
 | [course/](course/) | Professional engineer course, labs and auto-grader |
 | [compiler/](compiler/) | Experimental Stage-1 template bootstrap driver (`compiler/main.mlk`, `mulkir`, backends) |

@@ -1,0 +1,30 @@
+# Categories for GitHub's automatically generated release notes.
+# Labels come from the issue templates and from pull request triage.
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: Breaking changes
+      labels:
+        - breaking-change
+    - title: Language and compiler
+      labels:
+        - enhancement
+        - rfc
+    - title: Bug fixes
+      labels:
+        - bug
+    - title: Security
+      labels:
+        - security
+    - title: Documentation
+      labels:
+        - documentation
+    - title: CI, packaging and tooling
+      labels:
+        - ci
+        - dependencies
+    - title: Other changes
+      labels:
+        - "*"

@@ -1,10 +1,12 @@
-// std/data/postgres.mlk
-// Zero-heap PostgreSQL Wire v3 transactional client module
+//! `std.data.postgres` — Zero-heap PostgreSQL Wire v3 client (`SCRAM-SHA-256`, SQL queries & pgvector).
+//!
+//! All operations execute over `allow: [net]` without heap allocation.
 module std.data.postgres
 
 import c "std/data/pg_rt.h"
 import hal.{net}
 
+/// Connects to PostgreSQL using `url` (`postgresql://...`), returning a connection handle.
 func pgConnect(url: str) -> i64
     memory: noHeap
     allow: [net]
@@ -12,6 +14,7 @@ func pgConnect(url: str) -> i64
     return mulk_pg_connect(url) + (net - net)
 }
 
+/// Connects to PostgreSQL strictly requiring verified live TCP + authentication (`-1` on fallback/failure).
 func pgConnectStrict(url: str) -> i64
     memory: noHeap
     allow: [net]
@@ -19,6 +22,7 @@ func pgConnectStrict(url: str) -> i64
     return mulk_pg_connect_strict(url) + (net - net)
 }
 
+/// Returns `true` when `conn` is backed by a live TCP socket session.
 func pgIsTcpLive(conn: i64) -> bool
     memory: noHeap
     allow: [net]
@@ -26,6 +30,7 @@ func pgIsTcpLive(conn: i64) -> bool
     return mulk_pg_is_tcp_live(conn)
 }
 
+/// Executes a DDL or DML SQL statement on `conn`.
 func pgExec(conn: i64, sql: str) -> i64
     memory: noHeap
     allow: [net]
@@ -33,6 +38,7 @@ func pgExec(conn: i64, sql: str) -> i64
     return mulk_pg_exec(conn, sql) + (net - net)
 }
 
+/// Executes a SQL query and hydrates `RowDescription` / `DataRow` result sets.
 func pgQuery(conn: i64, sql: str) -> i64
     memory: noHeap
     allow: [net]
@@ -40,6 +46,7 @@ func pgQuery(conn: i64, sql: str) -> i64
     return mulk_pg_query(conn, sql) + (net - net)
 }
 
+/// Returns the number of hydrated rows from the most recent `pgQuery`.
 func pgRowCount(conn: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -47,6 +54,7 @@ func pgRowCount(conn: i64) -> i64
     return mulk_pg_row_count(conn) + (net - net)
 }
 
+/// Returns the column count from the most recent `pgQuery`.
 func pgColCount(conn: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -54,6 +62,7 @@ func pgColCount(conn: i64) -> i64
     return mulk_pg_col_count(conn) + (net - net)
 }
 
+/// Reads hydrated cell `(row, col)` as a string.
 func pgCellStr(conn: i64, row: i64, col: i64) -> str
     memory: noHeap
     allow: [net]
@@ -62,6 +71,7 @@ func pgCellStr(conn: i64, row: i64, col: i64) -> str
     return mulk_pg_cell_str(conn + (dummy * 0), row, col)
 }
 
+/// Reads hydrated cell `(row, col)` parsed as a signed 64-bit integer.
 func pgCellI64(conn: i64, row: i64, col: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -69,6 +79,7 @@ func pgCellI64(conn: i64, row: i64, col: i64) -> i64
     return mulk_pg_cell_i64(conn, row, col) + (net - net)
 }
 
+/// Inserts a committed financial ledger entry `(refId, cents)` inside PostgreSQL.
 func pgInsertLedger(conn: i64, refId: str, cents: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -76,6 +87,7 @@ func pgInsertLedger(conn: i64, refId: str, cents: i64) -> i64
     return mulk_pg_insert_ledger(conn, refId, cents) + (net - net)
 }
 
+/// Queries the committed ledger sum in integer cents.
 func pgCommittedTotalCents(conn: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -83,6 +95,7 @@ func pgCommittedTotalCents(conn: i64) -> i64
     return mulk_pg_committed_total_cents(conn) + (net - net)
 }
 
+/// Closes a PostgreSQL connection handle cleanly.
 func pgClose(conn: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -90,6 +103,7 @@ func pgClose(conn: i64) -> i64
     return mulk_pg_close(conn) + (net - net)
 }
 
+/// Runs a cosine nearest-neighbor pgvector search over `table.embCol` returning matched count/status.
 func pgVectorSearch(conn: i64, table: str, embCol: str, idCol: str, vecLiteral: str, limit: i64) -> i64
     memory: noHeap
     allow: [net]

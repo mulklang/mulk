@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/mulklang/mulk/blob/master/SECURITY.md
+    about: Please do NOT report security issues publicly. Read SECURITY.md for private disclosure instructions.
+  - name: Language Specification & Constitutional Laws
+    url: https://github.com/mulklang/mulk/blob/master/spec/00-constitutional-laws.md
+    about: Review frozen language design laws before proposing new keywords or syntax.

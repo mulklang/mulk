@@ -1,20 +1,29 @@
-// std/robot/supervisor.mlk
+//! `std.robot.supervisor` — Fault-isolation policy helpers and POSIX child worker supervision.
 module std.robot.supervisor
 
 import c "std/robot/supervisor_rt.h"
 
+/// Escalation action chosen by a real-time supervisor after missed heartbeats.
 enum RestartPolicy {
+    /// Keep current safe pose without restarting child process.
     HoldSafePose
+    /// Restart child worker up to configured restart limit.
     RestartChild
+    /// Escalate immediately to fault handler.
     EscalateFault
 }
 
+/// Child task heartbeat & deadline miss counters.
 record ChildHealth {
+    /// Consecutive missed deadlines observed.
     missedDeadlines: u32
+    /// Maximum tolerated deadline misses before fault escalation.
     maxMissed: u32
+    /// Timestamp of last healthy heartbeat in microseconds.
     lastHeartbeatUs: u64
 }
 
+/// Computes supervisor action code (`0` nominal, `1` restart, `2` escalate) from deadline misses.
 func decideSupervisorAction(missed: u32, maxAllowed: u32) -> u8
     memory: noHeap
     allow: []
@@ -28,6 +37,7 @@ func decideSupervisorAction(missed: u32, maxAllowed: u32) -> u8
     return 2
 }
 
+/// Computes bounded active damping torque `-currentVel * dampingGain` clamped to `[-15.0, 15.0]`.
 func safeTorqueFallback(currentVel: f64, dampingGain: f64) -> f64
     memory: noHeap
     allow: []
@@ -36,6 +46,7 @@ func safeTorqueFallback(currentVel: f64, dampingGain: f64) -> f64
     return raw.limit(between: -15.0, and: 15.0)
 }
 
+/// Spawns an isolated POSIX child worker that recovers across `failFirstN` faults within `maxRestarts`.
 func superviseIsolatedWorker(failFirstN: i64, maxRestarts: i64) -> i64
     allow: []
 {

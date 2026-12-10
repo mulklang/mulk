@@ -1,9 +1,11 @@
-// std/tensor/tensor.mlk
-// Fixed-Shape Tensor Inference, IEEE-754 <-> bf16, int8/int4 Quantized Dot & NPU Kernel Launch
+//! `std.tensor` — Compile-time shape-checked `Tensor` math, BF16/INT8/INT4 quantization & accelerator dispatch.
+//!
+//! Shape mismatches in `matmul` are caught statically at compile time (`[E0312]`).
 module std.tensor
 
 import c "std/tensor/tensor_rt.h"
 
+/// Executes a fixed-shape `[4, 16] x [16, 1] + [4, 1]` MLP affine layer in `f16` precision (`[E0312]` checked).
 func mlpForward(read weights: Tensor<[4, 16], f16>, read input: Tensor<[16, 1], f16>, read bias: Tensor<[4, 1], f16>) -> Tensor<[4, 1], f16>
     memory: noHeap
     allow: []
@@ -12,6 +14,7 @@ func mlpForward(read weights: Tensor<[4, 16], f16>, read input: Tensor<[16, 1], 
     return proj + bias
 }
 
+/// Truncates IEEE-754 float `val` to packed 16-bit BrainFloat (`bfloat16`) bits.
 func quantizeBf16Bits(val: f64) -> u64
     memory: noHeap
     allow: []
@@ -19,6 +22,7 @@ func quantizeBf16Bits(val: f64) -> u64
     return mulk_f32_to_bf16(val)
 }
 
+/// Converts packed 16-bit `bfloat16` bits back to IEEE-754 `f64`.
 func dequantizeBf16(bits: u64) -> f64
     memory: noHeap
     allow: []
@@ -26,6 +30,7 @@ func dequantizeBf16(bits: u64) -> f64
     return mulk_bf16_to_f64(bits)
 }
 
+/// Computes a 4-lane quantized INT8 dot product `sum(a_i * b_i)`.
 func dotInt8Quad(a0: i64, a1: i64, a2: i64, a3: i64, b0: i64, b1: i64, b2: i64, b3: i64) -> i64
     memory: noHeap
     allow: []
@@ -33,6 +38,7 @@ func dotInt8Quad(a0: i64, a1: i64, a2: i64, a3: i64, b0: i64, b1: i64, b2: i64, 
     return mulk_int8_dot_4(a0, a1, a2, a3, b0, b1, b2, b3)
 }
 
+/// Computes a packed INT4 nibble dot product across `aPacked` and `bPacked`.
 func dotInt4Packed(aPacked: u64, bPacked: u64) -> i64
     memory: noHeap
     allow: []
@@ -40,6 +46,7 @@ func dotInt4Packed(aPacked: u64, bPacked: u64) -> i64
     return mulk_int4_dot_packed(aPacked, bPacked)
 }
 
+/// Dispatches `[m, k] x [k, n]` matrix multiplication to accelerator `deviceId` (or host SIMD fallback).
 func launchAcceleratorMatmul(deviceId: i64, m: i64, k: i64, n: i64) -> i64
     memory: noHeap
     allow: []
@@ -47,6 +54,7 @@ func launchAcceleratorMatmul(deviceId: i64, m: i64, k: i64, n: i64) -> i64
     return mulk_accelerator_launch_matmul(deviceId, m, k, n)
 }
 
+/// Returns active host SIMD instruction set name (`neon`, `avx2`, `scalar`, etc.).
 func simdBackend() -> str
     memory: noHeap
     allow: []
@@ -54,6 +62,7 @@ func simdBackend() -> str
     return mulk_simd_backend_name()
 }
 
+/// Returns active GPU/accelerator backend name detected at runtime.
 func gpuBackend() -> str
     memory: noHeap
     allow: []
@@ -61,6 +70,7 @@ func gpuBackend() -> str
     return mulk_gpu_backend_name()
 }
 
+/// Returns `1` if ONNX Runtime shared library is available on host, `0` otherwise.
 func onnxRuntimeAvailable() -> i64
     memory: noHeap
     allow: []

@@ -10,7 +10,7 @@ use intel::{
     handle_inlay_hints, handle_prepare_rename, handle_references, handle_rename,
     handle_semantic_tokens, handle_signature_help, handle_workspace_symbols, json_escape,
 };
-use mulk_ast::{Diagnostic, Module, Severity, SourceFile};
+use mulk_ast::{Diagnostic, Module, ModuleDocs, Severity, SourceFile, extract_module_docs};
 use mulk_lexer::tokenize;
 use mulk_parser::parse_tokens;
 use mulk_sema::analyze_program_for_target_with_wcets;
@@ -268,6 +268,7 @@ fn resolve_lsp_imports_rec(
     module: &Module,
     visited: &mut HashSet<String>,
     loaded: &mut Vec<(String, Module)>,
+    loaded_docs: &mut Vec<ModuleDocs>,
 ) {
     let entry_abs = fs::canonicalize(entry_path).ok();
     for p in find_module_import_candidates(search_roots, module) {
@@ -294,9 +295,11 @@ fn resolve_lsp_imports_rec(
                     .iter()
                     .any(|d| d.severity == Severity::Error);
             if !has_syntax_err {
-                resolve_lsp_imports_rec(&key, search_roots, &parsed.module, visited, loaded);
+                let imp_docs = extract_module_docs(&sf.src, &parsed.module);
+                resolve_lsp_imports_rec(&key, search_roots, &parsed.module, visited, loaded, loaded_docs);
                 let imp_uri = format!("file://{}", key);
                 loaded.push((imp_uri, parsed.module));
+                loaded_docs.push(imp_docs);
             }
         }
     }
@@ -308,12 +311,14 @@ pub fn build_doc_state(uri: &str, text: &str) -> DocState {
     let lex = tokenize(&source);
     let mut parsed = parse_tokens(&lex.tokens);
     parsed.module.source_file = Some(path.clone());
+    let module_docs = extract_module_docs(text, &parsed.module);
 
     let ws_root = find_workspace_root(&path);
     let search_roots = collect_search_roots(&ws_root);
     let mut imported_pairs = Vec::new();
+    let mut imported_docs = Vec::new();
     let mut visited = HashSet::new();
-    resolve_lsp_imports_rec(&path, &search_roots, &parsed.module, &mut visited, &mut imported_pairs);
+    resolve_lsp_imports_rec(&path, &search_roots, &parsed.module, &mut visited, &mut imported_pairs, &mut imported_docs);
     let imported_mods: Vec<Module> = imported_pairs.iter().map(|(_, m)| m.clone()).collect();
     let (c_symbols, c_wcets) = collect_c_header_symbols_and_wcets_for_modules(
         &path,
@@ -337,7 +342,9 @@ pub fn build_doc_state(uri: &str, text: &str) -> DocState {
         uri: uri.to_string(),
         text: text.to_string(),
         module: parsed.module,
+        module_docs,
         imported: imported_pairs,
+        imported_docs,
         diags,
     }
 }
@@ -755,5 +762,40 @@ task main
         assert!(resp.contains("\"startLine\":23"), "always block fold range: {resp}");
         assert!(resp.contains("\"data\":["), "semantic tokens data: {resp}");
         assert!(resp.contains("\"name\":\"Node\""), "workspace/symbol Node: {resp}");
+    }
+
+    #[test]
+    fn lsp_renders_docstrings_in_hover_and_completion() {
+        let src = r#"//! Telemetry math utilities.
+module demo.telemetry
+
+/// Clamp motor torque to safe physical actuator limits.
+/// - `val`: desired output
+func clampTorque(val: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return val
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let out = clampTorque(10)
+    send out to console
+}
+"#;
+        let doc = build_doc_state("file:///telemetry_doc.mlk", src);
+        let hover = handle_hover(&doc, 16, 15);
+        assert!(
+            hover.contains("Clamp motor torque to safe physical actuator limits."),
+            "expected docstring in hover: {hover}"
+        );
+        let comp = handle_completion(&doc, 17, 4);
+        assert!(
+            comp.contains("Clamp motor torque to safe physical actuator limits."),
+            "expected docstring summary in completion: {comp}"
+        );
     }
 }

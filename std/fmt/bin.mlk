@@ -1,9 +1,9 @@
-// std/fmt/bin.mlk
-// Zero-Heap Binary Wire & Zero-Copy Formats: MessagePack, RFC 8949 CBOR, Protobuf Wire & MZCF Zero-Copy Frames
+//! `std.fmt.bin` — Zero-heap binary wire codecs (MessagePack, CBOR, Protobuf, and `MZCF` zero-copy frames).
 module std.fmt.bin
 
 import c "std/fmt/bin_rt.h"
 
+/// Encodes a two-entry map `(k1 -> v1, k2 -> v2)` into MessagePack hex format.
 func mpackEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str
     memory: noHeap
     allow: []
@@ -11,6 +11,7 @@ func mpackEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str
     return mulk_mpack_encode_map2_hex(k1, v1, k2, v2)
 }
 
+/// Reads a string value for `key` from a hex-encoded MessagePack map.
 func mpackGetStrHex(hex: str, key: str) -> str
     memory: noHeap
     allow: []
@@ -18,6 +19,7 @@ func mpackGetStrHex(hex: str, key: str) -> str
     return mulk_mpack_get_str_hex(hex, key)
 }
 
+/// Reads an integer value for `key` from a hex-encoded MessagePack map, returning `defVal` if absent.
 func mpackGetI64Hex(hex: str, key: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -25,6 +27,7 @@ func mpackGetI64Hex(hex: str, key: str, defVal: i64) -> i64
     return mulk_mpack_get_i64_hex(hex, key, defVal)
 }
 
+/// Encodes a two-entry deterministic RFC 8949 CBOR map into hex format.
 func cborEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str
     memory: noHeap
     allow: []
@@ -32,6 +35,7 @@ func cborEncodeMap2Hex(k1: str, v1: str, k2: str, v2: i64) -> str
     return mulk_cbor_encode_map2_hex(k1, v1, k2, v2)
 }
 
+/// Reads a string value for `key` from a hex-encoded CBOR map.
 func cborGetStrHex(hex: str, key: str) -> str
     memory: noHeap
     allow: []
@@ -39,6 +43,7 @@ func cborGetStrHex(hex: str, key: str) -> str
     return mulk_cbor_get_str_hex(hex, key)
 }
 
+/// Reads an integer value for `key` from a hex-encoded CBOR map, returning `defVal` if absent.
 func cborGetI64Hex(hex: str, key: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -46,6 +51,7 @@ func cborGetI64Hex(hex: str, key: str, defVal: i64) -> i64
     return mulk_cbor_get_i64_hex(hex, key, defVal)
 }
 
+/// Encodes a 3-field Protobuf wire message `(field1=str, field2=varint/ZigZag i64, field3=str)` as hex.
 func pbEncodeMsg3Hex(f1Str: str, f2Int: i64, f3Str: str) -> str
     memory: noHeap
     allow: []
@@ -53,6 +59,7 @@ func pbEncodeMsg3Hex(f1Str: str, f2Int: i64, f3Str: str) -> str
     return mulk_pb_encode_msg3_hex(f1Str, f2Int, f3Str)
 }
 
+/// Decodes string field `fieldNum` from hex-encoded Protobuf wire bytes.
 func pbReadStrHex(hex: str, fieldNum: i64) -> str
     memory: noHeap
     allow: []
@@ -60,6 +67,7 @@ func pbReadStrHex(hex: str, fieldNum: i64) -> str
     return mulk_pb_read_str_hex(hex, fieldNum)
 }
 
+/// Decodes integer field `fieldNum` from hex-encoded Protobuf wire bytes, or returns `defVal`.
 func pbReadI64Hex(hex: str, fieldNum: i64, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -67,6 +75,7 @@ func pbReadI64Hex(hex: str, fieldNum: i64, defVal: i64) -> i64
     return mulk_pb_read_i64_hex(hex, fieldNum, defVal)
 }
 
+/// Packs scalars and two strings into a fixed-offset `MZCF` zero-copy little-endian binary frame as hex.
 func zcPackHex(slot0: i64, slot1: i64, valF64: f64, str0: str, str1: str) -> str
     memory: noHeap
     allow: []
@@ -74,6 +83,7 @@ func zcPackHex(slot0: i64, slot1: i64, valF64: f64, str0: str, str1: str) -> str
     return mulk_zc_pack_hex(slot0, slot1, valF64, str0, str1)
 }
 
+/// Reads integer field at `slot` directly by fixed offset from an `MZCF` frame hex string.
 func zcReadI64Hex(hex: str, slot: i64) -> i64
     memory: noHeap
     allow: []
@@ -81,6 +91,7 @@ func zcReadI64Hex(hex: str, slot: i64) -> i64
     return mulk_zc_read_i64_hex(hex, slot)
 }
 
+/// Reads the IEEE-754 `f64` scalar field from an `MZCF` frame hex string.
 func zcReadF64Hex(hex: str) -> f64
     memory: noHeap
     allow: []
@@ -88,6 +99,7 @@ func zcReadF64Hex(hex: str) -> f64
     return mulk_zc_read_f64_hex(hex)
 }
 
+/// Reads string field at `slot` by offset from an `MZCF` frame hex string.
 func zcReadStrHex(hex: str, slot: i64) -> str
     memory: noHeap
     allow: []
