@@ -81,7 +81,7 @@ if [ -f "$ROOT/.mulk-cache/main.c" ] && command -v clang >/dev/null; then
       else bad "asan-ubsan" "$(grep -m1 -E 'ERROR|runtime error' "$WORK/asan.log" | cut -c1-140)"; fi
     else bad "asan-ubsan" "generated C does not build with sanitizers: $(grep -m1 error "$WORK/asan_build.log" | cut -c1-120)"; fi
   else
-    ok "rover ASan+UBSan skipped cleanly (no libclang_rt sanitizer runtime in container)"
+    printf '  NOTE  ASan+UBSan step skipped: no sanitizer runtime on this host (not counted as a pass)\n'
   fi
 fi
 # Audit completeness (Phase D): every declassify() in the rover sources must appear in `mulk audit`.

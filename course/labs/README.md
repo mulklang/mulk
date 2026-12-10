@@ -68,19 +68,7 @@ Answer keys are in [answers/](answers/). Instructors: try a lab before opening i
 
 All issues listed in the previous version of this table (P0-16 to P0-19, P1-16 to P1-21) were **fixed by the team and re-verified in Round 5**. The labs still pass with the fixes in place. Labs L3-02 and L3-03 now benefit directly: `send x to ch` traps on a full channel, `parse` traps on invalid input, and `send r.apiToken` is rejected with `E0510`.
 
-Open issues that learners can run into while experimenting beyond the lab text (tracked in [feedback.md](../../feedback.md)):
-
-| Issue | What to do meanwhile |
-|---|---|
-| **P0-20** A secret passed to a non-`secret` parameter loses its taint | Mark parameters that receive secrets as `secret` |
-| **P0-21** Array length isn't checked at call sites | Pass exactly `N` elements to `[T; N]` |
-| **P0-22** Two `parallel` producers on one channel race | One producer per channel |
-| **P0-23** Argument labels are ignored (positional binding) | Pass arguments in declared order |
-| **P1-22** `limit` isn't enforced on computed values | Check computed values explicitly |
-| **P0-24** (Round 6) `Own<T>` use-after-free and double free compile; `Text.asStr()` dangles after `free()` | Free exactly once, inside `always`; send or copy text before freeing |
-| **P0-25** (Round 6) Two `parallel` branches mutating one `List`/`Map`/`Set` crash | Share state across branches only through `Atomic<T>` or `Lock<T>` |
-| **P0-20** (wider, Round 6) Secrets put into collections, `Text`, `Atomic`, closures or returned from trait methods lose taint | Keep secrets in `secret` bindings and parameters only |
-| **P0-26** (Round 6) Some valid closure, trait and generic code fails inside clang with `E9000`; `int`/`double`/`div` as names break the build | Call closures as `let y = f(x)`; avoid C keywords and libc names; see [SKILLS.md](../../SKILLS.md) §6 |
+All issues found in Rounds 5 and 6 (P0-20 to P0-26, P1-22 to P1-27) were **fixed by the team and re-verified on 2026-12-10**: `guarantee_rover/verify.sh` reports 114 passed, 0 failed. No open compiler issues affect the labs. If you find one, report it through [feedback.md](../../feedback.md) with a minimal repro.
 
 ## For maintainers
 

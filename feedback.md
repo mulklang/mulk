@@ -9,6 +9,19 @@
 
 ## 0. Current verdict (Round 6 — 2026-12-08)
 
+> **Update (2026-12-10): Round 5 and Round 6 blockers closed and independently verified.** After the team's fixes (`pr56`, RFCs 0004–0006), `guarantee_rover/verify.sh` reports **114 passed, 0 failed**, up from 79/35. I checked that the green result comes from compiler fixes, not from weaker tests. The 38 Round 6 negative cases and the runner's checks are unchanged. The team's `verify.sh` edits only add portability guards for runners without a sanitizer runtime or `python3`.
+>
+> Each case now passes for the intended reason:
+> - `n65`/`n66` use-after-free and double free are rejected with `E0301`.
+> - `n102` dangling `asStr` is rejected with `E0302`.
+> - `n67` list race is rejected with `E0303`.
+> - `n52`/`n69`/`n71` taint leaks are rejected with `E0510`.
+> - `n56` labelled call prints the correct `100`.
+> - `n83`/`n101` build and run.
+> - The `llvm_phase_f` and `llvm_traps` differentials match the C backend.
+>
+> The rest of the 2026-12-10 run is green too: cargo workspace tests and clippy, `mulk test tests` 9/9, `ci examples` 76/76, labs 11/11, snippets 0 failed. The verdict below is kept as the Round 6 record. **Phase A is complete locally.** It is done once the GitHub Actions pipeline is also green.
+
 **Headline: Phase F added a lot of language, but none of the Round 5 blockers were fixed, and the new features open four new soundness holes.**
 
 Since Round 5 the team shipped Phase F1–F3:
@@ -342,13 +355,45 @@ Round 3 highlights that **hold**: `wrappingAdd`/`saturatingAdd` exact ✅; `i32`
 1. **Breadth freeze: re-imposed (Round 6).** Phase F was built while four soundness P0s were open. No new syntax, std domain or backend feature lands until `verify.sh` is green; the exception is work that fixes a rover case. *(Previous text:)* **Breadth freeze: partially lifted.** New verification examples (`aead_secret_gateway`, `checked_arithmetic_safety`, `robotics_state_machine`) are welcome because they exercise guarantees. New stdlib domains and protocols stay frozen until `verify.sh` exits 0.
 2. **Definition of Done:** spec paragraph · positive and negative tests · cross-module · no hardcoded outputs · honest docs · probe · `.mlk.neg` case · **(new) generated C compiles with `-Werror`.**
 3. **RFCs:** `RFC 0001` (including newline-separated `.variant => expr` arms & canonical `mulk fmt` rules), `RFC 0002` (affine units), and `RFC 0003` (FFI `@wcet` + wait-free `MulkChannel`) are aligned with `spec/01`–`spec/05`. Owed later: sink serialisation details & Phase B `MulkIR` spec.
-4. **CI gates:** `verify.sh`; `-Werror` on emitted C; ASan/UBSan/**TSan** (TSan would catch the P0-14 nonce counter race); hermetic tests (`MULK_STD` set, `MULK_HOME` cleared, per-test temp dirs).
-5. **AI contributors:** exact assertions; cite the probe or `.mlk.neg` case that proves each change. Agents follow [SKILLS.md](SKILLS.md).
-6. **(New, Round 4a) Docs as code.** `bash course/check_snippets.sh` must exit 0: every `mlk` block in `README.md`, `docs.md` and `SKILLS.md` passes `mulk check`, or its first line says `// fragment`. Any change to diagnostics, syntax or guarantees updates `SKILLS.md` §4–§5 and the `docs.md` §8.2 table in the same PR. Docs, course and `SKILLS.md` are owned by the Docs & Course role (Principal Architect). Propose changes through this file.
+4. **(New, 2026-12-10) No early-exit readers under `pipefail`.** In any script with `set -o pipefail`, never pipe a producer into `grep -q`, `grep -m1` or `head`. Write the output to a file and then search the file. See the CI-1 entry in the Review Log.
+5. **CI gates:** `verify.sh`; `-Werror` on emitted C; ASan/UBSan/**TSan** (TSan would catch the P0-14 nonce counter race); hermetic tests (`MULK_STD` set, `MULK_HOME` cleared, per-test temp dirs).
+6. **AI contributors:** exact assertions; cite the probe or `.mlk.neg` case that proves each change. Agents follow [SKILLS.md](SKILLS.md).
+7. **(New, Round 4a) Docs as code.** `bash course/check_snippets.sh` must exit 0: every `mlk` block in `README.md`, `docs.md` and `SKILLS.md` passes `mulk check`, or its first line says `// fragment`. Any change to diagnostics, syntax or guarantees updates `SKILLS.md` §4–§5 and the `docs.md` §8.2 table in the same PR. Docs, course and `SKILLS.md` are owned by the Docs & Course role (Principal Architect). Propose changes through this file.
 
 ---
 
 ## Review Log
+
+### Round 6 closure verification — 2026-12-10
+- The team closed P0-20 to P0-26, P1-22 to P1-28 and P2-7, and wrote RFCs 0004–0006 for P1-28.
+- Re-verified by me: the rover is green at 114/0, with the per-case reasons listed in §0.
+- I refreshed the remaining stale status lines in `README.md` (guarantees table), `SKILLS.md` §4, `course/labs/README.md` (known issues) and the rover README results table.
+- **Runner fix (by me):** `verify.sh` used to count a *skipped* ASan step (no sanitizer runtime) as a PASS. It now prints a `NOTE` and doesn't count it, so a green total always means ASan actually ran. On runners without the runtime, the total is 113, not 114.
+
+### CI-1 — Deep CI phase 9/9 fails intermittently in `dpkg-deb` — 2026-12-10
+- **Symptom (GitHub Actions, Linux):** phase `9/9 Install / Uninstall & Release Packaging Smoke` ends with `tar: stdout: write error` and `dpkg-deb: error: tar subprocess failed with exit status 2`. It has recurred several times and passes on some re-runs.
+- **Root cause:** `scripts/ci-deep.sh:170` runs `dpkg-deb -c "$deb_pkg" | grep -q '/usr/local/bin/mulk'` under `set -euo pipefail` (line 5).
+  - `grep -q` exits on its first match. `usr/local/bin/mulk` is listed near the top, long before the ~100 `std/` entries.
+  - The pipe closes while `dpkg-deb`'s `tar` child is still writing. `dpkg-deb` ignores SIGPIPE, so `tar` gets `EPIPE`, prints `stdout: write error`, and `dpkg-deb` exits 2.
+  - `pipefail` turns that into a failed step.
+  - It is a race: when `tar` happens to finish writing before `grep` exits, the step passes. That is why it looks fixed and then breaks again. It gets worse as `std/` grows.
+  - It is **not** a packaging bug. `dpkg-deb --build` succeeded, and the `.deb` is fine.
+- **Reproduced locally** (bash, `set -euo pipefail`, an external writer piped into `grep -q`): 3 of 3 runs exited 141 (broken pipe). The same check against a file exited 0 every time.
+- **Fix applied 2026-12-10 by the Principal Architect, at the user's request.** The original proposal was to replace line 170 with
+  ```bash
+  dpkg-deb -c "$deb_pkg" > "$WORK/deb/contents.txt"
+  grep -q '/usr/local/bin/mulk' "$WORK/deb/contents.txt"
+  ```
+  Also assert the other payload paths while there, e.g. `usr/local/bin/mulk-lsp` and `usr/local/share/mulk/std/`, so the smoke test checks the whole package.
+- **What landed in `scripts/ci-deep.sh` (phase 9/9):**
+  - The `.deb` path comes from a glob array (no `ls | head`) and is checked with `test -s`.
+  - `dpkg-deb -c` writes to `$WORK/deb/contents.txt`, which is then searched for `./usr/local/bin/mulk$`, `./usr/local/bin/mulk-lsp$` and `./usr/local/share/mulk/std/`. A missing file fails with `deb is missing …`.
+  - Checked with `bash -n`, and with a fake `dpkg-deb` that prints a 50,000-line listing under `set -euo pipefail`: the complete package passes, and a package without `mulk-lsp` fails.
+  - **Still to confirm:** the next GitHub Actions run on Linux. I have no `dpkg-deb` here.
+- **Audit of other scripts:**
+  - In `scripts/` and `.github/workflows/`, this is the only producer piped into an early-exit reader under `pipefail`. The `ls … | head -n1` on line 168 is safe in practice (tiny output), but should follow the same rule.
+  - The course and rover scripts (`grade.sh`, `check_snippets.sh`, `verify.sh`) use `set -u` without `pipefail`, so their `| grep -q` checks are unaffected.
+- **Process:** a CI fix for a flaky step must name the root cause in the commit message. Re-running until green is not a fix. Rule added to §7 item 4.
 
 ### Round 6 — Phase F verification and Guarantee Rover extension — 2026-12-08
 - **Method:**

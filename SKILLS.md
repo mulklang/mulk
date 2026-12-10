@@ -183,13 +183,13 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | Tests | `test "name" \n allow: [] { assert(x) \n assertEq(a, b) }` | Run with `mulk test`. |
 | C FFI | `@wcet(ns: 300) import c "my.h"` · trusted `import c "std/robot/shm_ring.h"` | Needs `ffi` in `allow:` (`E0501`). Your own headers need `@wcet` when called from `every:` code (`E0407`). |
 | Memory policy | `memory: noHeap` · `memory: arena` · `memory: heap` (header clause, not on `test`) | Unknown name → `E0408`. Heap work in `noHeap`/`every:` → `E0401`. |
-| Owned heap value | `let p = Own.new(Node { ... })` · `Own.free(p)` · field `next: Own<Node>?` | **Not checked yet (P0-24):** free exactly once, never touch `p` after the free. |
+| Owned heap value | `let p = Own.new(Node { ... })` · `Own.free(p)` · field `next: Own<Node>?` | `Own.free(p)` moves `p`: any later use or a second free → `E0301` (P0-24 fixed). |
 | Cleanup | `always { ... }` (every exit) · `onFail { ... }` (only `or fail` exits) | Put `xs.free()` / `Own.free(p)` in `always` right after creating the value. A runtime trap skips cleanup. |
-| Closures | type `fn(i64) -> i64` · literal `fn(k: i64) -> i64 => k + base` | Captures by value. **Call only as `let y = f(x)` or `return f(x)` (P0-26).** |
+| Closures | type `fn(i64) -> i64` · literal `fn(k: i64) -> i64 => k + base` | Captures by value. A closure that needs a capability can't be passed to an `allow: []` function (`E0501`). |
 | Generic enum | `enum Page<T> {` one variant per line `}` · `let p: Page<i64> = Page.Ready(7)` | Built-ins `Option<T>`, `Result<T, E>`. Match must be exhaustive (`E0314`). |
 | Trait bound | `func maxOf<T>(a: T, b: T) -> T` then `where T: Order` | Unsatisfied or unknown trait → `E0318`. |
-| Collections | `let xs: List<i64> = List.new()` · `xs.add(v)` · `xs[i]` · `for x in xs { }` · `Map<K, V>`, `Set<T>`, `Text.new()`, `Bytes.new()` | Index out of range traps. Call `.free()` (in `always`). Don't mutate from two `parallel` branches (P0-25). |
-| Shared state | `Atomic<i64>` (`add`, `get`, `compareExchange`) · `Lock<T>` (`update`, `withLock`) · `ReadWrite<T>` | Locks are rejected in real-time code (`E0404`). `Atomic.add` wraps on overflow (P1-26). |
+| Collections | `let xs: List<i64> = List.new()` · `xs.add(v)` · `xs[i]` · `for x in xs { }` · `Map<K, V>`, `Set<T>`, `Text.new()`, `Bytes.new()` | Index out of range traps. Call `.free()` (in `always`). Mutating one container from two `parallel` branches → `E0303`. |
+| Shared state | `Atomic<i64>` (`add`, `get`, `compareExchange`) · `Lock<T>` (`update`, `withLock`) · `ReadWrite<T>` | Locks are rejected in real-time code (`E0404`). `Atomic.add` traps on overflow. |
 
 ---
 

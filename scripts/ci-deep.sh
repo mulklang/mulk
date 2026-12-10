@@ -165,9 +165,16 @@ if [ "$RUN_PACKAGING" -eq 1 ]; then
 
   if [ "$(uname -s)" = "Linux" ] && command -v dpkg-deb >/dev/null 2>&1; then
     "$ROOT/scripts/build-deb.sh" --skip-build --version=0.1.0-alpha-4 --out-dir="$WORK/deb" >/dev/null
-    deb_pkg="$(ls "$WORK/deb/"*.deb | head -n1)"
+    deb_files=("$WORK/deb/"*.deb)
+    deb_pkg="${deb_files[0]}"
+    test -s "$deb_pkg"
     dpkg-deb -I "$deb_pkg" >/dev/null
-    dpkg-deb -c "$deb_pkg" | grep -q '/usr/local/bin/mulk'
+    # Write the listing to a file before searching it. Under `pipefail`, piping into `grep -q`
+    # closes the pipe early, so dpkg-deb's tar fails with "stdout: write error" (feedback.md CI-1).
+    dpkg-deb -c "$deb_pkg" > "$WORK/deb/contents.txt"
+    for want in './usr/local/bin/mulk$' './usr/local/bin/mulk-lsp$' './usr/local/share/mulk/std/'; do
+      grep -q -- "$want" "$WORK/deb/contents.txt" || { echo "deb is missing $want" >&2; exit 1; }
+    done
   fi
 fi
 
