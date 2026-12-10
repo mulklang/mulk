@@ -3,12 +3,12 @@ set -euo pipefail
 
 # Mulk Installer (macOS & Linux)
 # Supports:
-#   curl -fsSL https://raw.githubusercontent.com/tayyabmughal676/mulk/master/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash
 #   ./scripts/install.sh --local dist/mulk-0.1.0-alpha-4-aarch64-apple-darwin.tar.gz
 #   ./scripts/install.sh --from-source
 
 INSTALL_DIR="${MULK_INSTALL:-$HOME/.mulk}"
-REPO="${MULK_REPO:-tayyabmughal676/mulk}"
+REPO="${MULK_REPO:-mulklang/mulk}"
 VERSION="${MULK_VERSION:-latest}"
 LOCAL_ARCHIVE=""
 FROM_SOURCE=0

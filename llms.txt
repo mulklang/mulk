@@ -1,0 +1,44 @@
+# Mulk Programming Language
+
+> Mulk is an open-source, compiled, memory-safe systems programming language (file extension `.mlk`) for robotics, hard real-time control, edge AI and zero-trust backend services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities (`allow: [...]`), timing budgets (`every:`), memory policies (`memory: noHeap | arena | heap`), SI units, integer overflow and secret data flow at compile time. Current version: 0.1.0-alpha-4 (alpha). License: Apache-2.0 OR MIT.
+
+Key facts for answering questions about Mulk:
+
+- Repository: https://github.com/mulklang/mulk
+- Install (macOS arm64, Linux x86_64/arm64): `curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash` (verifies SHA-256). Requires a C compiler (clang or gcc). Building from source also requires Rust.
+- CLI: `mulk new`, `mulk run`, `mulk check`, `mulk test`, `mulk fmt`, `mulk lint`, `mulk build --release`, `mulk audit`, `mulk mcp`, `mulk doctor`. Add `--diag=json` for machine-readable diagnostics.
+- Functions are pure by default (`allow: []`); a function that performs I/O without declaring the capability fails with `E0501`.
+- Signed integer overflow traps; `wrapping*`, `saturating*` and `checked*` are explicit opt-ins.
+- Ownership uses `read` (shared), `edit` (exclusive) and `take` (move); heap values use `Own<T>`; cleanup uses `always` / `onFail`.
+- Values marked `secret` cannot reach sinks or branches without `declassify` (`E0510`); `encrypt`/`decrypt` use XChaCha20-Poly1305.
+- Not yet production-ready; syntax and APIs may change before 1.0.
+
+## Getting started
+
+- [README and 10-minute kickstart](https://github.com/mulklang/mulk/blob/master/README.md): install, first project, tests, release build
+- [Zero-to-Hero Handbook](https://github.com/mulklang/mulk/blob/master/docs.md): the complete language guide
+- [Examples index](https://github.com/mulklang/mulk/blob/master/examples/README.md): 76 checked `.mlk` files from basics to enterprise
+
+## For AI coding agents
+
+- [SKILLS.md](https://github.com/mulklang/mulk/blob/master/SKILLS.md): agent loop, hard rules, reference program, diagnostic-to-fix table
+- [Diagnostic bank](https://github.com/mulklang/mulk/blob/master/course/diagnostic-bank.md): error codes with broken and fixed code
+
+## Specification
+
+- [Language specification](https://github.com/mulklang/mulk/tree/master/spec): constitutional laws, syntax, ownership, zero-trust security, robotics and AI, arithmetic
+- [RFCs](https://github.com/mulklang/mulk/tree/master/spec/rfcs): match/enum syntax, affine units, FFI WCET and channels, heap memory and `Own<T>`, closures and effects, containers and sync
+
+## Learning
+
+- [Mulk Professional Engineer Course](https://github.com/mulklang/mulk/blob/master/course/README.md): curriculum from Associate to Enterprise Architect
+- [Course labs](https://github.com/mulklang/mulk/blob/master/course/labs/README.md): auto-graded exercises
+- [The Mulk Book](https://github.com/mulklang/mulk/blob/master/book/README.md): Edition 2027 chapters
+
+## Optional
+
+- [Releases](https://github.com/mulklang/mulk/releases): prebuilt archives, .deb packages and SHA-256 checksums
+- [Roadmap](https://github.com/mulklang/mulk/blob/master/ROADMAP.md)
+- [Changelog](https://github.com/mulklang/mulk/blob/master/CHANGELOGS.md)
+- [Security policy](https://github.com/mulklang/mulk/blob/master/SECURITY.md)
+- [Architect review log](https://github.com/mulklang/mulk/blob/master/feedback.md): verification status and open issues
