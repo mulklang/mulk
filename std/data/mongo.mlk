@@ -1,10 +1,12 @@
-// std/data/mongo.mlk
-// Zero-heap MongoDB Document Store & Wire Protocol (`OP_MSG` + BSON)
+//! `std.data.mongo` — Zero-heap MongoDB document store & `OP_MSG` (opcode `2013`) wire codec.
+//!
+//! Connection and CRUD calls require `allow: [net]`; wire-frame helpers run pure (`allow: []`).
 module std.data.mongo
 
 import c "std/data/nosql_rt.h"
 import hal.{net}
 
+/// Connects to a MongoDB URI (`mongodb://`, `mongodb+srv://`, or local loopback), returning a handle.
 func mongoConnect(uri: str) -> i64
     memory: noHeap
     allow: [net]
@@ -12,6 +14,7 @@ func mongoConnect(uri: str) -> i64
     return mulk_mongo_connect(uri) + (net - net)
 }
 
+/// Inserts JSON/BSON document `docJson` into `collection` with `_id = id`; returns `-2` on duplicate `_id`.
 func mongoInsertOne(conn: i64, collection: str, id: str, docJson: str) -> i64
     memory: noHeap
     allow: [net]
@@ -19,6 +22,7 @@ func mongoInsertOne(conn: i64, collection: str, id: str, docJson: str) -> i64
     return mulk_mongo_insert_one(conn, collection, id, docJson) + (net - net)
 }
 
+/// Queries `collection` for the first document matching `filterKey == filterVal`.
 func mongoFindOne(conn: i64, collection: str, filterKey: str, filterVal: str) -> str
     memory: noHeap
     allow: [net]
@@ -26,6 +30,7 @@ func mongoFindOne(conn: i64, collection: str, filterKey: str, filterVal: str) ->
     return mulk_mongo_find_one(conn + (net - net), collection, filterKey, filterVal)
 }
 
+/// Updates document `_id = id` inside `collection` with `newDocJson`.
 func mongoUpdateOne(conn: i64, collection: str, id: str, newDocJson: str) -> i64
     memory: noHeap
     allow: [net]
@@ -33,6 +38,7 @@ func mongoUpdateOne(conn: i64, collection: str, id: str, newDocJson: str) -> i64
     return mulk_mongo_update_one(conn, collection, id, newDocJson) + (net - net)
 }
 
+/// Deletes document `_id = id` from `collection`.
 func mongoDeleteOne(conn: i64, collection: str, id: str) -> i64
     memory: noHeap
     allow: [net]
@@ -40,6 +46,7 @@ func mongoDeleteOne(conn: i64, collection: str, id: str) -> i64
     return mulk_mongo_delete_one(conn, collection, id) + (net - net)
 }
 
+/// Returns total document count inside `collection`.
 func mongoCount(conn: i64, collection: str) -> i64
     memory: noHeap
     allow: [net]
@@ -47,6 +54,7 @@ func mongoCount(conn: i64, collection: str) -> i64
     return mulk_mongo_count(conn, collection) + (net - net)
 }
 
+/// Creates a secondary index on `field` inside `collection`.
 func mongoCreateIndex(conn: i64, collection: str, field: str) -> i64
     memory: noHeap
     allow: [net]
@@ -54,6 +62,7 @@ func mongoCreateIndex(conn: i64, collection: str, field: str) -> i64
     return mulk_mongo_create_index(conn, collection, field) + (net - net)
 }
 
+/// Encodes a MongoDB `OP_MSG` (`2013`) wire command frame as lowercase hex.
 func mongoEncodeOpMsgHex(command: str, collection: str, dbName: str, reqId: i64) -> str
     memory: noHeap
     allow: []
@@ -61,6 +70,7 @@ func mongoEncodeOpMsgHex(command: str, collection: str, dbName: str, reqId: i64)
     return mulk_mongo_encode_opmsg_hex(command, collection, dbName, reqId)
 }
 
+/// Validates a hex-encoded MongoDB `OP_MSG` header and BSON section length (`>= 0` on valid).
 func mongoVerifyOpMsgHex(opMsgHex: str) -> i64
     memory: noHeap
     allow: []
@@ -68,6 +78,7 @@ func mongoVerifyOpMsgHex(opMsgHex: str) -> i64
     return mulk_mongo_verify_opmsg_hex(opMsgHex)
 }
 
+/// Closes a MongoDB handle and frees session resources.
 func mongoClose(conn: i64) -> i64
     memory: noHeap
     allow: [net]

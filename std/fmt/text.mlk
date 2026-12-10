@@ -1,9 +1,9 @@
-// std/fmt/text.mlk
-// Zero-Heap Industry Text Formats: JSON (RFC 8259), JSONC/JSON5, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI
+//! `std.fmt.text` — Zero-heap parsers & converters for JSON (RFC 8259), JSONC, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI.
 module std.fmt.text
 
 import c "std/fmt/text_rt.h"
 
+/// Returns `1` when `json` is syntactically valid RFC 8259 JSON, `0` otherwise.
 func jsonValidate(json: str) -> i64
     memory: noHeap
     allow: []
@@ -11,6 +11,7 @@ func jsonValidate(json: str) -> i64
     return mulk_json_validate(json)
 }
 
+/// Strips `//` and `/* */` comments plus trailing commas from JSONC/JSON5 into strict JSON.
 func jsonStripComments(jsonc: str) -> str
     memory: noHeap
     allow: []
@@ -18,6 +19,7 @@ func jsonStripComments(jsonc: str) -> str
     return mulk_json_strip_comments(jsonc)
 }
 
+/// Extracts string or literal at nested dot/array `path` inside `json`.
 func jsonGetStr(json: str, path: str) -> str
     memory: noHeap
     allow: []
@@ -25,6 +27,7 @@ func jsonGetStr(json: str, path: str) -> str
     return mulk_json_get_str(json, path)
 }
 
+/// Extracts integer at nested JSON `path`, returning `defVal` when absent or non-numeric.
 func jsonGetI64(json: str, path: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -32,6 +35,7 @@ func jsonGetI64(json: str, path: str, defVal: i64) -> i64
     return mulk_json_get_i64(json, path, defVal)
 }
 
+/// Extracts float at nested JSON `path`, returning `defVal` when absent or non-numeric.
 func jsonGetF64(json: str, path: str, defVal: f64) -> f64
     memory: noHeap
     allow: []
@@ -39,6 +43,7 @@ func jsonGetF64(json: str, path: str, defVal: f64) -> f64
     return mulk_json_get_f64(json, path, defVal)
 }
 
+/// Extracts boolean (`1` = true, `0` = false) at JSON `path`, or `defVal` if absent.
 func jsonGetBool(json: str, path: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -46,6 +51,7 @@ func jsonGetBool(json: str, path: str, defVal: i64) -> i64
     return mulk_json_get_bool(json, path, defVal)
 }
 
+/// Compacts `json` by removing insignificant whitespace outside string literals.
 func jsonMinify(json: str) -> str
     memory: noHeap
     allow: []
@@ -53,6 +59,7 @@ func jsonMinify(json: str) -> str
     return mulk_json_minify(json)
 }
 
+/// Counts non-empty newline-delimited JSON records in `ndjson`.
 func ndjsonCount(ndjson: str) -> i64
     memory: noHeap
     allow: []
@@ -60,6 +67,7 @@ func ndjsonCount(ndjson: str) -> i64
     return mulk_ndjson_count(ndjson)
 }
 
+/// Returns the JSON record at zero-based line index `idx` inside `ndjson`.
 func ndjsonAt(ndjson: str, idx: i64) -> str
     memory: noHeap
     allow: []
@@ -67,6 +75,7 @@ func ndjsonAt(ndjson: str, idx: i64) -> str
     return mulk_ndjson_at(ndjson, idx)
 }
 
+/// Reads a string value at `keyPath` (e.g., `"section.key"`) from TOML v1.0 text.
 func tomlGetStr(toml: str, keyPath: str) -> str
     memory: noHeap
     allow: []
@@ -74,6 +83,7 @@ func tomlGetStr(toml: str, keyPath: str) -> str
     return mulk_toml_get_str(toml, keyPath)
 }
 
+/// Reads a 64-bit integer at `keyPath` from TOML v1.0 text, or returns `defVal`.
 func tomlGetI64(toml: str, keyPath: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -81,6 +91,7 @@ func tomlGetI64(toml: str, keyPath: str, defVal: i64) -> i64
     return mulk_toml_get_i64(toml, keyPath, defVal)
 }
 
+/// Reads a boolean (`1`/`0`) at `keyPath` from TOML v1.0 text, or returns `defVal`.
 func tomlGetBool(toml: str, keyPath: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -88,6 +99,7 @@ func tomlGetBool(toml: str, keyPath: str, defVal: i64) -> i64
     return mulk_toml_get_bool(toml, keyPath, defVal)
 }
 
+/// Converts a TOML v1.0 document cleanly to structured RFC 8259 JSON.
 func tomlToJson(toml: str) -> str
     memory: noHeap
     allow: []
@@ -95,6 +107,7 @@ func tomlToJson(toml: str) -> str
     return mulk_toml_to_json(toml)
 }
 
+/// Reads a scalar string at indented YAML 1.2 `keyPath`.
 func yamlGetStr(yaml: str, keyPath: str) -> str
     memory: noHeap
     allow: []
@@ -102,6 +115,7 @@ func yamlGetStr(yaml: str, keyPath: str) -> str
     return mulk_yaml_get_str(yaml, keyPath)
 }
 
+/// Reads a 64-bit integer at YAML 1.2 `keyPath`, or returns `defVal`.
 func yamlGetI64(yaml: str, keyPath: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -109,6 +123,7 @@ func yamlGetI64(yaml: str, keyPath: str, defVal: i64) -> i64
     return mulk_yaml_get_i64(yaml, keyPath, defVal)
 }
 
+/// Reads a boolean (`1`/`0`) at YAML 1.2 `keyPath`, or returns `defVal`.
 func yamlGetBool(yaml: str, keyPath: str, defVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -116,6 +131,7 @@ func yamlGetBool(yaml: str, keyPath: str, defVal: i64) -> i64
     return mulk_yaml_get_bool(yaml, keyPath, defVal)
 }
 
+/// Converts an indented YAML 1.2 hierarchy into JSON.
 func yamlToJson(yaml: str) -> str
     memory: noHeap
     allow: []
@@ -123,6 +139,7 @@ func yamlToJson(yaml: str) -> str
     return mulk_yaml_to_json(yaml)
 }
 
+/// Returns total record count in CSV/TSV `csv` (excluding header row when `hasHeader != 0`).
 func csvRowCount(csv: str, hasHeader: i64) -> i64
     memory: noHeap
     allow: []
@@ -130,6 +147,7 @@ func csvRowCount(csv: str, hasHeader: i64) -> i64
     return mulk_csv_row_count(csv, hasHeader)
 }
 
+/// Returns column count on the first row of `csv` separated by `delim`.
 func csvColCount(csv: str, delim: str) -> i64
     memory: noHeap
     allow: []
@@ -137,6 +155,7 @@ func csvColCount(csv: str, delim: str) -> i64
     return mulk_csv_col_count(csv, delim)
 }
 
+/// Reads cell `(rowIdx, colIdx)` from RFC 4180 CSV/TSV text, handling quoted fields cleanly.
 func csvCell(csv: str, rowIdx: i64, colIdx: i64, delim: str) -> str
     memory: noHeap
     allow: []
@@ -144,6 +163,7 @@ func csvCell(csv: str, rowIdx: i64, colIdx: i64, delim: str) -> str
     return mulk_csv_cell(csv, rowIdx, colIdx, delim)
 }
 
+/// Reads cell in data row `dataRowIdx` matching column header `colName`.
 func csvCellByCol(csv: str, dataRowIdx: i64, colName: str, delim: str) -> str
     memory: noHeap
     allow: []
@@ -151,6 +171,7 @@ func csvCellByCol(csv: str, dataRowIdx: i64, colName: str, delim: str) -> str
     return mulk_csv_cell_by_col(csv, dataRowIdx, colName, delim)
 }
 
+/// Sums all numeric values in column `colName` across all CSV data rows.
 func csvSumColF64(csv: str, colName: str, delim: str) -> f64
     memory: noHeap
     allow: []
@@ -158,6 +179,7 @@ func csvSumColF64(csv: str, colName: str, delim: str) -> f64
     return mulk_csv_sum_col_f64(csv, colName, delim)
 }
 
+/// Extracts inner text content of element `tagPath` from XML text.
 func xmlGetText(xml: str, tagPath: str) -> str
     memory: noHeap
     allow: []
@@ -165,6 +187,7 @@ func xmlGetText(xml: str, tagPath: str) -> str
     return mulk_xml_get_text(xml, tagPath)
 }
 
+/// Extracts attribute `attrName` from element `tagName` in XML text.
 func xmlGetAttr(xml: str, tagName: str, attrName: str) -> str
     memory: noHeap
     allow: []
@@ -172,6 +195,7 @@ func xmlGetAttr(xml: str, tagName: str, attrName: str) -> str
     return mulk_xml_get_attr(xml, tagName, attrName)
 }
 
+/// Reads string value for `key` under `[section]` in INI config text.
 func iniGetStr(ini: str, section: str, key: str) -> str
     memory: noHeap
     allow: []
@@ -179,6 +203,7 @@ func iniGetStr(ini: str, section: str, key: str) -> str
     return mulk_ini_get_str(ini, section, key)
 }
 
+/// Reads integer value for `key` under `[section]` in INI config text, returning `defVal` if absent.
 func iniGetI64(ini: str, section: str, key: str, defVal: i64) -> i64
     memory: noHeap
     allow: []

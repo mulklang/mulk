@@ -1,21 +1,31 @@
-// std/robot/fieldbus.mlk
-// Deterministic zero-heap SocketCAN-FD (64B BRS) & EtherCAT PDO fieldbus primitives
+//! `std.robot.fieldbus` — Zero-heap SocketCAN-FD (64B BRS) & EtherCAT PDO cyclic fieldbus drivers.
+//!
+//! Host machines without live CAN interfaces automatically fall back to deterministic loopback
+//! simulation (`stderr` notice printed cleanly).
 module std.robot.fieldbus
 
 import c "std/robot/canfd_ecat_rt.h"
 import hal.{canBus}
 
+/// 64-byte CAN-FD BRS frame descriptor with compile-time DLC bounds (`0..64`).
 record CanFdFrame {
+    /// Arbitration CAN identifier.
     canId: i64
+    /// Validated payload byte length (`0..64`).
     len: i64 limit 0..64
+    /// Commanded torque in milli-Newton-meters (`mNm`).
     torqueMnm: i64
 }
 
+/// EtherCAT Process Data Object (PDO) exchange command for slave index `0..65535`.
 record EcatPdo {
+    /// Zero-based EtherCAT slave station index.
     slaveIdx: i64 limit 0..65535
+    /// Commanded torque in milli-Newton-meters (`mNm`).
     cmdMnm: i64
 }
 
+/// Opens `can0`, transmits one `torqueMnm` CAN-FD frame to `canId`, and closes the bus.
 func sendCanFdTorque(canId: i64, torqueMnm: i64) -> i64
     memory: noHeap
     allow: [canBus]
@@ -26,6 +36,7 @@ func sendCanFdTorque(canId: i64, torqueMnm: i64) -> i64
     return tx
 }
 
+/// Opens a SocketCAN-FD interface handle (e.g., `"can0"` or `"vcan0"`).
 func openCanFd(iface: str) -> i64
     memory: noHeap
     allow: [canBus]
@@ -33,6 +44,7 @@ func openCanFd(iface: str) -> i64
     return mulk_canfd_open(iface) + (canBus - canBus)
 }
 
+/// Transmits a torque command (`mNm`) over an already opened SocketCAN-FD `bus` handle.
 func sendCanFdOn(bus: i64, canId: i64, torqueMnm: i64) -> i64
     memory: noHeap
     allow: [canBus]
@@ -40,6 +52,7 @@ func sendCanFdOn(bus: i64, canId: i64, torqueMnm: i64) -> i64
     return mulk_canfd_tx_torque_mNm(bus, canId, torqueMnm) + (canBus - canBus)
 }
 
+/// Closes an opened SocketCAN-FD `bus` handle cleanly.
 func closeCanFd(bus: i64) -> i64
     memory: noHeap
     allow: [canBus]
@@ -47,6 +60,7 @@ func closeCanFd(bus: i64) -> i64
     return mulk_canfd_close(bus) + (canBus - canBus)
 }
 
+/// Performs synchronous cyclic EtherCAT PDO exchange for `slaveIdx`, returning feedback status.
 func exchangeEcatPdo(slaveIdx: i64, cmdMnm: i64) -> i64
     memory: noHeap
     allow: [canBus]

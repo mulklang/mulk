@@ -1,44 +1,77 @@
-// compiler/lexer.mlk
+//! `compiler.lexer` — Stage-1 zero-heap lexical token tags, cursor tracking, and ASCII classifiers.
 module compiler.lexer
 
+/// Token categories produced by the Stage-1 tokenizer.
 enum TokenTag {
+    /// End of input stream.
     Eof
+    /// Identifier token.
     Ident
+    /// Reserved language keyword.
     Keyword
+    /// Integer numeric literal.
     IntLit
+    /// Floating-point numeric literal.
     FloatLit
+    /// Double-quoted UTF-8 string literal.
     StringLit
+    /// `{` opening brace.
     LBrace
+    /// `}` closing brace.
     RBrace
+    /// `(` opening parenthesis.
     LParen
+    /// `)` closing parenthesis.
     RParen
+    /// `[` opening bracket.
     LBracket
+    /// `]` closing bracket.
     RBracket
+    /// `.` dot separator.
     Dot
+    /// `..<` exclusive range operator.
     DotDotLt
+    /// `,` comma separator.
     Comma
+    /// `:` colon separator.
     Colon
+    /// `+` addition operator.
     Plus
+    /// `-` subtraction / unary negation operator.
     Minus
+    /// `*` multiplication operator.
     Star
+    /// `/` division operator.
     Slash
+    /// `=` assignment operator.
     Eq
 }
 
+/// Positioned lexical token emitted by the Stage-1 scanner.
 record LexToken {
+    /// Classified token kind.
     tag: TokenTag
+    /// Byte offset in source buffer.
     offset: u64
+    /// One-based line number.
     line: u32
+    /// One-based column number.
     col: u32
+    /// Token lexeme length in bytes.
     len: u32
 }
 
+/// Mutable byte/line/column cursor inside the Stage-1 scanner.
 record LexCursor {
+    /// Current byte index into source buffer.
     pos: u64
+    /// Current one-based line counter.
     line: u32
+    /// Current one-based column counter.
     col: u32
 }
 
+/// Returns `true` if `ch` is ASCII `'0'..'9'`.
 func isAsciiDigit(ch: u8) -> bool
     memory: noHeap
     allow: []
@@ -46,6 +79,7 @@ func isAsciiDigit(ch: u8) -> bool
     return ch >= 48 && ch <= 57
 }
 
+/// Returns `true` if `ch` is ASCII `'A'..'Z'`, `'a'..'z'`, or `'_'`.
 func isAsciiAlpha(ch: u8) -> bool
     memory: noHeap
     allow: []
@@ -59,6 +93,7 @@ func isAsciiAlpha(ch: u8) -> bool
     return ch == 95
 }
 
+/// Returns `true` if `ch` may continue an identifier (alpha, underscore, or ASCII digit).
 func isIdentContinue(ch: u8) -> bool
     memory: noHeap
     allow: []
@@ -69,6 +104,7 @@ func isIdentContinue(ch: u8) -> bool
     return isAsciiDigit(ch)
 }
 
+/// Advances 1-based column counter (`1` after `\n` byte `10`, otherwise `col + 1`).
 func advanceCursorCol(col: u32, ch: u8) -> u32
     memory: noHeap
     allow: []
@@ -79,6 +115,7 @@ func advanceCursorCol(col: u32, ch: u8) -> u32
     return col + 1
 }
 
+/// Advances 1-based line counter when byte `ch` is `\n` (`10`).
 func advanceCursorLine(line: u32, ch: u8) -> u32
     memory: noHeap
     allow: []

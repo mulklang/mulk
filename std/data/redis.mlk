@@ -1,10 +1,10 @@
-// std/data/redis.mlk
-// Zero-heap Redis & Valkey RESP3 client module
+//! `std.data.redis` — Zero-heap Redis & Valkey RESP3 client (`redis://`, `rediss://`, `valkeys://`, `memory://`).
 module std.data.redis
 
 import c "std/data/redis_rt.h"
 import hal.{net}
 
+/// Connects to Redis or Valkey at `url`, returning a connection handle.
 func redisConnect(url: str) -> i64
     memory: noHeap
     allow: [net]
@@ -12,6 +12,7 @@ func redisConnect(url: str) -> i64
     return mulk_redis_connect(url) + (net - net)
 }
 
+/// Stores string `value` under `key`.
 func redisSet(conn: i64, key: str, value: str) -> i64
     memory: noHeap
     allow: [net]
@@ -19,6 +20,7 @@ func redisSet(conn: i64, key: str, value: str) -> i64
     return mulk_redis_set(conn, key, value) + (net - net)
 }
 
+/// Fetches string value stored at `key`, or `""` if missing.
 func redisGet(conn: i64, key: str) -> str
     memory: noHeap
     allow: [net]
@@ -26,6 +28,7 @@ func redisGet(conn: i64, key: str) -> str
     return mulk_redis_get_str(conn + (net - net), key)
 }
 
+/// Atomically increments integer counter at `key` and returns the new value.
 func redisIncr(conn: i64, key: str) -> i64
     memory: noHeap
     allow: [net]
@@ -33,6 +36,7 @@ func redisIncr(conn: i64, key: str) -> i64
     return mulk_redis_incr(conn, key) + (net - net)
 }
 
+/// Closes Redis/Valkey handle `conn`.
 func redisClose(conn: i64) -> i64
     memory: noHeap
     allow: [net]

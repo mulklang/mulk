@@ -1,38 +1,65 @@
-// compiler/mulkir/ir.mlk
+//! `compiler.mulkir` — Stage-1 typed SSA intermediate representation preserving secrecy, SI dimensions, and WCET cost.
 module compiler.mulkir
 
+/// Typed SSA instruction opcode inside `MulkIR`.
 enum IrOp {
+    /// Load 64-bit integer constant.
     ConstInt(i64)
+    /// Load IEEE-754 `f64` constant.
     ConstFloat(f64)
+    /// Checked addition.
     Add
+    /// Checked subtraction.
     Sub
+    /// Checked multiplication.
     Mul
+    /// Checked division (traps on zero).
     Div
+    /// Constant-time conditional selection (`CSEL`/`CMOV`).
     SecretSelect
+    /// ChaCha20-Poly1305 AEAD seal operation.
     SealCipher
+    /// Direct function invocation.
     Call(u32)
+    /// Output sink / channel transmission.
     Send(u32)
+    /// Function return.
     Return
 }
 
+/// SSA virtual register metadata preserving zero-trust and physical guarantees through lowering.
 record IrValue {
+    /// Virtual SSA value ID.
     id: u32
+    /// True if tainted by `secret`.
     isSecret: bool
+    /// SI Length exponent (`L`).
     dimLen: i32
+    /// SI Mass exponent (`M`).
     dimMass: i32
+    /// SI Time exponent (`T`).
     dimTime: i32
+    /// SI Angle exponent (`A`).
     dimAngle: i32
+    /// Estimated CPU cycle latency.
     wcetCycles: u32
 }
 
+/// Typed `MulkIR` instruction node.
 record IrInstr {
+    /// Instruction opcode.
     op: IrOp
+    /// Destination SSA register ID.
     dst: u32
+    /// Left operand SSA register ID.
     lhs: u32
+    /// Right operand SSA register ID.
     rhs: u32
+    /// Estimated worst-case cycles for this instruction.
     wcetCost: u32
 }
 
+/// Estimates static WCET cycle cost for `MulkIR` opcode tag `opTag`.
 func estimateInstrWcet(opTag: u32) -> u32
     memory: noHeap
     allow: []

@@ -82,7 +82,7 @@ forbidHeapAlloc = true
         proj_name
     );
     let main_mlk = format!(
-        "// src/main.mlk\nmodule {}\n\nimport hal.{{console}}\n\ntask main\n    memory: noHeap\n    allow: [console]\n{{\n    send \"Hello from {} (Edition {} LTS)\" to console\n}}\n",
+        "// src/main.mlk\nmodule {}\n\nimport hal.{{console}}\n\ntask main\n    memory: noHeap\n    allow: [console]\n{{\n    send \"Hello from {} (Edition {})\" to console\n}}\n",
         proj_name.replace('-', "_"),
         proj_name,
         edition
@@ -109,7 +109,7 @@ forbidHeapAlloc = true
         );
     } else {
         println!(
-            "created Mulk `{}` LTS project `{}` (Mulk.toml, Mulk.lock, .env, src/main.mlk)",
+            "created Mulk edition `{}` project `{}` (Mulk.toml, Mulk.lock, .env, src/main.mlk)",
             edition, proj_name
         );
     }

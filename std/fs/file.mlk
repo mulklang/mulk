@@ -1,10 +1,10 @@
-// std/fs/file.mlk
-// Bounded zero-heap file operations (`allow: [fs]`)
+//! `std.fs.file` — Bounded zero-heap file and directory operations (`allow: [fs]`).
 module std.fs.file
 
 import c "std/fs/fs_rt.h"
 import hal.{fs}
 
+/// Returns `true` if `path` exists on the filesystem.
 func fileExists(path: str) -> bool
     memory: noHeap
     allow: [fs]
@@ -12,6 +12,7 @@ func fileExists(path: str) -> bool
     return mulk_fs_exists(path)
 }
 
+/// Returns the byte length of file at `path`, or `-1` on error.
 func fileSize(path: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -19,6 +20,7 @@ func fileSize(path: str) -> i64
     return mulk_fs_size(path)
 }
 
+/// Reads file contents at `path` into a bounded stack string.
 func readFileStr(path: str) -> str
     memory: noHeap
     allow: [fs]
@@ -26,6 +28,7 @@ func readFileStr(path: str) -> str
     return mulk_fs_read_str(path)
 }
 
+/// Writes `content` to `path` (creating or truncating), returning bytes written or `-1`.
 func writeFileStr(path: str, content: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -33,6 +36,7 @@ func writeFileStr(path: str, content: str) -> i64
     return mulk_fs_write_str(path, content)
 }
 
+/// Appends `content` to `path`, returning bytes written or `-1`.
 func appendFileStr(path: str, content: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -40,6 +44,7 @@ func appendFileStr(path: str, content: str) -> i64
     return mulk_fs_append_str(path, content)
 }
 
+/// Deletes the file at `path`, returning `true` on success.
 func deleteFile(path: str) -> bool
     memory: noHeap
     allow: [fs]
@@ -47,6 +52,7 @@ func deleteFile(path: str) -> bool
     return mulk_fs_delete(path)
 }
 
+/// Creates directory hierarchy `path` recursively (`mkdir -p`), returning `0` on success.
 func fsMkdirAll(path: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -54,6 +60,7 @@ func fsMkdirAll(path: str) -> i64
     return mulk_fs_mkdir_all(path) + (fs - fs)
 }
 
+/// Renames or moves `srcPath` to `dstPath`, returning `0` on success.
 func fsRename(srcPath: str, dstPath: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -61,6 +68,7 @@ func fsRename(srcPath: str, dstPath: str) -> i64
     return mulk_fs_rename(srcPath, dstPath) + (fs - fs)
 }
 
+/// Lists newline-separated directory entry names at `path`.
 func fsListDir(path: str) -> str
     memory: noHeap
     allow: [fs]

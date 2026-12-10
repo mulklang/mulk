@@ -1,15 +1,19 @@
-// compiler/sema.mlk
+//! `compiler.sema` — Stage-1 semantic rules for capabilities (`[E0501]`), secret taint (`[E0510]`), bounds (`[E0316]`), and contracts (`[E0315]`).
 module compiler.sema
 
+/// Encoded capability permission bitmask.
 record CapSet {
+    /// Authorized HAL/OS capability bitfield.
     allowMask: u64
 }
 
+/// Information-flow secrecy state tracked per value.
 record TaintState {
+    /// True when derived from a `secret` binding.
     isSecret: bool
 }
 
-// Capability check [E0501]: verifies requested capability bit is present in allowMask
+/// Verifies whether `requiredBit` is authorized inside `allowMask` (`[E0501]`).
 func isCapabilityAllowed(allowMask: u64, requiredBit: u64) -> bool
     memory: noHeap
     allow: []
@@ -23,7 +27,7 @@ func isCapabilityAllowed(allowMask: u64, requiredBit: u64) -> bool
     return (allowMask % (requiredBit * 2)) >= requiredBit
 }
 
-// Secret taint propagation [E0510]: taint propagates across binary operations
+/// Propagates `secret` taint across binary operands (`[E0510]` join lattice).
 func combineTaint(lhsSecret: bool, rhsSecret: bool) -> bool
     memory: noHeap
     allow: []
@@ -34,7 +38,7 @@ func combineTaint(lhsSecret: bool, rhsSecret: bool) -> bool
     return rhsSecret
 }
 
-// Secret sink guard [E0510]: unsealed secret values cannot flow to log/radio/net
+/// Enforces output sink policy (`[E0510]`): unsealed `secret` values cannot exit unless sealed (`isCryptoSealer`).
 func canSendToSink(valueIsSecret: bool, isCryptoSealer: bool) -> bool
     memory: noHeap
     allow: []
@@ -45,7 +49,7 @@ func canSendToSink(valueIsSecret: bool, isCryptoSealer: bool) -> bool
     return !valueIsSecret
 }
 
-// Constant-time guard [E0510]: forbids branching or indexing on secret values
+/// Enforces constant-time control-flow and table-indexing rules (`[E0510]`).
 func canBranchOrIndex(condIsSecret: bool) -> bool
     memory: noHeap
     allow: []
@@ -53,7 +57,7 @@ func canBranchOrIndex(condIsSecret: bool) -> bool
     return !condIsSecret
 }
 
-// Static container bounds guard [E0316]
+/// Enforces `0 <= idx < len` fixed array and slice bounds (`[E0316]`).
 func isIndexInBounds(idx: i64, len: i64) -> bool
     memory: noHeap
     allow: []
@@ -64,7 +68,7 @@ func isIndexInBounds(idx: i64, len: i64) -> bool
     return idx < len
 }
 
-// Static contract invariant guard [E0315]
+/// Evaluates static contract condition predicate (`[E0315]`).
 func holdsStaticContract(cond: bool) -> bool
     memory: noHeap
     allow: []

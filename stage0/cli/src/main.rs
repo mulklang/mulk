@@ -107,7 +107,7 @@ USAGE:
 
 COMMANDS:
     init [name]                 Initialize a new Mulk project (`Mulk.toml` + `src/main.mlk`)
-    new <name> [--edition=2027] Create an Edition LTS project (`Mulk.toml`, `Mulk.lock`, `.env`, `src/main.mlk`)
+    new <name> [--edition=2027] Create a new Mulk project (`Mulk.toml`, `Mulk.lock`, `.env`, `src/main.mlk`)
     add <org/pkg> [options]     Add a verified MulkHub package & check CycloneDX VEX advisories
     check <file.mlk> [options]  Lex, parse, and verify capabilities, secrets, units & RT
     fmt <file.mlk...> [options] Format `.mlk` source files canonically
@@ -125,7 +125,7 @@ COMMANDS:
     selfhost [--diag=json]      Verify Stage-2 == Stage-3 template bootstrap driver (not full self-hosting)
     bindgen <file.mlk> [-o dir] Export C (.h), Python (.py), and TypeScript (.d.ts) FFI bindings
     audit [file.mlk] [--diag=json] Audit manifest lockfile, capabilities, and Multi-BOM (SBOM/CBOM/ML-BOM/HBOM)
-    doc <file.mlk...> [-o out]  Generate Markdown API & contract docs from `.mlk` modules
+    doc <path...> [options]     Generate Markdown/JSON API docs, verify docstrings or check examples (`-o`, `--json`, `--check`, `--test`)
     lint [path...] [options]    Lint `.mlk` capability hygiene, secrets & fmt (`--write`, `--diag=json`)
     ci [path...] [--diag=json]  Run single-pass zero-trust CI gate (manifest, check, test)
     mcp                         Start Model Context Protocol (MCP) JSON-RPC server on stdio
@@ -3122,9 +3122,89 @@ fn collect_security_audit_details(
     )
 }
 
+/// Short `kind name` label for an item, used in `mulk doc --test` reports.
+fn doc_item_label(item: &Item) -> String {
+    match item {
+        Item::Func(f) => format!("func {}", f.name),
+        Item::Task(t) => format!("task {}", t.name),
+        Item::Record(r) => format!("record {}", r.name),
+        Item::Enum(e) => format!("enum {}", e.name),
+        Item::Trait(t) => format!("trait {}", t.name),
+        Item::Test(t) => format!("test {:?}", t.name),
+        Item::Impl(im) => format!("impl {}", im.target.name),
+        Item::Route(r) => format!("route {} {}", r.method, r.path),
+    }
+}
+
+/// Type-checks every `# Example` block collected by `mulk doc --test`.
+fn run_doc_examples(examples: &[(String, String)], json_mode: bool) -> ExitCode {
+    let dir = env::temp_dir().join(format!("mulk_doctest_{}", std::process::id()));
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("error: cannot create `{}`: {}", dir.display(), e);
+        return ExitCode::FAILURE;
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for (n, (label, code)) in examples.iter().enumerate() {
+        let file = dir.join(format!("doc_example_{}.mlk", n + 1));
+        if let Err(e) = fs::write(&file, code) {
+            failures.push(format!("{}: cannot write example: {}", label, e));
+            continue;
+        }
+        let file_str = file.to_string_lossy().replace('\\', "/");
+        match check_pipeline(&file_str) {
+            Ok((_, _, diags)) => {
+                let errs: Vec<String> = diags
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .map(|d| format!("{}:{}: [{}] {}", d.span.line, d.span.col, d.code, d.message))
+                    .collect();
+                if !errs.is_empty() {
+                    failures.push(format!("{}: {}", label, errs.join("; ")));
+                }
+            }
+            Err(_) => failures.push(format!("{}: failed to parse", label)),
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    if json_mode {
+        let errs: Vec<String> = failures.iter().map(|m| format!("\"{}\"", json_escape_str(m))).collect();
+        println!(
+            "{{\"schema\":\"mulk.doc.test.v1\",\"ok\":{},\"examples\":{},\"failed_count\":{},\"failed\":[{}]}}",
+            failures.is_empty(),
+            examples.len(),
+            failures.len(),
+            errs.join(",")
+        );
+    } else {
+        for f in &failures {
+            eprintln!("doc-test: FAIL {}", f);
+        }
+        if failures.is_empty() {
+            println!("mulk doc --test: ok ({} example(s) checked)", examples.len());
+        } else {
+            eprintln!("mulk doc --test: {} of {} example(s) failed", failures.len(), examples.len());
+        }
+    }
+    if failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn cmd_doc(args: &[String]) -> ExitCode {
+    use mulk_ast::{
+        doc_example_blocks, extract_module_docs, first_summary_line, format_type_expr,
+        has_doc_section,
+    };
+
     let mut out_path: Option<String> = None;
-    let mut files: Vec<String> = Vec::new();
+    let mut json_mode = false;
+    let mut check_mode = false;
+    let mut test_mode = false;
+    let mut examples: Vec<(String, String)> = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -3136,31 +3216,72 @@ fn cmd_doc(args: &[String]) -> ExitCode {
                 out_path = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--json" | "--diag=json" => json_mode = true,
+            "--check" => check_mode = true,
+            "--test" => test_mode = true,
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown flag `{}` for `mulk doc`", flag);
                 return ExitCode::FAILURE;
             }
-            p => files.push(p.to_string()),
+            p => targets.push(p.to_string()),
         }
         i += 1;
     }
 
-    if files.is_empty() {
-        eprintln!("error: missing `<file.mlk>` argument for `mulk doc`");
+    if targets.is_empty() {
+        eprintln!("error: missing `<file.mlk|dir>` argument for `mulk doc`");
         return ExitCode::FAILURE;
     }
 
+    let mut files: Vec<PathBuf> = Vec::new();
+    for target in &targets {
+        collect_mlk_recursive(Path::new(target), &mut files);
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        eprintln!("error: no `.mlk` files found in target path(s)");
+        return ExitCode::FAILURE;
+    }
+
+    let mut missing_docs: Vec<String> = Vec::new();
+    let mut json_modules: Vec<String> = Vec::new();
     let mut md = String::from("# Mulk API & Capability Reference\n\n");
-    for path in &files {
-        let Ok((_src, module, _diags)) = check_pipeline(path) else {
+
+    for path_buf in &files {
+        let path = path_buf.to_string_lossy().replace('\\', "/");
+        let Ok((src, module, diags)) = check_pipeline(&path) else {
             return ExitCode::FAILURE;
         };
+        if check_mode && diags.iter().any(|d| d.severity == Severity::Error) {
+            for d in diags.iter().filter(|d| d.severity == Severity::Error) {
+                eprintln!("{}:{}:{}: [{}] {}", path, d.span.line, d.span.col, d.code, d.message);
+            }
+            return ExitCode::FAILURE;
+        }
+        let docs = extract_module_docs(&src.src, &module);
         let mod_name = module
             .path
             .as_ref()
             .map(|p| p.path.join("."))
             .unwrap_or_else(|| path.clone());
+
+        if check_mode && docs.module_doc.is_none() {
+            missing_docs.push(format!("{}: missing module `//!` docstring", path));
+        }
+        if test_mode {
+            if let Some(mdoc) = &docs.module_doc {
+                for (k, block) in doc_example_blocks(mdoc).into_iter().enumerate() {
+                    examples.push((format!("{}: module `{}` example {}", path, mod_name, k + 1), block));
+                }
+            }
+        }
+
         md.push_str(&format!("## Module `{}` (`{}`)\n\n", mod_name, path));
+        if let Some(mdoc) = &docs.module_doc {
+            md.push_str(mdoc);
+            md.push_str("\n\n");
+        }
 
         if !module.imports.is_empty() {
             md.push_str("**Imports:**\n");
@@ -3180,9 +3301,40 @@ fn cmd_doc(args: &[String]) -> ExitCode {
             md.push('\n');
         }
 
-        for item in &module.items {
+        let mut json_items: Vec<String> = Vec::new();
+        for (idx, item) in module.items.iter().enumerate() {
+            let item_doc = docs.doc_for_item(&module, idx);
+            if test_mode {
+                if let Some(d) = item_doc {
+                    for (k, block) in doc_example_blocks(d).into_iter().enumerate() {
+                        examples.push((format!("{}: `{}` example {}", path, doc_item_label(item), k + 1), block));
+                    }
+                }
+            }
+            let push_md_doc = |buf: &mut String, text: Option<&str>| {
+                if let Some(d) = text {
+                    let mut in_fence = false;
+                    for line in d.lines() {
+                        if line.trim_start().starts_with("```") {
+                            in_fence = !in_fence;
+                        }
+                        if line.is_empty() {
+                            buf.push_str("  >\n");
+                        } else if let (false, Some(heading)) = (in_fence, line.strip_prefix("# ")) {
+                            // Doc sections (`# Parameters`, `# Security`, ...) render as bold labels.
+                            buf.push_str(&format!("  > **{}**\n", heading.trim()));
+                        } else {
+                            buf.push_str(&format!("  > {}\n", line));
+                        }
+                    }
+                }
+            };
+
             match item {
                 Item::Task(t) => {
+                    if check_mode && item_doc.is_none() {
+                        missing_docs.push(format!("{}:{}: `task {}` missing `///` docstring", path, t.span.line, t.name));
+                    }
                     let allow = t
                         .allow
                         .as_ref()
@@ -3193,8 +3345,27 @@ fn cmd_doc(args: &[String]) -> ExitCode {
                         "- **`task {}`** — `memory: {}`, `allow: [{}]`\n",
                         t.name, mem, allow
                     ));
+                    push_md_doc(&mut md, item_doc);
+                    json_items.push(format!(
+                        "{{\"kind\":\"task\",\"name\":\"{}\",\"memory\":\"{}\",\"allow\":\"{}\",\"doc\":\"{}\"}}",
+                        json_escape_str(&t.name),
+                        json_escape_str(mem),
+                        json_escape_str(&allow),
+                        json_escape_str(item_doc.unwrap_or(""))
+                    ));
                 }
                 Item::Func(f) => {
+                    if check_mode && item_doc.is_none() {
+                        missing_docs.push(format!("{}:{}: `func {}` missing `///` docstring", path, f.span.line, f.name));
+                    }
+                    if let (true, Some(d)) = (check_mode, item_doc) {
+                        if f.throws.is_some() && !has_doc_section(d, "Errors") {
+                            missing_docs.push(format!("{}:{}: `func {}` throws but its docstring has no `# Errors` section", path, f.span.line, f.name));
+                        }
+                        if f.params.iter().any(|p| p.is_secret) && !has_doc_section(d, "Security") {
+                            missing_docs.push(format!("{}:{}: `func {}` takes a `secret` parameter but its docstring has no `# Security` section", path, f.span.line, f.name));
+                        }
+                    }
                     let params: Vec<String> = f
                         .params
                         .iter()
@@ -3205,71 +3376,150 @@ fn cmd_doc(args: &[String]) -> ExitCode {
                                 Some(OwnershipMode::Take) => "take ",
                                 None => "",
                             };
-                            format!("{}{}: {}", mode, p.name, p.ty.name)
+                            let sec = if p.is_secret { "secret " } else { "" };
+                            format!("{}{}{}: {}", mode, sec, p.name, format_type_expr(&p.ty))
                         })
                         .collect();
                     let ret = f
                         .return_type
                         .as_ref()
-                        .map(|r| format!(" -> {}{}", r.name, if r.optional { "?" } else { "" }))
+                        .map(|r| format!(" -> {}", format_type_expr(r)))
+                        .unwrap_or_default();
+                    let throws = f
+                        .throws
+                        .as_ref()
+                        .map(|th| format!(" throws({})", format_type_expr(th)))
                         .unwrap_or_default();
                     let allow = f
                         .allow
                         .as_ref()
                         .map(|a| a.join(", "))
                         .unwrap_or_else(|| "".to_string());
+                    let sig = format!("func {}({}){}{}", f.name, params.join(", "), ret, throws);
                     md.push_str(&format!(
-                        "- **`func {}({}){}`** — `allow: [{}]`\n",
-                        f.name,
-                        params.join(", "),
-                        ret,
-                        allow
+                        "- **`{}`** — `allow: [{}]`\n",
+                        sig, allow
+                    ));
+                    push_md_doc(&mut md, item_doc);
+                    json_items.push(format!(
+                        "{{\"kind\":\"func\",\"name\":\"{}\",\"signature\":\"{}\",\"allow\":\"{}\",\"doc\":\"{}\"}}",
+                        json_escape_str(&f.name),
+                        json_escape_str(&sig),
+                        json_escape_str(&allow),
+                        json_escape_str(item_doc.unwrap_or(""))
                     ));
                 }
                 Item::Record(r) => {
+                    if check_mode && item_doc.is_none() {
+                        missing_docs.push(format!("{}:{}: `record {}` missing `///` docstring", path, r.span.line, r.name));
+                    }
+                    let kw = if r.is_table { "table record" } else { "record" };
                     let fields: Vec<String> = r
                         .fields
                         .iter()
-                        .map(|fl| format!("{}: {}", fl.name, fl.ty.name))
+                        .map(|fl| format!("{}: {}", fl.name, format_type_expr(&fl.ty)))
                         .collect();
                     md.push_str(&format!(
-                        "- **`record {}`** — `{{ {} }}`\n",
+                        "- **`{} {}`** — `{{ {} }}`\n",
+                        kw,
                         r.name,
                         fields.join(", ")
                     ));
+                    push_md_doc(&mut md, item_doc);
+                    for fl in &r.fields {
+                        if let Some(fd) = docs.field_docs.get(&(r.name.clone(), fl.name.clone())) {
+                            md.push_str(&format!(
+                                "  - `{}: {}` — {}\n",
+                                fl.name,
+                                format_type_expr(&fl.ty),
+                                first_summary_line(fd)
+                            ));
+                        }
+                    }
+                    json_items.push(format!(
+                        "{{\"kind\":\"{}\",\"name\":\"{}\",\"doc\":\"{}\"}}",
+                        kw,
+                        json_escape_str(&r.name),
+                        json_escape_str(item_doc.unwrap_or(""))
+                    ));
                 }
                 Item::Enum(e) => {
+                    if check_mode && item_doc.is_none() {
+                        missing_docs.push(format!("{}:{}: `enum {}` missing `///` docstring", path, e.span.line, e.name));
+                    }
                     let vars: Vec<String> = e.variants.iter().map(|v| v.name.clone()).collect();
                     md.push_str(&format!(
                         "- **`enum {}`** — `{{ {} }}`\n",
                         e.name,
                         vars.join(" | ")
                     ));
+                    push_md_doc(&mut md, item_doc);
+                    for v in &e.variants {
+                        if let Some(vd) = docs.variant_docs.get(&(e.name.clone(), v.name.clone())) {
+                            md.push_str(&format!(
+                                "  - `{}` — {}\n",
+                                v.name,
+                                first_summary_line(vd)
+                            ));
+                        }
+                    }
+                    json_items.push(format!(
+                        "{{\"kind\":\"enum\",\"name\":\"{}\",\"doc\":\"{}\"}}",
+                        json_escape_str(&e.name),
+                        json_escape_str(item_doc.unwrap_or(""))
+                    ));
                 }
                 Item::Trait(tr) => {
+                    if check_mode && item_doc.is_none() {
+                        missing_docs.push(format!("{}:{}: `trait {}` missing `///` docstring", path, tr.span.line, tr.name));
+                    }
                     let meths: Vec<String> = tr.methods.iter().map(|m| m.name.clone()).collect();
                     md.push_str(&format!(
                         "- **`trait {}`** — `{{ {} }}`\n",
                         tr.name,
                         meths.join(", ")
                     ));
+                    push_md_doc(&mut md, item_doc);
+                    for m in &tr.methods {
+                        if let Some(m_doc) = docs.method_docs.get(&(tr.name.clone(), m.name.clone())) {
+                            md.push_str(&format!("  - `func {}` — {}\n", m.name, first_summary_line(m_doc)));
+                        }
+                    }
+                    json_items.push(format!(
+                        "{{\"kind\":\"trait\",\"name\":\"{}\",\"doc\":\"{}\"}}",
+                        json_escape_str(&tr.name),
+                        json_escape_str(item_doc.unwrap_or(""))
+                    ));
                 }
                 Item::Impl(im) => {
                     let hdr = match &im.trait_name {
-                        Some(tn) => format!("{} for {}", tn, im.target.name),
-                        None => im.target.name.clone(),
+                        Some(tn) => format!("{} for {}", tn, format_type_expr(&im.target)),
+                        None => format_type_expr(&im.target),
                     };
+                    let key_owner = im
+                        .trait_name
+                        .clone()
+                        .unwrap_or_else(|| im.target.name.clone());
                     let meths: Vec<String> = im.methods.iter().map(|m| m.name.clone()).collect();
                     md.push_str(&format!(
                         "- **`impl {}`** — `{{ {} }}`\n",
                         hdr,
                         meths.join(", ")
                     ));
+                    push_md_doc(&mut md, item_doc);
+                    for m in &im.methods {
+                        if let Some(m_doc) = docs.method_docs.get(&(key_owner.clone(), m.name.clone())) {
+                            md.push_str(&format!("  - `func {}` — {}\n", m.name, first_summary_line(m_doc)));
+                        }
+                    }
                 }
                 Item::Test(t) => {
                     md.push_str(&format!("- **`test {:?}`**\n", t.name));
                 }
                 Item::Route(rt) => {
+                    if check_mode && item_doc.is_none() {
+                        missing_docs.push(format!("{}:{}: `route {} {}` missing `///` docstring", path, rt.span.line, rt.method, rt.path));
+                    }
                     md.push_str(&format!(
                         "- **`{}{} {}`** — allow: `[{}]`\n",
                         if rt.durable { "durable " } else { "" },
@@ -3277,20 +3527,70 @@ fn cmd_doc(args: &[String]) -> ExitCode {
                         rt.path,
                         rt.allow.as_deref().unwrap_or(&[]).join(", ")
                     ));
+                    push_md_doc(&mut md, item_doc);
                 }
             }
         }
         md.push('\n');
+        json_modules.push(format!(
+            "{{\"module\":\"{}\",\"path\":\"{}\",\"doc\":\"{}\",\"items\":[{}]}}",
+            json_escape_str(&mod_name),
+            json_escape_str(&path),
+            json_escape_str(docs.module_doc.as_deref().unwrap_or("")),
+            json_items.join(",")
+        ));
     }
 
+    if test_mode {
+        return run_doc_examples(&examples, json_mode);
+    }
+
+    if check_mode {
+        if json_mode {
+            let errs: Vec<String> = missing_docs
+                .iter()
+                .map(|m| format!("\"{}\"", json_escape_str(m)))
+                .collect();
+            println!(
+                "{{\"schema\":\"mulk.doc.check.v1\",\"ok\":{},\"checked_files\":{},\"missing_count\":{},\"missing\":[{}]}}",
+                missing_docs.is_empty(),
+                files.len(),
+                missing_docs.len(),
+                errs.join(",")
+            );
+        } else if !missing_docs.is_empty() {
+            for m in &missing_docs {
+                eprintln!("doc-check: {}", m);
+            }
+            eprintln!("mulk doc --check: {} missing docstring(s) across {} file(s)", missing_docs.len(), files.len());
+        } else {
+            println!("mulk doc --check: ok ({} file(s) documented)", files.len());
+        }
+        return if missing_docs.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let rendered = if json_mode {
+        format!(
+            "{{\"schema\":\"mulk.doc.v1\",\"module_count\":{},\"modules\":[{}]}}\n",
+            json_modules.len(),
+            json_modules.join(",")
+        )
+    } else {
+        md
+    };
+
     if let Some(out_file) = out_path {
-        if let Err(e) = fs::write(&out_file, &md) {
+        if let Err(e) = fs::write(&out_file, &rendered) {
             eprintln!("error: failed to write `{}`: {}", out_file, e);
             return ExitCode::FAILURE;
         }
         println!("generated docs -> {}", out_file);
     } else {
-        print!("{}", md);
+        print!("{}", rendered);
     }
     ExitCode::SUCCESS
 }

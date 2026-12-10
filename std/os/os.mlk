@@ -1,10 +1,12 @@
-// std/os/os.mlk
-// OS, CLI Arguments, Hostname, Platform, Environment & Process Runtime (`std.os.os`)
+//! `std.os.os` — CLI arguments, working directory, hostname, PID, OS/arch metadata, and process control.
+//!
+//! Environment and filesystem inspection require explicit `allow: [env]` / `allow: [fs]`.
 module std.os.os
 
 import c "std/os/os_rt.h"
 import hal.{env, fs}
 
+/// Returns total command-line argument count (`argc`).
 func osArgsCount() -> i64
     memory: noHeap
     allow: [env]
@@ -12,6 +14,7 @@ func osArgsCount() -> i64
     return mulk_os_args_count() + (env - env)
 }
 
+/// Returns CLI argument at zero-based `index`, or `""` when out of bounds.
 func osArg(index: i64) -> str
     memory: noHeap
     allow: [env]
@@ -20,6 +23,7 @@ func osArg(index: i64) -> str
     return mulk_os_arg_at(index)
 }
 
+/// Returns the current working directory path (`allow: [fs]`).
 func osCwd() -> str
     memory: noHeap
     allow: [fs]
@@ -28,6 +32,7 @@ func osCwd() -> str
     return mulk_os_cwd()
 }
 
+/// Returns the machine network hostname (`allow: [env]`).
 func osHostname() -> str
     memory: noHeap
     allow: [env]
@@ -36,6 +41,7 @@ func osHostname() -> str
     return mulk_os_hostname()
 }
 
+/// Returns the current OS process identifier (`PID`).
 func osPid() -> i64
     memory: noHeap
     allow: [env]
@@ -43,6 +49,7 @@ func osPid() -> i64
     return mulk_os_pid() + (env - env)
 }
 
+/// Returns normalized host OS string (`macos`, `linux`, `windows`).
 func osPlatform() -> str
     memory: noHeap
     allow: []
@@ -50,6 +57,7 @@ func osPlatform() -> str
     return mulk_os_platform()
 }
 
+/// Returns normalized host CPU architecture (`arm64`, `x86_64`, etc.).
 func osArch() -> str
     memory: noHeap
     allow: []
@@ -57,6 +65,7 @@ func osArch() -> str
     return mulk_os_arch()
 }
 
+/// Sets process environment variable `key = value` (`0` on success, `allow: [env]`).
 func osSetEnv(key: str, value: str) -> i64
     memory: noHeap
     allow: [env]
@@ -64,6 +73,7 @@ func osSetEnv(key: str, value: str) -> i64
     return mulk_os_set_env(key, value) + (env - env)
 }
 
+/// Executes shell `command` synchronously and returns exit code (`allow: [env, fs]`).
 func osExecStatus(command: str) -> i64
     memory: noHeap
     allow: [env, fs]
@@ -71,6 +81,7 @@ func osExecStatus(command: str) -> i64
     return mulk_os_exec_status(command) + (env - env) + (fs - fs)
 }
 
+/// Terminates the process immediately with exit status `code`.
 func osExit(code: i64) -> i64
     memory: noHeap
     allow: [env]

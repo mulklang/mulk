@@ -1,9 +1,9 @@
-// std/fmt/columnar.mlk
-// Zero-Heap Columnar Analytics & ML Weights: HuggingFace Safetensors & Arrow IPC Streams
+//! `std.fmt.columnar` — Zero-heap HuggingFace `safetensors` weight packing & Arrow IPC (`ARROW1`) analytics.
 module std.fmt.columnar
 
 import c "std/fmt/columnar_rt.h"
 
+/// Packs four `f32` tensor weights into a HuggingFace `safetensors` binary frame hex string.
 func stPackF32Weights4Hex(tensorName: str, w0: f64, w1: f64, w2: f64, w3: f64, rows: i64, cols: i64) -> str
     memory: noHeap
     allow: []
@@ -11,6 +11,7 @@ func stPackF32Weights4Hex(tensorName: str, w0: f64, w1: f64, w2: f64, w3: f64, r
     return mulk_st_pack_f32_4_hex(tensorName, w0, w1, w2, w3, rows, cols)
 }
 
+/// Extracts the JSON metadata header from a hex-encoded `safetensors` payload.
 func stReadHeaderJsonHex(hex: str) -> str
     memory: noHeap
     allow: []
@@ -18,6 +19,7 @@ func stReadHeaderJsonHex(hex: str) -> str
     return mulk_st_read_header_json_hex(hex)
 }
 
+/// Reads IEEE-754 `f32` weight element `elemIdx` from a hex-encoded `safetensors` buffer.
 func stReadF32AtHex(hex: str, elemIdx: i64) -> f64
     memory: noHeap
     allow: []
@@ -25,6 +27,7 @@ func stReadF32AtHex(hex: str, elemIdx: i64) -> f64
     return mulk_st_read_f32_at_hex(hex, elemIdx)
 }
 
+/// Computes the dot product of `count` `f32` weights across two hex-encoded `safetensors` buffers.
 func stDotF32Hex(hexA: str, hexB: str, count: i64) -> f64
     memory: noHeap
     allow: []
@@ -32,6 +35,7 @@ func stDotF32Hex(hexA: str, hexB: str, count: i64) -> f64
     return mulk_st_dot_f32_hex(hexA, hexB, count)
 }
 
+/// Opens a named zero-heap in-memory columnar table with `ncols` numeric columns.
 func colOpen(name: str, ncols: i64) -> i64
     memory: noHeap
     allow: []
@@ -39,6 +43,7 @@ func colOpen(name: str, ncols: i64) -> i64
     return mulk_col_open(name, ncols)
 }
 
+/// Appends CSV rows into columnar table `tbl` (`hasHeader != 0` skips header row), returning added count.
 func colAppendCsv(tbl: i64, csv: str, hasHeader: i64) -> i64
     memory: noHeap
     allow: []
@@ -46,6 +51,7 @@ func colAppendCsv(tbl: i64, csv: str, hasHeader: i64) -> i64
     return mulk_col_append_csv(tbl, csv, hasHeader)
 }
 
+/// Returns total row count stored in columnar table `tbl`.
 func colRowCount(tbl: i64) -> i64
     memory: noHeap
     allow: []
@@ -53,6 +59,7 @@ func colRowCount(tbl: i64) -> i64
     return mulk_col_row_count(tbl)
 }
 
+/// Computes columnar sum over zero-based column `colIdx`.
 func colSumF64(tbl: i64, colIdx: i64) -> f64
     memory: noHeap
     allow: []
@@ -60,6 +67,7 @@ func colSumF64(tbl: i64, colIdx: i64) -> f64
     return mulk_col_sum_f64(tbl, colIdx)
 }
 
+/// Computes columnar inner dot product across columns `colA` and `colB`.
 func colDotF64(tbl: i64, colA: i64, colB: i64) -> f64
     memory: noHeap
     allow: []
@@ -67,6 +75,7 @@ func colDotF64(tbl: i64, colA: i64, colB: i64) -> f64
     return mulk_col_dot_f64(tbl, colA, colB)
 }
 
+/// Serializes columnar table `tbl` into Apache Arrow IPC (`ARROW1`) wire format as hex.
 func colExportArrowIpcHex(tbl: i64) -> str
     memory: noHeap
     allow: []
@@ -74,6 +83,7 @@ func colExportArrowIpcHex(tbl: i64) -> str
     return mulk_col_export_arrow_ipc_hex(tbl)
 }
 
+/// Validates a hex-encoded Arrow IPC `ARROW1` stream and returns its row count (`< 0` on invalid).
 func colVerifyArrowIpcHex(hex: str) -> i64
     memory: noHeap
     allow: []
@@ -81,6 +91,7 @@ func colVerifyArrowIpcHex(hex: str) -> i64
     return mulk_col_verify_arrow_ipc_hex(hex)
 }
 
+/// Closes columnar table handle `tbl`.
 func colClose(tbl: i64) -> i64
     memory: noHeap
     allow: []

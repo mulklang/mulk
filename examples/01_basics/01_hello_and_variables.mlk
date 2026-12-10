@@ -1,11 +1,12 @@
-// examples/01_basics/01_hello_and_variables.mlk
-// Lesson 1.1: Modules, immutable `let` vs mutable `var`, primitives, and `hal.console`
-// Run:  mulk run examples/01_basics/01_hello_and_variables.mlk
-// Test: mulk test examples/01_basics/01_hello_and_variables.mlk
+//! Lesson 1.1: Modules, immutable `let` vs mutable `var`, primitives, and `hal.console`.
+//!
+//! Run:  `mulk run examples/01_basics/01_hello_and_variables.mlk`
+//! Test: `mulk test examples/01_basics/01_hello_and_variables.mlk`
 module examples.basics.hello_and_variables
 
 import hal.{console}
 
+/// Demonstrates immutable `let` vs mutable `var` bindings and capability-gated `console` output.
 task main
     memory: noHeap
     allow: [console]

@@ -1,10 +1,10 @@
-// std/data/sqlite.mlk
-// Zero-dependency embedded SQLite3-format persistence engine
+//! `std.data.sqlite` — Zero-dependency embedded SQLite3 persistence engine (`allow: [fs]`).
 module std.data.sqlite
 
 import c "std/data/sqlite_rt.h"
 import hal.{fs}
 
+/// Opens a file-backed or `:memory:` SQLite3 database handle.
 func sqliteOpen(path: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -12,6 +12,7 @@ func sqliteOpen(path: str) -> i64
     return mulk_sqlite_open(path) + (fs - fs)
 }
 
+/// Executes raw DDL or DML SQL statement `sql` on `db`.
 func sqliteExec(db: i64, sql: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -19,6 +20,7 @@ func sqliteExec(db: i64, sql: str) -> i64
     return mulk_sqlite_exec(db, sql) + (fs - fs)
 }
 
+/// Inserts a key/value/amount row into `table` cleanly using parameterized statements.
 func sqliteInsert(db: i64, table: str, key: str, value: str, amount: i64) -> i64
     memory: noHeap
     allow: [fs]
@@ -26,6 +28,7 @@ func sqliteInsert(db: i64, table: str, key: str, value: str, amount: i64) -> i64
     return mulk_sqlite_insert_kv(db, table, key, value, amount) + (fs - fs)
 }
 
+/// Returns total row count in `table`.
 func sqliteCount(db: i64, table: str) -> i64
     memory: noHeap
     allow: [fs]
@@ -33,6 +36,7 @@ func sqliteCount(db: i64, table: str) -> i64
     return mulk_sqlite_count_table(db, table) + (fs - fs)
 }
 
+/// Looks up the value column for `key` inside `table`.
 func sqliteFindVal(db: i64, table: str, key: str) -> str
     memory: noHeap
     allow: [fs]
@@ -40,6 +44,7 @@ func sqliteFindVal(db: i64, table: str, key: str) -> str
     return mulk_sqlite_find_val(db, table, key)
 }
 
+/// Returns the last string message/result recorded on handle `db`.
 func sqliteLastStr(db: i64) -> str
     memory: noHeap
     allow: [fs]
@@ -47,6 +52,7 @@ func sqliteLastStr(db: i64) -> str
     return mulk_sqlite_last_str(db)
 }
 
+/// Closes SQLite database handle `db`.
 func sqliteClose(db: i64) -> i64
     memory: noHeap
     allow: [fs]

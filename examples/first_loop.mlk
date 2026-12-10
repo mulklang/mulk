@@ -1,9 +1,14 @@
-// examples/first_loop.mlk
+//! 2 kHz hard real-time quadruped balance loop combining SI units, NPU fallback, and AEAD encryption.
+//!
+//! Demonstrates zero-heap execution (`every: 500.us`, `memory: noHeap`), capability isolation
+//! (`allow: [canBus, npu0, radio]`), compile-time unit math (`Radians * NmPerRad -> NewtonMeters`),
+//! deterministic fallback (`latest ... or`), and ChaCha20-Poly1305 encrypted radio dispatch.
 module robot.actuator
 
 import std.units.{Radians, NewtonMeters, NmPerRad, Microseconds}
 import hal.{canBus, npu0, radio}
 
+/// Closed-loop 500 us balance task reading joint angles, computing bounded torque, and sealing radio telemetry.
 task balanceRobot
     every: 500.us
     memory: noHeap

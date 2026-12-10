@@ -1,22 +1,37 @@
-// std/core/core.mlk
+//! `std.core` — Fundamental zero-heap containers and scalar utilities.
+//!
+//! Provides stack-friendly slice descriptors, fixed-capacity bump arenas,
+//! status results, and pure bounding helpers usable inside `memory: noHeap`
+//! and hard real-time (`every:`) tasks.
 module std.core
 
+/// Contiguous non-owning view (`ptr`, `len`) over a raw memory slice.
 record Slice {
+    /// Base byte address of the slice.
     ptr: u64
+    /// Element count stored in the slice.
     len: u64
 }
 
+/// Fixed-capacity bump allocator metadata for zero-`malloc` real-time scratchpads.
 record StaticArena {
+    /// Start address of the backing stack buffer.
     base: u64
+    /// Total byte capacity of the arena.
     capacity: u64
+    /// Number of bytes currently allocated from the arena.
     used: u64
 }
 
+/// Generic status tag for non-throwing fallible operations.
 enum Status {
+    /// Operation completed without errors.
     Ok
+    /// Operation failed with a signed status code.
     Err(i32)
 }
 
+/// Clamps `value` inclusively into `[lo, hi]` with zero heap allocations.
 func clampScalar(value: f64, lo: f64, hi: f64) -> f64
     memory: noHeap
     allow: []

@@ -1,17 +1,22 @@
-// examples/01_basics/05_enums_optionals_and_match.mlk
-// Lesson 1.5: Exhaustive `enum` matching, Optionals (`T?`), `if let`, and `latest ... or`
-// Run:  mulk run examples/01_basics/05_enums_optionals_and_match.mlk
-// Test: mulk test examples/01_basics/05_enums_optionals_and_match.mlk
+//! Lesson 1.5: Exhaustive `enum` matching, Optionals (`T?`), `if let`, and `latest ... or`.
+//!
+//! Run:  `mulk run examples/01_basics/05_enums_optionals_and_match.mlk`
+//! Test: `mulk test examples/01_basics/05_enums_optionals_and_match.mlk`
 module examples.basics.enums_optionals_and_match
 
 import hal.{console}
 
+/// Algebraic radio link state with optional RTT latency payload.
 enum LinkStatus {
+    /// Radio link disconnected.
     Offline
+    /// Handshake in progress.
     Connecting
+    /// Connected with round-trip time in milliseconds.
     Online(i64)
 }
 
+/// Maps `status` exhaustively (`[E0314]` checked) to a numeric link quality score.
 func linkScore(status: LinkStatus) -> i64
     memory: noHeap
     allow: []
@@ -19,6 +24,7 @@ func linkScore(status: LinkStatus) -> i64
     return match status { Offline => 0, Connecting => 1, Online(rtt) => 100 - rtt }
 }
 
+/// Looks up sensor port slot for `id` in `1..=4`, returning `none()` otherwise.
 func findSensorSlot(id: i64) -> i64?
     memory: noHeap
     allow: []
@@ -29,6 +35,7 @@ func findSensorSlot(id: i64) -> i64?
     return none()
 }
 
+/// Demonstrates exhaustive `match`, `if let`, and `latest ... or` unwrapping.
 task main
     memory: noHeap
     allow: [console]

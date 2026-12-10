@@ -1,9 +1,17 @@
-// std/crypto/pq.mlk
-// Branchless ChaCha20 AEAD + lightweight NTT / signature prototype wrappers (NOT production FIPS 203/204)
+//! `std.crypto.pq` — Prototype post-quantum ChaCha20 + NTT sealing wrapper.
+//!
+//! NOTE: Experimental wrapper combining branchless ChaCha20 with a lightweight NTT
+//! domain-separation helper; full FIPS 203/204 backends are tracked on `ROADMAP.md`.
 module std.crypto.pq
 
 import c "std/crypto/pq_aead_rt.h"
 
+/// Seals scalar `msg` using `secret key` and an NTT-mixed `nonce` checksum.
+///
+/// # Security
+/// Prototype only: this is **not** a FIPS 203/204 implementation and must not protect production data.
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
 func sealPostQuantum(secret key: u64, msg: u64, nonce: u64) -> u64
     memory: noHeap
     allow: []

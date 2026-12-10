@@ -1,24 +1,39 @@
-// compiler/cli.mlk
+//! `compiler.cli` — Stage-1 CLI command variants, option flags, and exit-code mapping.
 module compiler.cli
 
+/// Top-level CLI subcommand discriminant.
 enum CliCommand {
+    /// `mulk init` project scaffolding.
     Init
+    /// `mulk check` static verification.
     Check
+    /// `mulk fmt` canonical formatter.
     Fmt
+    /// `mulk build` native compilation.
     Build
+    /// `mulk run` build and execute.
     Run
+    /// `mulk clean` artifact cleanup.
     Clean
+    /// `mulk doctor` host environment diagnostics.
     Doctor
+    /// `mulk approve` supply-chain manifest check/lock.
     Approve
 }
 
+/// Parsed CLI invocation flags.
 record CliOptions {
+    /// Emit JSON diagnostics (`--diag=json`).
     diagJson: bool
+    /// Print parsed AST (`--dump-ast`).
     dumpAst: bool
+    /// Enable release optimizations and SBOM generation (`--release`).
     releaseMode: bool
+    /// Verify `Mulk.lock` strictly.
     verifyLock: bool
 }
 
+/// Returns `true` when `cmdTag` requires a `Mulk.toml` manifest (`Approve(7)`).
 func commandRequiresManifest(cmdTag: u8) -> bool
     memory: noHeap
     allow: []
@@ -27,6 +42,7 @@ func commandRequiresManifest(cmdTag: u8) -> bool
     return cmdTag == 7
 }
 
+/// Converts compiler error count into POSIX process exit status (`0` or `1`).
 func exitCodeFromErrors(errorCount: u32) -> i32
     memory: noHeap
     allow: []

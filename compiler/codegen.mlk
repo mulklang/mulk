@@ -1,20 +1,31 @@
-// compiler/codegen.mlk
+//! `compiler.codegen` — Stage-1 target architecture metadata and code-size estimation helpers.
 module compiler.codegen
 
+/// Supported native compilation targets.
 enum TargetArch {
+    /// 64-bit x86 (`amd64`).
     X86_64
+    /// 64-bit ARM (`aarch64`).
     Arm64
+    /// 64-bit RISC-V (`rv64gc`).
     RiscV64
+    /// ARM Cortex-M Thumb-2 (`thumbv8m`).
     ThumbV8M
 }
 
+/// Codegen unit verification and emission summary.
 record CodegenUnit {
+    /// Target CPU ISA.
     arch: TargetArch
+    /// Whether `memory: noHeap` verification succeeded.
     noHeapVerified: bool
+    /// Static WCET cycle/nanosecond budget.
     wcetBudgetNs: u64
+    /// Total emitted machine code byte count.
     emittedBytes: u64
 }
 
+/// Returns `true` when `archTag == 3` (`ThumbV8M` bare-metal microcontroller target).
 func isEmbeddedTarget(archTag: u8) -> bool
     memory: noHeap
     allow: []
@@ -22,6 +33,7 @@ func isEmbeddedTarget(archTag: u8) -> bool
     return archTag == 3
 }
 
+/// Estimates fixed-width 32-bit instruction stream byte size (`instrCount * 4`).
 func estimateCodeBytes(instrCount: u32) -> u64
     memory: noHeap
     allow: []

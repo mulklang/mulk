@@ -1,9 +1,11 @@
-// std/core/str.mlk
-// Pure zero-heap string and scalar parsing helpers (`allow: []`)
+//! `std.core.str` — Pure zero-heap string and scalar parsing primitives.
+//!
+//! All helpers operate deterministically in `memory: noHeap` with `allow: []`.
 module std.core.str
 
 import c "std/core/str_rt.h"
 
+/// Returns the byte length of `s`.
 func strLen(s: str) -> i64
     memory: noHeap
     allow: []
@@ -11,6 +13,7 @@ func strLen(s: str) -> i64
     return mulk_str_len(s)
 }
 
+/// Returns `true` when `a` and `b` have identical byte sequences.
 func strEq(a: str, b: str) -> bool
     memory: noHeap
     allow: []
@@ -18,6 +21,7 @@ func strEq(a: str, b: str) -> bool
     return mulk_str_eq(a, b)
 }
 
+/// Returns `true` when `sub` occurs anywhere inside `s`.
 func strContains(s: str, sub: str) -> bool
     memory: noHeap
     allow: []
@@ -25,6 +29,7 @@ func strContains(s: str, sub: str) -> bool
     return mulk_str_contains(s, sub)
 }
 
+/// Returns `true` when `s` starts with `prefix`.
 func strStartsWith(s: str, prefix: str) -> bool
     memory: noHeap
     allow: []
@@ -32,6 +37,7 @@ func strStartsWith(s: str, prefix: str) -> bool
     return mulk_str_starts_with(s, prefix)
 }
 
+/// Parses `s` as a signed 64-bit integer, returning `fallback` if invalid.
 func parseI64(s: str, fallback: i64) -> i64
     memory: noHeap
     allow: []
@@ -39,6 +45,7 @@ func parseI64(s: str, fallback: i64) -> i64
     return mulk_parse_i64(s, fallback)
 }
 
+/// Parses `s` as an IEEE-754 double (`f64`), returning `fallback` if invalid.
 func parseF64(s: str, fallback: f64) -> f64
     memory: noHeap
     allow: []

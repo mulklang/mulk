@@ -1,16 +1,20 @@
-// std/net/quic.mlk
-// Encrypted telemetry + non-blocking POSIX UDP loopback transport (`std.net.quic`)
+//! `std.net.quic` — Zero-heap encrypted QUIC frame headers and non-blocking POSIX UDP transport (`allow: [net]`).
 module std.net.quic
 
 import c "std/net/quic_rt.h"
 import hal.{net}
 
+/// Minimal QUIC stream frame header descriptor.
 record QuicFrameHeader {
+    /// Bidirectional/unidirectional QUIC stream ID.
     streamId: u64
+    /// Payload byte count.
     payloadLen: u32
+    /// Whether AEAD payload encryption is active.
     encrypted: bool
 }
 
+/// Sends an encrypted scalar telemetry `sealedFrame` over the `net` capability sink.
 func sendEncryptedTelemetry(sealedFrame: u64)
     memory: noHeap
     allow: [net]
@@ -18,12 +22,14 @@ func sendEncryptedTelemetry(sealedFrame: u64)
     send sealedFrame to net
 }
 
+/// Binds a non-blocking UDP socket on `127.0.0.1:<port>` (`0` selects an ephemeral port).
 func udpBindLocal(port: i64) -> i64
     allow: [net]
 {
     return mulk_udp_bind_local(port + (net - net))
 }
 
+/// Returns the local UDP port bound to socket descriptor `fd`.
 func udpBoundPort(fd: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -31,6 +37,7 @@ func udpBoundPort(fd: i64) -> i64
     return mulk_udp_bound_port(fd)
 }
 
+/// Sends UDP datagram `msg` to `127.0.0.1:<port>` via bound socket `fd`.
 func udpSendLocal(fd: i64, port: i64, msg: str) -> i64
     memory: noHeap
     allow: [net]
@@ -38,12 +45,14 @@ func udpSendLocal(fd: i64, port: i64, msg: str) -> i64
     return mulk_udp_send_local(fd, port, msg)
 }
 
+/// Receives a UDP datagram from `fd`, waiting up to `timeoutMs` milliseconds.
 func udpRecvLocal(fd: i64, timeoutMs: i64) -> str
     allow: [net]
 {
     return mulk_udp_recv_local(fd, timeoutMs)
 }
 
+/// Closes UDP socket descriptor `fd`, returning `0`.
 func udpClose(fd: i64) -> i64
     memory: noHeap
     allow: [net]

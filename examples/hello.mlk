@@ -1,8 +1,9 @@
-// examples/hello.mlk
+//! Minimal One-Sight Mulk program printing a greeting to `hal.console`.
 module examples.hello
 
 import hal.console
 
+/// Entry task printing `"Hello World from Mulk v0.1"` under `memory: noHeap` and `allow: [console]`.
 task main
     memory: noHeap
     allow: [console]

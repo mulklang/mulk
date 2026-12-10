@@ -1,11 +1,42 @@
-// std/net/auth.mlk
-// Zero-trust OIDC/JWT HS256 & Asymmetric RS256/ES256 JWKS Cryptographic Verification (`std.net.auth`)
+//! `std.net.auth` — Constant-time RFC 7519 JWT (HS256) and asymmetric OIDC RS256/ES256 JWKS verification.
+//!
+//! Signature verification against inline keys or JWKS JSON is pure (`allow: []`);
+//! remote JWKS fetching requires `allow: [net]`.
 module std.net.auth
 
 import c "std/net/http3_uring_rt.h"
 import c "std/net/jwks_rt.h"
 import hal.{net}
 
+/// Verifies an HS256 bearer JWT `token` against `secret key` in constant time (`1` = valid, `0` = invalid).
+///
+/// # Parameters
+/// - `token`: the compact JWT (`header.payload.signature`) from the request.
+/// - `key`: the shared HS256 signing key.
+///
+/// # Returns
+/// `1` when the signature is valid for `key`, otherwise `0` (including malformed tokens).
+///
+/// # Security
+/// The signature comparison runs in constant time. Only the signature is checked: validate `exp`,
+/// `iss` and `aud` claims yourself, or use `verifyJwtRsaJwk` for asymmetric tokens.
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
+///
+/// # Example
+/// ```mulk
+/// module demo.auth
+///
+/// import std.net.auth
+///
+/// test "rejects a token signed with another key"
+///     allow: []
+/// {
+///     let tok = signJwtHs256("{\"alg\":\"HS256\"}", "{\"sub\":\"node-1\"}", "key-a")
+///     assertEq(verifyBearerToken(tok, "key-a"), 1)
+///     assertEq(verifyBearerToken(tok, "key-b"), 0)
+/// }
+/// ```
 func verifyBearerToken(token: str, secret key: str) -> i64
     memory: noHeap
     allow: []
@@ -13,6 +44,28 @@ func verifyBearerToken(token: str, secret key: str) -> i64
     return mulk_auth_verify_bearer_hs256(token, key)
 }
 
+/// Signs an RFC 7519 HS256 JWT from JSON header and payload strings using `secret key`.
+///
+/// # Returns
+/// The compact token `base64url(header).base64url(payload).base64url(signature)`.
+///
+/// # Security
+/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
+/// sending it to a console, file or network sink (`E0510`).
+///
+/// # Example
+/// ```mulk
+/// module demo.sign
+///
+/// import std.net.auth
+///
+/// test "signed tokens verify"
+///     allow: []
+/// {
+///     let tok = signJwtHs256("{\"alg\":\"HS256\"}", "{\"sub\":\"node-1\"}", "key-a")
+///     assertEq(verifyBearerToken(tok, "key-a"), 1)
+/// }
+/// ```
 func signJwtHs256(headerJson: str, payloadJson: str, secret key: str) -> str
     memory: noHeap
     allow: []
@@ -20,6 +73,7 @@ func signJwtHs256(headerJson: str, payloadJson: str, secret key: str) -> str
     return mulk_auth_sign_jwt_hs256(headerJson, payloadJson, key)
 }
 
+/// Verifies an asymmetric RS256 JWT against Base64URL RSA `(nB64Url, eB64Url)` JWK and `iss`/`aud` claims.
 func verifyJwtRsaJwk(token: str, nB64Url: str, eB64Url: str, expectedIss: str, expectedAud: str) -> i64
     memory: noHeap
     allow: []
@@ -27,6 +81,7 @@ func verifyJwtRsaJwk(token: str, nB64Url: str, eB64Url: str, expectedIss: str, e
     return mulk_auth_verify_jwt_rsa_jwk(token, nB64Url, eB64Url, expectedIss, expectedAud)
 }
 
+/// Verifies an asymmetric ES256 (P-256) JWT against `(xB64Url, yB64Url)` EC JWK coordinates and `iss`/`aud`.
 func verifyJwtEcP256Jwk(token: str, xB64Url: str, yB64Url: str, expectedIss: str, expectedAud: str) -> i64
     memory: noHeap
     allow: []
@@ -34,6 +89,7 @@ func verifyJwtEcP256Jwk(token: str, xB64Url: str, yB64Url: str, expectedIss: str
     return mulk_auth_verify_jwt_ec_p256_jwk(token, xB64Url, yB64Url, expectedIss, expectedAud)
 }
 
+/// Verifies an OIDC JWT against a pre-fetched JWKS JSON document matching `kid`, `iss`, and `aud`.
 func verifyOidcWithJwksJson(token: str, jwksJson: str, expectedIss: str, expectedAud: str) -> i64
     memory: noHeap
     allow: []
@@ -41,6 +97,7 @@ func verifyOidcWithJwksJson(token: str, jwksJson: str, expectedIss: str, expecte
     return mulk_auth_verify_oidc_jwks_json(token, jwksJson, expectedIss, expectedAud)
 }
 
+/// Fetches an OIDC provider JWKS document from `jwksUrl` (`allow: [net]`) and verifies `token`.
 func verifyOidcFromJwksUrl(token: str, jwksUrl: str, expectedIss: str, expectedAud: str) -> i64
     allow: [net]
 {

@@ -1,11 +1,12 @@
-// examples/01_basics/03_control_flow_and_loops.mlk
-// Lesson 1.3: `if`/`else`, `for` bounded ranges, `while`/`break`/`continue`, and checked math
-// Run:  mulk run examples/01_basics/03_control_flow_and_loops.mlk
-// Test: mulk test examples/01_basics/03_control_flow_and_loops.mlk
+//! Lesson 1.3: `if`/`else`, `for` bounded ranges, `while`/`break`/`continue`, and checked math.
+//!
+//! Run:  `mulk run examples/01_basics/03_control_flow_and_loops.mlk`
+//! Test: `mulk test examples/01_basics/03_control_flow_and_loops.mlk`
 module examples.basics.control_flow_and_loops
 
 import hal.{console}
 
+/// Maps battery charge percentage `pct` into `"full"`, `"nominal"`, or `"low"`.
 func classifyBattery(pct: i64) -> Text
     memory: noHeap
     allow: []
@@ -21,6 +22,7 @@ func classifyBattery(pct: i64) -> Text
     }
 }
 
+/// Sums integers strictly below `limitVal` inside `[0, 5)` using a statically bounded loop.
 func sumRange(limitVal: i64) -> i64
     memory: noHeap
     allow: []
@@ -34,6 +36,7 @@ func sumRange(limitVal: i64) -> i64
     return acc
 }
 
+/// Computes the first multiple of `step` strictly above `threshold` using `while` + `continue`/`break`.
 func firstMultipleAbove(threshold: i64, step: i64) -> i64
     allow: []
 {
@@ -49,6 +52,7 @@ func firstMultipleAbove(threshold: i64, step: i64) -> i64
     return cur
 }
 
+/// Runs control-flow and explicit `saturatingAdd` demonstrations.
 task main
     allow: [console]
 {

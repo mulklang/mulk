@@ -1,10 +1,10 @@
-// std/net/reactor.mlk
-// Non-blocking OS-adaptive event loop (`kqueue` / `io_uring` / `epoll`)
+//! `std.net.reactor` — OS-adaptive non-blocking event loop (`kqueue` on macOS, `io_uring` / `epoll` on Linux).
 module std.net.reactor
 
 import c "std/net/reactor_rt.h"
 import hal.{net}
 
+/// Opens an OS kernel event reactor instance, returning its handle.
 func reactorOpen() -> i64
     memory: noHeap
     allow: [net]
@@ -12,6 +12,7 @@ func reactorOpen() -> i64
     return mulk_reactor_open() + (net - net)
 }
 
+/// Polls timer and readiness events on `handle` for up to `timeoutMs` milliseconds.
 func reactorPollTimerMs(handle: i64, timeoutMs: i64) -> i64
     memory: noHeap
     allow: [net]
@@ -19,6 +20,7 @@ func reactorPollTimerMs(handle: i64, timeoutMs: i64) -> i64
     return mulk_reactor_timer_ms(handle, timeoutMs) + (net - net)
 }
 
+/// Returns the active OS event-loop backend string (`kqueue`, `io_uring`, or `epoll`).
 func reactorBackendName(handle: i64) -> str
     memory: noHeap
     allow: [net]
@@ -26,6 +28,7 @@ func reactorBackendName(handle: i64) -> str
     return mulk_reactor_backend_name(handle)
 }
 
+/// Closes OS kernel reactor `handle`.
 func reactorClose(handle: i64) -> i64
     memory: noHeap
     allow: [net]

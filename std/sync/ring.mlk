@@ -1,15 +1,22 @@
-// std/sync/ring.mlk
-// Lock-free atomic SPSC ring buffer (`std.sync`) backed by C11 stdatomic primitives
+//! `std.sync` — Lock-free C11 `_Atomic` Single-Producer / Single-Consumer (SPSC) ring buffer.
+//!
+//! Designed for wait-free, zero-allocation telemetry handoff between real-time control
+//! tasks and background threads.
 module std.sync
 
 import c "std/sync/ring_rt.h"
 
+/// Ring buffer index header (`head`, `tail`, `capacity`).
 record SpscHeader {
+    /// Producer write cursor.
     head: u64
+    /// Consumer read cursor.
     tail: u64
+    /// Fixed power-of-two/bounded slot count.
     capacity: u64
 }
 
+/// Computes the wrapped next slot index modulo `capacity`.
 func ringNextIndex(index: u64, capacity: u64) -> u64
     memory: noHeap
     allow: []
@@ -21,6 +28,7 @@ func ringNextIndex(index: u64, capacity: u64) -> u64
     return next
 }
 
+/// Allocates/opens an SPSC ring buffer handle (`> 0` on success).
 func ringOpen() -> i64
     memory: noHeap
     allow: []
@@ -28,6 +36,7 @@ func ringOpen() -> i64
     return mulk_sync_ring_open()
 }
 
+/// Pushes scalar `val` without blocking; returns `false` if the ring is full.
 func ringPush(handle: i64, val: i64) -> bool
     memory: noHeap
     allow: []
@@ -35,6 +44,7 @@ func ringPush(handle: i64, val: i64) -> bool
     return mulk_sync_ring_push(handle, val)
 }
 
+/// Pops the oldest scalar from `handle`, returning `fallback` immediately if empty.
 func ringPop(handle: i64, fallback: i64) -> i64
     memory: noHeap
     allow: []
@@ -42,6 +52,7 @@ func ringPop(handle: i64, fallback: i64) -> i64
     return mulk_sync_ring_pop(handle, fallback)
 }
 
+/// Returns the current queued item count in `handle`.
 func ringLen(handle: i64) -> i64
     memory: noHeap
     allow: []
@@ -49,6 +60,7 @@ func ringLen(handle: i64) -> i64
     return mulk_sync_ring_len(handle)
 }
 
+/// Releases SPSC ring buffer `handle`, returning `0`.
 func ringClose(handle: i64) -> i64
     memory: noHeap
     allow: []
