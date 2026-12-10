@@ -27,4 +27,4 @@ cargo build --manifest-path stage0/Cargo.toml -p mulk_cli
 
 ## Licensing
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Mulk by you is dual-licensed under **Apache-2.0 OR MIT** ([LICENSE](LICENSE)) without additional terms.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Mulk by you is dual-licensed under **Apache-2.0 OR MIT** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)) without additional terms.

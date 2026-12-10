@@ -43,7 +43,7 @@ Initialize the `mulklang` monorepo with clean separation between the temporary S
 ```text
 mulklang/
 ├── ROADMAP.md                    # This master plan
-├── LICENSE                       # Permissive dual license (Apache-2.0 / MIT)
+├── LICENSE-APACHE / LICENSE-MIT  # Permissive dual license (Apache-2.0 OR MIT)
 ├── spec/
 │   ├── 00-constitutional-laws.md # Frozen language rules & keyword table
 │   ├── 01-lexical-and-syntax.md  # UTF-8 lexer, EBNF grammar, One-Sight syntax

@@ -547,4 +547,4 @@ If Mulk is useful to you, ⭐ **star the repository** — it helps other enginee
 
 ## License
 
-Dual-licensed under Apache-2.0 or MIT, at your option ([LICENSE](LICENSE), [LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).
+Dual-licensed under Apache-2.0 or MIT, at your option ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT)).

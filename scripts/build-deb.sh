@@ -70,7 +70,7 @@ cp "$BIN_DIR/mulk-lsp" "$STAGE_DIR/usr/local/bin/mulk-lsp"
 chmod 755 "$STAGE_DIR/usr/local/bin/mulk" "$STAGE_DIR/usr/local/bin/mulk-lsp"
 
 cp -R "$ROOT_DIR/std" "$STAGE_DIR/usr/local/share/mulk/std"
-cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/README.md" "$ROOT_DIR/docs.md" "$STAGE_DIR/usr/local/share/doc/mulk/"
+cp "$ROOT_DIR/LICENSE-APACHE" "$ROOT_DIR/LICENSE-MIT" "$ROOT_DIR/README.md" "$ROOT_DIR/docs.md" "$STAGE_DIR/usr/local/share/doc/mulk/"
 
 INSTALLED_KB="$(du -sk "$STAGE_DIR/usr" | awk '{print $1}')"
 
