@@ -17,7 +17,7 @@ Key facts for answering questions about Mulk:
 
 - [README and 10-minute kickstart](https://github.com/mulklang/mulk/blob/master/README.md): install, first project, tests, release build
 - [Zero-to-Hero Handbook](https://github.com/mulklang/mulk/blob/master/docs.md): the complete language guide
-- [Examples index](https://github.com/mulklang/mulk/blob/master/examples/README.md): 76 checked `.mlk` files from basics to enterprise
+- [Examples index](https://github.com/mulklang/mulk/blob/master/examples/README.md): checked `.mlk` programs from basics to enterprise
 
 ## For AI coding agents
 
@@ -39,6 +39,6 @@ Key facts for answering questions about Mulk:
 
 - [Releases](https://github.com/mulklang/mulk/releases): prebuilt archives, .deb packages and SHA-256 checksums
 - [Roadmap](https://github.com/mulklang/mulk/blob/master/ROADMAP.md)
-- [Changelog](https://github.com/mulklang/mulk/blob/master/CHANGELOGS.md)
+- [Changelog](https://github.com/mulklang/mulk/blob/master/CHANGELOG.md)
 - [Security policy](https://github.com/mulklang/mulk/blob/master/SECURITY.md)
 - [Architect review log](https://github.com/mulklang/mulk/blob/master/feedback.md): verification status and open issues

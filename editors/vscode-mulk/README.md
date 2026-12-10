@@ -70,7 +70,7 @@ task balanceRobot
 
 - **2 kHz Hard Real-Time Control Loop (`mulk bench`):** `0 ns` P50 · `42 ns` P99 · `19.9 ns` jitter vs C/pthread ROS 2 baseline (`83 ns` P50 · `166 ns` P99).
 - **Zero-Heap `mulk.schema` Throughput (`--release`):** ~5.3M JSON Schema validations/sec · ~12.9M dual Form+`@wire` pairs/sec · ~285M constant-time `ctSelect`+AEAD ops/sec.
-- **Verification Coverage:** Stage-0 workspace & adversarial tests (`architect_probes` 57/57, `dod_v01` 48/48, `mulk_lsp` 7/7) · `76/76` example files passing `mulk ci examples` · `9/9` native `tests/*.mlk` suites · `114/114` `guarantee_rover/verify.sh` proofs & LLVM differential parity.
+- **Verification Coverage:** Stage-0 workspace & adversarial tests (`architect_probes`, `dod_v01`, `mulk_lsp` workspace tests) · every example passing `mulk ci examples` · native `tests/*.mlk` suites · `guarantee_rover/verify.sh` proofs & LLVM differential parity. Per-release results are in [CHANGELOG.md](../../CHANGELOG.md).
 
 ---
 
@@ -95,8 +95,8 @@ task balanceRobot
 
 - **[Project README](../../README.md)** — Overview, architecture, benchmarks, and install guide
 - **[Zero-to-Hero Handbook](../../docs.md)** — Complete learning path with C++20/ROS2, Rust, Zig, Go, Python & TypeScript comparisons
-- **[The Mulk Book](../../book/README.md)** — Edition `2027` LTS chapters & migration guides
-- **[70 Workspace Examples & 6 Demo Projects](../../examples/README.md)** — Progressive 4-tier curriculum (`01_basics`..`04_enterprise`), 7 dedicated domain blueprints (`05_domains/` covering Web Framework, Databases, Queues/BullMQ, IoT, AI, Infra & Cloud), FinTech Clearing Hub, Autonomous Drone Fleet, AI RAG Gateway, Hybrid NoSQL+VectorDB App, Web Search & Fetch Engine, and `guarantee_rover`
+- **[The Mulk Book](../../book/README.md)** — Edition `2027` chapters & migration guides
+- **[Workspace Examples & Demo Projects](../../examples/README.md)** — Progressive 4-tier curriculum (`01_basics`..`04_enterprise`), 7 dedicated domain blueprints (`05_domains/` covering Web Framework, Databases, Queues/BullMQ, IoT, AI, Infra & Cloud), FinTech Clearing Hub, Autonomous Drone Fleet, AI RAG Gateway, Hybrid NoSQL+VectorDB App, Web Search & Fetch Engine, and `guarantee_rover`
 
 ---
 

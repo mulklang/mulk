@@ -181,6 +181,7 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | Arithmetic | `+ - * /` trap on overflow · `wrappingAdd`, `saturatingAdd`, `checkedAdd` | `INT64_MIN / -1` traps; `INT64_MIN % -1 == 0`. |
 | Output | `send value to console` / `to radio` / `to canBus` | Sink must be in `allow:`. |
 | Tests | `test "name" \n allow: [] { assert(x) \n assertEq(a, b) }` | Run with `mulk test`. |
+| Doc comments | `//!` file header · `///` one-sentence summary, then `# Parameters` / `# Returns` / `# Errors` / `# Traps` / `# Security` / `# Example` | `throws` needs `# Errors`; `secret` params need `# Security`. `mulk doc --check` and `mulk doc --test` enforce it ([spec/01 §1.1](spec/01-lexical-and-syntax.md#11-doc-comment-standard)). |
 | C FFI | `@wcet(ns: 300) import c "my.h"` · trusted `import c "std/robot/shm_ring.h"` | Needs `ffi` in `allow:` (`E0501`). Your own headers need `@wcet` when called from `every:` code (`E0407`). |
 | Memory policy | `memory: noHeap` · `memory: arena` · `memory: heap` (header clause, not on `test`) | Unknown name → `E0408`. Heap work in `noHeap`/`every:` → `E0401`. |
 | Owned heap value | `let p = Own.new(Node { ... })` · `Own.free(p)` · field `next: Own<Node>?` | `Own.free(p)` moves `p`: any later use or a second free → `E0301` (P0-24 fixed). |
