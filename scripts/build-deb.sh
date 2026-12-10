@@ -50,7 +50,11 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   cargo build --manifest-path "$ROOT_DIR/stage0/Cargo.toml" --release --workspace "${CARGO_TARGET_ARGS[@]}"
 fi
 
-PKG_BASENAME="mulk_${DEB_VERSION}_${ARCH}"
+# File name uses only characters GitHub keeps in release asset names (it rewrites `~` to `.`,
+# which broke `sha256sum -c` against our .sha256 files). The control `Version:` keeps `~` so
+# dpkg still orders pre-releases before the final release.
+FILE_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '-')"
+PKG_BASENAME="mulk_${FILE_VERSION}_${ARCH}"
 STAGE_DIR="$OUT_DIR/${PKG_BASENAME}_root"
 DEB_PATH="$OUT_DIR/${PKG_BASENAME}.deb"
 
