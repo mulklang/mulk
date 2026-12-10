@@ -25,6 +25,29 @@
 #define MULK_OTEL_UNUSED
 #endif
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+/* Wall-clock time in nanoseconds since the Unix epoch. MinGW's msvcrt runtime has no
+   timespec_get/TIME_UTC, so Windows reads the system FILETIME (100 ns ticks since 1601). */
+static inline uint64_t mulk_otel_unix_nanos(void) {
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_delta = 116444736000000000ULL; /* 1601-01-01 to 1970-01-01 in 100 ns ticks */
+    return ticks > epoch_delta ? (ticks - epoch_delta) * 100ULL : 0ULL;
+#else
+    struct timespec ts;
+    (void)timespec_get(&ts, TIME_UTC);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
 static inline void mulk_otel_json_escape(const char* src, char* dst, size_t cap) {
     size_t w = 0u;
     if (!src) src = "";
@@ -67,9 +90,7 @@ MULK_OTEL_UNUSED static inline int64_t mulk_otel_export_span(
     mulk_otel_json_escape(service && service[0] ? service : "mulk-service", esvc, sizeof(esvc));
     mulk_otel_json_escape(span_name && span_name[0] ? span_name : "task.exec", esp, sizeof(esp));
     mulk_otel_json_escape(trace_id && trace_id[0] ? trace_id : "00000000000000000000000000000001", tid, sizeof(tid));
-    struct timespec ts;
-    (void)timespec_get(&ts, TIME_UTC);
-    uint64_t end_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    uint64_t end_ns = mulk_otel_unix_nanos();
     uint64_t start_ns = (duration_ns > 0 && end_ns > (uint64_t)duration_ns) ? (end_ns - (uint64_t)duration_ns) : end_ns;
     snprintf(payload, sizeof(payload),
         "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"%s\"}}]},"
@@ -88,9 +109,7 @@ MULK_OTEL_UNUSED static inline int64_t mulk_otel_export_metrics(
 ) {
     char esvc[128], payload[2048];
     mulk_otel_json_escape(service && service[0] ? service : "mulk-service", esvc, sizeof(esvc));
-    struct timespec ts;
-    (void)timespec_get(&ts, TIME_UTC);
-    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    uint64_t now_ns = mulk_otel_unix_nanos();
     snprintf(payload, sizeof(payload),
         "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"%s\"}}]},"
         "\"scopeMetrics\":[{\"scope\":{\"name\":\"mulk.otel\"},\"metrics\":["

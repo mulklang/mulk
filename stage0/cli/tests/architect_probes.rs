@@ -486,7 +486,40 @@ fn pr12_pg_driver_no_sigpipe_on_auth_or_reset() {
         .args(["run", "examples/commerce_order_hub.mlk"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "commerce_order_hub crashed/failed: stderr={}", String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        // Rebuild with `--debug` (`.mlk` line mapping + crash backtrace) so a crash that only
+        // happens on one OS (for example 0xc0000005 on Windows) is located from the CI log alone.
+        let tmp = TempDir::new("pr12");
+        let dbg_bin = tmp.0.join("commerce_order_hub_dbg");
+        let dbg_build = Command::new(mulk_bin())
+            .current_dir(repo_root())
+            .args(["build", "--debug", "examples/commerce_order_hub.mlk", "-o", dbg_bin.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let dbg_report = if dbg_build.status.success() {
+            let dbg_run = Command::new(&dbg_bin).current_dir(repo_root()).output().unwrap();
+            format!(
+                "debug run status={:?}\ndebug stdout (last lines)=\n{}\ndebug stderr=\n{}",
+                dbg_run.status.code(),
+                tail_lines(&String::from_utf8_lossy(&dbg_run.stdout), 25),
+                String::from_utf8_lossy(&dbg_run.stderr)
+            )
+        } else {
+            format!("debug build failed:\n{}", String::from_utf8_lossy(&dbg_build.stderr))
+        };
+        panic!(
+            "commerce_order_hub crashed/failed: status={:?}\nstdout (last lines)=\n{}\nstderr={}\n--- {}",
+            out.status.code(),
+            tail_lines(&String::from_utf8_lossy(&out.stdout), 25),
+            String::from_utf8_lossy(&out.stderr),
+            dbg_report
+        );
+    }
+}
+
+fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
 #[test]
@@ -2462,7 +2495,9 @@ task main
     send "ORM_OK" to console
 }}
 "#,
-            db = db_path.display()
+            // Forward slashes: a Windows path such as `D:\a\_temp\...` would otherwise be
+            // read as invalid escapes (`\a`, `\_`) inside the Mulk string literal.
+            db = db_path.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();

@@ -44,11 +44,20 @@ MULK_TIME_UNUSED static inline int64_t mulk_clock_monotonic_ns(void) {
 }
 
 MULK_TIME_UNUSED static inline int64_t mulk_clock_unix_ms(void) {
+#if defined(_WIN32)
+    /* MinGW's msvcrt runtime has no timespec_get/TIME_UTC; FILETIME counts 100 ns ticks since 1601. */
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_delta = 116444736000000000ULL;
+    return ticks > epoch_delta ? (int64_t)((ticks - epoch_delta) / 10000ULL) : 0;
+#else
     struct timespec ts;
     if (timespec_get(&ts, TIME_UTC) == TIME_UTC) {
         return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
     }
     return 0;
+#endif
 }
 
 MULK_TIME_UNUSED static inline int64_t mulk_clock_sleep_ms(int64_t ms) {
