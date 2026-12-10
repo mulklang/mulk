@@ -1,0 +1,30 @@
+name: Feature / Language RFC Proposal
+description: Propose a language change, stdlib module, diagnostic, or tooling improvement aligned with Mulk's Constitutional Laws
+title: "[RFC]: "
+labels: ["enhancement", "rfc"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What limitation, safety gap, or ergonomics issue does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Plain-English Design
+      description: Show the proposed `.mlk` surface syntax, diagnostic codes, and safety/WCET impact.
+    validations:
+      required: true
+  - type: checkboxes
+    id: laws
+    attributes:
+      label: Constitutional Law Alignment (`spec/00-constitutional-laws.md`)
+      options:
+        - label: Preserves One-Sight legibility (zero macros, plain English keywords)
+          required: true
+        - label: Preserves Zero Ambient Authority (`allow: [...]` explicit)
+          required: true
+        - label: Defines compile-time diagnostics and negative `.mlk.neg` proofs
+          required: true

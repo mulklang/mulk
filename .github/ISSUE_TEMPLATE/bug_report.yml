@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a compiler, runtime, stdlib, LSP, or CLI bug in Mulk
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of what happened vs what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal `.mlk` Reproduction
+      description: Paste a minimal standalone `.mlk` file and the exact `mulk` command you ran.
+      render: swift
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Diagnostic / Terminal Output (`--diag=json` preferred)
+      render: bash
+  - type: input
+    id: version
+    attributes:
+      label: Toolchain Version (`mulk version`) & OS (`uname -a`)
+      placeholder: "mulk 0.1.0-alpha-4 on macOS 15 arm64 / Ubuntu 24.04 x86_64"
+    validations:
+      required: true

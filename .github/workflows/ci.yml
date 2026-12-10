@@ -18,11 +18,11 @@ jobs:
 
       - name: Shell script syntax & ShellCheck audit
         run: |
-          for s in scripts/*.sh examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh; do
+          for s in scripts/*.sh .githooks/pre-push examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh; do
             bash -n "$s"
           done
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S warning scripts/*.sh examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh
+            shellcheck -S warning scripts/*.sh .githooks/pre-push examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh
           fi
 
       - name: Cargo Clippy (-D warnings across workspace + all targets)

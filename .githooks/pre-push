@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Optional Mulk pre-push Git hook.
+# Enable once per clone with: git config core.hooksPath .githooks
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+exec bash "$ROOT/scripts/pre-push-check.sh"
