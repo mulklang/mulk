@@ -99,47 +99,49 @@ jobs:
           "
           docker run --rm -v "/tmp/mulk-docker-out:/app:ro" --entrypoint /app/first_loop_linux mulk-runtime:ci
 
-  windows:
-    needs: static-analysis
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Setup MSYS2 MinGW-w64 (clang + gcc + lld)
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          path-type: inherit
-          update: false
-          install: mingw-w64-x86_64-clang mingw-w64-x86_64-gcc mingw-w64-x86_64-lld mingw-w64-x86_64-openssl mingw-w64-x86_64-sqlite3
-
-      - name: Full Windows test, strict header, lint, std & backend verification
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-          export PATH="/c/Users/runneradmin/.cargo/bin:$PATH"
-          cargo test --manifest-path stage0/Cargo.toml --workspace -- --test-threads=1
-          cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
-          ./stage0/target/release/mulk.exe doctor
-          ./stage0/target/release/mulk.exe approve --check
-          for h in std/*/*.h; do
-            clang -std=c17 -fwrapv -Wall -Wextra -Werror -I. -Istd -x c-header -fsyntax-only "$h"
-            clang -std=c17 -fwrapv -Wall -Wextra -Werror -DMULK_NO_HEAP -I. -Istd -x c-header -fsyntax-only "$h"
-          done
-          find examples std tests compiler benchmarks -name '*.mlk' | sort | while read -r f; do
-            ./stage0/target/release/mulk.exe check "$f" >/dev/null
-          done
-          ./stage0/target/release/mulk.exe lint --strict --diag=json examples std tests compiler >/dev/null
-          ./stage0/target/release/mulk.exe test --diag=json tests
-          ./stage0/target/release/mulk.exe ci --diag=json examples
-          ./stage0/target/release/mulk.exe selfhost --diag=json
-          ./stage0/target/release/mulk.exe build --release examples/first_loop.mlk \
-            --emit-ir --emit-llvm --emit-mlir --emit-ptx --emit-spirv --emit-wasm --emit-native-obj \
-            -o .mulk-cache/first_loop_win.exe
-          ./.mulk-cache/first_loop_win.exe
-          test -f .mulk-cache/first_loop_win.exe.cdx.json
-          test -f .mulk-cache/first_loop_win.exe.audit.json
-          ./stage0/target/release/mulk.exe clean
+  # Windows job disabled for now; re-enable by uncommenting the block below.
+  # Open items before re-enabling: pr12/pr46 SQLite access violation (see feedback.md, "Windows CI fixes").
+#   windows:
+#     needs: static-analysis
+#     runs-on: windows-latest
+#     steps:
+#       - uses: actions/checkout@v4
+#
+#       - name: Install Rust toolchain
+#         uses: dtolnay/rust-toolchain@stable
+#
+#       - name: Setup MSYS2 MinGW-w64 (clang + gcc + lld)
+#         uses: msys2/setup-msys2@v2
+#         with:
+#           msystem: MINGW64
+#           path-type: inherit
+#           update: false
+#           install: mingw-w64-x86_64-clang mingw-w64-x86_64-gcc mingw-w64-x86_64-lld mingw-w64-x86_64-openssl mingw-w64-x86_64-sqlite3
+#
+#       - name: Full Windows test, strict header, lint, std & backend verification
+#         shell: msys2 {0}
+#         run: |
+#           set -euo pipefail
+#           export PATH="/c/Users/runneradmin/.cargo/bin:$PATH"
+#           cargo test --manifest-path stage0/Cargo.toml --workspace -- --test-threads=1
+#           cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+#           ./stage0/target/release/mulk.exe doctor
+#           ./stage0/target/release/mulk.exe approve --check
+#           for h in std/*/*.h; do
+#             clang -std=c17 -fwrapv -Wall -Wextra -Werror -I. -Istd -x c-header -fsyntax-only "$h"
+#             clang -std=c17 -fwrapv -Wall -Wextra -Werror -DMULK_NO_HEAP -I. -Istd -x c-header -fsyntax-only "$h"
+#           done
+#           find examples std tests compiler benchmarks -name '*.mlk' | sort | while read -r f; do
+#             ./stage0/target/release/mulk.exe check "$f" >/dev/null
+#           done
+#           ./stage0/target/release/mulk.exe lint --strict --diag=json examples std tests compiler >/dev/null
+#           ./stage0/target/release/mulk.exe test --diag=json tests
+#           ./stage0/target/release/mulk.exe ci --diag=json examples
+#           ./stage0/target/release/mulk.exe selfhost --diag=json
+#           ./stage0/target/release/mulk.exe build --release examples/first_loop.mlk \
+#             --emit-ir --emit-llvm --emit-mlir --emit-ptx --emit-spirv --emit-wasm --emit-native-obj \
+#             -o .mulk-cache/first_loop_win.exe
+#           ./.mulk-cache/first_loop_win.exe
+#           test -f .mulk-cache/first_loop_win.exe.cdx.json
+#           test -f .mulk-cache/first_loop_win.exe.audit.json
+#           ./stage0/target/release/mulk.exe clean

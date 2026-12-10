@@ -59,7 +59,12 @@ detect_target() {
 verify_sha256() {
   local archive="$1"
   local checksum_file="$2"
-  if [ ! -f "$checksum_file" ]; then
+  local required="${3:-optional}"
+  if [ ! -s "$checksum_file" ]; then
+    if [ "$required" = "required" ]; then
+      echo "error: no SHA-256 checksum for $archive; refusing to install an unverified download" >&2
+      exit 1
+    fi
     return 0
   fi
   local expected actual
@@ -105,7 +110,7 @@ else
   ARCHIVE_PATH="$TMP_DIR/$ARCHIVE_NAME"
   curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "$ARCHIVE_PATH"
   curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}.sha256" -o "${ARCHIVE_PATH}.sha256" || true
-  verify_sha256 "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256"
+  verify_sha256 "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256" required
 fi
 
 EXTRACT_DIR="$TMP_DIR/extract"
