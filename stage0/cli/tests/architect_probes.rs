@@ -484,6 +484,7 @@ fn pr12_pg_driver_no_sigpipe_on_auth_or_reset() {
     let out = Command::new(mulk_bin())
         .current_dir(repo_root())
         .args(["run", "examples/commerce_order_hub.mlk"])
+        .env("MULK_SQLITE_TRACE", "1")
         .output()
         .unwrap();
     if !out.status.success() {
@@ -497,7 +498,11 @@ fn pr12_pg_driver_no_sigpipe_on_auth_or_reset() {
             .output()
             .unwrap();
         let dbg_report = if dbg_build.status.success() {
-            let dbg_run = Command::new(&dbg_bin).current_dir(repo_root()).output().unwrap();
+            let dbg_run = Command::new(&dbg_bin)
+                .current_dir(repo_root())
+                .env("MULK_SQLITE_TRACE", "1")
+                .output()
+                .unwrap();
             format!(
                 "debug run status={:?}\ndebug stdout (last lines)=\n{}\ndebug stderr=\n{}",
                 dbg_run.status.code(),
@@ -2505,6 +2510,7 @@ task main
     // Run once normally AND once under `-fsanitize=thread`
     let run = Command::new(mulk_bin())
         .current_dir(repo_root())
+        .env("MULK_SQLITE_TRACE", "1")
         .args(["run", f.to_str().unwrap()])
         .output()
         .unwrap();

@@ -111,6 +111,60 @@ MULK_SQ3_UNUSED static MulkSq3Conn mulk_sq3_conns[MULK_SQ3_MAX_CONNS];
 MULK_SQ3_UNUSED static MulkSq3Stmt mulk_sq3_stmts[MULK_SQ3_MAX_STMTS];
 MULK_SQ3_UNUSED static char mulk_sq3_last_err[256];
 
+#if defined(__unix__) || defined(__APPLE__)
+#define MULK_SQ3_LIB_OPEN(name) dlopen((name), RTLD_LAZY)
+#define MULK_SQ3_LIB_SYM(libp, name) dlsym((libp), (name))
+#define MULK_SQ3_LIB_CLOSE(libp) ((void)dlclose(libp))
+#elif defined(_WIN32)
+#define MULK_SQ3_LIB_OPEN(name) ((void*)LoadLibraryA(name))
+#define MULK_SQ3_LIB_SYM(libp, name) ((void*)(uintptr_t)GetProcAddress((HMODULE)(libp), (name)))
+#define MULK_SQ3_LIB_CLOSE(libp) ((void)FreeLibrary((HMODULE)(libp)))
+#endif
+
+/* Resolve every entry point from `lib`. Returns 1 only if all functions this runtime calls
+   without a NULL check were found; a partial library is rejected rather than crashing later. */
+MULK_SQ3_UNUSED static inline int mulk_sq3_bind_api(void* lib) {
+#if defined(MULK_SQ3_LIB_SYM)
+    MulkSq3Api a;
+    memset(&a, 0, sizeof(a));
+    #define MULK_SQ3_SYM(field, fn_t, name) a.field = (fn_t)MULK_SQ3_LIB_SYM(lib, name)
+    MULK_SQ3_SYM(open_v2, mulk_sq3_open_fn, "sqlite3_open_v2");
+    MULK_SQ3_SYM(close, mulk_sq3_close_fn, "sqlite3_close");
+    MULK_SQ3_SYM(exec, mulk_sq3_exec_fn, "sqlite3_exec");
+    MULK_SQ3_SYM(prepare_v2, mulk_sq3_prepare_fn, "sqlite3_prepare_v2");
+    MULK_SQ3_SYM(prepare_v3, mulk_sq3_prepare_v3_fn, "sqlite3_prepare_v3");
+    MULK_SQ3_SYM(step, mulk_sq3_step_fn, "sqlite3_step");
+    MULK_SQ3_SYM(finalize, mulk_sq3_finalize_fn, "sqlite3_finalize");
+    MULK_SQ3_SYM(reset, mulk_sq3_reset_fn, "sqlite3_reset");
+    MULK_SQ3_SYM(bind_text, mulk_sq3_bind_text_fn, "sqlite3_bind_text");
+    MULK_SQ3_SYM(bind_int64, mulk_sq3_bind_i64_fn, "sqlite3_bind_int64");
+    MULK_SQ3_SYM(bind_double, mulk_sq3_bind_f64_fn, "sqlite3_bind_double");
+    MULK_SQ3_SYM(bind_null, mulk_sq3_bind_null_fn, "sqlite3_bind_null");
+    MULK_SQ3_SYM(column_count, mulk_sq3_col_count_fn, "sqlite3_column_count");
+    MULK_SQ3_SYM(column_text, mulk_sq3_col_text_fn, "sqlite3_column_text");
+    MULK_SQ3_SYM(column_bytes, mulk_sq3_col_bytes_fn, "sqlite3_column_bytes");
+    MULK_SQ3_SYM(column_int64, mulk_sq3_col_i64_fn, "sqlite3_column_int64");
+    MULK_SQ3_SYM(column_double, mulk_sq3_col_f64_fn, "sqlite3_column_double");
+    MULK_SQ3_SYM(changes, mulk_sq3_changes_fn, "sqlite3_changes");
+    MULK_SQ3_SYM(sq_free, mulk_sq3_free_fn, "sqlite3_free");
+    MULK_SQ3_SYM(errmsg, mulk_sq3_errmsg_fn, "sqlite3_errmsg");
+    #undef MULK_SQ3_SYM
+    if (!(a.open_v2 && a.close && a.exec && a.prepare_v2 && a.step && a.finalize &&
+          a.bind_text && a.bind_int64 && a.bind_double && a.bind_null &&
+          a.column_count && a.column_text && a.column_int64 && a.column_double)) {
+        return 0;
+    }
+    a.loaded = 1;
+    a.available = 1;
+    a.lib = lib;
+    mulk_sq3_api = a;
+    return 1;
+#else
+    (void)lib;
+    return 0;
+#endif
+}
+
 MULK_SQ3_UNUSED static inline int mulk_sq3_ensure_loaded(void) {
     if (mulk_sq3_api.loaded) return mulk_sq3_api.available;
     mulk_sq3_api.loaded = 1;
@@ -119,54 +173,31 @@ MULK_SQ3_UNUSED static inline int mulk_sq3_ensure_loaded(void) {
 #elif defined(__linux__) || defined(__FreeBSD__)
     const char* cands[] = { "libsqlite3.so.0", "libsqlite3.so", "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0", "/usr/lib/aarch64-linux-gnu/libsqlite3.so.0", "/usr/local/lib/libsqlite3.so", NULL };
 #elif defined(_WIN32)
-    const char* cands[] = { "sqlite3.dll", "winsqlite3.dll", NULL };
+    /* libsqlite3-0.dll is the MSYS2/MinGW build, matching the toolchain that compiled us. */
+    const char* cands[] = { "libsqlite3-0.dll", "sqlite3.dll", "winsqlite3.dll", NULL };
 #else
     const char* cands[] = { NULL };
 #endif
-    void* lib = NULL;
-#if defined(__unix__) || defined(__APPLE__)
+    /* MULK_SQLITE_TRACE=1 reports which library was chosen (or rejected) on stderr. */
+    const char* trace = getenv("MULK_SQLITE_TRACE");
+    int tracing = trace && trace[0] && trace[0] != '0';
+#if defined(MULK_SQ3_LIB_OPEN)
     for (int i = 0; cands[i] != NULL; ++i) {
-        lib = dlopen(cands[i], RTLD_LAZY);
-        if (lib) break;
+        void* lib = MULK_SQ3_LIB_OPEN(cands[i]);
+        if (!lib) continue;
+        if (mulk_sq3_bind_api(lib)) {
+            if (tracing) fprintf(stderr, "mulk sqlite: loaded %s\n", cands[i]);
+            return 1;
+        }
+        if (tracing) fprintf(stderr, "mulk sqlite: rejected %s (missing entry points)\n", cands[i]);
+        MULK_SQ3_LIB_CLOSE(lib);
     }
-    #define MULK_SQ3_SYM(fn_t, libp, name) ((fn_t)dlsym((libp), (name)))
-#elif defined(_WIN32)
-    for (int i = 0; cands[i] != NULL; ++i) {
-        lib = (void*)LoadLibraryA(cands[i]);
-        if (lib) break;
-    }
-    #define MULK_SQ3_SYM(fn_t, libp, name) ((fn_t)(void*)(uintptr_t)GetProcAddress((HMODULE)(libp), (name)))
 #endif
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-    if (lib) {
-        mulk_sq3_api.lib = lib;
-        mulk_sq3_api.open_v2 = MULK_SQ3_SYM(mulk_sq3_open_fn, lib, "sqlite3_open_v2");
-        mulk_sq3_api.close = MULK_SQ3_SYM(mulk_sq3_close_fn, lib, "sqlite3_close");
-        mulk_sq3_api.exec = MULK_SQ3_SYM(mulk_sq3_exec_fn, lib, "sqlite3_exec");
-        mulk_sq3_api.prepare_v2 = MULK_SQ3_SYM(mulk_sq3_prepare_fn, lib, "sqlite3_prepare_v2");
-        mulk_sq3_api.prepare_v3 = MULK_SQ3_SYM(mulk_sq3_prepare_v3_fn, lib, "sqlite3_prepare_v3");
-        mulk_sq3_api.step = MULK_SQ3_SYM(mulk_sq3_step_fn, lib, "sqlite3_step");
-        mulk_sq3_api.finalize = MULK_SQ3_SYM(mulk_sq3_finalize_fn, lib, "sqlite3_finalize");
-        mulk_sq3_api.reset = MULK_SQ3_SYM(mulk_sq3_reset_fn, lib, "sqlite3_reset");
-        mulk_sq3_api.bind_text = MULK_SQ3_SYM(mulk_sq3_bind_text_fn, lib, "sqlite3_bind_text");
-        mulk_sq3_api.bind_int64 = MULK_SQ3_SYM(mulk_sq3_bind_i64_fn, lib, "sqlite3_bind_int64");
-        mulk_sq3_api.bind_double = MULK_SQ3_SYM(mulk_sq3_bind_f64_fn, lib, "sqlite3_bind_double");
-        mulk_sq3_api.bind_null = MULK_SQ3_SYM(mulk_sq3_bind_null_fn, lib, "sqlite3_bind_null");
-        mulk_sq3_api.column_count = MULK_SQ3_SYM(mulk_sq3_col_count_fn, lib, "sqlite3_column_count");
-        mulk_sq3_api.column_text = MULK_SQ3_SYM(mulk_sq3_col_text_fn, lib, "sqlite3_column_text");
-        mulk_sq3_api.column_bytes = MULK_SQ3_SYM(mulk_sq3_col_bytes_fn, lib, "sqlite3_column_bytes");
-        mulk_sq3_api.column_int64 = MULK_SQ3_SYM(mulk_sq3_col_i64_fn, lib, "sqlite3_column_int64");
-        mulk_sq3_api.column_double = MULK_SQ3_SYM(mulk_sq3_col_f64_fn, lib, "sqlite3_column_double");
-        mulk_sq3_api.changes = MULK_SQ3_SYM(mulk_sq3_changes_fn, lib, "sqlite3_changes");
-        mulk_sq3_api.sq_free = MULK_SQ3_SYM(mulk_sq3_free_fn, lib, "sqlite3_free");
-        mulk_sq3_api.errmsg = MULK_SQ3_SYM(mulk_sq3_errmsg_fn, lib, "sqlite3_errmsg");
-        mulk_sq3_api.available = (mulk_sq3_api.open_v2 && mulk_sq3_api.prepare_v2 && mulk_sq3_api.step && mulk_sq3_api.finalize) ? 1 : 0;
-    }
-    #undef MULK_SQ3_SYM
-#else
+    if (tracing) fprintf(stderr, "mulk sqlite: no usable libsqlite3 found\n");
     (void)cands;
-#endif
-    return mulk_sq3_api.available;
+    mulk_sq3_api.loaded = 1;
+    mulk_sq3_api.available = 0;
+    return 0;
 }
 
 MULK_SQ3_UNUSED static inline int64_t mulk_sq3_open(const char* path) {
