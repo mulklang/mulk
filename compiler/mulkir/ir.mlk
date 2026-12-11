@@ -1,7 +1,18 @@
-//! `compiler.mulkir` — Stage-1 typed SSA intermediate representation preserving secrecy, SI dimensions, and WCET cost.
+//! `compiler.mulkir` — Self-hosted `MulkIR v0.2` typed lowering, invariant verifier (`verifyMulkIr`), and canonical `.mulkir` emitter (`Stage-2.4`).
+//!
+//! Preserves Stage-1 SSA metadata (`IrOp`, `IrValue`, `IrInstr`, `estimateInstrWcet`) and implements
+//! full `Stage-2.4` lowering from `SemaCtx` (`lowerToMulkIrStage2`), invariant verification
+//! (`verifyMulkIrStage2`), and byte-identical `.mulkir` formatting matching `stage0/codegen/src/ir.rs`.
 module compiler.mulkir
 
-/// Typed SSA instruction opcode inside `MulkIR`.
+import compiler.sema.{SemaCtx, newSemaCtx, freeSemaCtx, loadProgramSema, internSema, appendSidSema, sidEqStrSema, pushErrorSema}
+import compiler.loader.{findProjectRootStage2, resolveImportCandidatesStage2}
+import std.core.str.{strLen, strEq, strContains}
+import std.core.env.{envString}
+import std.os.os.{osPlatform, osArch}
+import std.fs.file.{writeFileStr}
+
+/// Typed SSA instruction opcode inside `MulkIR` (Stage-1 self-check).
 enum IrOp {
     /// Load 64-bit integer constant.
     ConstInt(i64)
@@ -71,4 +82,1884 @@ func estimateInstrWcet(opTag: u32) -> u32
         return 40
     }
     return 4
+}
+
+/// Canonical `MulkIR v0.2` module, op arena, record/enum/func/task catalog, and verification diagnostic state.
+record MulkIrModule {
+    /// Interned string pool bytes for lowered IR symbols & type strings.
+    spData: TextBuf
+    /// Start offsets in `spData` per interned IR string ID.
+    spOff: List<i64>
+    /// Byte lengths per interned IR string ID.
+    spLen: List<i64>
+    /// Lookup map from string content to interned IR string ID.
+    spMap: Map<str, i64>
+    /// Normalized known `Record` names from `SemaCtx`.
+    knownRecs: Set<str>
+    /// Normalized known `Enum` names from `SemaCtx`.
+    knownEnums: Set<str>
+    /// Declared record names (deduplicated latest-wins order).
+    recNames: List<TextBuf>
+    /// Declared record `SemaCtx` AST node index (`snKind == 22`).
+    recSemaNd: List<i64>
+    /// Declared enum names.
+    enumNames: List<TextBuf>
+    /// Declared enum `SemaCtx` AST node index (`snKind == 23`).
+    enumSemaNd: List<i64>
+    /// Lowered `IrOp` node kind (`1..13`, `100=arm`).
+    opKind: List<i64>
+    /// Primary string/int payload A per `IrOp`.
+    opA: List<i64>
+    /// Secondary payload B per `IrOp`.
+    opB: List<i64>
+    /// Tertiary payload C / `else_ops` head per `IrOp`.
+    opC: List<i64>
+    /// Nested body/arm op list head per `IrOp`.
+    opSub: List<i64>
+    /// Intrusive next sibling pointer (`-1` terminates).
+    opNext: List<i64>
+    /// Lowered `IrFunc` names (`func` or `Target_method`).
+    fnNames: List<TextBuf>
+    /// Source `st` callable index per `IrFunc`.
+    fnSemaIdx: List<i64>
+    /// Lowered return type string per `IrFunc`.
+    fnRetTys: List<TextBuf>
+    /// Parameter count per `IrFunc` (for `verify_mulk_ir` call arity checking).
+    fnParamCnts: List<i64>
+    /// Lowered `IrOp` list head per `IrFunc`.
+    fnBodyHeads: List<i64>
+    /// Verification error lines.
+    errs: TextBuf
+    /// Total `verify_mulk_ir` error count.
+    errCount: i64
+}
+
+/// Allocates a blank `MulkIrModule`.
+func newMulkIrModule() -> MulkIrModule
+    memory: heap
+    allow: []
+{
+    let sp = Text.new()
+    let so: List<i64> = List.new()
+    let sl: List<i64> = List.new()
+    let sm: Map<str, i64> = Map.new()
+    let kr: Set<str> = Set.new()
+    let ke: Set<str> = Set.new()
+    let rn: List<TextBuf> = List.new()
+    let rs: List<i64> = List.new()
+    let en: List<TextBuf> = List.new()
+    let es: List<i64> = List.new()
+    let ok: List<i64> = List.new()
+    let oa: List<i64> = List.new()
+    let ob: List<i64> = List.new()
+    let oc: List<i64> = List.new()
+    let os: List<i64> = List.new()
+    let on: List<i64> = List.new()
+    let fnN: List<TextBuf> = List.new()
+    let fnS: List<i64> = List.new()
+    let fnR: List<TextBuf> = List.new()
+    let fnP: List<i64> = List.new()
+    let fnB: List<i64> = List.new()
+    let er = Text.new()
+    return MulkIrModule { spData: sp, spOff: so, spLen: sl, spMap: sm, knownRecs: kr, knownEnums: ke, recNames: rn, recSemaNd: rs, enumNames: en, enumSemaNd: es, opKind: ok, opA: oa, opB: ob, opC: oc, opSub: os, opNext: on, fnNames: fnN, fnSemaIdx: fnS, fnRetTys: fnR, fnParamCnts: fnP, fnBodyHeads: fnB, errs: er, errCount: 0 }
+}
+
+/// Releases heap buffers held inside `MulkIrModule`.
+func freeMulkIrModule(edit ir: MulkIrModule) -> i64
+    memory: heap
+    allow: []
+{
+    var d1 = ir.spData
+    let _1 = d1.free()
+    var d2 = ir.spOff
+    let _2 = d2.free()
+    var d3 = ir.spLen
+    let _3 = d3.free()
+    var d4 = ir.spMap
+    let _4 = d4.free()
+    var d5 = ir.knownRecs
+    let _5 = d5.free()
+    var d6 = ir.knownEnums
+    let _6 = d6.free()
+    var i: i64 = 0
+    while i < ir.recNames.len() {
+        var tb = ir.recNames.get(i)
+        let _f = tb.free()
+        i = i + 1
+    }
+    var d7 = ir.recNames
+    let _7 = d7.free()
+    var d8 = ir.recSemaNd
+    let _8 = d8.free()
+    i = 0
+    while i < ir.enumNames.len() {
+        var tb = ir.enumNames.get(i)
+        let _f = tb.free()
+        i = i + 1
+    }
+    var d9 = ir.enumNames
+    let _9 = d9.free()
+    var d10 = ir.enumSemaNd
+    let _10 = d10.free()
+    var d11 = ir.opKind
+    let _11 = d11.free()
+    var d12 = ir.opA
+    let _12 = d12.free()
+    var d13 = ir.opB
+    let _13 = d13.free()
+    var d14 = ir.opC
+    let _14 = d14.free()
+    var d15 = ir.opSub
+    let _15 = d15.free()
+    var d16 = ir.opNext
+    let _16 = d16.free()
+    i = 0
+    while i < ir.fnNames.len() {
+        var tb1 = ir.fnNames.get(i)
+        var tb2 = ir.fnRetTys.get(i)
+        let _f1 = tb1.free()
+        let _f2 = tb2.free()
+        i = i + 1
+    }
+    var d17 = ir.fnNames
+    let _17 = d17.free()
+    var d18 = ir.fnSemaIdx
+    let _18 = d18.free()
+    var d19 = ir.fnRetTys
+    let _19 = d19.free()
+    var d20 = ir.fnParamCnts
+    let _20 = d20.free()
+    var d21 = ir.fnBodyHeads
+    let _21 = d21.free()
+    var d22 = ir.errs
+    let _22 = d22.free()
+    return 0
+}
+
+/// Interns `s` into `ir`'s string pool, returning its string ID.
+func internIr(edit ir: MulkIrModule, s: str) -> i64
+    memory: heap
+    allow: []
+{
+    if ir.spMap.has(s) {
+        return ir.spMap.get(s) ?? 0
+    }
+    let id = ir.spOff.len()
+    let off = ir.spData.len()
+    let _1 = ir.spData.add(s)
+    let _2 = ir.spOff.add(off)
+    let _3 = ir.spLen.add(ir.spData.len() - off)
+    let _4 = ir.spMap.set(s, id)
+    return id
+}
+
+/// Appends interned string `sid` from `ir` into `out`.
+func appendSidIr(read ir: MulkIrModule, sid: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if sid < 0 || sid >= ir.spOff.len() {
+        return 0
+    }
+    let off = ir.spOff.get(sid)
+    let n = ir.spLen.get(sid)
+    var i: i64 = 0
+    while i < n {
+        let _1 = out.addByte(ir.spData.byteAt(off + i))
+        i = i + 1
+    }
+    return n
+}
+
+/// Checks if interned IR string `sid` contains substring `sub`.
+func sidContainsIr(read ir: MulkIrModule, sid: i64, sub: str) -> bool
+    memory: heap
+    allow: []
+{
+    var tb = Text.new()
+    always {
+        tb.free()
+    }
+    let _1 = appendSidIr(ir, sid, edit tb)
+    return strContains(tb.asStr(), sub)
+}
+
+/// Checks if interned IR string `sid` equals `target`.
+func sidEqIr(read ir: MulkIrModule, sid: i64, target: str) -> bool
+    memory: heap
+    allow: []
+{
+    var tb = Text.new()
+    always {
+        tb.free()
+    }
+    let _1 = appendSidIr(ir, sid, edit tb)
+    return strEq(tb.asStr(), target)
+}
+
+/// Allocates an `IrOp` node inside `ir`.
+func allocIrOp(edit ir: MulkIrModule, kind: i64, a: i64, b: i64, c: i64, sub: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let id = ir.opKind.len()
+    let _1 = ir.opKind.add(kind)
+    let _2 = ir.opA.add(a)
+    let _3 = ir.opB.add(b)
+    let _4 = ir.opC.add(c)
+    let _5 = ir.opSub.add(sub)
+    let _6 = ir.opNext.add(-1)
+    return id
+}
+
+/// Appends op node `item` to linked list `(head, tail)`.
+func pushIrOp(edit ir: MulkIrModule, edit head: i64, edit tail: i64, item: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if item < 0 {
+        return 0
+    }
+    if head < 0 {
+        head = item
+    } else {
+        let _nx = ir.opNext.set(tail, item)
+    }
+    var end = item
+    while ir.opNext.get(end) >= 0 {
+        end = ir.opNext.get(end)
+    }
+    tail = end
+    return 0
+}
+
+/// Resolves target triple matching `stage0::llvm::resolve_target_triple`.
+func resolveTargetTripleIr() -> str
+    memory: heap
+    allow: [env]
+{
+    let tgt = envString("MULK_TARGET", "")
+    if strLen(tgt) > 0 {
+        if strEq(tgt, "x86_64-linux") || strEq(tgt, "x86_64-unknown-linux-gnu") {
+            return "x86_64-unknown-linux-gnu"
+        }
+        if strEq(tgt, "aarch64-linux") || strEq(tgt, "aarch64-unknown-linux-gnu") {
+            return "aarch64-unknown-linux-gnu"
+        }
+        if strEq(tgt, "x86_64-linux-musl") || strEq(tgt, "x86_64-unknown-linux-musl") {
+            return "x86_64-unknown-linux-musl"
+        }
+        if strEq(tgt, "aarch64-linux-musl") || strEq(tgt, "aarch64-unknown-linux-musl") {
+            return "aarch64-unknown-linux-musl"
+        }
+        if strEq(tgt, "x86_64-freebsd") || strEq(tgt, "x86_64-unknown-freebsd") {
+            return "x86_64-unknown-freebsd"
+        }
+        if strEq(tgt, "aarch64-freebsd") || strEq(tgt, "aarch64-unknown-freebsd") {
+            return "aarch64-unknown-freebsd"
+        }
+        if strEq(tgt, "thumbv8m") || strEq(tgt, "thumbv8m.main-none-eabi") {
+            return "thumbv8m.main-none-eabi"
+        }
+        if strEq(tgt, "riscv32") || strEq(tgt, "riscv32-unknown-none-elf") {
+            return "riscv32-unknown-none-elf"
+        }
+        if strEq(tgt, "riscv64") || strEq(tgt, "riscv64-unknown-linux-gnu") {
+            return "riscv64-unknown-linux-gnu"
+        }
+        if strEq(tgt, "aarch64-macos") || strEq(tgt, "arm64-apple-darwin") {
+            return "arm64-apple-darwin"
+        }
+    }
+    let plat = osPlatform()
+    let arch = osArch()
+    if strEq(plat, "macos") {
+        if strEq(arch, "x86_64") {
+            return "x86_64-apple-darwin"
+        }
+        return "arm64-apple-darwin"
+    }
+    if strEq(plat, "linux") {
+        if strEq(arch, "aarch64") || strEq(arch, "arm64") {
+            return "aarch64-unknown-linux-gnu"
+        }
+        return "x86_64-unknown-linux-gnu"
+    }
+    return "arm64-apple-darwin"
+}
+
+/// Checks if `name` is an SI/temperature/float type mapped to `f64` in `MulkIR` (matches `ast::si_unit_scale_offset`).
+func isSiFloatNameIr(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    if strEq(s, "f16") || strEq(s, "f32") || strEq(s, "f64") || strEq(s, "rad") || strEq(s, "Radians") || strEq(s, "deg") || strEq(s, "Degrees") {
+        return true
+    }
+    if strEq(s, "m") || strEq(s, "Meters") || strEq(s, "km") || strEq(s, "Kilometers") || strEq(s, "cm") || strEq(s, "mm") || strEq(s, "Millimeters") {
+        return true
+    }
+    if strEq(s, "kg") || strEq(s, "Kilograms") || strEq(s, "g") || strEq(s, "s") || strEq(s, "Seconds") || strEq(s, "ms") || strEq(s, "Milliseconds") || strEq(s, "us") || strEq(s, "Microseconds") || strEq(s, "ns") || strEq(s, "Nanoseconds") {
+        return true
+    }
+    if strEq(s, "Hz") || strEq(s, "Hertz") || strEq(s, "kHz") || strEq(s, "MHz") || strEq(s, "A") || strEq(s, "Amperes") || strEq(s, "mA") {
+        return true
+    }
+    if strEq(s, "K") || strEq(s, "Kelvin") || strEq(s, "DeltaC") || strEq(s, "DeltaCelsius") || strEq(s, "degC") || strEq(s, "TempC") || strEq(s, "degF") || strEq(s, "TempF") {
+        return true
+    }
+    if strEq(s, "mPerS") || strEq(s, "MetersPerSec") || strEq(s, "mPerS2") || strEq(s, "radPerS") || strEq(s, "RadiansPerSec") || strEq(s, "RadPerSec2") {
+        return true
+    }
+    if strEq(s, "N") || strEq(s, "Newtons") || strEq(s, "Nm") || strEq(s, "NewtonMeters") || strEq(s, "NmPerRad") || strEq(s, "J") || strEq(s, "Joules") || strEq(s, "W") || strEq(s, "Watts") || strEq(s, "V") || strEq(s, "Volts") || strEq(s, "Ohms") || strEq(s, "Percent") {
+        return true
+    }
+    return false
+}
+
+/// Renders `TypeExpr` node `tyNd` in `st` as a canonical `MulkIR v0.2` display type string inside `out`.
+func appendIrTypeDisplay(read st: SemaCtx, read ir: MulkIrModule, tyNd: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 {
+        let _v = out.add("void")
+        return 0
+    }
+    let k = st.snKind.get(tyNd)
+    let isOpt = st.snC.get(tyNd) != 0
+    if k == 13 {
+        let _1 = out.add("%Fn(")
+        var p = st.snA.get(tyNd)
+        var first = true
+        while p >= 0 {
+            if !first {
+                let _c = out.add(", ")
+            }
+            let _pt = appendIrTypeDisplay(st, ir, p, edit out)
+            first = false
+            p = st.snNext.get(p)
+        }
+        let _2 = out.add(") -> ")
+        let _rt = appendIrTypeDisplay(st, ir, st.snB.get(tyNd), edit out)
+        if isOpt {
+            let _q = out.add("?")
+        }
+        return 0
+    }
+    if k == 10 {
+        var ntb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(tyNd), edit ntb)
+        let nm = ntb.asStr()
+        let g0 = st.snB.get(tyNd)
+        var g1: i64 = -1
+        if g0 >= 0 {
+            g1 = st.snNext.get(g0)
+        }
+        if strEq(nm, "List") {
+            let _1 = out.add("%List<")
+            if g0 >= 0 && (st.snKind.get(g0) == 10 || st.snKind.get(g0) == 13) {
+                let _g = appendIrTypeDisplay(st, ir, g0, edit out)
+            } else {
+                let _g = out.add("i64")
+            }
+            let _2 = out.add(">")
+        } else {
+            if strEq(nm, "Set") {
+                let _1 = out.add("%Set<")
+                if g0 >= 0 && (st.snKind.get(g0) == 10 || st.snKind.get(g0) == 13) {
+                    let _g = appendIrTypeDisplay(st, ir, g0, edit out)
+                } else {
+                    let _g = out.add("i64")
+                }
+                let _2 = out.add(">")
+            } else {
+                if strEq(nm, "Map") {
+                    let _1 = out.add("%Map<")
+                    if g0 >= 0 && (st.snKind.get(g0) == 10 || st.snKind.get(g0) == 13) {
+                        let _g = appendIrTypeDisplay(st, ir, g0, edit out)
+                    } else {
+                        let _g = out.add("str")
+                    }
+                    let _c = out.add(", ")
+                    if g1 >= 0 && (st.snKind.get(g1) == 10 || st.snKind.get(g1) == 13) {
+                        let _g = appendIrTypeDisplay(st, ir, g1, edit out)
+                    } else {
+                        let _g = out.add("i64")
+                    }
+                    let _2 = out.add(">")
+                } else {
+                    if strEq(nm, "TextBuf") {
+                        let _t = out.add("%TextBuf")
+                    } else {
+                        if strEq(nm, "Bytes") {
+                            let _b = out.add("%Bytes")
+                        } else {
+                            if strEq(nm, "Lock") || strEq(nm, "ReadWrite") || strEq(nm, "Atomic") {
+                                let _p1 = out.add("%")
+                                let _p2 = out.add(nm)
+                                let _p3 = out.add("<")
+                                if g0 >= 0 && (st.snKind.get(g0) == 10 || st.snKind.get(g0) == 13) {
+                                    let _g = appendIrTypeDisplay(st, ir, g0, edit out)
+                                } else {
+                                    let _g = out.add("i64")
+                                }
+                                let _p4 = out.add(">")
+                            } else {
+                                if strEq(nm, "Fn") && g0 >= 0 {
+                                    let _p1 = out.add("%Fn(")
+                                    var cur = g0
+                                    var lastG = g0
+                                    while cur >= 0 {
+                                        lastG = cur
+                                        cur = st.snNext.get(cur)
+                                    }
+                                    cur = g0
+                                    var firstP = true
+                                    while cur >= 0 && cur != lastG {
+                                        if !firstP {
+                                            let _c = out.add(", ")
+                                        }
+                                        let _pt = appendIrTypeDisplay(st, ir, cur, edit out)
+                                        firstP = false
+                                        cur = st.snNext.get(cur)
+                                    }
+                                    let _p2 = out.add(") -> ")
+                                    let _rt = appendIrTypeDisplay(st, ir, lastG, edit out)
+                                } else {
+                                    if isSiFloatNameIr(nm) {
+                                        let _f = out.add("f64")
+                                    } else {
+                                        if strEq(nm, "bool") {
+                                            let _b = out.add("bool")
+                                        } else {
+                                            if strEq(nm, "str") || strEq(nm, "Text") {
+                                                let _s = out.add("str")
+                                            } else {
+                                                if strEq(nm, "Void") || strEq(nm, "()") {
+                                                    let _v = out.add("void")
+                                                } else {
+                                                    if ir.knownRecs.has(nm) {
+                                                        let _r1 = out.add("%Rec_")
+                                                        let _r2 = out.add(nm)
+                                                    } else {
+                                                        if ir.knownEnums.has(nm) {
+                                                            let _e1 = out.add("%Enum_")
+                                                            let _e2 = out.add(nm)
+                                                        } else {
+                                                            let _i = out.add("i64")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ntb.free()
+        if isOpt {
+            let _q = out.add("?")
+        }
+        return 0
+    }
+    let _fb = out.add("i64")
+    if isOpt {
+        let _q = out.add("?")
+    }
+    return 0
+}
+
+/// Appends dotted target name of `Expr` node `nd` into `out` (`"<expr>"` fallback).
+func appendExprTargetNameIr(read st: SemaCtx, nd: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        let _u = out.add("<expr>")
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 60 {
+        return appendSidSema(st, st.snA.get(nd), edit out)
+    }
+    if k == 68 {
+        let _1 = appendExprTargetNameIr(st, st.snA.get(nd), edit out)
+        let _2 = out.add(".")
+        return appendSidSema(st, st.snB.get(nd), edit out)
+    }
+    let _u = out.add("<expr>")
+    return 0
+}
+
+/// Maps binary op discriminant `1..13` to `MulkIR` `arith` mnemonic.
+func binOpNameIr(op: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    if op == 1 {
+        return "add"
+    }
+    if op == 2 {
+        return "sub"
+    }
+    if op == 3 {
+        return "mul"
+    }
+    if op == 4 {
+        return "div"
+    }
+    if op == 5 {
+        return "mod"
+    }
+    if op == 6 {
+        return "eq"
+    }
+    if op == 7 {
+        return "ne"
+    }
+    if op == 8 {
+        return "lt"
+    }
+    if op == 9 {
+        return "le"
+    }
+    if op == 10 {
+        return "gt"
+    }
+    if op == 11 {
+        return "ge"
+    }
+    if op == 12 {
+        return "and"
+    }
+    return "or"
+}
+
+/// Parses task `every:` or `within:` literal into nanoseconds matching `ir::eval_period_ns`.
+func parsePeriodNsIr(read st: SemaCtx, nd: i64, defaultMs: bool) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return -1
+    }
+    if st.snKind.get(nd) != 61 {
+        return -1
+    }
+    var tb = Text.new()
+    let _a = appendSidSema(st, st.snA.get(nd), edit tb)
+    let bs = Bytes.new()
+    bs.addStr(tb.asStr())
+    tb.free()
+    var lastDot: i64 = -1
+    var i: i64 = 0
+    while i < bs.len() {
+        if bs.get(i) == 46 {
+            lastDot = i
+        }
+        i = i + 1
+    }
+    var scale: i64 = 1000000
+    var numEnd = bs.len()
+    if lastDot >= 0 && lastDot + 1 < bs.len() {
+        let b1 = bs.get(lastDot + 1)
+        if b1 < 48 || b1 > 57 {
+            numEnd = lastDot
+            var suf = Text.new()
+            var j = lastDot + 1
+            while j < bs.len() {
+                let _s = suf.addByte(bs.get(j))
+                j = j + 1
+            }
+            let su = suf.asStr()
+            if strEq(su, "ns") {
+                scale = 1
+            } else {
+                if strEq(su, "us") {
+                    scale = 1000
+                } else {
+                    if strEq(su, "ms") {
+                        scale = 1000000
+                    } else {
+                        if strEq(su, "s") {
+                            scale = 1000000000
+                        } else {
+                            if !defaultMs {
+                                scale = -1
+                            }
+                        }
+                    }
+                }
+            }
+            suf.free()
+        }
+    }
+    var outNs: i64 = -1
+    if scale > 0 {
+        var whole: i64 = 0
+        var frac: i64 = 0
+        var fracDiv: i64 = 1
+        var inFrac = false
+        var ok = numEnd > 0
+        var p: i64 = 0
+        while p < numEnd && ok {
+            let c = bs.get(p)
+            if c == 95 {
+                p = p + 1
+                continue
+            }
+            if c == 46 && !inFrac {
+                inFrac = true
+                p = p + 1
+                continue
+            }
+            if c >= 48 && c <= 57 {
+                if inFrac {
+                    if fracDiv < 1000000000 {
+                        frac = frac * 10 + (c - 48)
+                        fracDiv = fracDiv * 10
+                    }
+                } else {
+                    whole = whole * 10 + (c - 48)
+                }
+            } else {
+                ok = false
+            }
+            p = p + 1
+        }
+        if ok {
+            outNs = whole * scale + (frac * scale) / fracDiv
+            if defaultMs && outNs < 1 {
+                outNs = 1
+            }
+        }
+    }
+    bs.free()
+    return outNs
+}
+
+/// Lowers AST expression `nd` into `IrOp` nodes appended to `(head, tail)`.
+func collectExprOpsIr(read st: SemaCtx, nd: i64, edit ir: MulkIrModule, edit head: i64, edit tail: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 72 {
+        var argCnt: i64 = 0
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            let _a = collectExprOpsIr(st, st.snB.get(arg), edit ir, edit head, edit tail)
+            argCnt = argCnt + 1
+            arg = st.snNext.get(arg)
+        }
+        var ctb = Text.new()
+        let _t = appendExprTargetNameIr(st, st.snA.get(nd), edit ctb)
+        let cSid = internIr(edit ir, ctb.asStr())
+        ctb.free()
+        let op = allocIrOp(edit ir, 3, cSid, argCnt, 0, -1)
+        return pushIrOp(edit ir, edit head, edit tail, op)
+    }
+    if k == 67 {
+        let _l = collectExprOpsIr(st, st.snB.get(nd), edit ir, edit head, edit tail)
+        let _r = collectExprOpsIr(st, st.snC.get(nd), edit ir, edit head, edit tail)
+        let opSid = internIr(edit ir, binOpNameIr(st.snA.get(nd)))
+        let op = allocIrOp(edit ir, 12, opSid, 0, 0, -1)
+        return pushIrOp(edit ir, edit head, edit tail, op)
+    }
+    if k == 66 || k == 73 {
+        return collectExprOpsIr(st, st.snB.get(nd), edit ir, edit head, edit tail)
+    }
+    if k == 81 || k == 74 || k == 68 || k == 69 {
+        return collectExprOpsIr(st, st.snA.get(nd), edit ir, edit head, edit tail)
+    }
+    if k == 70 || k == 71 || k == 75 || k == 76 {
+        let _1 = collectExprOpsIr(st, st.snA.get(nd), edit ir, edit head, edit tail)
+        return collectExprOpsIr(st, st.snB.get(nd), edit ir, edit head, edit tail)
+    }
+    if k == 64 {
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            let _i = collectExprOpsIr(st, it, edit ir, edit head, edit tail)
+            it = st.snNext.get(it)
+        }
+        return 0
+    }
+    if k == 65 {
+        var fl = st.snB.get(nd)
+        while fl >= 0 {
+            let _f = collectExprOpsIr(st, st.snB.get(fl), edit ir, edit head, edit tail)
+            fl = st.snNext.get(fl)
+        }
+        var rtb = Text.new()
+        let _r = appendSidSema(st, st.snA.get(nd), edit rtb)
+        let rSid = internIr(edit ir, rtb.asStr())
+        rtb.free()
+        let op = allocIrOp(edit ir, 13, rSid, 0, 0, -1)
+        return pushIrOp(edit ir, edit head, edit tail, op)
+    }
+    if k == 77 {
+        let _s = collectExprOpsIr(st, st.snA.get(nd), edit ir, edit head, edit tail)
+        var armHead: i64 = -1
+        var armTail: i64 = -1
+        var armCnt: i64 = 0
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            var aH: i64 = -1
+            var aT: i64 = -1
+            let _ab = collectExprOpsIr(st, st.snC.get(arm), edit ir, edit aH, edit aT)
+            let aWrap = allocIrOp(edit ir, 100, armCnt, 0, 0, aH)
+            let _pa = pushIrOp(edit ir, edit armHead, edit armTail, aWrap)
+            armCnt = armCnt + 1
+            arm = st.snNext.get(arm)
+        }
+        let sw = allocIrOp(edit ir, 10, armCnt, 0, 0, armHead)
+        return pushIrOp(edit ir, edit head, edit tail, sw)
+    }
+    return 0
+}
+
+/// Lowers block node `blkNd` into a linked list of `IrOp` nodes inside `ir`.
+func lowerBlockOpsIr(read st: SemaCtx, blkNd: i64, edit ir: MulkIrModule) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return -1
+    }
+    var head: i64 = -1
+    var tail: i64 = -1
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let k = st.snKind.get(s)
+        if k == 41 {
+            let _v = collectExprOpsIr(st, st.snD.get(s), edit ir, edit head, edit tail)
+            var nmTb = Text.new()
+            let _n = appendSidSema(st, st.snA.get(s), edit nmTb)
+            let nmSid = internIr(edit ir, nmTb.asStr())
+            nmTb.free()
+            var tyTb = Text.new()
+            if st.snC.get(s) >= 0 {
+                let _t = appendIrTypeDisplay(st, ir, st.snC.get(s), edit tyTb)
+            } else {
+                let _t = tyTb.add("i64")
+            }
+            let tySid = internIr(edit ir, tyTb.asStr())
+            tyTb.free()
+            let op = allocIrOp(edit ir, 1, nmSid, tySid, 0, -1)
+            let _p = pushIrOp(edit ir, edit head, edit tail, op)
+        } else {
+            if k == 42 {
+                let _v = collectExprOpsIr(st, st.snB.get(s), edit ir, edit head, edit tail)
+                var tgtTb = Text.new()
+                let _t = appendExprTargetNameIr(st, st.snA.get(s), edit tgtTb)
+                let tgtSid = internIr(edit ir, tgtTb.asStr())
+                tgtTb.free()
+                let op = allocIrOp(edit ir, 2, tgtSid, 0, 0, -1)
+                let _p = pushIrOp(edit ir, edit head, edit tail, op)
+            } else {
+                if k == 54 {
+                    let _e = collectExprOpsIr(st, st.snA.get(s), edit ir, edit head, edit tail)
+                } else {
+                    if k == 43 {
+                        let _v = collectExprOpsIr(st, st.snA.get(s), edit ir, edit head, edit tail)
+                        var tgtTb = Text.new()
+                        let _t = appendExprTargetNameIr(st, st.snB.get(s), edit tgtTb)
+                        let tgtSid = internIr(edit ir, tgtTb.asStr())
+                        tgtTb.free()
+                        let op = allocIrOp(edit ir, 4, tgtSid, 0, 0, -1)
+                        let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                    } else {
+                        if k == 44 {
+                            let val = st.snA.get(s)
+                            var hasV: i64 = 0
+                            if val >= 0 {
+                                hasV = 1
+                                let _v = collectExprOpsIr(st, val, edit ir, edit head, edit tail)
+                            }
+                            let op = allocIrOp(edit ir, 5, hasV, 0, 0, -1)
+                            let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                        } else {
+                            if k == 50 {
+                                let _c = collectExprOpsIr(st, st.snA.get(s), edit ir, edit head, edit tail)
+                                let th = lowerBlockOpsIr(st, st.snB.get(s), edit ir)
+                                let el = lowerBlockOpsIr(st, st.snC.get(s), edit ir)
+                                let op = allocIrOp(edit ir, 6, 0, 0, el, th)
+                                let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                            } else {
+                                if k == 51 {
+                                    let _c = collectExprOpsIr(st, st.snB.get(s), edit ir, edit head, edit tail)
+                                    let th = lowerBlockOpsIr(st, st.snC.get(s), edit ir)
+                                    let el = lowerBlockOpsIr(st, st.snD.get(s), edit ir)
+                                    let op = allocIrOp(edit ir, 6, 0, 0, el, th)
+                                    let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                                } else {
+                                    if k == 45 {
+                                        let _s = collectExprOpsIr(st, st.snB.get(s), edit ir, edit head, edit tail)
+                                        let _e = collectExprOpsIr(st, st.snC.get(s), edit ir, edit head, edit tail)
+                                        let bOps = lowerBlockOpsIr(st, st.snD.get(s), edit ir)
+                                        let op = allocIrOp(edit ir, 7, internIr(edit ir, "for"), 0, 0, bOps)
+                                        let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                                    } else {
+                                        if k == 46 {
+                                            let _it = collectExprOpsIr(st, st.snB.get(s), edit ir, edit head, edit tail)
+                                            let bOps = lowerBlockOpsIr(st, st.snC.get(s), edit ir)
+                                            let op = allocIrOp(edit ir, 7, internIr(edit ir, "foreach"), 0, 0, bOps)
+                                            let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                                        } else {
+                                            if k == 47 {
+                                                let _c = collectExprOpsIr(st, st.snA.get(s), edit ir, edit head, edit tail)
+                                                let bOps = lowerBlockOpsIr(st, st.snB.get(s), edit ir)
+                                                let op = allocIrOp(edit ir, 7, internIr(edit ir, "while"), 0, 0, bOps)
+                                                let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                                            } else {
+                                                if k == 52 {
+                                                    let ck = st.snA.get(s)
+                                                    var kStr = "parallel"
+                                                    if ck == 1 {
+                                                        kStr = "race"
+                                                    } else {
+                                                        if ck == 2 {
+                                                            kStr = "within"
+                                                        } else {
+                                                            if ck == 3 {
+                                                                kStr = "supervise"
+                                                            }
+                                                        }
+                                                    }
+                                                    let dNs = parsePeriodNsIr(st, st.snB.get(s), false)
+                                                    let bOps = lowerBlockOpsIr(st, st.snC.get(s), edit ir)
+                                                    let op = allocIrOp(edit ir, 8, internIr(edit ir, kStr), dNs, 0, bOps)
+                                                    let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                                                } else {
+                                                    if k == 53 {
+                                                        var kStr = "always"
+                                                        if st.snA.get(s) != 0 {
+                                                            kStr = "onFail"
+                                                        }
+                                                        let bOps = lowerBlockOpsIr(st, st.snB.get(s), edit ir)
+                                                        let op = allocIrOp(edit ir, 9, internIr(edit ir, kStr), 0, 0, bOps)
+                                                        let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                                                    } else {
+                                                        if k == 40 {
+                                                            let bOps = lowerBlockOpsIr(st, s, edit ir)
+                                                            let _p = pushIrOp(edit ir, edit head, edit tail, bOps)
+                                                        } else {
+                                                            if k == 48 || k == 49 {
+                                                                var jStr = "break"
+                                                                if k == 49 {
+                                                                    jStr = "continue"
+                                                                }
+                                                                let op = allocIrOp(edit ir, 11, internIr(edit ir, jStr), 0, 0, -1)
+                                                                let _p = pushIrOp(edit ir, edit head, edit tail, op)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return head
+}
+
+/// Inserts or updates a named record or enum entry in `ir` (latest wins on duplicate name).
+func upsertDeclEntryIr(edit ir: MulkIrModule, isEnum: bool, nameStr: str, semaNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    if isEnum {
+        while i < ir.enumNames.len() {
+            let cur = ir.enumNames.get(i)
+            if strEq(cur.asStr(), nameStr) {
+                let _u = ir.enumSemaNd.set(i, semaNd)
+                return 0
+            }
+            i = i + 1
+        }
+        var tb = Text.new()
+        let _1 = tb.add(nameStr)
+        let _2 = ir.enumNames.add(tb)
+        let _3 = ir.enumSemaNd.add(semaNd)
+        return 0
+    }
+    while i < ir.recNames.len() {
+        let cur = ir.recNames.get(i)
+        if strEq(cur.asStr(), nameStr) {
+            let _u = ir.recSemaNd.set(i, semaNd)
+            return 0
+        }
+        i = i + 1
+    }
+    var tb = Text.new()
+    let _1 = tb.add(nameStr)
+    let _2 = ir.recNames.add(tb)
+    let _3 = ir.recSemaNd.add(semaNd)
+    return 0
+}
+
+/// Returns index of lowered `IrFunc` matching `fnName`, or `-1`.
+func findIrFuncByName(read ir: MulkIrModule, fnName: str) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < ir.fnNames.len() {
+        let tb = ir.fnNames.get(i)
+        if strEq(tb.asStr(), fnName) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Compares two ASCII strings lexicographically (`< 0` if `a < b`).
+func cmpAsciiStrIr(a: str, b: str) -> i64
+    memory: heap
+    allow: []
+{
+    let ba = Bytes.new()
+    ba.addStr(a)
+    let bb = Bytes.new()
+    bb.addStr(b)
+    var n = ba.len()
+    if bb.len() < n {
+        n = bb.len()
+    }
+    var res: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let x = ba.get(i)
+        let y = bb.get(i)
+        if x != y {
+            res = x - y
+            break
+        }
+        i = i + 1
+    }
+    if res == 0 {
+        res = ba.len() - bb.len()
+    }
+    bb.free()
+    ba.free()
+    return res
+}
+
+/// Computes sorted index order `0..names.len()-1` for deterministic record/enum emission.
+func sortIndicesIr(read names: List<TextBuf>, edit order: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    let _cl = order.clear()
+    var i: i64 = 0
+    while i < names.len() {
+        let _a = order.add(i)
+        i = i + 1
+    }
+    var n = order.len()
+    var a: i64 = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            let ia = order.get(a)
+            let ib = order.get(b)
+            let ta = names.get(ia)
+            let tb = names.get(ib)
+            if cmpAsciiStrIr(ta.asStr(), tb.asStr()) > 0 {
+                let _s1 = order.set(a, ib)
+                let _s2 = order.set(b, ia)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return 0
+}
+
+/// Recursively orders imported modules in `stage0` post-order DFS (`dependencies before dependents`).
+func visitDfsModIr(curMod: i64, read st: SemaCtx, rootDir: str, read pathToMod: Map<str, i64>, edit visitedMod: List<i64>, edit outOrder: List<i64>) -> i64
+    memory: heap
+    allow: [fs, env]
+{
+    var ii: i64 = 0
+    while ii < st.impMod.len() {
+        if st.impMod.get(ii) == curMod && st.impPathSid.get(ii) >= 0 {
+            var impTb = Text.new()
+            let _a = appendSidSema(st, st.impPathSid.get(ii), edit impTb)
+            let cands = resolveImportCandidatesStage2(rootDir, impTb.asStr())
+            impTb.free()
+            let cbs = Bytes.new()
+            cbs.addStr(cands.asStr())
+            cands.free()
+            let cn = cbs.len()
+            var ci: i64 = 0
+            while ci < cn {
+                let cpath = Text.new()
+                while ci < cn && cbs.get(ci) != 10 {
+                    cpath.addByte(cbs.get(ci))
+                    ci = ci + 1
+                }
+                ci = ci + 1
+                if cpath.len() > 0 {
+                    let cm = pathToMod.getOr(cpath.asStr(), -1)
+                    if cm >= 0 && visitedMod.get(cm) == 0 {
+                        let _vm = visitedMod.set(cm, 1)
+                        let _rec = visitDfsModIr(cm, st, rootDir, pathToMod, edit visitedMod, edit outOrder)
+                        let _oa = outOrder.add(cm)
+                    }
+                }
+                cpath.free()
+            }
+            cbs.free()
+        }
+        ii = ii + 1
+    }
+    return 0
+}
+
+/// Computes `stage0` post-order DFS module list (`imported modules..., entry 0`) for `lowerToMulkIrStage2`.
+func buildDfsModOrderIr(entryPath: str, read st: SemaCtx, edit outOrder: List<i64>) -> i64
+    memory: heap
+    allow: [fs, env]
+{
+    let nMods = st.modFileSid.len()
+    let pathToMod: Map<str, i64> = Map.new()
+    var visitedMod: List<i64> = List.new()
+    let rootDir = findProjectRootStage2(entryPath)
+    always {
+        rootDir.free()
+        let _pm = pathToMod.free()
+        let _vl = visitedMod.free()
+    }
+    var m: i64 = 0
+    while m < nMods {
+        var ptb = Text.new()
+        let _a = appendSidSema(st, st.modFileSid.get(m), edit ptb)
+        let _s = pathToMod.set(ptb.asStr(), m)
+        ptb.free()
+        let _va = visitedMod.add(0)
+        m = m + 1
+    }
+    if nMods > 0 {
+        let _v0 = visitedMod.set(0, 1)
+        let _dfs = visitDfsModIr(0, st, rootDir.asStr(), pathToMod, edit visitedMod, edit outOrder)
+    }
+    m = 1
+    while m < nMods {
+        if visitedMod.get(m) == 0 {
+            let _vm = visitedMod.set(m, 1)
+            let _oa = outOrder.add(m)
+        }
+        m = m + 1
+    }
+    if nMods > 0 {
+        let _o0 = outOrder.add(0)
+    }
+    return outOrder.len()
+}
+
+/// Lowers checked `SemaCtx` program into typed `MulkIrModule` matching `stage0/codegen/src/ir.rs`.
+func lowerToMulkIrStage2(read st: SemaCtx, read modOrder: List<i64>, edit ir: MulkIrModule) -> i64
+    memory: heap
+    allow: []
+{
+    var d: i64 = 0
+    while d < st.declNodes.len() {
+        let nd = st.declNodes.get(d)
+        let dk = st.snKind.get(nd)
+        if dk == 22 {
+            var ntb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(nd), edit ntb)
+            let _k = ir.knownRecs.add(ntb.asStr())
+            ntb.free()
+        } else {
+            if dk == 23 {
+                var ntb = Text.new()
+                let _a = appendSidSema(st, st.snA.get(nd), edit ntb)
+                let _k = ir.knownEnums.add(ntb.asStr())
+                ntb.free()
+            }
+        }
+        d = d + 1
+    }
+    let nMods = modOrder.len()
+    var mStep: i64 = 0
+    let seenFuncs: Set<str> = Set.new()
+    while mStep < nMods {
+        let curMod = modOrder.get(mStep)
+        d = 0
+        while d < st.declNodes.len() {
+            if st.declMod.get(d) == curMod {
+                let nd = st.declNodes.get(d)
+                let dk = st.snKind.get(nd)
+                if dk == 22 {
+                    var ntb = Text.new()
+                    let _a = appendSidSema(st, st.snA.get(nd), edit ntb)
+                    let _u = upsertDeclEntryIr(edit ir, false, ntb.asStr(), nd)
+                    ntb.free()
+                } else {
+                    if dk == 23 {
+                        var ntb = Text.new()
+                        let _a = appendSidSema(st, st.snA.get(nd), edit ntb)
+                        let _u = upsertDeclEntryIr(edit ir, true, ntb.asStr(), nd)
+                        ntb.free()
+                    }
+                }
+            }
+            d = d + 1
+        }
+        var fi: i64 = 0
+        while fi < st.fnKind.len() {
+            if st.fnMod.get(fi) == curMod {
+                let fk = st.fnKind.get(fi)
+                if fk == 1 || fk == 2 {
+                    var fnName = Text.new()
+                    if fk == 2 && st.fnTargetSid.get(fi) >= 0 {
+                        let _t = appendSidSema(st, st.fnTargetSid.get(fi), edit fnName)
+                        let _u = fnName.add("_")
+                    }
+                    let _n = appendSidSema(st, st.fnNameSid.get(fi), edit fnName)
+                    if !seenFuncs.has(fnName.asStr()) {
+                        let _sf = seenFuncs.add(fnName.asStr())
+                        let meta = st.fnMetaNd.get(fi)
+                        var pCnt: i64 = 0
+                        var retTb = Text.new()
+                        if meta >= 0 {
+                            var pm = st.snA.get(meta)
+                            while pm >= 0 {
+                                pCnt = pCnt + 1
+                                pm = st.snNext.get(pm)
+                            }
+                            let _rt = appendIrTypeDisplay(st, ir, st.snB.get(meta), edit retTb)
+                        } else {
+                            let _rt = retTb.add("void")
+                        }
+                        let bHead = lowerBlockOpsIr(st, st.fnBodyNd.get(fi), edit ir)
+                        let _a1 = ir.fnNames.add(fnName)
+                        let _a2 = ir.fnSemaIdx.add(fi)
+                        let _a3 = ir.fnRetTys.add(retTb)
+                        let _a4 = ir.fnParamCnts.add(pCnt)
+                        let _a5 = ir.fnBodyHeads.add(bHead)
+                    } else {
+                        fnName.free()
+                    }
+                }
+            }
+            fi = fi + 1
+        }
+        mStep = mStep + 1
+    }
+    let _fsf = seenFuncs.free()
+    return 0
+}
+
+/// Records one `verify_mulk_ir` invariant error inside `ir`.
+func pushIrErr(edit ir: MulkIrModule, msg: str) -> i64
+    memory: heap
+    allow: []
+{
+    ir.errCount = ir.errCount + 1
+    let _1 = ir.errs.addLine(msg)
+    return ir.errCount
+}
+
+/// Recursively verifies lowered `IrOp` list `head` for return completeness, positive `within` deadlines, valid loops, and call arity.
+func verifyIrOpsStage2(read st: SemaCtx, edit ir: MulkIrModule, head: i64, expectedRet: str, inLoop: bool) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = head
+    while cur >= 0 {
+        let k = ir.opKind.get(cur)
+        if k == 5 {
+            if !strEq(expectedRet, "void") && ir.opA.get(cur) == 0 {
+                var msg = Text.new()
+                let _1 = msg.add("MulkIR lowered return violation: expected `")
+                let _2 = msg.add(expectedRet)
+                let _3 = msg.add("` value")
+                let _pe = pushIrErr(edit ir, msg.asStr())
+                msg.free()
+            }
+        } else {
+            if k == 8 {
+                if sidEqIr(ir, ir.opA.get(cur), "within") && ir.opB.get(cur) == 0 {
+                    let _pe = pushIrErr(edit ir, "MulkIR structured `within` requires positive deadline_ns")
+                }
+                let _r = verifyIrOpsStage2(st, edit ir, ir.opSub.get(cur), expectedRet, inLoop)
+            } else {
+                if k == 6 {
+                    let _t = verifyIrOpsStage2(st, edit ir, ir.opSub.get(cur), expectedRet, inLoop)
+                    let _e = verifyIrOpsStage2(st, edit ir, ir.opC.get(cur), expectedRet, inLoop)
+                } else {
+                    if k == 7 {
+                        let _b = verifyIrOpsStage2(st, edit ir, ir.opSub.get(cur), expectedRet, true)
+                    } else {
+                        if k == 9 {
+                            let _b = verifyIrOpsStage2(st, edit ir, ir.opSub.get(cur), expectedRet, inLoop)
+                        } else {
+                            if k == 10 {
+                                var arm = ir.opSub.get(cur)
+                                while arm >= 0 {
+                                    let _a = verifyIrOpsStage2(st, edit ir, ir.opSub.get(arm), expectedRet, inLoop)
+                                    arm = ir.opNext.get(arm)
+                                }
+                            } else {
+                                if k == 11 && !inLoop {
+                                    var msg = Text.new()
+                                    let _1 = msg.add("MulkIR lowered `")
+                                    let _2 = appendSidIr(ir, ir.opA.get(cur), edit msg)
+                                    let _3 = msg.add("` outside loop")
+                                    let _pe = pushIrErr(edit ir, msg.asStr())
+                                    msg.free()
+                                } else {
+                                    if k == 3 && !sidContainsIr(ir, ir.opA.get(cur), ".") {
+                                        var ctb = Text.new()
+                                        let _c = appendSidIr(ir, ir.opA.get(cur), edit ctb)
+                                        let fIdx = findIrFuncByName(ir, ctb.asStr())
+                                        if fIdx >= 0 && ir.opB.get(cur) != ir.fnParamCnts.get(fIdx) {
+                                            var msg = Text.new()
+                                            let _1 = msg.add("MulkIR call arity mismatch for `")
+                                            let _2 = msg.add(ctb.asStr())
+                                            let _3 = msg.add("`")
+                                            let _pe = pushIrErr(edit ir, msg.asStr())
+                                            msg.free()
+                                        }
+                                        ctb.free()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = ir.opNext.get(cur)
+    }
+    return 0
+}
+
+/// Verifies source AST block `blkNd` directly for `break`/`continue` outside loops and empty returns in non-`void` functions.
+func verifyAstBlockIrStage2(read st: SemaCtx, edit ir: MulkIrModule, blkNd: i64, expectedRet: str, loopDepth: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let k = st.snKind.get(s)
+        if k == 48 || k == 49 {
+            if loopDepth == 0 {
+                let _pe = pushIrErr(edit ir, "MulkIR control-flow violation: break/continue outside loop")
+            }
+        } else {
+            if k == 44 {
+                if !strEq(expectedRet, "void") && st.snA.get(s) < 0 {
+                    var msg = Text.new()
+                    let _1 = msg.add("MulkIR return violation: expected `")
+                    let _2 = msg.add(expectedRet)
+                    let _3 = msg.add("` value, found empty return")
+                    let _pe = pushIrErr(edit ir, msg.asStr())
+                    msg.free()
+                }
+            } else {
+                if k == 45 || k == 46 {
+                    var bodyNd = st.snD.get(s)
+                    if k == 46 {
+                        bodyNd = st.snC.get(s)
+                    }
+                    let _b = verifyAstBlockIrStage2(st, edit ir, bodyNd, expectedRet, loopDepth + 1)
+                } else {
+                    if k == 47 {
+                        let _b = verifyAstBlockIrStage2(st, edit ir, st.snB.get(s), expectedRet, loopDepth + 1)
+                    } else {
+                        if k == 50 {
+                            let _t = verifyAstBlockIrStage2(st, edit ir, st.snB.get(s), expectedRet, loopDepth)
+                            let _e = verifyAstBlockIrStage2(st, edit ir, st.snC.get(s), expectedRet, loopDepth)
+                        } else {
+                            if k == 51 {
+                                let _t = verifyAstBlockIrStage2(st, edit ir, st.snC.get(s), expectedRet, loopDepth)
+                                let _e = verifyAstBlockIrStage2(st, edit ir, st.snD.get(s), expectedRet, loopDepth)
+                            } else {
+                                if k == 40 {
+                                    let _b = verifyAstBlockIrStage2(st, edit ir, s, expectedRet, loopDepth)
+                                } else {
+                                    if k == 52 {
+                                        let _b = verifyAstBlockIrStage2(st, edit ir, st.snC.get(s), expectedRet, loopDepth)
+                                    } else {
+                                        if k == 53 {
+                                            let _b = verifyAstBlockIrStage2(st, edit ir, st.snB.get(s), expectedRet, loopDepth)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Runs all `verify_mulk_ir` invariants over lowered `ir` and `SemaCtx` AST, returning error count.
+func verifyMulkIrStage2(read st: SemaCtx, edit ir: MulkIrModule) -> i64
+    memory: heap
+    allow: []
+{
+    var ri: i64 = 0
+    while ri < ir.recSemaNd.len() {
+        let recNd = ir.recSemaNd.get(ri)
+        let seenF: Set<str> = Set.new()
+        var fl = st.snC.get(recNd)
+        while fl >= 0 {
+            var ftb = Text.new()
+            let _f = appendSidSema(st, st.snA.get(fl), edit ftb)
+            if seenF.has(ftb.asStr()) {
+                var rtb = ir.recNames.get(ri)
+                var msg = Text.new()
+                let _1 = msg.add("MulkIR record `")
+                let _2 = msg.add(rtb.asStr())
+                let _3 = msg.add("` has duplicate field `")
+                let _4 = msg.add(ftb.asStr())
+                let _5 = msg.add("`")
+                let _pe = pushIrErr(edit ir, msg.asStr())
+                msg.free()
+            } else {
+                let _a = seenF.add(ftb.asStr())
+            }
+            ftb.free()
+            fl = st.snNext.get(fl)
+        }
+        let _fsf = seenF.free()
+        ri = ri + 1
+    }
+    var ei: i64 = 0
+    while ei < ir.enumSemaNd.len() {
+        let eNd = ir.enumSemaNd.get(ei)
+        let seenV: Set<str> = Set.new()
+        var vr = st.snC.get(eNd)
+        while vr >= 0 {
+            var vtb = Text.new()
+            let _v = appendSidSema(st, st.snA.get(vr), edit vtb)
+            if seenV.has(vtb.asStr()) {
+                var etb = ir.enumNames.get(ei)
+                var msg = Text.new()
+                let _1 = msg.add("MulkIR enum `")
+                let _2 = msg.add(etb.asStr())
+                let _3 = msg.add("` has duplicate variant `")
+                let _4 = msg.add(vtb.asStr())
+                let _5 = msg.add("`")
+                let _pe = pushIrErr(edit ir, msg.asStr())
+                msg.free()
+            } else {
+                let _a = seenV.add(vtb.asStr())
+            }
+            vtb.free()
+            vr = st.snNext.get(vr)
+        }
+        let _fsv = seenV.free()
+        ei = ei + 1
+    }
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        let fk = st.fnKind.get(fi)
+        if fk == 1 {
+            let meta = st.fnMetaNd.get(fi)
+            var hasTps = false
+            if meta >= 0 {
+                let aux1 = st.snD.get(meta)
+                if st.snA.get(aux1) >= 0 {
+                    hasTps = true
+                }
+            }
+            if !hasTps {
+                var fNm = Text.new()
+                let _n = appendSidSema(st, st.fnNameSid.get(fi), edit fNm)
+                let fIdx = findIrFuncByName(ir, fNm.asStr())
+                var expRet = Text.new()
+                if fIdx >= 0 {
+                    let rtItem = ir.fnRetTys.get(fIdx)
+                    let _r = expRet.add(rtItem.asStr())
+                } else {
+                    let _r = expRet.add("void")
+                }
+                let _vb = verifyAstBlockIrStage2(st, edit ir, st.fnBodyNd.get(fi), expRet.asStr(), 0)
+                expRet.free()
+                fNm.free()
+            }
+        } else {
+            if fk == 0 {
+                let _vb = verifyAstBlockIrStage2(st, edit ir, st.fnBodyNd.get(fi), "void", 0)
+            }
+        }
+        fi = fi + 1
+    }
+    fi = 0
+    while fi < ir.fnNames.len() {
+        let rtItem = ir.fnRetTys.get(fi)
+        let _vo = verifyIrOpsStage2(st, edit ir, ir.fnBodyHeads.get(fi), rtItem.asStr(), false)
+        fi = fi + 1
+    }
+    fi = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 0 && st.fnMod.get(fi) == 0 {
+            let tHead = lowerBlockOpsIr(st, st.fnBodyNd.get(fi), edit ir)
+            let _vo = verifyIrOpsStage2(st, edit ir, tHead, "void", false)
+        }
+        fi = fi + 1
+    }
+    return ir.errCount
+}
+
+/// Appends `indent` ASCII space characters into `out`.
+func appendPadIr(indent: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < indent {
+        let _1 = out.addByte(32)
+        i = i + 1
+    }
+    return 0
+}
+
+/// Formats lowered `IrOp` linked list `head` at `indent` matching `stage0::format_ir_ops`.
+func formatIrOpsStage2(read ir: MulkIrModule, head: i64, indent: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = head
+    while cur >= 0 {
+        let k = ir.opKind.get(cur)
+        let _p = appendPadIr(indent, edit out)
+        if k == 1 {
+            let _1 = out.add("let %")
+            let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+            let _3 = out.add(": ")
+            let _4 = appendSidIr(ir, ir.opB.get(cur), edit out)
+            let _5 = out.addByte(10)
+        } else {
+            if k == 2 {
+                let _1 = out.add("store %")
+                let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                let _3 = out.addByte(10)
+            } else {
+                if k == 3 {
+                    let _1 = out.add("call @")
+                    let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                    let _3 = out.add("(")
+                    let _4 = out.addInt(ir.opB.get(cur))
+                    let _5 = out.add(" args)\n")
+                } else {
+                    if k == 4 {
+                        let _1 = out.add("send -> %")
+                        let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                        let _3 = out.addByte(10)
+                    } else {
+                        if k == 5 {
+                            if ir.opA.get(cur) != 0 {
+                                let _1 = out.add("ret val\n")
+                            } else {
+                                let _2 = out.add("ret void\n")
+                            }
+                        } else {
+                            if k == 6 {
+                                let _1 = out.add("br_then {\n")
+                                let _th = formatIrOpsStage2(ir, ir.opSub.get(cur), indent + 2, edit out)
+                                let _p2 = appendPadIr(indent, edit out)
+                                if ir.opC.get(cur) < 0 {
+                                    let _2 = out.add("}\n")
+                                } else {
+                                    let _2 = out.add("} br_else {\n")
+                                    let _el = formatIrOpsStage2(ir, ir.opC.get(cur), indent + 2, edit out)
+                                    let _p3 = appendPadIr(indent, edit out)
+                                    let _3 = out.add("}\n")
+                                }
+                            } else {
+                                if k == 7 {
+                                    let _1 = out.add("loop ")
+                                    let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                                    let _3 = out.add(" {\n")
+                                    let _b = formatIrOpsStage2(ir, ir.opSub.get(cur), indent + 2, edit out)
+                                    let _p2 = appendPadIr(indent, edit out)
+                                    let _4 = out.add("}\n")
+                                } else {
+                                    if k == 8 {
+                                        let _1 = out.add("structured ")
+                                        let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                                        let dNs = ir.opB.get(cur)
+                                        if dNs >= 0 {
+                                            let _3 = out.add(" [deadline_ns=")
+                                            let _4 = out.addInt(dNs)
+                                            let _5 = out.add("]")
+                                        }
+                                        let _6 = out.add(" {\n")
+                                        let _b = formatIrOpsStage2(ir, ir.opSub.get(cur), indent + 2, edit out)
+                                        let _p2 = appendPadIr(indent, edit out)
+                                        let _7 = out.add("}\n")
+                                    } else {
+                                        if k == 9 {
+                                            let _1 = out.add("cleanup ")
+                                            let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                                            let _3 = out.add(" {\n")
+                                            let _b = formatIrOpsStage2(ir, ir.opSub.get(cur), indent + 2, edit out)
+                                            let _p2 = appendPadIr(indent, edit out)
+                                            let _4 = out.add("}\n")
+                                        } else {
+                                            if k == 10 {
+                                                let _1 = out.add("switch (")
+                                                let _2 = out.addInt(ir.opA.get(cur))
+                                                let _3 = out.add(" arms) {\n")
+                                                var arm = ir.opSub.get(cur)
+                                                while arm >= 0 {
+                                                    if ir.opSub.get(arm) >= 0 {
+                                                        let _pa = appendPadIr(indent + 2, edit out)
+                                                        let _a1 = out.add("arm ")
+                                                        let _a2 = out.addInt(ir.opA.get(arm))
+                                                        let _a3 = out.add(":\n")
+                                                        let _ab = formatIrOpsStage2(ir, ir.opSub.get(arm), indent + 4, edit out)
+                                                    }
+                                                    arm = ir.opNext.get(arm)
+                                                }
+                                                let _pe = appendPadIr(indent, edit out)
+                                                let _4 = out.add("}\n")
+                                            } else {
+                                                if k == 11 {
+                                                    let _1 = out.add("jump ")
+                                                    let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                                                    let _3 = out.addByte(10)
+                                                } else {
+                                                    if k == 12 {
+                                                        let _1 = out.add("arith ")
+                                                        let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                                                        let _3 = out.addByte(10)
+                                                    } else {
+                                                        if k == 13 {
+                                                            let _1 = out.add("construct %Rec_")
+                                                            let _2 = appendSidIr(ir, ir.opA.get(cur), edit out)
+                                                            let _3 = out.addByte(10)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = ir.opNext.get(cur)
+    }
+    return 0
+}
+
+/// Emits typed local variable headers (`local %x: T`) for task body matching `ir::collect_block_ir_locals`.
+func appendTaskLocalsIr(read st: SemaCtx, read ir: MulkIrModule, blkNd: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let k = st.snKind.get(s)
+        if k == 41 {
+            if st.snC.get(s) >= 0 {
+                let _1 = out.add("  local %")
+                let _2 = appendSidSema(st, st.snA.get(s), edit out)
+                let _3 = out.add(": ")
+                let _4 = appendIrTypeDisplay(st, ir, st.snC.get(s), edit out)
+                let _5 = out.addByte(10)
+            }
+        } else {
+            if k == 45 || k == 46 {
+                var bn = st.snD.get(s)
+                if k == 46 {
+                    bn = st.snC.get(s)
+                }
+                let _r = appendTaskLocalsIr(st, ir, bn, edit out)
+            } else {
+                if k == 47 || k == 53 {
+                    let _r = appendTaskLocalsIr(st, ir, st.snB.get(s), edit out)
+                } else {
+                    if k == 40 {
+                        let _r = appendTaskLocalsIr(st, ir, s, edit out)
+                    } else {
+                        if k == 52 {
+                            let _r = appendTaskLocalsIr(st, ir, st.snC.get(s), edit out)
+                        } else {
+                            if k == 50 {
+                                let _r1 = appendTaskLocalsIr(st, ir, st.snB.get(s), edit out)
+                                let _r2 = appendTaskLocalsIr(st, ir, st.snC.get(s), edit out)
+                            } else {
+                                if k == 51 {
+                                    let _r1 = appendTaskLocalsIr(st, ir, st.snC.get(s), edit out)
+                                    let _r2 = appendTaskLocalsIr(st, ir, st.snD.get(s), edit out)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Appends comma-joined capability list (or `"none"`) for callable `fnIdx` into `out`.
+func appendAllowListIr(read st: SemaCtx, fnIdx: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = st.fnAllowHead.get(fnIdx)
+    if cur < 0 {
+        let _n = out.add("none")
+        return 0
+    }
+    var first = true
+    while cur >= 0 {
+        if !first {
+            let _c = out.add(",")
+        }
+        let _a = appendSidSema(st, st.snA.get(cur), edit out)
+        first = false
+        cur = st.snNext.get(cur)
+    }
+    return 0
+}
+
+/// Formats full `MulkIR v0.2` textual output matching `stage0::codegen::ir::format_mulk_ir`.
+func formatMulkIrStage2(read st: SemaCtx, edit ir: MulkIrModule, edit out: TextBuf) -> i64
+    memory: heap
+    allow: [env]
+{
+    let _1 = out.add("; MulkIR v0.2 module=")
+    if st.modNameSid.len() > 0 && st.modNameSid.get(0) >= 0 {
+        let _m = appendSidSema(st, st.modNameSid.get(0), edit out)
+    } else {
+        let _m = out.add("mulk_module")
+    }
+    let _2 = out.add(" target=")
+    let _3 = out.add(resolveTargetTripleIr())
+    let _4 = out.add("\n\n")
+    var recOrder: List<i64> = List.new()
+    let _sr = sortIndicesIr(ir.recNames, edit recOrder)
+    var i: i64 = 0
+    while i < recOrder.len() {
+        let ri = recOrder.get(i)
+        let rTb = ir.recNames.get(ri)
+        let recNd = ir.recSemaNd.get(ri)
+        let _r1 = out.add("type %Rec_")
+        let _r2 = out.add(rTb.asStr())
+        let _r3 = out.add(" = { ")
+        var fl = st.snC.get(recNd)
+        var firstF = true
+        while fl >= 0 {
+            if !firstF {
+                let _c = out.add(", ")
+            }
+            let _fn = appendSidSema(st, st.snA.get(fl), edit out)
+            let _cl = out.add(": ")
+            let _ft = appendIrTypeDisplay(st, ir, st.snB.get(fl), edit out)
+            firstF = false
+            fl = st.snNext.get(fl)
+        }
+        let _r4 = out.add(" }\n")
+        i = i + 1
+    }
+    let _fr = recOrder.free()
+    var enumOrder: List<i64> = List.new()
+    let _se = sortIndicesIr(ir.enumNames, edit enumOrder)
+    i = 0
+    while i < enumOrder.len() {
+        let ei = enumOrder.get(i)
+        let eTb = ir.enumNames.get(ei)
+        let eNd = ir.enumSemaNd.get(ei)
+        let _e1 = out.add("enum %Enum_")
+        let _e2 = out.add(eTb.asStr())
+        let _e3 = out.add(" = { ")
+        var vr = st.snC.get(eNd)
+        var firstV = true
+        while vr >= 0 {
+            if !firstV {
+                let _p = out.add(" | ")
+            }
+            let _vn = appendSidSema(st, st.snA.get(vr), edit out)
+            var vf = st.snB.get(vr)
+            if vf >= 0 {
+                let _lp = out.add("(")
+                var firstVF = true
+                while vf >= 0 {
+                    if !firstVF {
+                        let _cm = out.add(", ")
+                    }
+                    let _vft = appendIrTypeDisplay(st, ir, st.snB.get(vf), edit out)
+                    firstVF = false
+                    vf = st.snNext.get(vf)
+                }
+                let _rp = out.add(")")
+            }
+            firstV = false
+            vr = st.snNext.get(vr)
+        }
+        let _e4 = out.add(" }\n")
+        i = i + 1
+    }
+    let _fe = enumOrder.free()
+    if ir.recNames.len() > 0 || ir.enumNames.len() > 0 {
+        let _nl = out.addByte(10)
+    }
+    i = 0
+    while i < ir.fnNames.len() {
+        let fi = ir.fnSemaIdx.get(i)
+        let fnNm = ir.fnNames.get(i)
+        let retTy = ir.fnRetTys.get(i)
+        let meta = st.fnMetaNd.get(fi)
+        let _f1 = out.add("func @")
+        let _f2 = out.add(fnNm.asStr())
+        let _f3 = out.add("(")
+        if meta >= 0 {
+            var pm = st.snA.get(meta)
+            var firstP = true
+            while pm >= 0 {
+                if !firstP {
+                    let _c = out.add(", ")
+                }
+                let _p1 = out.add("%")
+                let _p2 = appendSidSema(st, st.snC.get(pm), edit out)
+                let _p3 = out.add(": ")
+                let _p4 = appendIrTypeDisplay(st, ir, st.snD.get(pm), edit out)
+                firstP = false
+                pm = st.snNext.get(pm)
+            }
+        }
+        let _f4 = out.add(") -> ")
+        let _f5 = out.add(retTy.asStr())
+        let _f6 = out.add(" [no_heap=")
+        var noHeap = false
+        if meta >= 0 {
+            let aux1 = st.snD.get(meta)
+            let aux2 = st.snD.get(aux1)
+            let memSid = st.snA.get(aux2)
+            noHeap = sidEqStrSema(st, memSid, "noHeap")
+        }
+        if noHeap {
+            let _nh = out.add("true")
+        } else {
+            let _nh = out.add("false")
+        }
+        let _f7 = out.add(", allow=")
+        let _al = appendAllowListIr(st, fi, edit out)
+        let bHead = ir.fnBodyHeads.get(i)
+        if bHead < 0 {
+            let _f8 = out.add("]\n")
+        } else {
+            let _f8 = out.add("] {\n")
+            let _bo = formatIrOpsStage2(ir, bHead, 2, edit out)
+            let _f9 = out.add("}\n")
+        }
+        i = i + 1
+    }
+    var ti: i64 = 0
+    while ti < st.fnKind.len() {
+        if st.fnKind.get(ti) == 0 && st.fnMod.get(ti) == 0 {
+            let meta = st.fnMetaNd.get(ti)
+            var pNs: i64 = -1
+            var memNoHeap = false
+            if meta >= 0 {
+                let aux1 = st.snD.get(meta)
+                let aux2 = st.snD.get(aux1)
+                let memSid = st.snA.get(aux2)
+                memNoHeap = sidEqStrSema(st, memSid, "noHeap")
+                pNs = parsePeriodNsIr(st, st.snB.get(aux2), true)
+            }
+            let _t1 = out.add("task @mulk_task_")
+            let _t2 = appendSidSema(st, st.fnNameSid.get(ti), edit out)
+            let _t3 = out.add(" [period_ns=")
+            if pNs >= 0 {
+                let _p = out.addInt(pNs)
+            } else {
+                let _p = out.add("oneshot")
+            }
+            let _t4 = out.add(", no_heap=")
+            if memNoHeap || pNs >= 0 {
+                let _nh = out.add("true")
+            } else {
+                let _nh = out.add("false")
+            }
+            let _t5 = out.add(", allow=")
+            let _al = appendAllowListIr(st, ti, edit out)
+            let _t6 = out.add("]\n")
+            let bodyNd = st.fnBodyNd.get(ti)
+            let _loc = appendTaskLocalsIr(st, ir, bodyNd, edit out)
+            let tHead = lowerBlockOpsIr(st, bodyNd, edit ir)
+            let _bo = formatIrOpsStage2(ir, tHead, 2, edit out)
+        }
+        ti = ti + 1
+    }
+    return 0
+}
+
+/// Loads `entryPath`, lowers to `MulkIR v0.2`, runs `verifyMulkIrStage2`, and writes canonical `.mulkir` (or errors) to `outPath`; returns error count.
+func emitMulkIrStage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    always {
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, st.diagsOut.asStr())
+        }
+        return st.errCount
+    }
+    var modOrder: List<i64> = List.new()
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let _mol = modOrder.free()
+    let errs = verifyMulkIrStage2(st, edit ir)
+    if errs > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, ir.errs.asStr())
+        }
+        return errs
+    }
+    if strLen(outPath) > 0 {
+        var out = Text.new()
+        let _fm = formatMulkIrStage2(st, edit ir, edit out)
+        let _w = writeFileStr(outPath, out.asStr())
+        out.free()
+    }
+    return 0
 }

@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 const hdr = '{"alg":"HS256","typ":"JWT"}';
 const pay = '{"sub":"u1","role":"admin","exp":4102444800}';
 const key = "bench-hmac-secret-key-2026";
-const iters = 10000;
+const iters = 400000;
 const t0 = Bun.nanoseconds();
 let acc = 0;
 

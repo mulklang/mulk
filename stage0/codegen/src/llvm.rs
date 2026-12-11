@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use mulk_ast::*;
 
-use crate::ir::{lower_to_mulk_ir, verify_mulk_ir, IrModule, IrType};
+use crate::ir::{verify_backend_ir, IrModule, IrType};
 
 pub fn resolve_target_triple(target: Option<&str>) -> &'static str {
     match target {
@@ -19,6 +19,7 @@ pub fn resolve_target_triple(target: Option<&str>) -> &'static str {
         Some("thumbv8m") | Some("thumbv8m.main-none-eabi") => "thumbv8m.main-none-eabi",
         Some("riscv32") | Some("riscv32-unknown-none-elf") => "riscv32-unknown-none-elf",
         Some("riscv64") | Some("riscv64-unknown-linux-gnu") => "riscv64-unknown-linux-gnu",
+        Some("wasm32") | Some("wasm32-wasi") | Some("wasm32-wasip1") | Some("wasm32-wasip2") | Some("wasm32-wasip3") => "wasm32-wasip3",
         Some("aarch64-macos") | Some("arm64-apple-darwin") => "arm64-apple-darwin",
         Some("x86_64-macos") | Some("x86_64-apple-darwin") => "x86_64-apple-darwin",
         Some("universal-macos") | Some("universal-apple-darwin") => "universal-apple-darwin",
@@ -165,8 +166,7 @@ pub fn emit_llvm_ir(
     imported_modules: &[Module],
     target: Option<&str>,
 ) -> String {
-    let ir = lower_to_mulk_ir(main_module, imported_modules, target);
-    let _ = verify_mulk_ir(&ir, main_module, imported_modules);
+    let ir = verify_backend_ir(main_module, imported_modules, target);
     let mut e = LlvmGen {
         out: String::new(),
         globals: String::new(),
@@ -205,6 +205,9 @@ pub fn emit_llvm_ir(
         needs_rw_rt: false,
         needs_atom_rt: false,
         needs_pthread: false,
+        needs_within_rt: false,
+        needs_race_rt: false,
+        target_clock_id: 1,
         is_windows: false,
     };
     e.emit(&ir, main_module, imported_modules);
@@ -249,6 +252,9 @@ struct LlvmGen {
     needs_rw_rt: bool,
     needs_atom_rt: bool,
     needs_pthread: bool,
+    needs_within_rt: bool,
+    needs_race_rt: bool,
+    target_clock_id: i32,
     is_windows: bool,
 }
 
@@ -280,6 +286,13 @@ impl LlvmGen {
 
     fn emit(&mut self, ir: &IrModule, main_module: &Module, imported_modules: &[Module]) {
         self.is_windows = ir.target_triple.contains("windows");
+        self.target_clock_id = if ir.target_triple.contains("apple") {
+            6
+        } else if ir.target_triple.contains("freebsd") {
+            4
+        } else {
+            1
+        };
         self.out.push_str(&format!("; ModuleID = '{}'\n", ir.name));
         self.out
             .push_str(&format!("target triple = \"{}\"\n\n", ir.target_triple));
@@ -585,11 +598,55 @@ impl LlvmGen {
             d.push_str("declare i32 @pthread_rwlock_wrlock(ptr)\n");
             d.push_str("declare i32 @pthread_rwlock_unlock(ptr)\n");
         }
+        if self.needs_within_rt {
+            if self.is_windows {
+                d.push_str("declare i64 @GetTickCount64()\n");
+            } else {
+                d.push_str("declare i32 @clock_gettime(i32, ptr)\n");
+            }
+        }
         d
     }
 
     fn build_runtime_helpers(&self) -> String {
         let mut h = String::new();
+        if self.needs_within_rt {
+            h.push_str("@mulk_last_within_ok = internal global i8 1, align 1\n");
+            if self.is_windows {
+                h.push_str(
+                    r#"
+define internal i64 @__mulk_now_ns() {
+entry:
+  %ms = call i64 @GetTickCount64()
+  %ns = mul i64 %ms, 1000000
+  ret i64 %ns
+}
+"#,
+                );
+            } else {
+                h.push_str(&format!(
+                    r#"
+define internal i64 @__mulk_now_ns() {{
+entry:
+  %ts = alloca {{ i64, i64 }}
+  call i32 @clock_gettime(i32 {}, ptr %ts)
+  %sp = getelementptr inbounds {{ i64, i64 }}, ptr %ts, i32 0, i32 0
+  %np = getelementptr inbounds {{ i64, i64 }}, ptr %ts, i32 0, i32 1
+  %s = load i64, ptr %sp
+  %n = load i64, ptr %np
+  %sn = mul i64 %s, 1000000000
+  %tot = add i64 %sn, %n
+  ret i64 %tot
+}}
+"#,
+                    self.target_clock_id
+                ));
+            }
+        }
+        if self.needs_race_rt {
+            h.push_str("@mulk_last_race_winner = internal global i64 -1, align 8\n");
+            h.push_str("@mulk_race_done_flag = internal global i8 0, align 1\n");
+        }
         if self.needs_arith_rt {
             h.push_str(
                 r#"
@@ -1584,8 +1641,14 @@ entry:
         ));
     }
 
-    fn emit_parallel_block(&mut self, body: &Block) {
+    fn emit_parallel_block(&mut self, body: &Block, is_race: bool) {
         self.needs_pthread = true;
+        if is_race {
+            self.needs_race_rt = true;
+            self.out.push_str(
+                "  store atomic i64 -1, ptr @mulk_last_race_winner seq_cst, align 8\n  store atomic i8 0, ptr @mulk_race_done_flag seq_cst, align 1\n",
+            );
+        }
         let id = self.par_id;
         self.par_id += 1;
         let mut caps: Vec<(String, LlType)> = self
@@ -1644,6 +1707,13 @@ entry:
             }
             let term = self.emit_stmt(branch);
             if !term {
+                if is_race {
+                    let _ = self.next_reg();
+                    self.out.push_str(&format!(
+                        "  cmpxchg ptr @mulk_last_race_winner, i64 -1, i64 {} seq_cst monotonic, align 8\n  store atomic i8 1, ptr @mulk_race_done_flag seq_cst, align 1\n",
+                        bidx
+                    ));
+                }
                 self.out.push_str("  ret ptr null\n");
             }
             self.out.push_str("}\n\n");
@@ -2146,16 +2216,53 @@ entry:
                 }
                 false
             }
-            Stmt::Structured { kind, body, .. } => {
-                if matches!(kind, ConcurrencyKind::Parallel | ConcurrencyKind::Race)
-                    && body.stmts.len() > 1
-                {
-                    self.emit_parallel_block(body);
-                    false
-                } else {
-                    self.emit_block(body)
+            Stmt::Structured {
+                kind,
+                deadline,
+                body,
+                ..
+            } => match kind {
+                ConcurrencyKind::Within => {
+                    self.needs_within_rt = true;
+                    let deadline_ns = deadline
+                        .as_ref()
+                        .and_then(crate::parse_time_ns)
+                        .unwrap_or(10_000_000);
+                    let t0 = self.next_reg();
+                    self.out.push_str(&format!("  {} = call i64 @__mulk_now_ns()\n", t0));
+                    let term = self.emit_block(body);
+                    if !term {
+                        let t1 = self.next_reg();
+                        let elapsed = self.next_reg();
+                        let ok1 = self.next_reg();
+                        let ok8 = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {} = call i64 @__mulk_now_ns()\n  {} = sub i64 {}, {}\n  {} = icmp ule i64 {}, {}\n  {} = zext i1 {} to i8\n  store atomic i8 {}, ptr @mulk_last_within_ok seq_cst, align 1\n",
+                            t1, elapsed, t1, t0, ok1, elapsed, deadline_ns, ok8, ok1, ok8
+                        ));
+                    }
+                    term
                 }
-            }
+                ConcurrencyKind::Parallel | ConcurrencyKind::Race if body.stmts.len() > 1 => {
+                    let is_race = matches!(kind, ConcurrencyKind::Race);
+                    self.emit_parallel_block(body, is_race);
+                    false
+                }
+                ConcurrencyKind::Race => {
+                    self.needs_race_rt = true;
+                    self.out.push_str(
+                        "  store atomic i64 -1, ptr @mulk_last_race_winner seq_cst, align 8\n  store atomic i8 0, ptr @mulk_race_done_flag seq_cst, align 1\n",
+                    );
+                    let term = self.emit_block(body);
+                    if !term {
+                        self.out.push_str(
+                            "  store atomic i64 0, ptr @mulk_last_race_winner seq_cst, align 8\n  store atomic i8 1, ptr @mulk_race_done_flag seq_cst, align 1\n",
+                        );
+                    }
+                    term
+                }
+                _ => self.emit_block(body),
+            },
             Stmt::Block(b) => self.emit_block(b),
             Stmt::Cleanup { kind, body, .. } => {
                 if let Some(frame) = self.cleanup_frames.last_mut() {
@@ -3410,6 +3517,38 @@ entry:
             }
             if fn_name == "none" && args.is_empty() {
                 return ("zeroinitializer".to_string(), LlType::Opt(Box::new(LlType::I64)));
+            }
+            if fn_name == "withinOk" && args.is_empty() {
+                self.needs_within_rt = true;
+                let r8 = self.next_reg();
+                let r1 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = load atomic i8, ptr @mulk_last_within_ok seq_cst, align 1\n  {} = trunc i8 {} to i1\n",
+                    r8, r1, r8
+                ));
+                return (r1, LlType::I1);
+            }
+            if fn_name == "raceWinner" && args.is_empty() {
+                self.needs_race_rt = true;
+                let r = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = load atomic i64, ptr @mulk_last_race_winner seq_cst, align 8\n",
+                    r
+                ));
+                return (r, LlType::I64);
+            }
+            if fn_name == "raceCancelled" && args.is_empty() {
+                self.needs_race_rt = true;
+                let r8 = self.next_reg();
+                let r1 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = load atomic i8, ptr @mulk_race_done_flag seq_cst, align 1\n  {} = trunc i8 {} to i1\n",
+                    r8, r1, r8
+                ));
+                return (r1, LlType::I1);
+            }
+            if fn_name == "superviseRestarts" && args.is_empty() {
+                return ("0".to_string(), LlType::I64);
             }
             if fn_name == "assert" && args.len() == 1 {
                 let (cr, ct) = self.emit_expr(&args[0].value);

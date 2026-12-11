@@ -1,0 +1,51 @@
+name: Benchmark Suite (Linux x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Measured repetitions per suite (default 20)"
+        required: false
+        default: "20"
+      only:
+        description: "Optional comma-separated suite prefix filter (e.g. 05,07,10)"
+        required: false
+        default: ""
+
+jobs:
+  bench-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install compilers, runtimes & SQLite headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang golang-go libsqlite3-dev nodejs python3
+
+      - name: Build release mulk binary
+        run: cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+
+      - name: Run Mulk cross-language benchmark suite on Linux x86_64
+        env:
+          BENCH_RUNS: ${{ inputs.runs }}
+          BENCH_ONLY: ${{ inputs.only }}
+        run: |
+          args=("--runs" "${BENCH_RUNS:-20}")
+          if [[ -n "${BENCH_ONLY:-}" ]]; then
+            args+=("--only" "$BENCH_ONLY")
+          fi
+          chmod +x benchmarks/lang-suite/run_linux_x86_64.sh
+          ./benchmarks/lang-suite/run_linux_x86_64.sh "${args[@]}"
+
+      - name: Upload Linux x86_64 benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mulk-bench-linux-x86_64
+          path: |
+            benchmarks/lang-suite/RESULTS.md
+            benchmarks/lang-suite/results.csv
+            benchmarks/lang-suite/results.json

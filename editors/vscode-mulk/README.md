@@ -25,20 +25,20 @@ Modern robotics, Physical AI, and secure cloud backends are forced across fragme
 
 ---
 
-## Official IDE Features (`mulk-lang` `v0.4.0`)
+## Official IDE Features (`mulk-lang` `v0.5.0`)
 
 | Feature | Powered By | What You Get Inside Antigravity / VS Code / Cursor |
 | :--- | :--- | :--- |
-| **Live Diagnostics** | `mulk-lsp` | Instant red/yellow squiggles for ownership & heap lifetimes (`E0301`–`E0304`), SI & affine temperature units (`E0310`–`E0311`), tensors (`E0312`), frames (`E0313`), WCET (`E0401`–`E0408`), capabilities (`E0501`), secret/closure/container taint (`E0510`), ORM SQL/BOLA/N+1 (`E0601`–`E0605`), and routes (`E0701`–`E0702`). |
-| **Super-Intelligent Completion** | `mulk-lsp` | Context-aware suggestions for `import std.*`/`mulk.*`, `@` attributes, `memory:` (`noHeap`/`arena`/`heap`), `allow: [...]` HAL caps (`gpu0`, etc.), unit suffixes (`.degC`, `.degF`, `.DeltaC`, `.K`, `.us`, `.rad`), `Own.`/`List.`/`Map.`/`Set.`/`Lock.`/`ReadWrite.`/`Atomic.` constructors, receiver-type-narrowed `.` methods & record fields, checked arithmetic, and TLS 1.3 data URIs. |
-| **Signature Help & Inlay Hints** | `mulk-lsp` | Live parameter hints `(`, `,` plus automatic inline `: TempC`, `: Own<T>`, `: List<T>`, `: Lock<T>`, `: fn(...) -> ...`, `: Radians`, `: StaticArena`, `: Channel`, `: Muid<T>`, and `: Text` hints (`mulk.lsp.inlayHints`). |
-| **Inline CodeLens Actions** | `mulk-lsp` | One-click `Run Task`, `Check`, `Audit`, `Run Test`, `OpenAPI 3.1`, `Serve`, `Serve TLS 1.3`, and `Verify Schema` actions directly above declarations (`mulk.lsp.codeLens`). |
-| **Semantic Highlighting, Folding & Symbols** | `mulk-lsp` | Semantic token highlighting (`secret` variables, unit literals, `@attributes`, types, functions), structural code folding (`always`/`onFail`/blocks & nested `/* ... */` comments), breadcrumbs, and `Cmd+T` workspace symbols (`mulk.lsp.semanticTokens`). |
-| **Rich Markdown Hover & Navigation** | `mulk-lsp` | Local inferred types on `let`/`var`, generic `<T>` + `where` constraints, `Own<T>`/`always`/`onFail`/`Lock<T>`/`TempC` docs, cross-module Go-to-Definition, Find All References (`Shift+F12`), and safe Symbol Rename (`F2`). |
-| **Canonical Formatting & Quick Fixes** | `mulk-lsp` / `mulk fmt` | Zero-config canonical formatting + instant Quick Fixes adding missing capabilities (`[E0501]`), `@systemAdmin` (`[E0602]`), or switching non-realtime `memory: noHeap` -> `memory: heap` (`[E0401]`/`[E0404]`). |
+| **Live Diagnostics** | `mulk-lsp` | Instant red/yellow squiggles for ownership & heap lifetimes (`E0301`–`E0304`), SI & affine temperature units (`E0310`–`E0311`), tensors (`E0312`), frames (`E0313`), WCET & `@wcet` FFI bounds (`E0401`–`E0408`), capabilities (`E0501`), secret/closure/container taint (`E0510`), ORM SQL/BOLA/N+1 (`E0601`–`E0605`), and routes (`E0701`–`E0702`). |
+| **Super-Intelligent Completion** | `mulk-lsp` | Context-aware suggestions for `import std.*`/`mulk.*`, `@` attributes (`@wcet`, `@mmio`, `@abi`, ORM), `memory:` (`noHeap`/`arena`/`heap`), `allow: [...]` HAL caps (`ffi`, `gpu0`, etc.), unit suffixes (`.degC`, `.degF`, `.DeltaC`, `.K`, `.us`, `.rad`), `Own.`/`List.`/`Map.`/`Set.`/`Lock.`/`ReadWrite.`/`Atomic.` namespaces, receiver-type-narrowed `.` methods (`wrappingAdd`, `addInt`, ORM chains) & record fields, RT telemetry (`rtTicks`, `rtP99JitterNs`, `lockMemory`), FIPS 202/203/204 (`sha3Digest256Hex`, `mlkem768SelfTest`, `mldsa65SelfTest`), and TLS 1.3 data URIs. |
+| **Signature Help & Inlay Hints** | `mulk-lsp` | Live parameter hints `(`, `,` plus automatic inline `: TempC`, `: Own<T>`, `: List<T>`, `: Lock<T>`, `: fn(...) -> ...`, `: Radians`, `: StaticArena`, `: Channel`, `: Muid<T>`, `: i64` (`rtTicks`, `rtP99JitterNs`, `rtOverruns`), `: bool` (`withinOk`, `mlkem768SelfTest`), and `: Text` hints (`mulk.lsp.inlayHints`). |
+| **Inline CodeLens Actions** | `mulk-lsp` | One-click `Run Task`, `Profile` (`mulk profile`), `Check`, `Audit`, `Run Test`, `OpenAPI 3.1`, `Serve`, `Serve TLS 1.3`, and `Verify Schema` actions directly above declarations (`mulk.lsp.codeLens`). |
+| **Semantic Highlighting, Folding & Symbols** | `mulk-lsp` | Semantic token highlighting (`//!`/`///` doc comments, `secret` variables, unit literals, `@attributes`, types, functions), structural code folding (`always`/`onFail`/blocks & nested `/* ... */` comments), breadcrumbs, and `Cmd+T` workspace symbols (`mulk.lsp.semanticTokens`). |
+| **Rich Markdown Hover & Navigation** | `mulk-lsp` | `///`/`//!` docstrings with `# Parameters`/`# Security`/`# Returns`, local inferred types on `let`/`var`, generic `<T>` + `where` constraints, `rtTicks`/`mlkem768SelfTest` docs, cross-module Go-to-Definition, Find All References (`Shift+F12`), and safe Symbol Rename (`F2`). |
+| **Canonical Formatting & Quick Fixes** | `mulk-lsp` / `mulk fmt` | Zero-config canonical formatting + instant Quick Fixes adding missing capabilities (`[E0501]`), `@wcet(ns: 1000)` on C imports (`[E0407]`), `@systemAdmin` (`[E0602]`), or switching non-realtime `memory: noHeap` -> `memory: heap` (`[E0401]`/`[E0404]`). |
 | **`MulkDbg` Debugger** | `mulk dap` | Security-aware DAP debugging with breakpoints, stack inspection, and automatic **`<REDACTED: secret>`** masking. |
-| **Command Palette Actions** | `mulk` CLI | `Run`, `Check`, `Lint`, `Test File`, `Format Check`, `Security & WCET Audit`, `Build & Emit LLVM IR`, `Generate Dockerfile & Compose`, `Toolchain Doctor`, `Run CI Gate`, `Verify/Diff/Migrate DB`, `OpenAPI 3.1`, `Serve (Keep-Alive / Workers / JSON Logs)`, `Serve TLS 1.3 (HTTPS)`, `Restart LSP`, and `Verify Stage-2 Self-Hosting`. |
-| **Code Snippets** | `snippets/` | Templates: `task`, `rt`, `func`, `abi`, `record`, `table`, `muid`, `orm`, `sql`, `mongo`, `dynamo`, `vectordb`, `route`, `ws`, `sse`, `tls`, `own`, `always`, `onfail`, `list`, `map`, `lock`, `atomic`, `where`, `fn`, `temp`, `test`, `dotenv`, `redis`, `bullmq`, `enum`, `aead`, `iot`, `tensor`, `infra`, `sigv4`. |
+| **Command Palette Actions** | `mulk` CLI | `Run`, `Check`, `Profile WCET & Latency`, `Lint`, `Test File`, `Format Check`, `Security & WCET Audit`, `Build --release (+ Multi-BOM)`, `Build --profile=freestanding`, `Build --emit-wasm (wasm32-wasip3)`, `Build & Emit LLVM IR`, `Generate API Docs (mulk doc / --check)`, `Generate Dockerfile & Compose`, `Toolchain Doctor`, `Run CI Gate`, `Verify/Diff/Migrate DB`, `OpenAPI 3.1`, `Serve / Serve TLS 1.3`, `Restart LSP`, and `Verify Stage-2 Self-Hosting`. |
+| **Code Snippets** | `snippets/` | Templates: `task`, `rt`, `rttelemetry`, `wcet`, `pqc`, `func`, `abi`, `record`, `table`, `muid`, `orm`, `sql`, `mongo`, `dynamo`, `vectordb`, `route`, `ws`, `sse`, `tls`, `own`, `always`, `onfail`, `list`, `map`, `lock`, `atomic`, `atomicwrap`, `where`, `fn`, `temp`, `test`, `dotenv`, `redis`, `bullmq`, `enum`, `aead`, `iot`, `tensor`, `infra`, `sigv4`. |
 
 ---
 
@@ -68,9 +68,10 @@ task balanceRobot
 
 ## Measured Benchmarks & Verification
 
-- **2 kHz Hard Real-Time Control Loop (`mulk bench`):** `0 ns` P50 · `42 ns` P99 · `19.9 ns` jitter vs C/pthread ROS 2 baseline (`83 ns` P50 · `166 ns` P99).
-- **Zero-Heap `mulk.schema` Throughput (`--release`):** ~5.3M JSON Schema validations/sec · ~12.9M dual Form+`@wire` pairs/sec · ~285M constant-time `ctSelect`+AEAD ops/sec.
-- **Verification Coverage:** Stage-0 workspace & adversarial tests (`architect_probes`, `dod_v01`, `mulk_lsp` workspace tests) · every example passing `mulk ci examples` · native `tests/*.mlk` suites · `guarantee_rover/verify.sh` proofs & LLVM differential parity. Per-release results are in [CHANGELOG.md](../../CHANGELOG.md).
+- **2 kHz Hard Real-Time Control Loop (`400 × 500 µs` on Apple Silicon XNU `THREAD_TIME_CONSTRAINT_POLICY`):** `0.0 µs` `p99` jitter (`199.500 ms` median across 20 runs) vs C (`123.0 µs`), Rust (`127.8 µs`), and Go (`77.1 µs`).
+- **HTTP/1.1 Keep-Alive Throughput:** `138,136.2 req/s` (`p99 = 2.097 ms`, `err = 0`, `3.09 MB` peak RSS) across open-loop concurrency `10,000`.
+- **Cryptography & Zero-Heap Formats (`--release`):** `1,765,466.6 ops/s` (`400k` HS256 JWT sign/verify + `400k` SHA-256) and `12,153,267.3 ops/s` JSON extraction.
+- **Verification Coverage:** `stage0` workspace test suites (`architect_probes`, `dod_v01`, `mulk_lsp`), every example passing `mulk ci examples`, native `tests/*.mlk` suites, `guarantee_rover/verify.sh` (114 checks), and byte-for-byte Stage-2/Stage-3 self-hosting parity (`mulk selfhost`). Per-release results are in [CHANGELOG.md](https://github.com/mulklang/mulk/blob/master/CHANGELOG.md).
 
 ---
 
@@ -93,10 +94,10 @@ task balanceRobot
 
 ## Learning Resources & Documentation
 
-- **[Project README](../../README.md)** — Overview, architecture, benchmarks, and install guide
-- **[Zero-to-Hero Handbook](../../docs.md)** — Complete learning path with C++20/ROS2, Rust, Zig, Go, Python & TypeScript comparisons
-- **[The Mulk Book](../../book/README.md)** — Edition `2027` chapters & migration guides
-- **[Workspace Examples & Demo Projects](../../examples/README.md)** — Progressive 4-tier curriculum (`01_basics`..`04_enterprise`), 7 dedicated domain blueprints (`05_domains/` covering Web Framework, Databases, Queues/BullMQ, IoT, AI, Infra & Cloud), FinTech Clearing Hub, Autonomous Drone Fleet, AI RAG Gateway, Hybrid NoSQL+VectorDB App, Web Search & Fetch Engine, and `guarantee_rover`
+- **[Project README](https://github.com/mulklang/mulk/blob/master/README.md)** — Overview, architecture, benchmarks, and install guide
+- **[Zero-to-Hero Handbook](https://github.com/mulklang/mulk/blob/master/docs.md)** — Complete learning path with C++20/ROS2, Rust, Zig, Go, Python & TypeScript comparisons
+- **[The Mulk Book](https://github.com/mulklang/mulk/blob/master/book/README.md)** — Edition `2027` chapters & migration guides
+- **[Workspace Examples & Demo Projects](https://github.com/mulklang/mulk/blob/master/examples/README.md)** — Progressive curriculum (`01_basics`..`04_enterprise`), domain blueprints (`05_domains/`), FinTech Clearing Hub, Autonomous Drone Fleet, AI RAG Gateway, Hybrid NoSQL+VectorDB App, Web Search & Fetch Engine, and `guarantee_rover`
 
 ---
 

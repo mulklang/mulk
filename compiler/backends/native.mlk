@@ -1,6 +1,8 @@
 //! `compiler.backends.native` — Stage-1 ARM64 instruction encoding and constant-time selection helpers.
 module compiler.backends.native
 
+import std.core.str
+
 /// Abstract machine opcode emitted before binary word encoding.
 enum MachineOp {
     /// Move immediate integer into register.
@@ -56,4 +58,134 @@ func encodeArm64Csel(rd: u8, rn: u8, rm: u8, cond: u8) -> u32
     let base: u32 = 2592079872
     let enc = (rm * 65536) + (cond * 4096) + (rn * 32) + rd
     return base + enc
+}
+
+/// Appends little-endian 16-bit unsigned value `v` to `out`.
+func appendLe16Native(v: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let _b0 = out.addByte(v % 256)
+    let _b1 = out.addByte((v / 256) % 256)
+    return 0
+}
+
+/// Appends little-endian 32-bit unsigned value `v` to `out`.
+func appendLe32Native(v: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let _b0 = out.addByte(v % 256)
+    let _b1 = out.addByte((v / 256) % 256)
+    let _b2 = out.addByte((v / 65536) % 256)
+    let _b3 = out.addByte((v / 16777216) % 256)
+    return 0
+}
+
+/// Appends little-endian 64-bit unsigned value `v` to `out`.
+func appendLe64Native(v: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let lo = v % 4294967296
+    let hi = v / 4294967296
+    let _l = appendLe32Native(lo, edit out)
+    return appendLe32Native(hi, edit out)
+}
+
+/// Returns ELF `e_machine` constant for `targetTriple` (`183`=AArch64, `62`=x86_64, `243`=RISC-V).
+func elfMachineForTargetNative(targetTriple: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    if strContains(targetTriple, "x86_64") {
+        return 62
+    }
+    if strContains(targetTriple, "riscv") {
+        return 243
+    }
+    return 183
+}
+
+/// Emits minimal static `ET_EXEC` ELF64 executable returning exit code `code` via OS `exit` syscall.
+func emitStandaloneElf64ExitStubStage2(targetTriple: str, code: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let machine = elfMachineForTargetNative(targetTriple)
+    var codeBuf = Bytes.new()
+    always {
+        codeBuf.free()
+    }
+    let exitCode = code % 256
+    if machine == 62 {
+        // mov edi, exitCode; mov eax, 60; syscall
+        let _m0 = codeBuf.addByte(191)
+        let _m1 = appendLe32Native(exitCode, edit codeBuf)
+        let _a0 = codeBuf.addByte(184)
+        let _a1 = appendLe32Native(60, edit codeBuf)
+        let _s0 = codeBuf.addByte(15)
+        let _s1 = codeBuf.addByte(5)
+    } else {
+        if machine == 243 {
+            // ADDI a0(x10), x0, exitCode; ADDI a7(x17), x0, 93; ECALL
+            let i0 = (exitCode * 1048576) + (10 * 128) + 19
+            let i1 = (93 * 1048576) + (17 * 128) + 19
+            let _e0 = appendLe32Native(i0, edit codeBuf)
+            let _e1 = appendLe32Native(i1, edit codeBuf)
+            let _e2 = appendLe32Native(115, edit codeBuf)
+        } else {
+            // AArch64: MOVZ X0, #exitCode; MOVZ X8, #93; SVC #0
+            let i0 = 3531603968 + (exitCode * 32)
+            let i1 = 3531603968 + (93 * 32) + 8
+            let _e0 = appendLe32Native(i0, edit codeBuf)
+            let _e1 = appendLe32Native(i1, edit codeBuf)
+            let _e2 = appendLe32Native(3556769793, edit codeBuf)
+        }
+    }
+    let vaddr = 4194304
+    let hdrSz = 64 + 56
+    let fileSz = hdrSz + codeBuf.len()
+    // ELF64 Header (64 bytes)
+    let _e0 = out.addByte(127)
+    let _e1 = out.addByte(69)
+    let _e2 = out.addByte(76)
+    let _e3 = out.addByte(70)
+    let _c1 = out.addByte(2)
+    let _c2 = out.addByte(1)
+    let _c3 = out.addByte(1)
+    var zi: i64 = 0
+    while zi < 9 {
+        let _z = out.addByte(0)
+        zi = zi + 1
+    }
+    let _tp = appendLe16Native(2, edit out)
+    let _mc = appendLe16Native(machine, edit out)
+    let _ev = appendLe32Native(1, edit out)
+    let _en = appendLe64Native(vaddr + hdrSz, edit out)
+    let _ph = appendLe64Native(64, edit out)
+    let _sh = appendLe64Native(0, edit out)
+    let _fl = appendLe32Native(0, edit out)
+    let _eh = appendLe16Native(64, edit out)
+    let _pe = appendLe16Native(56, edit out)
+    let _pn = appendLe16Native(1, edit out)
+    let _se = appendLe16Native(0, edit out)
+    let _sn = appendLe16Native(0, edit out)
+    let _sx = appendLe16Native(0, edit out)
+    // Program Header PT_LOAD (56 bytes)
+    let _pt = appendLe32Native(1, edit out)
+    let _pf = appendLe32Native(5, edit out)
+    let _po = appendLe64Native(0, edit out)
+    let _pv = appendLe64Native(vaddr, edit out)
+    let _pp = appendLe64Native(vaddr, edit out)
+    let _pfs = appendLe64Native(fileSz, edit out)
+    let _pms = appendLe64Native(fileSz, edit out)
+    let _pal = appendLe64Native(4096, edit out)
+    // Payload instructions
+    var ci: i64 = 0
+    while ci < codeBuf.len() {
+        let _cb = out.addByte(codeBuf.get(ci))
+        ci = ci + 1
+    }
+    return 0
 }

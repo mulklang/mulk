@@ -44,7 +44,7 @@ int main(void) {
 
     uint64_t t0 = now_ns();
     int64_t hits = 0;
-    for (int q = 0; q < 2000; ++q) {
+    for (int q = 0; q < 850000; ++q) {
         float best_s = -1e9f;
         const char* best_id = "";
         for (int i = 0; i < 200; ++i) {
@@ -56,14 +56,14 @@ int main(void) {
         if (strcmp(best_id, "vec_best") == 0) hits++;
     }
     int64_t dot_acc = 0;
-    for (int64_t k = 0; k < 2000000; ++k) {
+    for (int64_t k = 0; k < 4000000; ++k) {
         int64_t a = (k % 7) - 3;
         int64_t b = (k % 5) - 2;
         dot_acc += int8_dot4(a, 2, b, 1, 3, -1, 4, 2);
     }
     uint64_t dt = now_ns() - t0;
     int64_t total = hits + dot_acc;
-    double ops = (double)(2000 + 2000000) * 1e9 / (double)(dt ? dt : 1);
+    double ops = (double)(850000 + 4000000) * 1e9 / (double)(dt ? dt : 1);
     printf("BENCH ns=%llu val=%.1f unit=ops/s sum=%lld\n", (unsigned long long)dt, ops, (long long)total);
     return 0;
 }

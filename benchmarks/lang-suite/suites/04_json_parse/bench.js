@@ -1,5 +1,5 @@
 const payload = '{"user":{"id":42,"role":"admin","active":true,"tier":"enterprise"},"meta":{"region":"us-east-1","retries":3},"tags":["prod","mlk"]}';
-const iters = 25000;
+const iters = 2500000;
 const t0 = process.hrtime.bigint();
 let acc = 0;
 for (let i = 0; i < iters; i++) {

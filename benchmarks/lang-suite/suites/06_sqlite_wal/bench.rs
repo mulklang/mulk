@@ -46,7 +46,7 @@ fn main() {
         let mut ins: *mut c_void = ptr::null_mut();
         let ins_sql = CString::new("INSERT INTO _mulk_kv (tbl, col_key, col_val, amount) VALUES (?1, ?2, ?3, ?4);").unwrap();
         sqlite3_prepare_v2(db, ins_sql.as_ptr(), -1, &mut ins, ptr::null_mut());
-        for i in 0..5000i64 {
+        for i in 0..100000i64 {
             sqlite3_reset(ins);
             sqlite3_bind_text(ins, 1, tbl.as_ptr(), -1, 0);
             sqlite3_bind_text(ins, 2, keys[(i % 20) as usize].as_ptr(), -1, 0);
@@ -69,7 +69,7 @@ fn main() {
         let sel_sql = CString::new("SELECT col_val FROM _mulk_kv WHERE tbl = ?1 AND col_key = ?2 ORDER BY rowid DESC LIMIT 1;").unwrap();
         sqlite3_prepare_v2(db, sel_sql.as_ptr(), -1, &mut sel, ptr::null_mut());
         let mut hits = 0i64;
-        for q in 0..2500usize {
+        for q in 0..50000usize {
             sqlite3_reset(sel);
             sqlite3_bind_text(sel, 1, tbl.as_ptr(), -1, 0);
             sqlite3_bind_text(sel, 2, keys[q % 20].as_ptr(), -1, 0);

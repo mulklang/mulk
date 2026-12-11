@@ -16,7 +16,7 @@ func main() {
 		go func(seed int64) {
 			defer wg.Done()
 			s := seed
-			for i := int64(0); i < 200000; i++ {
+			for i := int64(0); i < 4000000; i++ {
 				s += (i * 17) + 31
 				if (i & 3) == 0 {
 					hits.Add(1)

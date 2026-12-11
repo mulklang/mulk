@@ -2897,7 +2897,61 @@ fn pr51_phase_b_selfhost_differential_lex_parse_parity() {
         s.contains("\"diff_tested\":{\"files\":5,\"passed\":5,\"all_match\":true}"),
         "expected differential lex/parse parity 5/5, got:\n{s}"
     );
+    assert!(
+        s.contains("\"lex_parity\":{") && !s.contains("\"lex_parity\":{\"files\":0") && s.contains("\"all_match\":true"),
+        "expected Stage-2.1 full-corpus lex parity, got:\n{s}"
+    );
+    assert!(
+        s.contains("\"parse_parity\":{") && !s.contains("\"parse_parity\":{\"files\":0"),
+        "expected Stage-2.2 full-corpus AST parity, got:\n{s}"
+    );
+    assert!(
+        s.contains("\"fmt_parity\":{") && !s.contains("\"fmt_parity\":{\"files\":0") && s.contains("\"all_match\":true}}"),
+        "expected Stage-2.2d full-corpus canonical fmt parity, got:\n{s}"
+    );
     assert!(s.contains("\"stage2_eq_stage3\":true"), "got:\n{s}");
+
+    // Differential Stage-2.2c syntax error diagnostics (E0200-E0209) & recovery check
+    let tmp = TempDir::new("pr51_err_recovery");
+    let s1_bin = tmp.0.join("mulkc_s1_err");
+    let build = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["build", "compiler/main.mlk", "-o", s1_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "failed building compiler/main.mlk: {}", String::from_utf8_lossy(&build.stderr));
+    let bad_mlk = tmp.0.join("bad_syntax.mlk");
+    let bad_ast = tmp.0.join("bad_ast.txt");
+    fs::write(
+        &bad_mlk,
+        "module probe.bad\nimport 123\nbadtop\nfunc b1() { let x 1 }\nfunc b2() { for i in 0..10 { } }\nfunc b3() { let m = a.; }\nfunc b4() { let e = ) }\nfunc b5() { let q = match x { .A 1 } }\nfunc recovered(a: i64) -> i64 { return a }\n",
+    )
+    .unwrap();
+    let s0_chk = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["check", "--diag=json", bad_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!s0_chk.status.success(), "stage0 should reject malformed syntax");
+    let s0_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&s0_chk.stdout),
+        String::from_utf8_lossy(&s0_chk.stderr)
+    );
+    for code in ["E0200", "E0201", "E0202", "E0206", "E0207", "E0208"] {
+        assert!(s0_out.contains(code), "stage0 missing {code}: {s0_out}");
+    }
+    let s1_run = Command::new(&s1_bin)
+        .current_dir(repo_root())
+        .env("MULK_STAGE1_IN", &bad_mlk)
+        .env("MULK_STAGE1_AST", &bad_ast)
+        .output()
+        .unwrap();
+    assert!(s1_run.status.success(), "Stage-1 should recover from syntax errors cleanly: {}", String::from_utf8_lossy(&s1_run.stderr));
+    let got_bad_ast = fs::read_to_string(&bad_ast).unwrap_or_default();
+    for code in ["ERR:E0200:", "ERR:E0201:", "ERR:E0202:", "ERR:E0206:", "ERR:E0207:", "ERR:E0208:", "ERR:E0209:", "F:recovered:1:1:0:1:1:0:0:0"] {
+        assert!(got_bad_ast.contains(code), "Stage-1 AST recovery missing `{code}`:\n{got_bad_ast}");
+    }
 }
 
 #[test]
@@ -4953,4 +5007,3072 @@ task main
     assert!(r3.contains("rate limit exceeded"), "expected rate limit on call 3: {r3}");
     let _ = post_rpc("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"exit\"}");
     let _ = mcp_child.wait();
+}
+
+#[test]
+fn pr61_p129_transitive_c_header_cache_invalidation() {
+    let tmp = TempDir::new("p129_header_cache");
+    let dir = tmp.0.clone();
+    let _ = fs::create_dir_all(dir.join("inner"));
+    fs::write(
+        dir.join("inner/nested.h"),
+        "#ifndef NESTED_H\n#define NESTED_H\n#define MULK_P129_RET 111\n#endif\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("outer.h"),
+        "#ifndef OUTER_H\n#define OUTER_H\n#include <stdint.h>\n#include \"inner/nested.h\"\nstatic inline int64_t mulk_probe_p129_val(void) { return MULK_P129_RET; }\n#endif\n",
+    )
+    .unwrap();
+    let app_path = dir.join("app.mlk");
+    fs::write(
+        &app_path,
+        r#"module probe.p129
+import c "outer.h"
+import hal.{console}
+
+task main
+    memory: noHeap
+    allow: [console, ffi]
+{
+    send mulk_probe_p129_val() to console
+}
+"#,
+    )
+    .unwrap();
+
+    let bin1 = dir.join("app1");
+    let b1 = Command::new(mulk_bin())
+        .current_dir(&dir)
+        .args(["build", "app.mlk", "-o", bin1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b1.status.success(),
+        "build 1 failed: {}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    let r1 = Command::new(&bin1).output().unwrap();
+    assert!(r1.status.success());
+    let out1 = String::from_utf8_lossy(&r1.stdout);
+    assert_eq!(out1, "[console] 111\n", "expected exact `[console] 111\\n` in build 1 output: {out1}");
+
+    // Verify compiler dependency manifest was recorded alongside cached .o
+    let deps_files: Vec<_> = fs::read_dir(dir.join(".mulk-cache/objects"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "deps"))
+        .collect();
+    assert_eq!(deps_files.len(), 1, "expected 1 .deps manifest in objects/");
+    let deps_body = fs::read_to_string(deps_files[0].path()).unwrap();
+    assert!(
+        deps_body.contains("nested.h"),
+        "expected transitive nested.h in .deps: {deps_body}"
+    );
+
+    // Edit ONLY transitively included nested.h keeping exact byte length identical ("111" -> "222")
+    fs::write(
+        dir.join("inner/nested.h"),
+        "#ifndef NESTED_H\n#define NESTED_H\n#define MULK_P129_RET 222\n#endif\n",
+    )
+    .unwrap();
+
+    // Rebuild WITHOUT clearing .mulk-cache -> must recompile and reflect 222
+    let bin2 = dir.join("app2");
+    let b2 = Command::new(mulk_bin())
+        .current_dir(&dir)
+        .args(["build", "app.mlk", "-o", bin2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        b2.status.success(),
+        "build 2 failed: {}",
+        String::from_utf8_lossy(&b2.stderr)
+    );
+    let r2 = Command::new(&bin2).output().unwrap();
+    assert!(r2.status.success());
+    let out2 = String::from_utf8_lossy(&r2.stdout);
+    assert_eq!(
+        out2, "[console] 222\n",
+        "stale or mis-typed cached object linked after transitive header edit: {out2}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr62_milestone2_sectransport_preempt_rt_and_llvm_within() {
+    let tmp = TempDir::new("pr62");
+    let dir = tmp.0.clone();
+
+    // 1. std.robot.realtime control functions (lockMemory, unlockMemory, setFifoPriority, pinCpu)
+    let rt_mlk = dir.join("rt_ctrl.mlk");
+    fs::write(
+        &rt_mlk,
+        r#"module probe.pr62_rt
+import hal.{console}
+import std.robot.realtime.{lockMemory, unlockMemory, setFifoPriority, pinCpu}
+
+task main
+    allow: [console]
+{
+    assertEq(setFifoPriority(0), -22)
+    assertEq(pinCpu(-1), -22)
+    let _lk = lockMemory()
+    let _ul = unlockMemory()
+    let _pr = setFifoPriority(50)
+    let _pn = pinCpu(0)
+    send "RT_CTRL_OK" to console
+}
+"#,
+    )
+    .unwrap();
+    let rt_run = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["run", rt_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        rt_run.status.success() && String::from_utf8_lossy(&rt_run.stdout).contains("RT_CTRL_OK"),
+        "pr62 std.robot.realtime failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rt_run.stdout),
+        String::from_utf8_lossy(&rt_run.stderr)
+    );
+
+    // 2. LLVM IR parity for `within:` deadline + `withinOk()` + `race` + `raceWinner()`
+    let ll_mlk = dir.join("ll_within.mlk");
+    fs::write(
+        &ll_mlk,
+        r#"module probe.pr62_llvm
+import hal.{console}
+
+task main
+    allow: [console]
+{
+    var acc: i64 = 0
+    within: 500.ms {
+        acc = 40 + 2
+    }
+    assert(withinOk())
+    race {
+        {
+            let x = acc + 1
+            let _ = x
+        }
+        {
+            let y = acc + 2
+            let _ = y
+        }
+    }
+    let w = raceWinner()
+    assert(w == 0 || w == 1)
+    assertEq(acc, 42)
+    send "LLVM_WITHIN_RACE_OK" to console
+}
+"#,
+    )
+    .unwrap();
+    let c_run = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["run", ll_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        c_run.status.success()
+            && String::from_utf8_lossy(&c_run.stdout).contains("LLVM_WITHIN_RACE_OK"),
+        "pr62 C backend failed: {}",
+        String::from_utf8_lossy(&c_run.stderr)
+    );
+    let ll_base = dir.join("ll_within_out");
+    let ll_emit = Command::new(mulk_bin())
+        .current_dir(&dir)
+        .args([
+            "build",
+            "--emit-llvm",
+            ll_mlk.to_str().unwrap(),
+            "-o",
+            ll_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ll_emit.status.success(),
+        "pr62 --emit-llvm failed: {}",
+        String::from_utf8_lossy(&ll_emit.stderr)
+    );
+    let ll_out = dir.join("ll_within_out.ll");
+    let ll_bin = dir.join("ll_within_bin");
+    let cc = test_clang_bin();
+    let mut ll_cc = Command::new(cc);
+    ll_cc.args([
+        "-O1",
+        "-Wno-override-module",
+        "-x",
+        "ir",
+        ll_out.to_str().unwrap(),
+        "-lpthread",
+        "-o",
+        ll_bin.to_str().unwrap(),
+    ]);
+    let ll_link = ll_cc.output().unwrap();
+    assert!(
+        ll_link.status.success(),
+        "pr62 clang -x ir failed: {}",
+        String::from_utf8_lossy(&ll_link.stderr)
+    );
+    let ll_exec = Command::new(&ll_bin).output().unwrap();
+    assert!(
+        ll_exec.status.success()
+            && String::from_utf8_lossy(&ll_exec.stdout).contains("LLVM_WITHIN_RACE_OK"),
+        "pr62 LLVM binary run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ll_exec.stdout),
+        String::from_utf8_lossy(&ll_exec.stderr)
+    );
+
+    // 3. macOS Security.framework (SecureTransport) TLS fallback over socketpair
+    #[cfg(target_os = "macos")]
+    {
+        let st_c = dir.join("st_probe.c");
+        fs::write(
+            &st_c,
+            r#"#include "std/net/tls_rt.h"
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+int main(void) {
+    if (!mulk_tls_available() || !mulk_tls_api.is_st) return 2;
+    MulkTlsCtx* ctx = mulk_tls_client_ctx_new(0, NULL, "\x08http/1.1", 9u);
+    if (!ctx || !ctx->is_st) return 3;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 4;
+    struct timeval tv = {0, 200000};
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    MulkTlsConn* c = mulk_tls_connect_fd(ctx, sv[0], "localhost");
+    if (c) mulk_tls_close_conn(c);
+    unsigned char buf[64];
+    ssize_t n = recv(sv[1], buf, sizeof(buf), 0);
+    close(sv[0]);
+    close(sv[1]);
+    mulk_tls_ctx_free(ctx);
+    return (n > 10 && buf[0] == 0x16 && buf[1] == 0x03) ? 0 : 5;
+}
+"#,
+        )
+        .unwrap();
+        let st_bin = dir.join("st_probe");
+        let st_cc = Command::new(test_clang_bin())
+            .args([
+                "-std=c17",
+                "-fwrapv",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                repo_root().to_str().unwrap(),
+                "-I",
+                repo_root().join("std").to_str().unwrap(),
+                st_c.to_str().unwrap(),
+                "-lpthread",
+                "-o",
+                st_bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            st_cc.status.success(),
+            "pr62 SecureTransport probe compile failed: {}",
+            String::from_utf8_lossy(&st_cc.stderr)
+        );
+        // Under default TLS 1.3 policy SecureTransport must fail closed; under opt-in TLS 1.2 it emits ClientHello
+        let st_def = Command::new(&st_bin)
+            .env("MULK_TLS_BACKEND", "securetransport")
+            .env_remove("MULK_TLS_MIN_VERSION")
+            .env_remove("MULK_TLS_ALLOW_TLS12")
+            .output()
+            .unwrap();
+        assert!(
+            st_def.status.code() == Some(3),
+            "expected SecureTransport to fail closed without TLS 1.2 opt-in, got status={:?}",
+            st_def.status.code()
+        );
+        let st_run = Command::new(&st_bin)
+            .env("MULK_TLS_BACKEND", "securetransport")
+            .env("MULK_TLS_MIN_VERSION", "1.2")
+            .output()
+            .unwrap();
+        assert!(
+            st_run.status.success(),
+            "pr62 SecureTransport probe run failed: status={:?}\nstderr={}",
+            st_run.status.code(),
+            String::from_utf8_lossy(&st_run.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr63_fieldbus_bidirectional_strict_and_mulkir_v02() {
+    let tmp = TempDir::new("pr63");
+    let dir = tmp.0.clone();
+
+    let fb_mlk = dir.join("fb_bidir.mlk");
+    fs::write(
+        &fb_mlk,
+        r#"module probe.pr63
+import hal.{canBus, console}
+import std.robot.fieldbus.{openCanFd, sendCanFdOn, rxCanFdTorque, sendCanOpenTorque, scaleDbcSignal, exchangeEcatPdoOn, closeCanFd}
+
+func controlStep(bus: i64, cmd: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    let scaled = scaleDbcSignal(cmd, 15, 10, 50)
+    let _tx = sendCanFdOn(bus, 321, scaled)
+    return rxCanFdTorque(bus, 321, 5)
+}
+
+task main
+    allow: [canBus, console]
+{
+    let bus = openCanFd("vcan0")
+    within: 50.ms {
+        let rx = controlStep(bus, 100)
+        let cob = sendCanOpenTorque(bus, 5, 15, rx)
+        let fb = exchangeEcatPdoOn("eth0", 2, rx)
+        if bus >= 0 {
+            assertEq(rx, 200)
+            assertEq(cob, 517)
+            assertEq(fb, 198)
+            send "FB_LOOPBACK_OK" to console
+        } else {
+            assertEq(bus, -19)
+            assertEq(rx, -19)
+            assertEq(fb, -19)
+            send "FB_STRICT_ENODEV_OK" to console
+        }
+    }
+    let _c = closeCanFd(bus)
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Default loopback mode
+    let run_loop = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["run", fb_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let loop_out = String::from_utf8_lossy(&run_loop.stdout);
+    let loop_err = String::from_utf8_lossy(&run_loop.stderr);
+    assert!(
+        run_loop.status.success() && loop_out.contains("FB_LOOPBACK_OK"),
+        "pr63 loopback failed:\nstdout={loop_out}\nstderr={loop_err}"
+    );
+    assert!(
+        loop_err.contains("notice: simulated"),
+        "expected explicit loopback notice on stderr, got: {loop_err}"
+    );
+
+    // 2. Strict non-simulated mode must return explicit -19 (-ENODEV) when hardware is absent
+    let fb_bin = dir.join("fb_bin");
+    let fb_build = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["build", fb_mlk.to_str().unwrap(), "-o", fb_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fb_build.status.success());
+    let run_strict = Command::new(&fb_bin)
+        .env("MULK_FIELDBUS_STRICT", "1")
+        .output()
+        .unwrap();
+    let strict_out = String::from_utf8_lossy(&run_strict.stdout);
+    assert!(
+        run_strict.status.success() && strict_out.contains("FB_STRICT_ENODEV_OK"),
+        "pr63 strict -ENODEV failed:\nstdout={strict_out}\nstderr={}",
+        String::from_utf8_lossy(&run_strict.stderr)
+    );
+
+    // 3. MulkIR v0.2 lowered ops + structured `within` in `--emit-ir`
+    let ir_base = dir.join("fb_ir_out");
+    let ir_build = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args([
+            "build",
+            "--emit-ir",
+            fb_mlk.to_str().unwrap(),
+            "-o",
+            ir_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ir_build.status.success());
+    let ir_txt = fs::read_to_string(dir.join("fb_ir_out.mulkir")).unwrap();
+    assert!(ir_txt.contains("MulkIR v0.2"), "{ir_txt}");
+    assert!(ir_txt.contains("structured within [deadline_ns=50000000]"), "{ir_txt}");
+    assert!(ir_txt.contains("call @sendCanFdOn("), "{ir_txt}");
+    assert!(ir_txt.contains("send -> %console"), "{ir_txt}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr64_baremetal_mcu_and_fips203_mlkem768() {
+    let tmp = TempDir::new("pr64");
+    let dir = tmp.0.clone();
+
+    // 1. Bare-metal MCU `mulk flash` generates linker script (.ld), C17 startup (.startup.c), and ELF
+    let fw_mlk = dir.join("fw_ctrl.mlk");
+    fs::write(
+        &fw_mlk,
+        r#"module probe.pr64_fw
+func irqTimer() memory: noHeap allow: [] {
+    return
+}
+task main
+    allow: []
+{
+    irqTimer()
+}
+"#,
+    )
+    .unwrap();
+    for tgt in ["thumbv8m", "riscv32"] {
+        let out = Command::new(mulk_bin())
+            .current_dir(&dir)
+            .args([
+                "flash",
+                &format!("--target={tgt}"),
+                "--dry-run",
+                "--diag=json",
+                fw_mlk.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(r#""command":"flash","ok":true"#),
+            "flash {tgt} failed:\nstdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ld = dir.join(format!(".mulk-cache/fw_ctrl.{tgt}.ld"));
+        let startup = dir.join(format!(".mulk-cache/fw_ctrl.{tgt}.startup.c"));
+        let fw = dir.join(format!(".mulk-cache/fw_ctrl.{tgt}.fw.elf"));
+        let app_c = dir.join(format!(".mulk-cache/fw_ctrl.{tgt}.app.c"));
+        assert!(ld.exists() && startup.exists() && app_c.exists() && fw.exists(), "missing MCU artifacts for {tgt}");
+        let startup_txt = fs::read_to_string(&startup).unwrap();
+        assert!(startup_txt.contains("irqTimer"), "missing IRQ symbol in {startup_txt}");
+        assert!(startup_txt.contains("MemManage_Handler") || tgt == "riscv32", "{startup_txt}");
+        let app_c_txt = fs::read_to_string(&app_c).unwrap();
+        assert!(
+            app_c_txt.contains("__MULK_BARE_METAL__")
+                && !app_c_txt.contains("<stdio.h>")
+                && !app_c_txt.contains("<stdlib.h>")
+                && !app_c_txt.contains("<pthread.h>")
+                && !app_c_txt.contains("<windows.h>"),
+            "app_c pulled hosted headers in freestanding mode:\n{app_c_txt}"
+        );
+        // P1-36: verify true 32-bit ELFCLASS32 hardware architecture, flash origin, vector table & Reset_Handler
+        let fw_bytes = fs::read(&fw).unwrap();
+        assert!(fw_bytes.len() >= 52, "ELF too small for {tgt}");
+        assert_eq!(&fw_bytes[0..4], b"\x7FELF");
+        assert_eq!(fw_bytes[4], 1, "expected ELFCLASS32 for {tgt}, got class {}", fw_bytes[4]);
+        assert_eq!(fw_bytes[5], 1, "expected ELFDATA2LSB for {tgt}");
+        let e_type = u16::from_le_bytes([fw_bytes[16], fw_bytes[17]]);
+        let e_machine = u16::from_le_bytes([fw_bytes[18], fw_bytes[19]]);
+        let e_entry = u32::from_le_bytes([fw_bytes[24], fw_bytes[25], fw_bytes[26], fw_bytes[27]]);
+        if tgt == "riscv32" {
+            assert_eq!(e_machine, 243, "expected EM_RISCV (243), got {e_machine}");
+            assert!((0x2000_0000..0x2008_0000).contains(&e_entry), "unexpected riscv32 flash entry 0x{e_entry:x}");
+        } else {
+            assert_eq!(e_machine, 40, "expected EM_ARM (40), got {e_machine}");
+            assert_eq!(e_type, 2, "expected ET_EXEC");
+            assert!((0x0800_0000..0x0808_0000).contains(&e_entry), "unexpected ARM flash entry 0x{e_entry:x}");
+            assert_eq!(e_entry & 1, 1, "Thumb Reset_Handler e_entry must have bit 0 set: 0x{e_entry:x}");
+            let e_phoff = u32::from_le_bytes([fw_bytes[28], fw_bytes[29], fw_bytes[30], fw_bytes[31]]) as usize;
+            let p_offset = u32::from_le_bytes([fw_bytes[e_phoff + 4], fw_bytes[e_phoff + 5], fw_bytes[e_phoff + 6], fw_bytes[e_phoff + 7]]) as usize;
+            let p_vaddr = u32::from_le_bytes([fw_bytes[e_phoff + 8], fw_bytes[e_phoff + 9], fw_bytes[e_phoff + 10], fw_bytes[e_phoff + 11]]);
+            assert_eq!(p_vaddr, 0x0800_0000, "flash PT_LOAD must originate at 0x08000000");
+            let vec_sp = u32::from_le_bytes([fw_bytes[p_offset], fw_bytes[p_offset + 1], fw_bytes[p_offset + 2], fw_bytes[p_offset + 3]]);
+            let vec_reset = u32::from_le_bytes([fw_bytes[p_offset + 4], fw_bytes[p_offset + 5], fw_bytes[p_offset + 6], fw_bytes[p_offset + 7]]);
+            let vec_memmanage = u32::from_le_bytes([fw_bytes[p_offset + 16], fw_bytes[p_offset + 17], fw_bytes[p_offset + 18], fw_bytes[p_offset + 19]]);
+            assert!(vec_sp >= 0x2000_0000, "vector[0] SP must point into SRAM: 0x{vec_sp:x}");
+            assert_eq!(vec_reset, e_entry, "vector[1] must equal Reset_Handler e_entry");
+            assert_ne!(vec_memmanage, 0, "MemManage vector slot must be populated");
+        }
+        // Check honest dry-run linking label
+        assert!(
+            stdout.contains(r#""mode":"not-linked-dry-run""#)
+                || stdout.contains(r#""mode":"verified-linked-dry-run""#),
+            "unexpected mode in stdout={stdout}"
+        );
+        // Freestanding cross-target ELF syntax verification for emitted startup C
+        let clang_tgt = if tgt == "riscv32" {
+            "riscv32-unknown-none-elf"
+        } else {
+            "thumbv8m.main-none-eabi"
+        };
+        let cc = Command::new(test_clang_bin())
+            .args([
+                "-target",
+                clang_tgt,
+                "-std=c17",
+                "-ffreestanding",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-function",
+                "-fsyntax-only",
+                startup.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cc.status.success(),
+            "clang rejected MCU startup for {tgt}:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+    }
+
+    // P1-33: `--profile=freestanding --target=thumbv8m` builds a Thumb-2 ELF32 object from full noHeap loop without libc headers
+    let fs_mlk = dir.join("fs_ctl.mlk");
+    fs::write(
+        &fs_mlk,
+        r#"module probe.pr64_freestanding
+import hal.{canBus, console}
+import std.units.{Microseconds}
+
+task tick
+    every: 500.us
+    memory: noHeap
+    allow: [canBus, console]
+{
+    let angle = read canBus.jointAngles()
+    let t = angle * 10.0
+    send t to canBus
+    send 42 to console
+}
+"#,
+    )
+    .unwrap();
+    let fs_obj = dir.join("fs_ctl.thumbv8m.o");
+    let fb = Command::new(mulk_bin())
+        .current_dir(&dir)
+        .args([
+            "build",
+            "--profile=freestanding",
+            "--target=thumbv8m",
+            fs_mlk.to_str().unwrap(),
+            "-o",
+            fs_obj.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fb.status.success(),
+        "freestanding thumbv8m object build failed:\n{}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+    let obj_bytes = fs::read(&fs_obj).unwrap();
+    assert_eq!(&obj_bytes[0..4], b"\x7FELF");
+    assert_eq!(obj_bytes[4], 1, "expected ELFCLASS32 for thumbv8m freestanding .o");
+    assert_eq!(u16::from_le_bytes([obj_bytes[18], obj_bytes[19]]), 40, "expected EM_ARM");
+
+    // 2. FIPS 202 (SHA3-256/SHAKE128) KATs + FIPS 203 ML-KEM-768 roundtrip + E0510 secret taint
+    let pq_mlk = dir.join("pq_probe.mlk");
+    fs::write(
+        &pq_mlk,
+        r#"module probe.pr64_pq
+import hal.{console}
+import std.crypto.pq.{sha3Digest256Hex, fips202SelfTest, mlkem768SelfTest, mlkem768DeriveShared}
+
+task main
+    allow: [console]
+{
+    assert(fips202SelfTest())
+    assert(mlkem768SelfTest())
+    assertEq(sha3Digest256Hex(""), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+    let secret k: u64 = 123456789
+    let shared = mlkem768DeriveShared(k, 987654321)
+    let _ = shared
+    send "FIPS203_OK" to console
+}
+"#,
+    )
+    .unwrap();
+    let pq_run = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["run", pq_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pq_run.status.success() && String::from_utf8_lossy(&pq_run.stdout).contains("FIPS203_OK"),
+        "pr64 FIPS 202/203 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&pq_run.stdout),
+        String::from_utf8_lossy(&pq_run.stderr)
+    );
+
+    // 3. Shared secret stays tainted -> sending directly to console fails with E0510
+    let leak_mlk = dir.join("pq_leak.mlk");
+    fs::write(
+        &leak_mlk,
+        r#"module probe.pr64_leak
+import hal.{console}
+import std.crypto.pq.{mlkem768DeriveShared}
+
+task main
+    allow: [console]
+{
+    let secret k: u64 = 77
+    let shared = mlkem768DeriveShared(k, 88)
+    send shared to console
+}
+"#,
+    )
+    .unwrap();
+    let leak_chk = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["check", leak_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!leak_chk.status.success());
+    assert!(
+        String::from_utf8_lossy(&leak_chk.stderr).contains("E0510"),
+        "expected E0510 on ML-KEM shared secret leak, got: {}",
+        String::from_utf8_lossy(&leak_chk.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr65_fips204_mldsa65_sign_verify_and_tamper() {
+    let dir = std::env::temp_dir().join("mulk_pr65_fips204_mldsa");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Positive: FIPS 204 ML-DSA-65 KeyGen + Sign + Verify + Tamper Self-Test (zero-heap, C23)
+    let ok_mlk = dir.join("mldsa_ok.mlk");
+    fs::write(
+        &ok_mlk,
+        r#"module probe.pr65_mldsa
+import hal.{console}
+import std.crypto.pq.{mldsa65SelfTest, mldsa65SignVerify, mldsa65SignDigest}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    assert(mldsa65SelfTest())
+    let secret skSeed: u64 = 777111999
+    assert(mldsa65SignVerify(skSeed, "mulk-mldsa65-signed-frame"))
+    let sigDigest = mldsa65SignDigest(skSeed, "mulk-mldsa65-digest")
+    let _ = sigDigest
+    send "FIPS204_MLDSA65_OK" to console
+}
+"#,
+    )
+    .unwrap();
+    let run_ok = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["run", ok_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        run_ok.status.success() && String::from_utf8_lossy(&run_ok.stdout).contains("FIPS204_MLDSA65_OK"),
+        "pr65 ML-DSA-65 run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_ok.stdout),
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+
+    // 2. Negative: mldsa65SignDigest keeps secret taint -> sending directly fails E0510
+    let leak_mlk = dir.join("mldsa_leak.mlk");
+    fs::write(
+        &leak_mlk,
+        r#"module probe.pr65_mldsa_leak
+import hal.{console}
+import std.crypto.pq.{mldsa65SignDigest}
+
+task main
+    allow: [console]
+{
+    let secret skSeed: u64 = 42
+    let d = mldsa65SignDigest(skSeed, "secret-msg")
+    send d to console
+}
+"#,
+    )
+    .unwrap();
+    let chk_leak = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["check", leak_mlk.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!chk_leak.status.success());
+    assert!(
+        String::from_utf8_lossy(&chk_leak.stderr).contains("E0510"),
+        "expected E0510 on ML-DSA secret digest leak, got: {}",
+        String::from_utf8_lossy(&chk_leak.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr66_stage2_unbounded_loader_and_multifile_projects() {
+    let tmp = TempDir::new("pr66_s2_loader");
+    let root = repo_root();
+    let s1_bin = tmp.0.join("mulkc_s1_loader");
+    let build = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", "compiler/main.mlk", "-o", s1_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "failed building compiler/main.mlk: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1. Real multi-file project: examples/guarantee_rover/main.mlk (10 transitive workspace + std modules)
+    let gr_out = tmp.0.join("gr_report.txt");
+    let gr_run = Command::new(&s1_bin)
+        .current_dir(&root)
+        .env("MULK_STAGE1_PROJECT", "examples/guarantee_rover/main.mlk")
+        .env("MULK_STAGE1_OUT", &gr_out)
+        .env("MULK_STAGE1_DIAG", "json")
+        .output()
+        .unwrap();
+    assert!(gr_run.status.success(), "gr loader failed: {}", String::from_utf8_lossy(&gr_run.stderr));
+    let gr_stdout = String::from_utf8_lossy(&gr_run.stdout);
+    assert!(gr_stdout.contains("\"ok\":true") && gr_stdout.contains("\"project_files\":10"), "gr stdout={gr_stdout}");
+    let gr_txt = fs::read_to_string(&gr_out).unwrap();
+    for mod_file in [
+        "MOD:examples/guarantee_rover/main.mlk:",
+        "MOD:examples/guarantee_rover/nav.mlk:",
+        "MOD:examples/guarantee_rover/fleet.mlk:",
+        "MOD:std/crypto/pq.mlk:",
+        "MOD:std/crypto/aead.mlk:",
+        "PRJ:files=10:",
+    ] {
+        assert!(gr_txt.contains(mod_file), "missing {mod_file} in:\n{gr_txt}");
+    }
+
+    // 2. Real multi-file project: examples/ai_gateway_rag_service/main.mlk (9 transitive modules, mulk.* -> std/*)
+    let rag_out = tmp.0.join("rag_report.txt");
+    let rag_run = Command::new(&s1_bin)
+        .current_dir(&root)
+        .env("MULK_STAGE1_PROJECT", "examples/ai_gateway_rag_service/main.mlk")
+        .env("MULK_STAGE1_OUT", &rag_out)
+        .env("MULK_STAGE1_DIAG", "json")
+        .output()
+        .unwrap();
+    assert!(rag_run.status.success());
+    let rag_txt = fs::read_to_string(&rag_out).unwrap();
+    for mod_file in [
+        "MOD:examples/ai_gateway_rag_service/main.mlk:",
+        "MOD:examples/ai_gateway_rag_service/embeddings.mlk:",
+        "MOD:std/db/db.mlk:",
+        "MOD:std/web/web.mlk:",
+        "PRJ:files=9:",
+    ] {
+        assert!(rag_txt.contains(mod_file), "missing {mod_file} in:\n{rag_txt}");
+    }
+
+    // 3. Synthetic Mulk.toml project directory + >150 KiB source file (verifying unbounded TextBuf chunked I/O)
+    let proj_dir = tmp.0.join("unbounded_proj");
+    fs::create_dir_all(proj_dir.join("src")).unwrap();
+    fs::create_dir_all(proj_dir.join("pkg")).unwrap();
+    fs::write(
+        proj_dir.join("Mulk.toml"),
+        "[package]\nname = \"big_stage2_app\"\nversion = \"0.1.0\"\nedition = \"2027\"\nentry = \"src/boot.mlk\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("src/boot.mlk"),
+        "module src.boot\nimport pkg.huge\nimport std.core.str\ntask main allow: [] {\n    return\n}\n",
+    )
+    .unwrap();
+    let mut huge_src = String::from("module pkg.huge\nfunc big() -> i64 allow: [] {\n");
+    for idx in 0..3500 {
+        huge_src.push_str(&format!("    let x{idx}: i64 = {idx} // padding comment beyond 64 KiB cap\n"));
+    }
+    huge_src.push_str("    return 1\n}\n");
+    assert!(huge_src.len() > 150_000, "expected >150 KiB test file, got {}", huge_src.len());
+    fs::write(proj_dir.join("pkg/huge.mlk"), &huge_src).unwrap();
+
+    let big_out = tmp.0.join("big_report.txt");
+    let big_run = Command::new(&s1_bin)
+        .current_dir(&root)
+        .env("MULK_STD", root.join("std"))
+        .env("MULK_STAGE1_PROJECT", &proj_dir)
+        .env("MULK_STAGE1_OUT", &big_out)
+        .env("MULK_STAGE1_DIAG", "json")
+        .output()
+        .unwrap();
+    assert!(big_run.status.success(), "unbounded project load failed: {}", String::from_utf8_lossy(&big_run.stderr));
+    let big_txt = fs::read_to_string(&big_out).unwrap();
+    let expected_huge = format!("pkg/huge.mlk:{}:", huge_src.len());
+    assert!(big_txt.contains("MANIFEST:") && big_txt.contains("big_stage2_app|2027|src/boot.mlk"), "missing Mulk.toml parse:\n{big_txt}");
+    assert!(big_txt.contains(&expected_huge), "expected exact unbounded length {expected_huge} in:\n{big_txt}");
+    assert!(big_txt.contains("std/core/str.mlk:") && big_txt.contains("PRJ:files=3:"), "expected 3 modules in:\n{big_txt}");
+}
+
+#[test]
+fn pr67_stage2_full_sema_differential_parity() {
+    let tmp = TempDir::new("pr67_s2_sema");
+    let root = repo_root();
+    let s2_bin = tmp.0.join("mulkc_s2_sema");
+    let build = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", "compiler/main.mlk", "-o", s2_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "failed building compiler/main.mlk: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1. Positive corpus: Stage-2 8-pass analyzer verifies real multi-file & std programs cleanly
+    let out_file = tmp.0.join("sema_out.txt");
+    for pos_path in [
+        "examples/hello.mlk",
+        "examples/first_loop.mlk",
+        "examples/guarantee_rover/main.mlk",
+        "examples/ai_gateway_rag_service/main.mlk",
+        "examples/commerce_order_hub.mlk",
+        "examples/ws_sse_realtime_stream.mlk",
+        "examples/robotics_state_machine.mlk",
+        "examples/satellite_obc_telemetry.mlk",
+        "examples/multi_tenant_saas_ledger.mlk",
+        "compiler/main.mlk",
+    ] {
+        let _ = fs::remove_file(&out_file);
+        let run = Command::new(&s2_bin)
+            .current_dir(&root)
+            .env("MULK_STAGE1_SEMA_IN", pos_path)
+            .env("MULK_STAGE1_SEMA_OUT", &out_file)
+            .output()
+            .unwrap();
+        let diag = fs::read_to_string(&out_file).unwrap_or_default();
+        assert!(
+            run.status.success() && diag.starts_with("SEMA_ERRORS:0\n"),
+            "Stage-2 sema falsely rejected positive {pos_path}: status={:?}\ndiag={diag}\nstderr={}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // 2. Negative differential corpus across all 8 passes (`E0290`, `E0301`..`E0320`, `E0401`..`E0408`, `E0501`, `E0510`, `E0601`..`E0604`)
+    for (neg_file, expected_code) in [
+        ("examples/guarantee_rover/negative/n01_capability_transitive.mlk.neg", "E0501"),
+        ("examples/guarantee_rover/negative/n02_ffi_needs_capability.mlk.neg", "E0501"),
+        ("examples/guarantee_rover/negative/n03_user_hash_not_declassifier.mlk.neg", "E0510"),
+        ("examples/guarantee_rover/negative/n04_secret_record_field.mlk.neg", "E0510"),
+        ("examples/guarantee_rover/negative/n06_units_dimension.mlk.neg", "E0310"),
+        ("examples/guarantee_rover/negative/n08_edit_on_let.mlk.neg", "E0304"),
+        ("examples/guarantee_rover/negative/n10_take_in_loop.mlk.neg", "E0301"),
+        ("examples/guarantee_rover/negative/n11_str_plus_int.mlk.neg", "E0308"),
+        ("examples/guarantee_rover/negative/n14_non_exhaustive_match.mlk.neg", "E0314"),
+        ("examples/guarantee_rover/negative/n21_missing_std_module.mlk.neg", "E0290"),
+        ("examples/guarantee_rover/negative/n30_ffi_in_realtime_without_wcet.mlk.neg", "E0407"),
+        ("examples/guarantee_rover/negative/n38_frame_mismatch_at_call.mlk.neg", "E0313"),
+        ("examples/guarantee_rover/negative/n43_record_literal_violates_limit.mlk.neg", "E0317"),
+        ("examples/guarantee_rover/negative/n49_parallel_data_race_rejected.mlk.neg", "E0303"),
+        ("examples/guarantee_rover/negative/n50_supervise_in_realtime_rejected.mlk.neg", "E0404"),
+        ("examples/guarantee_rover/negative/n64_parallel_edit_calls.mlk.neg", "E0303"),
+        ("examples/guarantee_rover/negative/n71_secret_captured_by_closure.mlk.neg", "E0510"),
+        ("examples/guarantee_rover/negative/n72_secret_via_trait_self.mlk.neg", "E0510"),
+        ("examples/guarantee_rover/negative/n87_closure_capability_laundering.mlk.neg", "E0501"),
+        ("examples/guarantee_rover/negative/n89_list_in_realtime_rejected.mlk.neg", "E0401"),
+        ("examples/guarantee_rover/negative/n90_own_in_realtime_rejected.mlk.neg", "E0401"),
+        ("examples/guarantee_rover/negative/n91_lock_in_realtime_rejected.mlk.neg", "E0404"),
+        ("examples/guarantee_rover/negative/n93_unknown_memory_policy.mlk.neg", "E0408"),
+        ("examples/guarantee_rover/negative/n94_where_bound_unsatisfied.mlk.neg", "E0318"),
+        ("examples/guarantee_rover/negative/n99_closure_recursion_in_realtime.mlk.neg", "E0403"),
+    ] {
+        let _ = fs::remove_file(&out_file);
+        let run = Command::new(&s2_bin)
+            .current_dir(&root)
+            .env("MULK_STAGE1_SEMA_IN", neg_file)
+            .env("MULK_STAGE1_SEMA_OUT", &out_file)
+            .output()
+            .unwrap();
+        let diag = fs::read_to_string(&out_file).unwrap_or_default();
+        assert!(
+            !run.status.success() && diag.contains(expected_code),
+            "Stage-2 sema missed {expected_code} on {neg_file}: status={:?}\ndiag={diag}",
+            run.status
+        );
+    }
+
+    // 3. Pass 8 ORM/Route probes (`E0602` @tenantScoped without db.scoped, `E0701` duplicate route, `E0702` 0-RTT mutating route)
+    let orm_neg = tmp.0.join("orm_route_neg.mlk");
+    fs::write(
+        &orm_neg,
+        r#"module probe.pr67_orm_route
+import hal.{console, net}
+
+@tenantScoped("orgId")
+table record Invoice {
+    @key id: u64
+    orgId: str
+}
+
+route POST "/v1/pay"
+    expose: [.zeroRtt]
+    allow: [net, console]
+{
+    let _ = db.from(Invoice).all()
+    send "ok" to console
+}
+
+route POST "/v1/pay"
+    allow: [net, console]
+{
+    send "dup" to console
+}
+"#,
+    )
+    .unwrap();
+    let _ = fs::remove_file(&out_file);
+    let orm_run = Command::new(&s2_bin)
+        .current_dir(&root)
+        .env("MULK_STAGE1_SEMA_IN", &orm_neg)
+        .env("MULK_STAGE1_SEMA_OUT", &out_file)
+        .output()
+        .unwrap();
+    let orm_diag = fs::read_to_string(&out_file).unwrap_or_default();
+    assert!(!orm_run.status.success());
+    for code in ["E0602", "E0701", "E0702"] {
+        assert!(
+            orm_diag.contains(code),
+            "expected {code} in Pass 8 Stage-2 diag, got:\n{orm_diag}"
+        );
+    }
+}
+
+#[test]
+fn pr68_stage2_mulkir_v02_differential_parity() {
+    let tmp = TempDir::new("pr68_s2_mulkir");
+    let root = repo_root();
+    let s2_bin = tmp.0.join("mulkc_s2_mulkir");
+    let build = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", "compiler/main.mlk", "-o", s2_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "failed building compiler/main.mlk: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1. Differential byte-for-byte MulkIR v0.2 parity across real programs & multi-file projects
+    let diff_corpus = [
+        "examples/hello.mlk",
+        "examples/first_loop.mlk",
+        "examples/02_intermediate/05_secrets_and_aead.mlk",
+        "examples/alpha3_concurrency_traits.mlk",
+        "examples/guarantee_rover/main.mlk",
+        "examples/modern_systems_showcase.mlk",
+        "compiler/main.mlk",
+    ];
+    for (idx, rel_path) in diff_corpus.iter().enumerate() {
+        let s0_base = tmp.0.join(format!("s0_{idx}"));
+        let s0_ir_path = tmp.0.join(format!("s0_{idx}.mulkir"));
+        let s2_ir_path = tmp.0.join(format!("s2_{idx}.mulkir"));
+
+        let s0 = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                "build",
+                "--emit-ir",
+                rel_path,
+                "-o",
+                s0_base.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            s0.status.success(),
+            "stage0 --emit-ir failed for {rel_path}: {}",
+            String::from_utf8_lossy(&s0.stderr)
+        );
+
+        let s2 = Command::new(&s2_bin)
+            .current_dir(&root)
+            .env("MULK_STD", root.join("std"))
+            .env("MULK_STAGE1_IR_IN", rel_path)
+            .env("MULK_STAGE1_IR_OUT", &s2_ir_path)
+            .output()
+            .unwrap();
+        assert!(
+            s2.status.success(),
+            "stage2 MulkIR failed for {rel_path}: stdout={} stderr={}",
+            String::from_utf8_lossy(&s2.stdout),
+            String::from_utf8_lossy(&s2.stderr)
+        );
+
+        let s0_txt = fs::read_to_string(&s0_ir_path).unwrap();
+        let s2_txt = fs::read_to_string(&s2_ir_path).unwrap();
+        assert_eq!(
+            s2_txt, s0_txt,
+            "Stage-2 MulkIR diverged from Stage-0 for {rel_path}"
+        );
+    }
+
+    // 2. Comprehensive synthetic probe: containers, impl method, generics, structured concurrency, SI units, Opt/Fn
+    let synth_path = tmp.0.join("synth_ir.mlk");
+    fs::write(
+        &synth_path,
+        r#"module probe.pr68_synth_ir
+import hal.{console}
+
+record Vec2 {
+    x: f64
+    y: f64
+}
+
+impl Vec2 {
+    func magSq(self: Vec2) -> f64
+        memory: noHeap
+        allow: []
+    {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+enum Mode {
+    Idle
+    Drive(i64)
+}
+
+func useContainers(items: List<i64>, m: Map<str, i64>, s: Set<str>, lk: Lock<i64>, at: Atomic<i64>, cb: fn(i64) -> i64, optVal: i64?, dist: m) -> i64
+    memory: heap
+    allow: []
+{
+    let v = Vec2 { x: 3.0, y: 4.0 }
+    let _ = v.magSq()
+    var acc: i64 = (optVal ?? 0) + items.len() + m.getOr("k", 0) + s.len() + lk.get() + at.get()
+    if dist > 0.0.m {
+        acc = acc + 1
+    }
+    for i in 0..<3 {
+        if i == 1 {
+            continue
+        }
+        acc = acc + cb(i)
+    }
+    return acc
+}
+
+task periodicCtrl
+    every: 5.ms
+    memory: noHeap
+    allow: [console]
+{
+    let md = Mode.Drive(4)
+    match md {
+        Mode.Idle => {
+            send 0 to console
+        }
+        Mode.Drive(speed) => {
+            send speed to console
+        }
+    }
+    always {
+        send "tick" to console
+    }
+}
+
+task oneshotMain
+    memory: heap
+    allow: [console]
+{
+    within: 20.ms {
+        send "ready" to console
+    } onFail {
+        send "timeout" to console
+    }
+}
+"#,
+    )
+    .unwrap();
+    let s0_synth_base = tmp.0.join("s0_synth");
+    let s0_synth_out = tmp.0.join("s0_synth.mulkir");
+    let s2_synth_out = tmp.0.join("s2_synth.mulkir");
+    let s0_synth = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "--emit-ir",
+            synth_path.to_str().unwrap(),
+            "-o",
+            s0_synth_base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        s0_synth.status.success(),
+        "stage0 synth --emit-ir failed: {}",
+        String::from_utf8_lossy(&s0_synth.stderr)
+    );
+    let s2_synth = Command::new(&s2_bin)
+        .current_dir(&root)
+        .env("MULK_STD", root.join("std"))
+        .env("MULK_STAGE1_IR_IN", &synth_path)
+        .env("MULK_STAGE1_IR_OUT", &s2_synth_out)
+        .output()
+        .unwrap();
+    assert!(
+        s2_synth.status.success(),
+        "stage2 synth MulkIR failed: {}",
+        String::from_utf8_lossy(&s2_synth.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&s2_synth_out).unwrap(),
+        fs::read_to_string(&s0_synth_out).unwrap(),
+        "Stage-2 MulkIR diverged from Stage-0 on synthetic full-feature probe"
+    );
+
+    // 3. Negative verifyMulkIrStage2 invariants (zero within deadline, break outside loop, empty non-void return, call arity mismatch)
+    let neg_cases = [
+        (
+            "neg_within.mlk",
+            "module probe.neg_w\nimport hal.{console}\ntask main\n    allow: [console]\n{\n    within: 0.ms {\n        send 1 to console\n    }\n}\n",
+            "positive deadline_ns",
+        ),
+        (
+            "neg_break.mlk",
+            "module probe.neg_b\ntask main\n    allow: []\n{\n    break\n}\n",
+            "outside loop",
+        ),
+        (
+            "neg_ret.mlk",
+            "module probe.neg_r\nfunc bad() -> i64\n    allow: []\n{\n    return\n}\n",
+            "found empty return",
+        ),
+        (
+            "neg_arity.mlk",
+            "module probe.neg_a\nimport hal.{console}\nfunc two(a: i64, b: i64) -> i64\n    allow: []\n{\n    return a + b\n}\ntask main\n    allow: [console]\n{\n    send two(1) to console\n}\n",
+            "arity mismatch",
+        ),
+    ];
+    for (fname, src, needle) in neg_cases {
+        let p = tmp.0.join(fname);
+        let err_p = tmp.0.join(format!("{fname}.err"));
+        fs::write(&p, src).unwrap();
+        let neg_run = Command::new(&s2_bin)
+            .current_dir(&root)
+            .env("MULK_STD", root.join("std"))
+            .env("MULK_STAGE1_IR_IN", &p)
+            .env("MULK_STAGE1_IR_OUT", &err_p)
+            .output()
+            .unwrap();
+        let err_txt = fs::read_to_string(&err_p).unwrap_or_default();
+        assert!(
+            !neg_run.status.success() && err_txt.contains(needle),
+            "expected `{needle}` verifyMulkIrStage2 failure for {fname}, status={:?}\nerr={err_txt}",
+            neg_run.status
+        );
+    }
+}
+
+#[test]
+fn pr69_stage2_c23_llvm_wasm_codegen_parity() {
+    let tmp = TempDir::new("pr69_s2_codegen");
+    let root = repo_root();
+    let clang = test_clang_bin();
+    let s2_bin = tmp.0.join("mulkc_s2_codegen");
+    let build = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", "--release", "compiler/main.mlk", "-o", s2_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "failed building compiler/main.mlk: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let compile_stage2_c = |compiler_bin: &std::path::Path,
+                            src_rel: &str,
+                            out_bin: &std::path::Path,
+                            link_sqlite: bool| {
+        let stem = src_rel.replace(['/', '.'], "_");
+        let c_path = tmp.0.join(format!("{stem}.s2.c"));
+        let emit = Command::new(compiler_bin)
+            .current_dir(&root)
+            .env("MULK_STD", root.join("std"))
+            .env("MULK_STAGE2_C_IN", src_rel)
+            .env("MULK_STAGE2_C_OUT", &c_path)
+            .output()
+            .unwrap();
+        assert!(
+            emit.status.success(),
+            "stage-2 C23 emit failed for {src_rel}:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&emit.stdout),
+            String::from_utf8_lossy(&emit.stderr)
+        );
+        let mut cc = Command::new(clang);
+        cc.current_dir(&root).args([
+            "-std=c17",
+            "-fwrapv",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I.",
+            "-Istd",
+            c_path.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+            "-lm",
+            "-lpthread",
+        ]);
+        if link_sqlite {
+            cc.arg("-lsqlite3");
+        }
+        let cc_out = cc.output().unwrap();
+        assert!(
+            cc_out.status.success(),
+            "strict C17 clang compile failed for {src_rel}:\n{}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+    };
+
+    let norm_stdout = |s: &str, has_sealed_rng: bool, sort_lines: bool| -> String {
+        let mut lines: Vec<String> = s
+            .lines()
+            .map(|line| {
+                if has_sealed_rng {
+                    if let Some(rest) = line.strip_prefix("[radio] tx sealed=") {
+                        if let Some(sp_idx) = rest.find(" (len=") {
+                            return format!("[radio] tx sealed=<rng>{}", &rest[sp_idx..]);
+                        }
+                        return "[radio] tx sealed=<rng>".to_string();
+                    }
+                }
+                line.to_string()
+            })
+            .collect();
+        if sort_lines {
+            lines.sort();
+        }
+        lines.join("\n")
+    };
+
+    // 1. Differential C23 runtime parity across representative single-file, DB/ORM, and multi-file corpus
+    let cases = [
+        ("examples/hello.mlk", false, false, false),
+        ("examples/first_loop.mlk", false, true, false),
+        ("examples/alpha3_concurrency_traits.mlk", false, false, true),
+        ("examples/checked_arithmetic_safety.mlk", false, false, false),
+        ("examples/orm_fullstack_app.mlk", true, false, false),
+        ("examples/guarantee_rover/main.mlk", true, true, false),
+        ("tests/formats_test.mlk", false, false, false),
+    ];
+    for (idx, (rel_path, link_sqlite, has_sealed_rng, sort_lines)) in cases.iter().enumerate() {
+        let s0_exe = tmp.0.join(format!("s0_case_{idx}"));
+        let s2_exe = tmp.0.join(format!("s2_case_{idx}"));
+        let b0 = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args(["build", "--release", rel_path, "-o", s0_exe.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            b0.status.success(),
+            "stage0 build failed for {rel_path}: {}",
+            String::from_utf8_lossy(&b0.stderr)
+        );
+        compile_stage2_c(&s2_bin, rel_path, &s2_exe, *link_sqlite);
+
+        let r0 = Command::new(&s0_exe).current_dir(&tmp.0).output().unwrap();
+        let r2 = Command::new(&s2_exe).current_dir(&tmp.0).output().unwrap();
+        assert!(r0.status.success(), "stage0 exec failed for {rel_path}");
+        assert!(r2.status.success(), "stage2 exec failed for {rel_path}");
+        let o0 = norm_stdout(&String::from_utf8_lossy(&r0.stdout), *has_sealed_rng, *sort_lines);
+        let o2 = norm_stdout(&String::from_utf8_lossy(&r2.stdout), *has_sealed_rng, *sort_lines);
+        assert_eq!(o2, o0, "stage2 vs stage0 stdout diverged on {rel_path}");
+    }
+
+    // 2. Stage-2 self-bootstrap: Stage-2 compiles compiler/main.mlk -> mulkc_s2_self compiles hello.mlk
+    let s2_self_bin = tmp.0.join("mulkc_s2_self");
+    compile_stage2_c(&s2_bin, "compiler/main.mlk", &s2_self_bin, true);
+    let self_hello_bin = tmp.0.join("self_hello");
+    compile_stage2_c(&s2_self_bin, "examples/hello.mlk", &self_hello_bin, false);
+    let self_out = Command::new(&self_hello_bin).output().unwrap();
+    assert!(self_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&self_out.stdout).contains("Hello World from Mulk v0.1"),
+        "unexpected Stage-2 self-bootstrapped output: {}",
+        String::from_utf8_lossy(&self_out.stdout)
+    );
+
+    // 3. Stage-2 LLVM IR verification (emit -> clang -x ir -> execute)
+    for (rel_path, needle) in [
+        ("examples/hello.mlk", "Hello World from Mulk v0.1"),
+        ("examples/first_loop.mlk", "14.700"),
+    ] {
+        let stem = rel_path.replace(['/', '.'], "_");
+        let ll_path = tmp.0.join(format!("{stem}.ll"));
+        let ll_exe = tmp.0.join(format!("{stem}_ll"));
+        let ll_emit = Command::new(&s2_bin)
+            .current_dir(&root)
+            .env("MULK_STD", root.join("std"))
+            .env("MULK_STAGE2_LLVM_IN", rel_path)
+            .env("MULK_STAGE2_LLVM_OUT", &ll_path)
+            .output()
+            .unwrap();
+        assert!(
+            ll_emit.status.success(),
+            "stage-2 LLVM IR emit failed for {rel_path}: {}",
+            String::from_utf8_lossy(&ll_emit.stderr)
+        );
+        let cc_ll = Command::new(clang)
+            .args([
+                "-Wno-override-module",
+                "-x",
+                "ir",
+                ll_path.to_str().unwrap(),
+                "-o",
+                ll_exe.to_str().unwrap(),
+                "-lm",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cc_ll.status.success(),
+            "clang LLVM IR compile failed for {rel_path}:\n{}",
+            String::from_utf8_lossy(&cc_ll.stderr)
+        );
+        let run_ll = Command::new(&ll_exe).output().unwrap();
+        assert!(run_ll.status.success());
+        assert!(
+            String::from_utf8_lossy(&run_ll.stdout).contains(needle),
+            "Stage-2 LLVM IR output missing `{needle}` for {rel_path}: {}",
+            String::from_utf8_lossy(&run_ll.stdout)
+        );
+    }
+
+    // 4. Stage-2 WASI Preview 3 WAT structural emission check
+    let wat_path = tmp.0.join("hello.wat");
+    let wat_emit = Command::new(&s2_bin)
+        .current_dir(&root)
+        .env("MULK_STD", root.join("std"))
+        .env("MULK_STAGE2_WAT_IN", "examples/hello.mlk")
+        .env("MULK_STAGE2_WAT_OUT", &wat_path)
+        .output()
+        .unwrap();
+    assert!(
+        wat_emit.status.success(),
+        "stage-2 WAT emit failed: {}",
+        String::from_utf8_lossy(&wat_emit.stderr)
+    );
+    let wat_txt = fs::read_to_string(&wat_path).unwrap();
+    assert!(wat_txt.contains("wasm32-wasip3"));
+    assert!(wat_txt.contains("(module"));
+    assert!(wat_txt.contains("(func $_start"));
+}
+
+#[test]
+fn pr70_stage2_cli_subcommands_and_triple_bootstrap() {
+    let tmp = TempDir::new("pr70_s26_cli");
+    let root = repo_root();
+    let clang = test_clang_bin();
+    let s1_bin = tmp.0.join("mulkc_s1");
+    let s2_c = tmp.0.join("stage2.c");
+    let s3_c = tmp.0.join("stage3.c");
+    let s2_bin = tmp.0.join("mulkc_s2");
+    let s3_bin = tmp.0.join("mulkc_s3");
+
+    // 1. Triple-stage self-hosting convergence: stage0 -> stage1 -> stage2.c -> stage2 -> stage3.c -> stage3
+    let b1 = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", "--release", "compiler/main.mlk", "-o", s1_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b1.status.success(), "stage0 build compiler/main.mlk failed");
+
+    let run_c_emit = |compiler: &std::path::Path, out_c: &std::path::Path| {
+        let out = Command::new(compiler)
+            .current_dir(&root)
+            .env("MULK_STD", root.join("std"))
+            .env("MULK_STAGE1_IN", "compiler/main.mlk")
+            .env("MULK_STAGE2_OUT", out_c)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "self-emit failed ({}):\n{}",
+            compiler.display(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    };
+    let compile_compiler = |c_src: &std::path::Path, out_exe: &std::path::Path| {
+        let cc = Command::new(clang)
+            .current_dir(&root)
+            .args([
+                "-std=c17",
+                "-fwrapv",
+                "-O2",
+                "-I.",
+                "-Istd",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                c_src.to_str().unwrap(),
+                "-o",
+                out_exe.to_str().unwrap(),
+                "-lm",
+                "-lpthread",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cc.status.success(),
+            "clang strict C17 failed on {}:\n{}",
+            c_src.display(),
+            String::from_utf8_lossy(&cc.stderr)
+        );
+    };
+
+    run_c_emit(&s1_bin, &s2_c);
+    compile_compiler(&s2_c, &s2_bin);
+    run_c_emit(&s2_bin, &s3_c);
+    compile_compiler(&s3_c, &s3_bin);
+    assert_eq!(
+        fs::read(&s2_c).unwrap(),
+        fs::read(&s3_c).unwrap(),
+        "Stage-2 and Stage-3 self-compiled compiler C output diverged"
+    );
+
+    // 2. Drive pure-Mulk Stage-3 compiler directly via standalone CLI subcommands (zero Rust!)
+    let run_s3 = |cwd: &std::path::Path, args: &[&str]| {
+        Command::new(&s3_bin)
+            .current_dir(cwd)
+            .env("MULK_STD", root.join("std"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let ver = run_s3(&root, &["--version"]);
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("stage-2 pure-mulk"));
+
+    let doc_chk = run_s3(&root, &["doc", "--check", "compiler/cli.mlk"]);
+    assert!(
+        doc_chk.status.success(),
+        "s3 doc --check failed: {}",
+        String::from_utf8_lossy(&doc_chk.stdout)
+    );
+
+    let fmt_chk = run_s3(&root, &["fmt", "--check", "compiler/cli.mlk"]);
+    assert!(
+        fmt_chk.status.success(),
+        "s3 fmt --check failed: {}",
+        String::from_utf8_lossy(&fmt_chk.stdout)
+    );
+
+    let chk = run_s3(&root, &["check", "--diag=json", "examples/guarantee_rover/main.mlk"]);
+    assert!(chk.status.success());
+    assert!(String::from_utf8_lossy(&chk.stdout).contains(r#""ok":true"#));
+
+    let aud = run_s3(&root, &["audit", "--diag=json", "examples/aead_secret_gateway.mlk"]);
+    assert!(aud.status.success());
+    assert!(String::from_utf8_lossy(&aud.stdout).contains(r#""ffi_headers":"#));
+
+    // 3. `init` + `approve --check` + `build --release` + `run` + `test` inside isolated temp project
+    let proj_dir = tmp.0.join("pure_proj");
+    let init = run_s3(&tmp.0, &["init", proj_dir.to_str().unwrap()]);
+    assert!(
+        init.status.success(),
+        "s3 init failed: {}",
+        String::from_utf8_lossy(&init.stdout)
+    );
+    let approve_chk = run_s3(&proj_dir, &["approve", "--check", "--diag=json"]);
+    assert!(
+        approve_chk.status.success(),
+        "s3 approve --check failed: {}",
+        String::from_utf8_lossy(&approve_chk.stdout)
+    );
+    let built_app = tmp.0.join("pure_proj_bin");
+    let bld = run_s3(
+        &proj_dir,
+        &["build", "--release", "-o", built_app.to_str().unwrap()],
+    );
+    assert!(
+        bld.status.success(),
+        "s3 build failed: {}",
+        String::from_utf8_lossy(&bld.stdout)
+    );
+    let app_run = Command::new(&built_app).output().unwrap();
+    assert!(app_run.status.success());
+    assert!(String::from_utf8_lossy(&app_run.stdout).contains("Hello from Mulk"));
+
+    // Corrupting Mulk.toml invalidates Mulk.lock under `approve --check` (E0502 fail-closed)
+    fs::write(
+        proj_dir.join("Mulk.toml"),
+        "[package]\nname = \"tampered\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[security]\nallowBuildScripts = false\nrequireSignedPackages = true\n",
+    )
+    .unwrap();
+    let bad_approve = run_s3(&proj_dir, &["approve", "--check"]);
+    assert!(!bad_approve.status.success(), "tampered Mulk.toml must fail approve --check");
+}
+
+#[test]
+fn pr71_wasi_live_exec_and_pqc_acvp_constant_time() {
+    let tmp = TempDir::new("pr71_wasi_pqc");
+    let root = repo_root();
+    let clang = test_clang_bin();
+
+    // 1. WASI binary codegen + live execution via Node.js `node:wasi` (or wasm validation if node missing)
+    let wasi_src = tmp.0.join("wasi_live.mlk");
+    fs::write(
+        &wasi_src,
+        r#"module probe.wasi_live
+import hal.{console, clock, env}
+import std.time.clock.{monotonicNs}
+import std.os.os.{osArgsCount}
+
+func fibIter(n: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    var a: i64 = 0
+    var b: i64 = 1
+    for i in 0..<64 {
+        if i >= n {
+            break
+        }
+        let next = a + b
+        a = b
+        b = next
+    }
+    return a
+}
+
+task main
+    memory: noHeap
+    allow: [console, clock, env]
+{
+    send "wasi-live-start" to console
+    var acc: i64 = 0
+    for i in 1..=10 {
+        acc = acc + i
+    }
+    send acc to console
+    send fibIter(10) to console
+    let t = monotonicNs()
+    if t > 0 {
+        send 1 to console
+    } else {
+        send 0 to console
+    }
+    send osArgsCount() to console
+    send "wasi-live-end" to console
+}
+"#,
+    )
+    .unwrap();
+    let wasi_out = tmp.0.join("wasi_live");
+    let wb = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "--emit-wasm",
+            wasi_src.to_str().unwrap(),
+            "-o",
+            wasi_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(wb.status.success(), "wasi build failed: {}", String::from_utf8_lossy(&wb.stderr));
+    let wasm_path = tmp.0.join("wasi_live.wasm");
+    let wasm_bytes = fs::read(&wasm_path).unwrap();
+    assert_eq!(&wasm_bytes[0..8], b"\x00asm\x01\x00\x00\x00");
+    let wat_txt = fs::read_to_string(tmp.0.join("wasi_live.wat")).unwrap();
+    assert!(wat_txt.contains("(memory (export \"memory\") 1)"));
+
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let js_script = format!(
+            "import fs from 'node:fs'; import {{ WASI }} from 'node:wasi';\n\
+             const wasm = fs.readFileSync({:?});\n\
+             if (!WebAssembly.validate(wasm)) process.exit(2);\n\
+             const wasi = new WASI({{ version: 'preview1', args: ['wasi_live'], returnOnExit: true }});\n\
+             const mod = await WebAssembly.compile(wasm);\n\
+             const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n\
+             const rc = wasi.start(inst);\n\
+             if (rc !== 0) process.exit(rc);\n",
+            wasm_path
+        );
+        let run = Command::new("node")
+            .args(["--no-warnings", "--input-type=module", "-e", &js_script])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "live WASI execution failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines, vec!["wasi-live-start", "55", "55", "1", "1", "wasi-live-end"]);
+    }
+
+    // 2. Zero-heap (`-DMULK_NO_HEAP`) NIST FIPS 202 / 203 / 204 ACVP KATs & branchless invariant checks
+    let pqc_c = tmp.0.join("pqc_acvp_audit.c");
+    fs::write(
+        &pqc_c,
+        r#"#include "std/crypto/fips203_rt.h"
+#include "std/crypto/fips204_rt.h"
+#include <assert.h>
+#include <stdio.h>
+
+int main(void) {
+    assert(mulk_fips202_kat_ok());
+    assert(mulk_mlkem768_roundtrip_selftest());
+    assert(mulk_mldsa65_selftest());
+
+    /* Verify branchless mulk_mldsa_reduce32 matches centered range [-4194304, 4194304] on edge inputs */
+    static const int32_t edges[9] = {
+        -2147483640, -16760834, -8380417, -4194305, 0, 4194304, 4194305, 8380417, 2147483640
+    };
+    for (int i = 0; i < 9; ++i) {
+        int32_t r = mulk_mldsa_reduce32(edges[i]);
+        assert(r >= -6283009 && r <= 6283009);
+        assert(mulk_mldsa_caddq(r) == mulk_mldsa_caddq(edges[i]));
+    }
+    /* Verify zeroize actually clears transient buffer cleanly */
+    volatile uint8_t buf[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    mulk_pq_zeroize(buf, sizeof(buf));
+    for (int i = 0; i < 16; ++i) assert(buf[i] == 0u);
+    puts("pqc_acvp_audit_ok");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let pqc_bin = tmp.0.join("pqc_acvp_audit");
+    let cc = Command::new(clang)
+        .current_dir(&root)
+        .args([
+            "-std=c17",
+            "-fwrapv",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DMULK_NO_HEAP",
+            "-I.",
+            "-Istd",
+            pqc_c.to_str().unwrap(),
+            "-o",
+            pqc_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "PQC ACVP zero-heap clang compile failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let pqc_run = Command::new(&pqc_bin).output().unwrap();
+    assert!(pqc_run.status.success(), "PQC ACVP runtime check failed");
+    assert!(String::from_utf8_lossy(&pqc_run.stdout).contains("pqc_acvp_audit_ok"));
+}
+
+#[test]
+fn pr72_mulkir_backend_convergence_across_targets() {
+    let tmp = TempDir::new("mulk_pr72_convergence");
+    let root = repo_root();
+    let src = tmp.0.join("converge.mlk");
+    fs::write(
+        &src,
+        r#"module probe.converge
+import hal.{console}
+
+func mixLoop(limit: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    var acc: i64 = 0
+    for i in 0..<8 {
+        if i >= limit {
+            break
+        }
+        if i > 2 {
+            acc = acc + i
+        } else {
+            acc = acc + 1
+        }
+    }
+    return acc
+}
+
+func matmulLayer(read w: Tensor<[2, 2], f16>, read x: Tensor<[2, 2], f16>) -> Tensor<[2, 2], f16>
+    memory: noHeap
+    allow: []
+{
+    return matmul(w, x)
+}
+
+func addLayer(read a: Tensor<[2, 2], f16>, read b: Tensor<[2, 2], f16>) -> Tensor<[2, 2], f16>
+    memory: noHeap
+    allow: []
+{
+    return a + b
+}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let w = tensorOnes([2, 2])
+    let x = tensorOnes([2, 2])
+    let b = tensorOnes([2, 2])
+    let m = matmulLayer(w, x)
+    let y = addLayer(m, b)
+    let r = mixLoop(6)
+    send r to console
+    send y[0] to console
+    send "mulkir-converge-ok" to console
+}
+"#,
+    )
+    .unwrap();
+
+    let out_bin = tmp.0.join("converge_app");
+    let b = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "--emit-ir",
+            "--emit-llvm",
+            "--emit-mlir",
+            "--emit-ptx",
+            "--emit-spirv",
+            "--emit-wasm",
+            "--emit-native-obj",
+            "--emit-standalone-elf",
+            src.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "converge multi-backend build failed:\n{}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+
+    // Native executable output
+    let run_out = Command::new(&out_bin).output().unwrap();
+    assert!(run_out.status.success(), "native converged binary failed");
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(run_stdout.contains("mulkir-converge-ok"), "stdout={run_stdout}");
+    assert!(run_stdout.contains("15"), "expected mixLoop(6)==15 in stdout={run_stdout}");
+
+    // 1. Verified MulkIR (.mulkir)
+    let ir_txt = fs::read_to_string(tmp.0.join("converge_app.mulkir")).unwrap();
+    assert!(ir_txt.contains("func @mixLoop"), "ir={ir_txt}");
+    assert!(ir_txt.contains("func @matmulLayer"), "ir={ir_txt}");
+    assert!(ir_txt.contains("func @addLayer"), "ir={ir_txt}");
+    assert!(ir_txt.contains("task @mulk_task_main"), "ir={ir_txt}");
+
+    // 2. MLIR consumes IrModule metadata + scf.for / scf.if / arith.addi / linalg.matmul
+    let mlir_txt = fs::read_to_string(tmp.0.join("converge_app.mlir")).unwrap();
+    assert!(mlir_txt.contains("mulk.target ="), "mlir={mlir_txt}");
+    assert!(mlir_txt.contains("linalg.matmul"), "mlir={mlir_txt}");
+    assert!(mlir_txt.contains("scf.for %iv_i"), "mlir={mlir_txt}");
+    assert!(mlir_txt.contains("scf.if "), "mlir={mlir_txt}");
+    assert!(mlir_txt.contains("arith.addi "), "mlir={mlir_txt}");
+    assert!(
+        !mlir_txt.lines().any(|l| l.contains("arith.addf") && l.contains(": i64")),
+        "unexpected float op on i64 in mlir={mlir_txt}"
+    );
+
+    // 3. PTX consumes collect_tensor_ir_funcs(&ir) across both matmulLayer and addLayer
+    let ptx_txt = fs::read_to_string(tmp.0.join("converge_app.ptx")).unwrap();
+    assert!(ptx_txt.contains("(PTX open GPU backend via MulkIR)"), "ptx={ptx_txt}");
+    assert!(ptx_txt.contains(".visible .entry matmulLayer("), "ptx={ptx_txt}");
+    assert!(ptx_txt.contains(".visible .entry addLayer("), "ptx={ptx_txt}");
+    assert!(ptx_txt.contains("add.f32"), "ptx={ptx_txt}");
+
+    // 4. SPIR-V consumes collect_tensor_ir_funcs(&ir)
+    let spv_txt = fs::read_to_string(tmp.0.join("converge_app.spvasm")).unwrap();
+    assert!(spv_txt.contains("OpEntryPoint GLCompute"), "spv={spv_txt}");
+    assert!(spv_txt.contains("OpFMul"), "spv={spv_txt}");
+    assert!(spv_txt.contains("OpFAdd"), "spv={spv_txt}");
+
+    // 5. LLVM IR compiles via clang without diagnostics on valid IR
+    let ll_path = tmp.0.join("converge_app.ll");
+    let ll_txt = fs::read_to_string(&ll_path).unwrap();
+    assert!(ll_txt.contains("define ") && ll_txt.contains("@main"), "ll={ll_txt}");
+    let ll_obj = tmp.0.join("converge_ll.o");
+    let clang_ll = Command::new(test_clang_bin())
+        .args([
+            "-Wno-override-module",
+            "-c",
+            "-x",
+            "ir",
+            ll_path.to_str().unwrap(),
+            "-o",
+            ll_obj.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clang_ll.status.success(),
+        "LLVM IR clang object compile failed:\n{}",
+        String::from_utf8_lossy(&clang_ll.stderr)
+    );
+
+    // 6. WASI .wasm + .wat driven from IrModule
+    let wasm_bytes = fs::read(tmp.0.join("converge_app.wasm")).unwrap();
+    assert_eq!(&wasm_bytes[0..8], b"\x00asm\x01\x00\x00\x00");
+    let wat_txt = fs::read_to_string(tmp.0.join("converge_app.wat")).unwrap();
+    assert!(wat_txt.contains("target)"), "wat={wat_txt}");
+    assert!(wat_txt.contains("(module ;; probe.converge"), "wat={wat_txt}");
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let wasm_path = tmp.0.join("converge_app.wasm");
+        let js_check = format!(
+            "import fs from 'node:fs'; if (!WebAssembly.validate(fs.readFileSync({:?}))) process.exit(2);",
+            wasm_path
+        );
+        let nv = Command::new("node").args(["--input-type=module", "-e", &js_check]).output().unwrap();
+        assert!(nv.status.success(), "WebAssembly.validate failed: {}", String::from_utf8_lossy(&nv.stderr));
+    }
+
+    // 7. Native object & standalone ELF64
+    let elf_bytes = fs::read(tmp.0.join("converge_app.elf")).unwrap();
+    assert_eq!(&elf_bytes[0..4], b"\x7FELF");
+    let native_obj_bytes = fs::read(tmp.0.join("converge_app.native.o")).unwrap();
+    assert!(!native_obj_bytes.is_empty());
+}
+
+#[test]
+fn pr73_p137_import_c_prototype_typing_and_2p53_roundtrip() {
+    let tmp = TempDir::new("mulk_pr73_p137");
+    let dir = &tmp.0;
+    let hdr = dir.join("big.h");
+    fs::write(
+        &hdr,
+        r#"#ifndef MULK_PR73_BIG_H
+#define MULK_PR73_BIG_H
+#include <stdbool.h>
+#include <stdint.h>
+typedef struct { int raw; } Pr73Opaque;
+static inline int64_t c_big_i64(void) { return 9007199254740993LL; }
+static inline uint64_t c_big_u64(void) { return 9007199254740995ULL; }
+static inline double c_gain_f64(void) { return 2.5; }
+static inline bool c_flag_bool(void) { return true; }
+static inline const char* c_label_str(void) { return "ok-cstr"; }
+static inline void c_void_proc(void) {}
+static inline Pr73Opaque* c_opaque_ptr(void) { return 0; }
+#endif
+"#,
+    )
+    .unwrap();
+
+    // 1. Positive: direct `send c_fn() to console` and unannotated `let` must preserve exact 2^53+1 precision & exact C scalar/str types
+    let ok_src = dir.join("ok_types.mlk");
+    fs::write(
+        &ok_src,
+        r#"module probe.p137_ok
+import c "big.h"
+import hal.{console}
+
+task main
+    memory: noHeap
+    allow: [console, ffi]
+{
+    c_void_proc()
+    let big_untyped = c_big_i64()
+    send c_big_i64() to console
+    send big_untyped to console
+    send c_big_u64() to console
+    send c_gain_f64() to console
+    send c_flag_bool() to console
+    send c_label_str() to console
+}
+"#,
+    )
+    .unwrap();
+    let ok_bin = dir.join("ok_types_bin");
+    let b = Command::new(mulk_bin())
+        .current_dir(dir)
+        .args(["build", "ok_types.mlk", "-o", ok_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b.status.success(), "p137 positive build failed:\n{}", String::from_utf8_lossy(&b.stderr));
+    let r = Command::new(&ok_bin).output().unwrap();
+    assert!(r.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "[console] 9007199254740993\n[console] 9007199254740993\n[console] 9007199254740995\n[console] 2.500\n[console] true\nok-cstr\n"
+    );
+
+    // 2. Negative: calling opaque/unknown C return type as a value must fail at check time with E0308 (never default to f64)
+    let bad_opaque = dir.join("bad_opaque.mlk");
+    fs::write(
+        &bad_opaque,
+        r#"module probe.p137_bad_opaque
+import c "big.h"
+import hal.{console}
+
+task main
+    memory: noHeap
+    allow: [console, ffi]
+{
+    send c_opaque_ptr() to console
+}
+"#,
+    )
+    .unwrap();
+    let c1 = Command::new(mulk_bin())
+        .current_dir(dir)
+        .args(["check", "bad_opaque.mlk"])
+        .output()
+        .unwrap();
+    assert!(!c1.status.success(), "opaque C return type unexpectedly succeeded");
+    assert!(
+        String::from_utf8_lossy(&c1.stderr).contains("E0308"),
+        "expected E0308 for opaque C return, stderr={}",
+        String::from_utf8_lossy(&c1.stderr)
+    );
+
+    // 3. Negative: sending void C procedure result must fail at check time with E0308
+    let bad_void = dir.join("bad_void.mlk");
+    fs::write(
+        &bad_void,
+        r#"module probe.p137_bad_void
+import c "big.h"
+import hal.{console}
+
+task main
+    memory: noHeap
+    allow: [console, ffi]
+{
+    let v = c_void_proc()
+    send v to console
+}
+"#,
+    )
+    .unwrap();
+    let c2 = Command::new(mulk_bin())
+        .current_dir(dir)
+        .args(["check", "bad_void.mlk"])
+        .output()
+        .unwrap();
+    assert!(!c2.status.success(), "void C return binding unexpectedly succeeded");
+    assert!(
+        String::from_utf8_lossy(&c2.stderr).contains("E0308"),
+        "expected E0308 for void C binding, stderr={}",
+        String::from_utf8_lossy(&c2.stderr)
+    );
+}
+
+#[test]
+fn pr74_p132_wasi_task_output_wat_parity_and_flag_path() {
+    let dir_guard = TempDir::new("pr74_p132_wasi");
+    let dir = &dir_guard.0;
+    let src = dir.join("ctl.mlk");
+    fs::write(
+        &src,
+        r#"module probe.p132_ctl
+
+func pid(kp: i64, ki: i64, err: i64) -> i64 {
+    return (kp + ki) * err / 10
+}
+
+task control every: 10.ms allow: [console] {
+    let u = pid(5, 3, 30)
+    send u to console
+}
+"#,
+    )
+    .unwrap();
+
+    let out_wasm = dir.join("ctl.wasm");
+    let out_wat = dir.join("ctl.wat");
+    let dup_wasm = dir.join("ctl.wasm.wasm");
+    let b = Command::new(mulk_bin())
+        .current_dir(dir)
+        .args([
+            "build",
+            "--target=wasm32-wasip3",
+            "ctl.mlk",
+            "-o",
+            out_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&b.stdout);
+    let stderr = String::from_utf8_lossy(&b.stderr);
+    assert!(b.status.success(), "p132 build failed: stdout={stdout}\nstderr={stderr}");
+    assert!(!stdout.contains("ctl.wasm.wasm"), "unexpected duplicate extension in stdout={stdout}");
+    assert!(out_wasm.exists(), "missing expected ctl.wasm");
+    assert!(out_wat.exists(), "missing expected ctl.wat");
+    assert!(!dup_wasm.exists(), "unexpected ctl.wasm.wasm created on disk");
+
+    let wat = fs::read_to_string(&out_wat).unwrap();
+    assert!(wat.contains("wasm32-wasip3 target)"), "wrong WAT target header:\n{wat}");
+    assert!(wat.contains("(func $control (export \"control\")"), "missing control export in WAT:\n{wat}");
+    assert!(!wat.contains("(func $control (export \"control\") (result i32)"), "task control must be void in WAT:\n{wat}");
+    assert!(wat.contains("call $wasi_print_i64"), "missing WASI print call in WAT:\n{wat}");
+    assert!(
+        wat.contains("(func $_start (export \"_start\")\n    (call $control)"),
+        "_start should call $control instead of $pid:\n{wat}"
+    );
+    assert!(!wat.contains("(drop (call $pid))"), "invalid 0-arg call to $pid in WAT:\n{wat}");
+
+    let wasm_bytes = fs::read(&out_wasm).unwrap();
+    assert!(
+        mulk_codegen::validate_wasm_module(&wasm_bytes).is_ok(),
+        "structural validate_wasm_module failed"
+    );
+    assert!(
+        mulk_codegen::validate_wasm_module(&wasm_bytes[..wasm_bytes.len() - 1]).is_err(),
+        "validate_wasm_module must reject truncated binaries"
+    );
+
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let js = r#"
+const fs = require("node:fs");
+const { WASI } = require("node:wasi");
+const bytes = fs.readFileSync(process.argv[1]);
+if (!WebAssembly.validate(bytes)) { process.exit(2); }
+const wasi = new WASI({ version: "preview1" });
+WebAssembly.compile(bytes)
+  .then(m => WebAssembly.instantiate(m, wasi.getImportObject()))
+  .then(i => { wasi.start(i); });
+"#;
+        let run = Command::new("node")
+            .args(["-e", js, out_wasm.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let r_out = String::from_utf8_lossy(&run.stdout);
+        let r_err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "node WASI execution failed: stderr={r_err}");
+        assert_eq!(r_out, "24\n", "unexpected WASI task output: {r_out}");
+    }
+}
+
+#[test]
+fn pr75_p131_p134_p138_rt_time_constraint_jitter_and_os_returns() {
+    let dir_guard = TempDir::new("pr75_p131_p134_p138");
+    let dir = &dir_guard.0;
+
+    // 1. Periodic 2 kHz loop: verify emitted C23 scheduler (macOS THREAD_TIME_CONSTRAINT_POLICY & gated Linux SCHED_FIFO spin) + live jitter budget
+    let jitter_src = dir.join("rt_2khz.mlk");
+    let jitter_code = r#"module probe.pr75_jitter
+import hal.{console}
+
+task ctrl
+    every: 500.us
+    within: 250.us
+    memory: noHeap
+    allow: [console]
+{
+    let j = rtLastJitterNs()
+    send j to console
+}
+"#;
+    fs::write(&jitter_src, jitter_code).unwrap();
+
+    let sf = mulk_ast::SourceFile::new(0, "rt_2khz.mlk", jitter_code);
+    let lex = mulk_lexer::tokenize(&sf);
+    let parsed = mulk_parser::parse_tokens(&lex.tokens);
+    assert!(parsed.diagnostics.is_empty(), "parse failed: {:?}", parsed.diagnostics);
+    let c_code = mulk_codegen::emit_c23_program(&parsed.module, &[]);
+    assert!(
+        c_code.contains("mulk_rt_enter_time_constraint(500000ULL, 250000ULL)"),
+        "expected THREAD_TIME_CONSTRAINT_POLICY setup in main()"
+    );
+    assert!(
+        c_code.contains("mulk_linux_rt_margin_ns")
+            && c_code.contains("MULK_RT_SPIN_MARGIN_NS")
+            && c_code.contains("sched_getscheduler(0)"),
+        "expected gated Linux SCHED_FIFO/DEADLINE spin margin helper"
+    );
+
+    let rt_bin = dir.join("rt_2khz_bin");
+    let build = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args([
+            "build",
+            "--release",
+            jitter_src.to_str().unwrap(),
+            "-o",
+            rt_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "rt_2khz build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&rt_bin)
+        .env("MULK_TICKS", "250")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "rt_2khz run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out_s = String::from_utf8_lossy(&run.stdout);
+    let mut jitters: Vec<u64> = out_s
+        .lines()
+        .filter_map(|ln| {
+            let trimmed = ln.trim();
+            trimmed
+                .strip_prefix("[console] ")
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|v| v.unsigned_abs())
+        })
+        .skip(1) // skip tick 0
+        .collect();
+    assert!(
+        jitters.len() >= 200,
+        "expected >= 200 jitter samples, got {} (stdout={out_s})",
+        jitters.len()
+    );
+    jitters.sort_unstable();
+    let p99 = jitters[(jitters.len() * 99) / 100];
+    #[cfg(target_os = "macos")]
+    assert!(
+        p99 <= 25_000,
+        "macOS 2 kHz THREAD_TIME_CONSTRAINT_POLICY p99 jitter {p99} ns exceeded 25 us budget"
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = p99;
+
+    // 2. std.robot.realtime: honest per-OS return codes & macOS time-constraint priority
+    let ctrl_src = dir.join("rt_os_returns.mlk");
+    fs::write(
+        &ctrl_src,
+        r#"module probe.pr75_ctrl
+import std.robot.realtime.{lockMemory, unlockMemory, setFifoPriority, pinCpu}
+import hal.{console}
+
+task main
+    memory: noHeap
+    allow: [console]
+{
+    assertEq(setFifoPriority(0), -22)
+    assertEq(setFifoPriority(100), -22)
+    assertEq(pinCpu(-1), -22)
+    assertEq(pinCpu(64), -22)
+    send lockMemory() to console
+    send unlockMemory() to console
+    send setFifoPriority(80) to console
+    send pinCpu(0) to console
+}
+"#,
+    )
+    .unwrap();
+    let ctrl_run = Command::new(mulk_bin())
+        .current_dir(repo_root())
+        .args(["run", ctrl_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let ctrl_out = String::from_utf8_lossy(&ctrl_run.stdout);
+    assert!(
+        ctrl_run.status.success(),
+        "rt_os_returns run failed:\nstdout={ctrl_out}\nstderr={}",
+        String::from_utf8_lossy(&ctrl_run.stderr)
+    );
+    let codes: Vec<i64> = ctrl_out
+        .lines()
+        .filter_map(|ln| ln.trim().strip_prefix("[console] ").and_then(|v| v.parse::<i64>().ok()))
+        .collect();
+    assert_eq!(codes.len(), 4, "expected 4 status codes, stdout={ctrl_out}");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(codes[0], -45, "macOS lockMemory must return -ENOTSUP (-45)");
+        assert_eq!(codes[1], -45, "macOS unlockMemory must return -ENOTSUP (-45)");
+        assert_eq!(codes[2], 0, "macOS setFifoPriority(80) should activate THREAD_TIME_CONSTRAINT_POLICY");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(codes[3], -45, "Apple Silicon pinCpu must return -ENOTSUP (-45)");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for c in codes {
+            assert!(c <= 0, "expected 0 or -errno on Linux, got {c}");
+        }
+    }
+}
+
+#[test]
+fn pr76_p139_tls_version_policy_and_ca_pinning_parity() {
+    let dir_guard = TempDir::new("pr76_p139_tls");
+    let dir = &dir_guard.0;
+
+    // 1. Build standalone C probe exercising mulk_tls_client_ctx_new + mulk_tls_connect_fd
+    let probe_c = dir.join("tls_probe.c");
+    fs::write(
+        &probe_c,
+        r#"#include "std/net/tls_rt.h"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char** argv) {
+    (void)argc;
+    int port = atoi(argv[1]);
+    const char* ca = getenv("TEST_CA");
+    MulkTlsCtx* ctx = mulk_tls_client_ctx_new(1, ca, NULL, 0);
+    if (!ctx) return 10; /* context refused (e.g. default TLS 1.3 vs st fallback or invalid CA) */
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { mulk_tls_ctx_free(ctx); return 11; }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
+        close(fd);
+        mulk_tls_ctx_free(ctx);
+        return 11;
+    }
+    MulkTlsConn* c = mulk_tls_connect_fd(ctx, fd, "localhost");
+    if (!c) {
+        close(fd);
+        mulk_tls_ctx_free(ctx);
+        return 12; /* TLS handshake or CA pinning failed */
+    }
+    mulk_tls_close_conn(c);
+    close(fd);
+    mulk_tls_ctx_free(ctx);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let probe_bin = dir.join("tls_probe");
+    let cc = Command::new(test_clang_bin())
+        .args([
+            "-std=c17",
+            "-fwrapv",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            repo_root().to_str().unwrap(),
+            "-I",
+            repo_root().join("std").to_str().unwrap(),
+            probe_c.to_str().unwrap(),
+            "-lpthread",
+            "-o",
+            probe_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "tls_probe compile failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    if Command::new("openssl")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        // Generate CA1 -> leaf cert (DNS:localhost) and unrelated CA2
+        let ca1_key = dir.join("ca1.key");
+        let ca1_pem = dir.join("ca1.pem");
+        let ca2_key = dir.join("ca2.key");
+        let ca2_pem = dir.join("ca2.pem");
+        let srv_key = dir.join("srv.key");
+        let srv_csr = dir.join("srv.csr");
+        let srv_pem = dir.join("srv.pem");
+        let ext_cnf = dir.join("ext.cnf");
+
+        assert!(Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", ca1_key.to_str().unwrap(),
+                "-out", ca1_pem.to_str().unwrap(),
+                "-days", "1", "-subj", "/CN=Mulk-Probe-CA1",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", ca2_key.to_str().unwrap(),
+                "-out", ca2_pem.to_str().unwrap(),
+                "-days", "1", "-subj", "/CN=Mulk-Probe-CA2",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("openssl")
+            .args([
+                "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", srv_key.to_str().unwrap(),
+                "-out", srv_csr.to_str().unwrap(),
+                "-subj", "/CN=localhost",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(
+            &ext_cnf,
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+        )
+        .unwrap();
+        assert!(Command::new("openssl")
+            .args([
+                "x509", "-req",
+                "-in", srv_csr.to_str().unwrap(),
+                "-CA", ca1_pem.to_str().unwrap(),
+                "-CAkey", ca1_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-out", srv_pem.to_str().unwrap(),
+                "-days", "1",
+                "-extfile", ext_cnf.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        // Helper to spawn a short-lived TLS 1.2 openssl s_server on an ephemeral port and run tls_probe
+        let run_tls12_case = |extra_env: &[(&str, &str)]| -> Option<i32> {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            drop(l);
+            let mut srv = Command::new("openssl")
+                .args([
+                    "s_server",
+                    "-accept",
+                    &format!("127.0.0.1:{port}"),
+                    "-cert",
+                    srv_pem.to_str().unwrap(),
+                    "-key",
+                    srv_key.to_str().unwrap(),
+                    "-tls1_2",
+                    "-www",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let mut cmd = Command::new(&probe_bin);
+            cmd.arg(port.to_string())
+                .env_remove("MULK_TLS_BACKEND")
+                .env_remove("MULK_TLS_MIN_VERSION")
+                .env_remove("MULK_TLS_ALLOW_TLS12")
+                .env_remove("TEST_CA");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            let _ = srv.kill();
+            let _ = srv.wait();
+            out.status.code()
+        };
+
+        // Both default OpenSSL & default SecureTransport must reject TLS 1.2 servers under default TLS 1.3 policy
+        let def_rc = run_tls12_case(&[]);
+        assert!(
+            def_rc == Some(10) || def_rc == Some(12),
+            "default TLS 1.3 backend unexpectedly accepted TLS 1.2 server: {def_rc:?}"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                run_tls12_case(&[("MULK_TLS_BACKEND", "securetransport")]),
+                Some(10),
+                "SecureTransport must fail closed under default TLS 1.3 policy"
+            );
+            assert_eq!(
+                run_tls12_case(&[
+                    ("MULK_TLS_BACKEND", "securetransport"),
+                    ("MULK_TLS_MIN_VERSION", "1.2"),
+                    ("TEST_CA", dir.join("missing.pem").to_str().unwrap()),
+                ]),
+                Some(10),
+                "SecureTransport must fail closed when custom ca_file is unreadable"
+            );
+            assert_eq!(
+                run_tls12_case(&[
+                    ("MULK_TLS_BACKEND", "securetransport"),
+                    ("MULK_TLS_MIN_VERSION", "1.2"),
+                    ("TEST_CA", ca2_pem.to_str().unwrap()),
+                ]),
+                Some(12),
+                "SecureTransport must reject certs not signed by pinned ca_file"
+            );
+            assert_eq!(
+                run_tls12_case(&[
+                    ("MULK_TLS_BACKEND", "securetransport"),
+                    ("MULK_TLS_MIN_VERSION", "1.2"),
+                    ("TEST_CA", ca1_pem.to_str().unwrap()),
+                ]),
+                Some(0),
+                "SecureTransport must accept certs signed by pinned ca_file under opt-in TLS 1.2"
+            );
+        }
+
+        // OpenSSL opt-in TLS 1.2 + CA pinning parity (skip only if host lacks libssl, i.e., rc=10 without st)
+        let ossl_wrong = run_tls12_case(&[
+            ("MULK_TLS_MIN_VERSION", "1.2"),
+            ("TEST_CA", ca2_pem.to_str().unwrap()),
+        ]);
+        if ossl_wrong != Some(10) {
+            assert_eq!(ossl_wrong, Some(12), "wrong CA must reject OpenSSL opt-in 1.2");
+            assert_eq!(
+                run_tls12_case(&[
+                    ("MULK_TLS_MIN_VERSION", "1.2"),
+                    ("TEST_CA", ca1_pem.to_str().unwrap()),
+                ]),
+                Some(0),
+                "pinned CA1 must succeed with OpenSSL opt-in 1.2"
+            );
+        }
+    }
+}
+
+#[test]
+fn pr77_p130_selfhost_negative_parity_and_rt_p99_telemetry() {
+    let tmp = TempDir::new("pr77_p130");
+    let root = repo_root();
+
+    // 1. Live real-time telemetry built-ins (`rtTicks`, `rtP99JitterNs`, `rtElapsedNs`)
+    //    must report genuine measured tick counts and non-hardcoded elapsed/p99 values.
+    let rt_src = tmp.0.join("rt_telemetry.mlk");
+    fs::write(
+        &rt_src,
+        r#"module probe.rt_telemetry
+import hal.{clock, console}
+
+task loop_2khz
+    every: 500.us
+    within: 250.us
+    memory: noHeap
+    allow: [clock, console]
+{
+    let n = rtTicks()
+    if n == 120 {
+        let p99 = rtP99JitterNs()
+        let elapsed = rtElapsedNs()
+        send "TICKS" to console
+        send n to console
+        send "P99_NS" to console
+        send p99 to console
+        send "ELAPSED_NS" to console
+        send elapsed to console
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rt_bin = tmp.0.join("rt_telemetry");
+    let bld = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .env("MULK_STD", root.join("std"))
+        .args([
+            "build",
+            "--release",
+            "--no-cache",
+            rt_src.to_str().unwrap(),
+            "-o",
+            rt_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bld.status.success(),
+        "rt_telemetry build failed:\n{}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+
+    let run = Command::new(&rt_bin)
+        .env("MULK_TICKS", "120")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "rt_telemetry failed to exit 0");
+    let out = String::from_utf8_lossy(&run.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    let extract_i64 = |tag: &str| -> i64 {
+        let idx = lines
+            .iter()
+            .position(|l| l.trim() == tag)
+            .unwrap_or_else(|| panic!("missing {tag} in output:\n{out}"));
+        lines[idx + 1]
+            .trim()
+            .strip_prefix("[console] ")
+            .unwrap()
+            .trim()
+            .parse::<i64>()
+            .unwrap()
+    };
+    let ticks = extract_i64("TICKS");
+    let p99_ns = extract_i64("P99_NS");
+    let elapsed_ns = extract_i64("ELAPSED_NS");
+    assert_eq!(ticks, 120, "rtTicks() must reflect live MULK_TICKS=120");
+    assert!(
+        elapsed_ns >= 45_000_000,
+        "120 ticks @ 500us must elapse >= 45ms, got {elapsed_ns} ns"
+    );
+    assert!(
+        (0..10_000_000).contains(&p99_ns),
+        "rtP99JitterNs() out of expected bounds: {p99_ns} ns"
+    );
+
+    // 2. Selfhost negative differential parity (E0100 BOM, E0105 '&', E0200 decl, E0501 cap)
+    let selfhost = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["selfhost", "--diag=json"])
+        .output()
+        .unwrap();
+    assert!(
+        selfhost.status.success(),
+        "mulk selfhost failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&selfhost.stdout),
+        String::from_utf8_lossy(&selfhost.stderr)
+    );
+    let sh_out = String::from_utf8_lossy(&selfhost.stdout);
+    assert!(
+        sh_out.contains(r#""ok":true"#),
+        "selfhost diag JSON not ok=true:\n{sh_out}"
+    );
+    assert!(
+        sh_out.contains(r#""neg_parity":{"cases":4,"passed":4,"all_match":true}"#),
+        "selfhost missing neg_parity 4/4:\n{sh_out}"
+    );
+}
+
+#[test]
+fn pr78_p135_gpu_mlir_linalg_tiled_ptx_spirv_lowering() {
+    let root = repo_root();
+    let tmp = TempDir::new("pr78_gpu_kernel");
+
+    // 1. examples/edge_npu_inference.mlk: MatmulAdd [2x4] * [4x1] + [2x1] + func.call + tensorOnes/Zeros
+    let k1 = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args([
+            "kernel",
+            root.join("examples/edge_npu_inference.mlk").to_str().unwrap(),
+            "--diag=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        k1.status.success(),
+        "mulk kernel edge_npu_inference failed: {}",
+        String::from_utf8_lossy(&k1.stderr)
+    );
+    let k1_json = String::from_utf8_lossy(&k1.stdout);
+    assert!(
+        k1_json.contains(r#""op":"matmul_add","m":2,"n":1,"k":4"#),
+        "expected MatmulAdd [2x4]*[4x1] kernel plan: {k1_json}"
+    );
+    let mlir1 = fs::read_to_string(tmp.0.join(".mulk-cache/edge_npu_inference.mlir")).unwrap();
+    assert!(mlir1.contains("linalg.matmul"), "mlir1={mlir1}");
+    assert!(mlir1.contains("mulk.tile_sizes = [16, 16, 16]"), "mlir1={mlir1}");
+    assert!(mlir1.contains("linalg.generic"), "mlir1={mlir1}");
+    assert!(mlir1.contains("linalg.yield"), "mlir1={mlir1}");
+    assert!(mlir1.contains("func.call @inferLayer("), "mlir1={mlir1}");
+
+    let ptx1 = fs::read_to_string(tmp.0.join(".mulk-cache/edge_npu_inference.ptx")).unwrap();
+    assert!(ptx1.contains(".visible .entry inferLayer("), "ptx1={ptx1}");
+    assert!(ptx1.contains(".shared .align 4 .f32 smem_a[256];"), "ptx1={ptx1}");
+    assert!(ptx1.contains("bar.sync"), "ptx1={ptx1}");
+    assert!(ptx1.contains("param_bias"), "ptx1={ptx1}");
+
+    let spv1 = fs::read_to_string(tmp.0.join(".mulk-cache/edge_npu_inference.spvasm")).unwrap();
+    assert!(spv1.contains("OpEntryPoint GLCompute %main \"inferLayer\""), "spv1={spv1}");
+    assert!(spv1.contains("Workgroup"), "spv1={spv1}");
+    assert!(spv1.contains("OpControlBarrier"), "spv1={spv1}");
+    assert!(spv1.contains("%buf_bias"), "spv1={spv1}");
+
+    // 2. examples/alpha4_fieldbus_npu.mlk: quantizePolicy Matmul [4x16] * [16x2]
+    let k2 = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args([
+            "kernel",
+            root.join("examples/alpha4_fieldbus_npu.mlk").to_str().unwrap(),
+            "--diag=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        k2.status.success(),
+        "mulk kernel alpha4_fieldbus_npu failed: {}",
+        String::from_utf8_lossy(&k2.stderr)
+    );
+    let k2_json = String::from_utf8_lossy(&k2.stdout);
+    assert!(
+        k2_json.contains(r#""name":"quantizePolicy","op":"matmul","m":4,"n":2,"k":16"#),
+        "expected quantizePolicy [4x16]*[16x2] kernel plan: {k2_json}"
+    );
+    let ptx2 = fs::read_to_string(tmp.0.join(".mulk-cache/alpha4_fieldbus_npu.ptx")).unwrap();
+    assert!(ptx2.contains(".visible .entry quantizePolicy("), "ptx2={ptx2}");
+    assert!(ptx2.contains("mov.u32\t%r3, 16;"), "ptx2={ptx2}");
+    let spv2 = fs::read_to_string(tmp.0.join(".mulk-cache/alpha4_fieldbus_npu.spvasm")).unwrap();
+    assert!(spv2.contains("OpEntryPoint GLCompute %main \"quantizePolicy\""), "spv2={spv2}");
+    assert!(spv2.contains("OpConstant %u32 16"), "spv2={spv2}");
+    assert!(!spv2.contains("%buf_bias"), "unexpected bias binding for pure matmul: {spv2}");
+}
+
+/// P0-27: a verified TLS client must check the server's identity (hostname or IP), not only the
+/// certificate chain. Runs fully offline against local `openssl s_server` instances signed by a
+/// throwaway CA. Skips when the host has no `openssl` CLI or no libssl backend.
+#[test]
+fn pr79_p027_tls_client_hostname_and_ip_verification() {
+    let dir_guard = TempDir::new("pr79_p027_tls_host");
+    let dir = &dir_guard.0;
+
+    if !Command::new("openssl")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("pr79: skipped (no openssl CLI)");
+        return;
+    }
+
+    // argv: <port> <host|-> <verify 0|1>; env TEST_CA. Exit 0 = connected, 10 = no context,
+    // 11 = TCP failure, 12 = handshake/identity rejected.
+    let probe_c = dir.join("host_probe.c");
+    fs::write(
+        &probe_c,
+        r#"#include "std/net/tls_rt.h"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char** argv) {
+    if (argc < 4) return 2;
+    int port = atoi(argv[1]);
+    const char* host = strcmp(argv[2], "-") == 0 ? NULL : argv[2];
+    MulkTlsCtx* ctx = mulk_tls_client_ctx_new(atoi(argv[3]), getenv("TEST_CA"), NULL, 0);
+    if (!ctx) return 10;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { mulk_tls_ctx_free(ctx); return 11; }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (connect(fd, (struct sockaddr*)&a, sizeof(a)) != 0) {
+        close(fd);
+        mulk_tls_ctx_free(ctx);
+        return 11;
+    }
+    MulkTlsConn* c = mulk_tls_connect_fd(ctx, fd, host);
+    if (!c) {
+        close(fd);
+        mulk_tls_ctx_free(ctx);
+        return 12;
+    }
+    mulk_tls_close_conn(c);
+    close(fd);
+    mulk_tls_ctx_free(ctx);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let probe_bin = dir.join("host_probe");
+    let cc = Command::new(test_clang_bin())
+        .args([
+            "-std=c17",
+            "-fwrapv",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            repo_root().to_str().unwrap(),
+            "-I",
+            repo_root().join("std").to_str().unwrap(),
+            probe_c.to_str().unwrap(),
+            "-lpthread",
+            "-o",
+            probe_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "host_probe compile failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let openssl_ok = |args: &[&str]| {
+        assert!(
+            Command::new("openssl").args(args).output().unwrap().status.success(),
+            "openssl {args:?} failed"
+        );
+    };
+    let ca_key = dir.join("ca.key");
+    let ca_pem = dir.join("ca.pem");
+    openssl_ok(&[
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", ca_key.to_str().unwrap(),
+        "-out", ca_pem.to_str().unwrap(),
+        "-days", "1", "-subj", "/CN=Mulk-P027-CA",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+    // Leaf certificates: an exact DNS name, an IP SAN, and an (invalid) partial wildcard.
+    let leaf = |name: &str, san: &str| -> (std::path::PathBuf, std::path::PathBuf) {
+        let key = dir.join(format!("{name}.key"));
+        let csr = dir.join(format!("{name}.csr"));
+        let pem = dir.join(format!("{name}.pem"));
+        let ext = dir.join(format!("{name}.ext"));
+        openssl_ok(&[
+            "req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", key.to_str().unwrap(),
+            "-out", csr.to_str().unwrap(),
+            "-subj", &format!("/CN={name}"),
+        ]);
+        fs::write(
+            &ext,
+            format!("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName={san}\n"),
+        )
+        .unwrap();
+        openssl_ok(&[
+            "x509", "-req",
+            "-in", csr.to_str().unwrap(),
+            "-CA", ca_pem.to_str().unwrap(),
+            "-CAkey", ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out", pem.to_str().unwrap(),
+            "-days", "1",
+            "-extfile", ext.to_str().unwrap(),
+        ]);
+        (pem, key)
+    };
+    let dns_leaf = leaf("service.test", "DNS:service.test");
+    let ip_leaf = leaf("ip-only", "IP:127.0.0.1");
+    let wild_leaf = leaf("wild", "DNS:f*.example.test");
+
+    let ca = ca_pem.to_str().unwrap().to_string();
+    let run_case = |cert: &(std::path::PathBuf, std::path::PathBuf),
+                    tls_flag: &str,
+                    host: &str,
+                    verify: &str,
+                    env: &[(&str, &str)]|
+     -> Option<i32> {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let mut srv = Command::new("openssl")
+            .args([
+                "s_server",
+                "-accept",
+                &format!("127.0.0.1:{port}"),
+                "-cert",
+                cert.0.to_str().unwrap(),
+                "-key",
+                cert.1.to_str().unwrap(),
+                tls_flag,
+                "-www",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut cmd = Command::new(&probe_bin);
+        cmd.args([port.to_string().as_str(), host, verify])
+            .env_remove("MULK_TLS_BACKEND")
+            .env_remove("MULK_TLS_MIN_VERSION")
+            .env_remove("MULK_TLS_ALLOW_TLS12")
+            .env("TEST_CA", &ca);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let _ = srv.kill();
+        let _ = srv.wait();
+        out.status.code()
+    };
+
+    // Default (OpenSSL) backend, TLS 1.3. rc=10 means no libssl on this host: skip.
+    let exact = run_case(&dns_leaf, "-tls1_3", "service.test", "1", &[]);
+    if exact == Some(10) {
+        eprintln!("pr79: skipped OpenSSL cases (no libssl backend)");
+    } else {
+        assert_eq!(exact, Some(0), "matching DNS name must connect");
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_3", "SERVICE.TEST", "1", &[]),
+            Some(0),
+            "DNS names match case-insensitively"
+        );
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_3", "bank.example", "1", &[]),
+            Some(12),
+            "P0-27: a valid certificate for another name must be rejected"
+        );
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_3", "sub.service.test", "1", &[]),
+            Some(12),
+            "a sub-domain must not match an exact DNS SAN"
+        );
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_3", "-", "1", &[]),
+            Some(12),
+            "a verified connection without a host must fail closed"
+        );
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_3", "bank.example", "0", &[]),
+            Some(0),
+            "verifyPeer=false keeps the explicit opt-out"
+        );
+        assert_eq!(
+            run_case(&ip_leaf, "-tls1_3", "127.0.0.1", "1", &[]),
+            Some(0),
+            "an IP literal matches an IP SAN"
+        );
+        assert_eq!(
+            run_case(&ip_leaf, "-tls1_3", "127.0.0.2", "1", &[]),
+            Some(12),
+            "a different IP must be rejected"
+        );
+        assert_eq!(
+            run_case(&ip_leaf, "-tls1_3", "localhost", "1", &[]),
+            Some(12),
+            "a DNS name must not match an IP-only certificate"
+        );
+        assert_eq!(
+            run_case(&wild_leaf, "-tls1_3", "foo.example.test", "1", &[]),
+            Some(12),
+            "partial-label wildcards (`f*.`) must not match"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // SecureTransport needs the TLS 1.2 opt-in (it has no TLS 1.3).
+        let st = [("MULK_TLS_BACKEND", "securetransport"), ("MULK_TLS_MIN_VERSION", "1.2")];
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_2", "service.test", "1", &st),
+            Some(0),
+            "SecureTransport: matching DNS name must connect"
+        );
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_2", "bank.example", "1", &st),
+            Some(12),
+            "SecureTransport: a certificate for another name must be rejected"
+        );
+        assert_eq!(
+            run_case(&dns_leaf, "-tls1_2", "-", "1", &st),
+            Some(12),
+            "SecureTransport: a verified connection without a host must fail closed"
+        );
+    }
+}
+
+/// P1-41: the self-hosted compiler must type `import c` results from their header prototypes and
+/// `StaticArena.alloc/remaining` as integers (not `f64`), and print the simulated-HAL banners, exactly
+/// like stage 0. Builds the stage-1 compiler (same Mulk source as stage 2) and diffs program output.
+#[test]
+fn pr80_p141_selfhosted_codegen_typed_c_returns_and_arena_parity() {
+    let tmp = TempDir::new("pr80_p141");
+    let root = repo_root();
+    let s1_bin = tmp.0.join("mulkc_s1");
+    let build = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", "compiler/main.mlk", "-o", s1_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "failed building compiler/main.mlk: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let proj = tmp.0.join("proj");
+    fs::create_dir_all(proj.join("inc")).unwrap();
+    // Reached through a local `#include`; the commented-out prototype must be ignored.
+    fs::write(
+        proj.join("inc/base.h"),
+        "#include <stdint.h>\n#include <stdbool.h>\n/* double big_u64(void); */\n\
+         static inline uint64_t big_u64(void) { return 18446744073709551615ULL; }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("ffi.h"),
+        "#ifndef FFI_H\n#define FFI_H\n#include \"inc/base.h\"\n#define SQUARE(x) ((x)*(x))\n\
+         static inline int64_t two53p1(void) { return 9007199254740993LL; }\n\
+         static inline int32_t neg7(void) { return -7; }\n\
+         static inline uint8_t u255(void) { return 255; }\n\
+         static inline bool is_ready(void) { return true; }\n\
+         static inline const char* greet(void) { return \"hi\"; }\n\
+         static inline double half(void) { return 0.5; }\n\
+         static inline size_t\n    multi_line(\n        int a) { (void)a; return (size_t)1 << 40; }\n\
+         __attribute__((unused)) static inline unsigned long long ull(void) { return 42ULL; }\n\
+         #endif\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.mlk"),
+        "module pr80\n\nimport c \"ffi.h\"\nimport hal.{console, canBus}\n\n\
+         task main\n    allow: [console, canBus, ffi]\n{\n\
+         \x20   send two53p1() to console\n    send big_u64() to console\n    send neg7() to console\n\
+         \x20   send u255() to console\n    send is_ready() to console\n    send greet() to console\n\
+         \x20   send half() to console\n    send multi_line(1) to console\n    send ull() to console\n\
+         \x20   let arena: StaticArena<256> = staticArena(256)\n    let off = arena.alloc(64)\n\
+         \x20   send off + arena.remaining() to console\n\
+         \x20   let a = read canBus.jointAngles()\n    send a to console\n}\n",
+    )
+    .unwrap();
+
+    let run_with = |compiler: &Path, tag: &str| -> (String, String) {
+        let out_bin = proj.join(format!("prog_{tag}"));
+        let b = Command::new(compiler)
+            .current_dir(&proj)
+            .args(["build", "main.mlk", "-o", out_bin.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            b.status.success() && out_bin.is_file(),
+            "{tag} build failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&b.stdout),
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let r = Command::new(&out_bin).current_dir(&proj).env_remove("MULK_CANBUS_ANGLES").output().unwrap();
+        assert!(r.status.success(), "{tag} program failed: {:?}", r.status);
+        (
+            String::from_utf8_lossy(&r.stdout).into_owned(),
+            String::from_utf8_lossy(&r.stderr).into_owned(),
+        )
+    };
+    let (out0, err0) = run_with(Path::new(mulk_bin()), "stage0");
+    let (out1, err1) = run_with(&s1_bin, "selfhosted");
+
+    let expected = "[console] 9007199254740993\n[console] 18446744073709551615\n[console] -7\n[console] 255\n\
+                    [console] true\nhi\n[console] 0.500\n[console] 1099511627776\n[console] 42\n[console] 192\n";
+    assert!(out0.starts_with(expected), "stage 0 output changed:\n{out0}");
+    assert_eq!(out1, out0, "P1-41: self-hosted compiler output differs from stage 0");
+    assert!(
+        err0.contains("[canBus] simulated jointAngles") && err1.contains("[canBus] simulated jointAngles"),
+        "P1-41: simulated-HAL banner missing:\nstage0 stderr={err0}\nselfhosted stderr={err1}"
+    );
+}
+
+/// P1-35 (SPIR-V half): `mulk kernel` SPIR-V must be valid SPIR-V 1.5 / Vulkan 1.2+ and compute the right
+/// thing. Structural checks always run; `spirv-as` + `spirv-val` run on `spv1.5`, `vulkan1.2`, `vulkan1.3`
+/// when installed (CI installs them and sets `MULK_REQUIRE_SPIRV_VAL=1`).
+#[test]
+fn pr81_p135_spirv_vulkan_valid_bounds_guarded_tiled_gemm() {
+    let tmp = TempDir::new("pr81_spirv");
+    fs::write(
+        tmp.0.join("k.mlk"),
+        "module pr81\n\n\
+         func biasLayer(read w: Tensor<[37, 50], f32>, read x: Tensor<[50, 23], f32>, read b: Tensor<[37, 23], f32>) -> Tensor<[37, 23], f32>\n\
+         \x20   memory: noHeap\n    allow: []\n{\n    let h = matmul(w, x)\n    return h + b\n}\n\n\
+         func plain(read w: Tensor<[8, 3], f32>, read x: Tensor<[3, 1], f32>) -> Tensor<[8, 1], f32>\n\
+         \x20   memory: noHeap\n    allow: []\n{\n    return matmul(w, x)\n}\n\n\
+         func diff(read a: Tensor<[100, 3], f32>, read b: Tensor<[100, 3], f32>) -> Tensor<[100, 3], f32>\n\
+         \x20   memory: noHeap\n    allow: []\n{\n    return a - b\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["kernel", "k.mlk"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "mulk kernel failed: {}", String::from_utf8_lossy(&out.stderr));
+    let spv_path = tmp.0.join(".mulk-cache/k.spvasm");
+    let spv = fs::read_to_string(&spv_path).unwrap();
+
+    // 1. SPIR-V 1.4+ entry-point interfaces list every global each kernel touches.
+    for (entry, needs) in [
+        ("biasLayer", &["%buf_a", "%buf_b", "%buf_out", "%buf_bias", "%wg_a", "%wg_b", "%gl_LocalInvocationID"][..]),
+        ("plain", &["%buf_a", "%buf_b", "%buf_out", "%wg_a", "%wg_b"][..]),
+        ("diff", &["%buf_a", "%buf_b", "%buf_out"][..]),
+    ] {
+        let line = spv
+            .lines()
+            .find(|l| l.contains("OpEntryPoint") && l.contains(&format!("\"{entry}\"")))
+            .unwrap_or_else(|| panic!("missing OpEntryPoint for {entry}:\n{spv}"));
+        for v in needs {
+            assert!(line.contains(&format!("{v} ")) || line.ends_with(v), "{entry} interface lacks {v}: {line}");
+        }
+    }
+    assert!(
+        !spv.lines().any(|l| l.contains("\"plain\"") && l.contains("%buf_bias")),
+        "plain GEMM must not list the bias buffer"
+    );
+    // 2. Vulkan explicit layout on the storage-buffer block.
+    for d in ["OpDecorate %ssbo Block", "OpMemberDecorate %ssbo 0 Offset 0", "OpDecorate %r_arr_f32 ArrayStride 4"] {
+        assert!(spv.contains(d), "missing `{d}`");
+    }
+    // 3. Real row-major indexing over static M/N/K, K-tiling, and bounds-guarded stores (no stray writes
+    //    from oversized 16x16 / 64-wide workgroups).
+    for needle in [
+        "%u32_k_37 ",
+        "%u32_k_23 ",
+        "%u32_k_50 ",
+        "%u32_k_300 ",
+        "%k0_arow  = OpIMul %u32 %k0_row %u32_k_50",
+        "%k0_brow  = OpIMul %u32 %k0_bk %u32_k_23",
+        "%k0_orow  = OpIMul %u32 %k0_row %u32_k_23",
+        "%k0_inok  = OpLogicalAnd %bool %k0_rowok %k0_colok",
+        "%k0_tnext = OpIAdd %u32 %k0_tv %u32_16",
+        "%k2_inok  = OpULessThan %bool %k2_idx %u32_k_300",
+    ] {
+        assert!(spv.contains(needle), "missing `{needle}` in SPIR-V:\n{spv}");
+    }
+    // Barriers must not sit inside the guarded selections (Vulkan requires uniform control flow).
+    let body = spv.split("\"biasLayer\"").last().unwrap_or("");
+    let ald = body.find("%k0_ald   = OpLabel").unwrap();
+    let amrg = body.find("%k0_amrg  = OpLabel").unwrap();
+    assert!(!body[ald..amrg].contains("OpControlBarrier"), "barrier inside guarded A load");
+
+    // 4. spirv-val on SPIR-V 1.5 and Vulkan 1.2/1.3 when available.
+    let have = |t: &str| Command::new(t).arg("--version").output().is_ok_and(|o| o.status.success());
+    if !(have("spirv-as") && have("spirv-val")) {
+        assert!(
+            std::env::var("MULK_REQUIRE_SPIRV_VAL").as_deref() != Ok("1"),
+            "MULK_REQUIRE_SPIRV_VAL=1 but spirv-as/spirv-val are not installed"
+        );
+        eprintln!("pr81: spirv-tools not installed; skipping spirv-val");
+        return;
+    }
+    let bin = tmp.0.join("k.spv");
+    for env in ["spv1.5", "vulkan1.2", "vulkan1.3"] {
+        let a = Command::new("spirv-as")
+            .args(["--target-env", env])
+            .arg(&spv_path)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(a.status.success(), "spirv-as {env}: {}", String::from_utf8_lossy(&a.stderr));
+        let v = Command::new("spirv-val").args(["--target-env", env]).arg(&bin).output().unwrap();
+        assert!(
+            v.status.success(),
+            "P1-35: spirv-val {env} rejected the module: {}{}",
+            String::from_utf8_lossy(&v.stdout),
+            String::from_utf8_lossy(&v.stderr)
+        );
+    }
 }

@@ -2,8 +2,6 @@ use std::collections::HashMap;
 
 use mulk_ast::*;
 
-use crate::llvm::resolve_target_triple;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arch {
     Arm64,
@@ -37,7 +35,8 @@ struct MachoReloc {
 /// Directly encodes machine code (ARM64, x86_64, or RISC-V 64) into a relocatable Mach-O 64 or ELF64 `.o`
 /// with zero external assembler/compiler invocation.
 pub fn emit_native_object(main_module: &Module, target: Option<&str>) -> Vec<u8> {
-    let triple = resolve_target_triple(target);
+    let ir = crate::ir::verify_backend_ir(main_module, &[], target);
+    let triple = ir.target_triple.as_str();
     let arch = detect_arch(triple);
     let fmt = if triple.contains("darwin") || triple.contains("macos") {
         ObjFormat::MachO
@@ -64,13 +63,15 @@ pub fn emit_native_object(main_module: &Module, target: Option<&str>) -> Vec<u8>
 /// Emits a zero-dependency static `ET_EXEC` ELF64 standalone Linux executable with `_start`
 /// invoking `main` / `mulk_task_*` and exiting via the OS `exit` syscall.
 pub fn emit_standalone_elf64(main_module: &Module, target: Option<&str>) -> Vec<u8> {
-    let triple = resolve_target_triple(target);
+    let ir = crate::ir::verify_backend_ir(main_module, &[], target);
+    let triple = ir.target_triple.as_str();
     let arch = detect_arch(triple);
 
     let (mut text, symbols) = encode_module_machine_code(main_module, arch, ObjFormat::Elf);
-    let entry_target = symbols
-        .iter()
-        .find(|s| s.name == "main")
+    let ir_main = ir.tasks.iter().find(|t| t.name == "main").map(|t| t.name.as_str());
+    let entry_target = ir_main
+        .and_then(|nm| symbols.iter().find(|s| s.name == nm))
+        .or_else(|| symbols.iter().find(|s| s.name == "main"))
         .or_else(|| symbols.first())
         .map(|s| s.offset)
         .unwrap_or(0);

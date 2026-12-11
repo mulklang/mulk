@@ -1,9 +1,9 @@
 module bench.collections_map
 import hal.{console}
 
-task main
+func runRound(r: i64) -> i64
     memory: heap
-    allow: [console]
+    allow: []
 {
     let n: i64 = 20000
     let xs: List<i64> = List.new()
@@ -14,7 +14,7 @@ task main
     }
     var i: i64 = 0
     while i < n {
-        let k = ((i * 2654435761) % 100000007)
+        let k = (((i * 2654435761) + r) % 100000007)
         xs.add(k)
         mp.set(k, (i * 3) + 7)
         i = i + 1
@@ -29,6 +29,19 @@ task main
     for v in xs {
         acc = acc + (v % 97)
     }
+    return acc
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    var total: i64 = 0
+    var r: i64 = 0
+    while r < 350 {
+        total = total + runRound(r)
+        r = r + 1
+    }
     send "BENCH_SUM" to console
-    send acc to console
+    send total to console
 }

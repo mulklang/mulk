@@ -17,7 +17,7 @@ qn = math.sqrt(qv0*qv0 + qv1*qv1 + qv2*qv2 + qv3*qv3)
 
 t0 = time.perf_counter_ns()
 hits = 0
-for _ in range(2000):
+for _ in range(850000):
     best_s = -1e9
     best_id = ""
     for pid, tag, v0, v1, v2, v3, norm in pts:
@@ -31,11 +31,11 @@ for _ in range(2000):
         hits += 1
 
 dot_acc = 0
-for k in range(2000000):
+for k in range(4000000):
     a = (k % 7) - 3
     b = (k % 5) - 2
     dot_acc += a * 3 + 2 * -1 + b * 4 + 1 * 2
 
 dt = time.perf_counter_ns() - t0
-ops = (2002000 * 1e9) / max(dt, 1)
+ops = (4850000 * 1e9) / max(dt, 1)
 print(f"BENCH ns={dt} val={ops:.1f} unit=ops/s sum={hits + dot_acc}")

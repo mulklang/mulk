@@ -140,7 +140,7 @@ fn section_matches(found: &str, wanted: &str) -> bool {
 
 /// Returns the runnable code blocks from a docstring's `# Example` section.
 ///
-/// Blocks fenced with ` ```mulk ` or a bare ` ``` ` are returned; blocks tagged
+/// Blocks fenced with ` ```mulk `, ` ```mlk ` or a bare ` ``` ` are returned; blocks tagged
 /// ` ```mulk,ignore `, ` ```text ` or any other language are skipped.
 pub fn doc_example_blocks(doc: &str) -> Vec<String> {
     let mut blocks = Vec::new();
@@ -161,7 +161,7 @@ pub fn doc_example_blocks(doc: &str) -> Vec<String> {
                     }
                     None => {
                         let info = info.trim();
-                        runnable = info.is_empty() || info == "mulk";
+                        runnable = info.is_empty() || info == "mulk" || info == "mlk";
                         current = Some(String::new());
                     }
                 }
@@ -449,5 +449,7 @@ mod section_tests {
     fn example_blocks_skip_ignored_fences() {
         let b = doc_example_blocks(DOC);
         assert_eq!(b, vec!["module demo\n# not a heading\n".to_string()]);
+        let mlk = "Does a thing.\n\n# Example\n```mlk\nmodule demo2\n```\n";
+        assert_eq!(doc_example_blocks(mlk), vec!["module demo2\n".to_string()]);
     }
 }

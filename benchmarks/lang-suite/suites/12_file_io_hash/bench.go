@@ -17,7 +17,7 @@ func main() {
 
 	t0 := time.Now()
 	var acc int64 = 0
-	for i := 0; i < 400; i++ {
+	for i := 0; i < 2800; i++ {
 		if err := os.WriteFile(path, payload, 0644); err != nil {
 			panic(err)
 		}
@@ -36,6 +36,6 @@ func main() {
 		dt = 1
 	}
 	_ = os.Remove(path)
-	ops := 400.0 * 1e9 / float64(dt)
+	ops := 2800.0 * 1e9 / float64(dt)
 	fmt.Printf("BENCH ns=%d val=%.1f unit=files/s sum=%d\n", dt, ops, acc)
 }

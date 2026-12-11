@@ -25,7 +25,7 @@ task main
     let t0 = monotonicNs()
     var acc: i64 = 0
     var i: i64 = 0
-    while i < 400 {
+    while i < 2800 {
         let wn = writeFileStr(path, payload)
         let got = readFileStr(path)
         let dig = sha256Hex(got)

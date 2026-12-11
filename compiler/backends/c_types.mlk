@@ -1,0 +1,1993 @@
+//! `compiler.backends.c_types` — `CGenCtx` state, record/enum/schema/DB C23 emitters, and generic monomorphization (`Stage-2.5`).
+//!
+//! Manages type registries, record/enum C23 `typedef`s (`_Alignas`, wire byte-swapping, `MulkOpt_*`),
+//! `@schema` JSON/form/env validators, `table record` SQLite/ORM CRUD helpers, `Option`/`Result`/generic
+//! enum instantiations, `throws` result wrappers, and C23 function prototypes.
+module compiler.backends.c_types
+
+import compiler.sema.{SemaCtx, appendSidSema}
+import compiler.mulkir.{parsePeriodNsIr}
+import compiler.backends.c_runtime.{appendCSafeField, appendCSafeVar, appendCTypeAsC, appendCTypeMangle, appendOptCType, appendSnakeCaseC, cTypeFromSemaNode, ensureContainerDefC, extractBracketInnerC, isAffineTempUnitC, isCReservedIdent, splitFnArrowC}
+import std.core.str.{strLen, strEq, strStartsWith, strContains}
+
+/// Mutable state context for pure-Mulk C23 lowering over a verified `SemaCtx`.
+record CGenCtx {
+    /// Primary generated C output buffer (headers, records, functions, tasks, main).
+    out: TextBuf
+    /// Pre-record typedef buffer (lists, maps, sets, text/bytes, optionals).
+    preRecBuf: TextBuf
+    /// Container helper functions, generic enum instantiations, and closure `MulkFn_*` typedefs.
+    fnTyBuf: TextBuf
+    /// Emitted closure thunk functions inserted before function definitions.
+    fnThunksBuf: TextBuf
+    /// Emitted pthread/MulkWorkPool branch thunks inserted before current enclosing function/task.
+    threadThunksBuf: TextBuf
+    /// Deduplication set of already-emitted C container/typedef names.
+    emittedDefs: Set<str>
+    /// All known `record` names across loaded modules.
+    recordSet: Set<str>
+    /// Map from `record` name -> `snKind == 22` AST node index.
+    recNodes: Map<str, i64>
+    /// Map from concrete `enum` name -> `snKind == 23` AST node index.
+    enumNodes: Map<str, i64>
+    /// Map from generic `enum` base name -> `snKind == 23` AST node index.
+    genericEnumNodes: Map<str, i64>
+    /// Set of instantiated or payload `enum` names (struct-tagged vs plain C `enum`).
+    payloadEnums: Set<str>
+    /// All declared `enum` names (`enum` name -> variant names comma string).
+    enumNames: Set<str>
+    /// Current local scope variable canonical CType map.
+    varTypes: Map<str, str>
+    /// Current local variable unit names (for affine temperature display).
+    varUnits: Map<str, str>
+    /// Known function return canonical CType map.
+    funcRetTypes: Map<str, str>
+    /// Function return affine unit name map (`funcName -> unit`).
+    funcRetUnits: Map<str, str>
+    /// Safe C symbol name per Mulk function (`fnName -> cName`).
+    cFnNames: Map<str, str>
+    /// Throws return wrapper metadata (`fnName -> "MulkRes_<fn>|<valCType>|<errCType>"`).
+    funcThrows: Map<str, str>
+    /// Comma-separated parameter edit flags per function (`"0,1,0"`).
+    funcParamEdit: Map<str, str>
+    /// Comma-separated parameter names per function (`"a,b"`).
+    funcParamNames: Map<str, str>
+    /// Impl method callable index (`"Target.method" -> fnIdx`).
+    implMethodIdx: Map<str, i64>
+    /// Active type parameter names for generic monomorphization.
+    activeTparams: Set<str>
+    /// Active type parameter substitution (`"T" -> "i64"` canonical CType).
+    tparamSubst: Map<str, str>
+    /// Active `edit` scalar/struct parameter names requiring `*` dereference.
+    activeEditVars: Set<str>
+    /// Saved `always`/`onFail` node lists (`head` indices encoded inside `cleanupNodes` list).
+    cleanupKinds: List<i64>
+    /// Body block AST node index for each pushed cleanup entry.
+    cleanupBlocks: List<i64>
+    /// Frame start index stack into `cleanupKinds`/`cleanupBlocks` per lexical block.
+    frameStarts: List<i64>
+    /// Saved `frameStarts.len()` depth at entry to each enclosing loop.
+    loopFrameDepths: List<i64>
+    /// Monotonic temporary identifier counter.
+    tmpCounter: i64
+    /// Whether any `parallel` or `race` block requires `mulk_pool_warm()`.
+    needsParallelPool: bool
+    /// Enclosing `throws` wrapper struct name (empty if not inside a `throws` function).
+    curThrowsStruct: TextBuf
+    /// Enclosing `throws` success canonical CType.
+    curThrowsValC: TextBuf
+    /// Enclosing function return canonical CType (empty if void/none).
+    curReturnC: TextBuf
+    /// Last emitted `#line` directive line number in current callable.
+    lastEmittedLine: i64
+    /// True when emitting `#line` directives for main module callables.
+    emitLines: bool
+    /// Optional C source path string for `#line`.
+    sourcePath: TextBuf
+    /// Already-registered generic specialization keys (`"maxOf_i64"`).
+    monoKeys: Set<str>
+    /// Discovered `Tensor<R,C>` dimensions (`"R,C"`).
+    tensorShapes: Set<str>
+    /// Set of variable names currently tracking `edit`-aliased `FixedArray`.
+    sealedVars: Set<str>
+    /// Undo log keys for scoped `varTypes` insertions/updates.
+    vtUndoKeys: List<TextBuf>
+    /// Undo log previous values for scoped `varTypes` restoration.
+    vtUndoOldVals: List<TextBuf>
+    /// Undo log previous presence flags (`1` if key existed, `0` otherwise).
+    vtUndoHad: List<i64>
+}
+
+/// Allocates and initializes an empty `CGenCtx` targeting `sourcePath`.
+func newCGenCtx(sourcePath: str) -> CGenCtx
+    memory: heap
+    allow: []
+{
+    var sp = Text.new()
+    let _1 = sp.add(sourcePath)
+    let s1: Set<str> = Set.new()
+    let s2: Set<str> = Set.new()
+    let s3: Set<str> = Set.new()
+    let s4: Set<str> = Set.new()
+    let s5: Set<str> = Set.new()
+    let s6: Set<str> = Set.new()
+    let s7: Set<str> = Set.new()
+    let s8: Set<str> = Set.new()
+    let s9: Set<str> = Set.new()
+    let m1: Map<str, i64> = Map.new()
+    let m2: Map<str, i64> = Map.new()
+    let m3: Map<str, i64> = Map.new()
+    let m4: Map<str, str> = Map.new()
+    let m5: Map<str, str> = Map.new()
+    let m6: Map<str, str> = Map.new()
+    let m7: Map<str, str> = Map.new()
+    let m8: Map<str, str> = Map.new()
+    let m9: Map<str, str> = Map.new()
+    let m10: Map<str, str> = Map.new()
+    let m11: Map<str, str> = Map.new()
+    let m12: Map<str, i64> = Map.new()
+    let m13: Map<str, str> = Map.new()
+    let l1: List<i64> = List.new()
+    let l2: List<i64> = List.new()
+    let l3: List<i64> = List.new()
+    let l4: List<i64> = List.new()
+    let l5: List<TextBuf> = List.new()
+    let l6: List<TextBuf> = List.new()
+    let l7: List<i64> = List.new()
+    return CGenCtx { out: Text.new(), preRecBuf: Text.new(), fnTyBuf: Text.new(), fnThunksBuf: Text.new(), threadThunksBuf: Text.new(), emittedDefs: s1, recordSet: s2, recNodes: m1, enumNodes: m2, genericEnumNodes: m3, payloadEnums: s3, enumNames: s4, varTypes: m4, varUnits: m5, funcRetTypes: m6, funcRetUnits: m7, cFnNames: m8, funcThrows: m9, funcParamEdit: m10, funcParamNames: m11, implMethodIdx: m12, activeTparams: s5, tparamSubst: m13, activeEditVars: s6, cleanupKinds: l1, cleanupBlocks: l2, frameStarts: l3, loopFrameDepths: l4, tmpCounter: 0, needsParallelPool: false, curThrowsStruct: Text.new(), curThrowsValC: Text.new(), curReturnC: Text.new(), lastEmittedLine: 0, emitLines: false, sourcePath: sp, monoKeys: s7, tensorShapes: s8, sealedVars: s9, vtUndoKeys: l5, vtUndoOldVals: l6, vtUndoHad: l7 }
+}
+
+/// Releases all heap buffers held inside `g`.
+func freeCGenCtx(edit g: CGenCtx) -> i64
+    memory: heap
+    allow: []
+{
+    var b1 = g.out
+    let _1 = b1.free()
+    var b2 = g.preRecBuf
+    let _2 = b2.free()
+    var b3 = g.fnTyBuf
+    let _3 = b3.free()
+    var b4 = g.fnThunksBuf
+    let _4 = b4.free()
+    var b5 = g.threadThunksBuf
+    let _5 = b5.free()
+    var s1 = g.emittedDefs
+    let _6 = s1.free()
+    var s2 = g.recordSet
+    let _7 = s2.free()
+    var m1 = g.recNodes
+    let _8 = m1.free()
+    var m2 = g.enumNodes
+    let _9 = m2.free()
+    var m3 = g.genericEnumNodes
+    let _10 = m3.free()
+    var s3 = g.payloadEnums
+    let _11 = s3.free()
+    var s4 = g.enumNames
+    let _12 = s4.free()
+    var m4 = g.varTypes
+    let _13 = m4.free()
+    var m5 = g.varUnits
+    let _14 = m5.free()
+    var m6 = g.funcRetTypes
+    let _15 = m6.free()
+    var m7 = g.funcRetUnits
+    let _16 = m7.free()
+    var m8 = g.cFnNames
+    let _17 = m8.free()
+    var m9 = g.funcThrows
+    let _18 = m9.free()
+    var m10 = g.funcParamEdit
+    let _19 = m10.free()
+    var m11 = g.funcParamNames
+    let _20 = m11.free()
+    var m12 = g.implMethodIdx
+    let _21 = m12.free()
+    var s5 = g.activeTparams
+    let _22 = s5.free()
+    var m13 = g.tparamSubst
+    let _23 = m13.free()
+    var s6 = g.activeEditVars
+    let _24 = s6.free()
+    var l1 = g.cleanupKinds
+    let _25 = l1.free()
+    var l2 = g.cleanupBlocks
+    let _26 = l2.free()
+    var l3 = g.frameStarts
+    let _27 = l3.free()
+    var l4 = g.loopFrameDepths
+    let _28 = l4.free()
+    var b6 = g.curThrowsStruct
+    let _29 = b6.free()
+    var b7 = g.curThrowsValC
+    let _30 = b7.free()
+    var b8 = g.curReturnC
+    let _31 = b8.free()
+    var b9 = g.sourcePath
+    let _32 = b9.free()
+    var s7 = g.monoKeys
+    let _33 = s7.free()
+    var s8 = g.tensorShapes
+    let _34 = s8.free()
+    var s9 = g.sealedVars
+    let _35 = s9.free()
+    var ui: i64 = 0
+    while ui < g.vtUndoKeys.len() {
+        var uk = g.vtUndoKeys.get(ui)
+        var uv = g.vtUndoOldVals.get(ui)
+        let _ukf = uk.free()
+        let _uvf = uv.free()
+        ui = ui + 1
+    }
+    var u1 = g.vtUndoKeys
+    let _36 = u1.free()
+    var u2 = g.vtUndoOldVals
+    let _37 = u2.free()
+    var u3 = g.vtUndoHad
+    let _38 = u3.free()
+    return 0
+}
+
+/// Records `name -> cty` inside `g.varTypes` with undo tracking for lexical block cleanup.
+func setVarTypeC(edit g: CGenCtx, name: str, cty: str) -> i64
+    memory: heap
+    allow: []
+{
+    var ktb = Text.new()
+    let _1 = ktb.add(name)
+    var vtb = Text.new()
+    var had: i64 = 0
+    if g.varTypes.has(name) {
+        had = 1
+        let _2 = vtb.add(g.varTypes.getOr(name, ""))
+    }
+    let _a1 = g.vtUndoKeys.add(ktb)
+    let _a2 = g.vtUndoOldVals.add(vtb)
+    let _a3 = g.vtUndoHad.add(had)
+    var vt = g.varTypes
+    let _s = vt.set(name, cty)
+    g.varTypes = vt
+    return 0
+}
+
+/// Restores `g.varTypes` to saved undo-log mark `mark`.
+func popVarTypesScopeC(edit g: CGenCtx, mark: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var vt = g.varTypes
+    while g.vtUndoKeys.len() > mark {
+        let idx = g.vtUndoKeys.len() - 1
+        var ktb = g.vtUndoKeys.get(idx)
+        var vtb = g.vtUndoOldVals.get(idx)
+        let had = g.vtUndoHad.get(idx)
+        if had != 0 {
+            let _s = vt.set(ktb.asStr(), vtb.asStr())
+        } else {
+            let _r = vt.remove(ktb.asStr())
+        }
+        let _p1 = g.vtUndoKeys.pop()
+        let _p2 = g.vtUndoOldVals.pop()
+        let _p3 = g.vtUndoHad.pop()
+        let _fk = ktb.free()
+        let _fv = vtb.free()
+    }
+    g.varTypes = vt
+    return 0
+}
+
+/// Escapes `s` as a C string literal inside double quotes (`"..."`) into `out`.
+func appendCQuotedStr(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    let _q1 = out.addByte(34)
+    var i: i64 = 0
+    while i < bs.len() {
+        let b = bs.get(i)
+        if b == 92 {
+            let _e = out.add("\\\\")
+        } else {
+            if b == 34 {
+                let _e = out.add("\\\"")
+            } else {
+                if b == 10 {
+                    let _e = out.add("\\n")
+                } else {
+                    if b == 13 {
+                        let _e = out.add("\\r")
+                    } else {
+                        if b == 9 {
+                            let _e = out.add("\\t")
+                        } else {
+                            let _e = out.addByte(b)
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    let _q2 = out.addByte(34)
+    bs.free()
+    return 0
+}
+
+/// Appends unique temporary name (`__mulk_tmp_<id>`) into `out`.
+func nextTmpNameC(edit g: CGenCtx, prefix: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    g.tmpCounter = g.tmpCounter + 1
+    let _1 = out.add("__mulk_")
+    let _2 = out.add(prefix)
+    let _3 = out.add("_")
+    let _4 = out.addInt(g.tmpCounter)
+    return 0
+}
+
+/// Emits `#line <ln> "<src>"` DWARF directive when line emission is active and `line > 0`.
+func emitLineDirC(edit g: CGenCtx, line: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if g.emitLines && line > 0 && line != g.lastEmittedLine && g.sourcePath.len() > 0 {
+        g.lastEmittedLine = line
+        let _1 = g.out.add("#line ")
+        let _2 = g.out.addInt(line)
+        let _3 = g.out.add(" ")
+        let _4 = appendCQuotedStr(g.sourcePath.asStr(), edit g.out)
+        let _5 = g.out.addByte(10)
+    }
+    return 0
+}
+
+/// Evaluates simple constant numeric AST literal/unary-neg into decimal text inside `out`.
+func evalConstLimitStrC(read st: SemaCtx, nd: i64, edit out: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return false
+    }
+    let k = st.snKind.get(nd)
+    if k == 61 {
+        var raw = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit raw)
+        let bs = Bytes.new()
+        bs.addStr(raw.asStr())
+        var i: i64 = 0
+        var seenDot = false
+        while i < bs.len() {
+            let b = bs.get(i)
+            if b >= 48 && b <= 57 {
+                let _c = out.addByte(b)
+            } else {
+                if b == 46 {
+                    let nxt = i + 1 < bs.len() && bs.get(i + 1) >= 48 && bs.get(i + 1) <= 57
+                    if !seenDot && nxt {
+                        seenDot = true
+                        let _c = out.addByte(46)
+                    } else {
+                        break
+                    }
+                } else {
+                    if b != 95 {
+                        break
+                    }
+                }
+            }
+            i = i + 1
+        }
+        bs.free()
+        raw.free()
+        return true
+    }
+    if k == 66 && st.snA.get(nd) == 0 {
+        let _m = out.add("-")
+        return evalConstLimitStrC(st, st.snB.get(nd), edit out)
+    }
+    return false
+}
+
+/// Ensures F2 container/concurrency/closure/optional C typedefs exist inside `g` (`preRecBuf` / `fnTyBuf`).
+func ensureContainerCtxC(edit g: CGenCtx, cty: str) -> i64
+    memory: heap
+    allow: []
+{
+    var ed = g.emittedDefs
+    var pr = g.preRecBuf
+    var ft = g.fnTyBuf
+    let _r = ensureContainerDefC(cty, edit ed, edit pr, edit ft)
+    g.emittedDefs = ed
+    g.preRecBuf = pr
+    g.fnTyBuf = ft
+    return _r
+}
+
+/// Recursively scans AST `TypeExpr`s inside statements/expressions to collect `Tensor<R,C>` and ensure F2 container typedefs.
+func scanTypeNodeDeclsC(read st: SemaCtx, edit g: CGenCtx, tyNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 {
+        return 0
+    }
+    var cty = Text.new()
+    let _c = cTypeFromSemaNode(st, tyNd, g.activeTparams, g.tparamSubst, g.recordSet, false, edit cty)
+    let cs = cty.asStr()
+    if strStartsWith(cs, "Tensor<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cs, 7, edit inner)
+        let _ta = g.tensorShapes.add(inner.asStr())
+        inner.free()
+    } else {
+        if strStartsWith(cs, "List<") || strStartsWith(cs, "Set<") || strStartsWith(cs, "Map<") || strEq(cs, "TextBuf") || strEq(cs, "Bytes") || strStartsWith(cs, "Lock<") || strStartsWith(cs, "ReadWrite<") || strStartsWith(cs, "Atomic<") || strStartsWith(cs, "OptOwn<") || strStartsWith(cs, "Fn<") {
+            let _ec = ensureContainerCtxC(edit g, cs)
+        }
+    }
+    cty.free()
+    return 0
+}
+
+/// Scans `SemaCtx` statement subtree for container/tensor/Fn type declarations and `parallel`/`race` pool usage.
+func scanStmtDeclsC(read st: SemaCtx, edit g: CGenCtx, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 40 {
+        var s = st.snA.get(nd)
+        while s >= 0 {
+            let _r = scanStmtDeclsC(st, edit g, s)
+            s = st.snNext.get(s)
+        }
+        return 0
+    }
+    if k == 41 {
+        if st.snC.get(nd) >= 0 {
+            let _t = scanTypeNodeDeclsC(st, edit g, st.snC.get(nd))
+        }
+        return scanExprDeclsC(st, edit g, st.snD.get(nd))
+    }
+    if k == 42 || k == 43 || k == 50 {
+        let _1 = scanExprDeclsC(st, edit g, st.snA.get(nd))
+        let _2 = scanExprDeclsC(st, edit g, st.snB.get(nd))
+        if k == 50 {
+            let _3 = scanStmtDeclsC(st, edit g, st.snB.get(nd))
+            let _4 = scanStmtDeclsC(st, edit g, st.snC.get(nd))
+        } else {
+            if k == 42 || k == 43 {
+                // `snA`/`snB` checked above
+                let _nop = 0
+            }
+        }
+        return 0
+    }
+    if k == 44 || k == 54 {
+        return scanExprDeclsC(st, edit g, st.snA.get(nd))
+    }
+    if k == 45 {
+        let _1 = scanExprDeclsC(st, edit g, st.snB.get(nd))
+        let _2 = scanExprDeclsC(st, edit g, st.snC.get(nd))
+        return scanStmtDeclsC(st, edit g, st.snD.get(nd))
+    }
+    if k == 46 {
+        let _1 = scanExprDeclsC(st, edit g, st.snB.get(nd))
+        return scanStmtDeclsC(st, edit g, st.snC.get(nd))
+    }
+    if k == 47 {
+        let _1 = scanExprDeclsC(st, edit g, st.snA.get(nd))
+        return scanStmtDeclsC(st, edit g, st.snB.get(nd))
+    }
+    if k == 51 {
+        let _1 = scanExprDeclsC(st, edit g, st.snB.get(nd))
+        let _2 = scanStmtDeclsC(st, edit g, st.snC.get(nd))
+        return scanStmtDeclsC(st, edit g, st.snD.get(nd))
+    }
+    if k == 52 {
+        let sk = st.snA.get(nd)
+        if sk == 0 || sk == 1 {
+            g.needsParallelPool = true
+        }
+        let _1 = scanExprDeclsC(st, edit g, st.snB.get(nd))
+        return scanStmtDeclsC(st, edit g, st.snC.get(nd))
+    }
+    if k == 53 {
+        return scanStmtDeclsC(st, edit g, st.snB.get(nd))
+    }
+    return 0
+}
+
+/// Scans `SemaCtx` expression subtree for F2 containers, `Tensor`, and closures.
+func scanExprDeclsC(read st: SemaCtx, edit g: CGenCtx, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 60 {
+        var ntb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit ntb)
+        let nm = ntb.asStr()
+        if strEq(nm, "Text") || strEq(nm, "TextBuf") {
+            let _e = ensureContainerCtxC(edit g, "TextBuf")
+        } else {
+            if strEq(nm, "Bytes") {
+                let _e = ensureContainerCtxC(edit g, "Bytes")
+            } else {
+                if strEq(nm, "List") {
+                    let _e = ensureContainerCtxC(edit g, "List<i64>")
+                } else {
+                    if strEq(nm, "Set") {
+                        let _e = ensureContainerCtxC(edit g, "Set<i64>")
+                    } else {
+                        if strEq(nm, "Map") {
+                            let _e = ensureContainerCtxC(edit g, "Map<str,i64>")
+                        } else {
+                            if strEq(nm, "tensorZeros") || strEq(nm, "tensorOnes") {
+                                let _ta = g.tensorShapes.add("2,2")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ntb.free()
+        return 0
+    }
+    if k == 64 {
+        var el = st.snA.get(nd)
+        while el >= 0 {
+            let _r = scanExprDeclsC(st, edit g, el)
+            el = st.snNext.get(el)
+        }
+        return 0
+    }
+    if k == 65 {
+        var rf = st.snB.get(nd)
+        while rf >= 0 {
+            let _r = scanExprDeclsC(st, edit g, st.snB.get(rf))
+            rf = st.snNext.get(rf)
+        }
+        return 0
+    }
+    if k == 66 || k == 73 || k == 74 || k == 81 {
+        let child = st.snA.get(nd)
+        if k == 66 || k == 73 {
+            return scanExprDeclsC(st, edit g, st.snB.get(nd))
+        }
+        return scanExprDeclsC(st, edit g, child)
+    }
+    if k == 67 {
+        let _1 = scanExprDeclsC(st, edit g, st.snB.get(nd))
+        return scanExprDeclsC(st, edit g, st.snC.get(nd))
+    }
+    if k == 68 || k == 69 || k == 70 || k == 71 || k == 75 || k == 76 {
+        let _1 = scanExprDeclsC(st, edit g, st.snA.get(nd))
+        if k != 68 && k != 69 {
+            return scanExprDeclsC(st, edit g, st.snB.get(nd))
+        }
+        return 0
+    }
+    if k == 72 {
+        let _1 = scanExprDeclsC(st, edit g, st.snA.get(nd))
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            let _a = scanExprDeclsC(st, edit g, st.snB.get(arg))
+            arg = st.snNext.get(arg)
+        }
+        return 0
+    }
+    if k == 77 {
+        let _1 = scanExprDeclsC(st, edit g, st.snA.get(nd))
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            let _a = scanExprDeclsC(st, edit g, st.snC.get(arm))
+            arm = st.snNext.get(arm)
+        }
+        return 0
+    }
+    if k == 79 {
+        var cp = st.snB.get(nd)
+        while cp >= 0 {
+            let _t = scanTypeNodeDeclsC(st, edit g, st.snB.get(cp))
+            cp = st.snNext.get(cp)
+        }
+        let _rt = scanTypeNodeDeclsC(st, edit g, st.snD.get(nd))
+        return scanStmtDeclsC(st, edit g, st.snC.get(nd))
+    }
+    if k == 80 {
+        return scanStmtDeclsC(st, edit g, st.snA.get(nd))
+    }
+    return 0
+}
+
+/// Emits C23 `enum` typedef and constructor helpers (simple C `enum` or tagged union struct) for AST node `nd`.
+func emitCEnumNode(read st: SemaCtx, edit g: CGenCtx, enumName: str, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var hasPayload = false
+    var vr = st.snC.get(nd)
+    while vr >= 0 {
+        if st.snB.get(vr) >= 0 {
+            hasPayload = true
+        }
+        vr = st.snNext.get(vr)
+    }
+    if !hasPayload {
+        let _1 = g.out.add("typedef enum ")
+        let _2 = g.out.add(enumName)
+        let _3 = g.out.addLine(" {")
+        vr = st.snC.get(nd)
+        while vr >= 0 {
+            var vtb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(vr), edit vtb)
+            let _i1 = g.out.add("    ")
+            let _i2 = g.out.add(enumName)
+            let _i3 = g.out.add("_")
+            let _i4 = g.out.add(vtb.asStr())
+            vtb.free()
+            if st.snNext.get(vr) >= 0 {
+                let _c = g.out.addLine(",")
+            } else {
+                let _c = g.out.addByte(10)
+            }
+            vr = st.snNext.get(vr)
+        }
+        let _e1 = g.out.add("} ")
+        let _e2 = g.out.add(enumName)
+        let _e3 = g.out.addLine(";\n")
+        return 0
+    }
+    let _p1 = g.payloadEnums.add(enumName)
+    let _t1 = g.out.addLine("typedef enum {")
+    vr = st.snC.get(nd)
+    while vr >= 0 {
+        var vtb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(vr), edit vtb)
+        let _i1 = g.out.add("    ")
+        let _i2 = g.out.add(enumName)
+        let _i3 = g.out.add("_Tag_")
+        let _i4 = g.out.add(vtb.asStr())
+        vtb.free()
+        if st.snNext.get(vr) >= 0 {
+            let _c = g.out.addLine(",")
+        } else {
+            let _c = g.out.addByte(10)
+        }
+        vr = st.snNext.get(vr)
+    }
+    let _t2 = g.out.add("} ")
+    let _t3 = g.out.add(enumName)
+    let _t4 = g.out.addLine("_Tag;")
+    let _s1 = g.out.add("typedef struct ")
+    let _s2 = g.out.add(enumName)
+    let _s3 = g.out.addLine(" {")
+    let _s4 = g.out.add("    ")
+    let _s5 = g.out.add(enumName)
+    let _s6 = g.out.addLine("_Tag tag;\n    union {")
+    vr = st.snC.get(nd)
+    while vr >= 0 {
+        if st.snB.get(vr) >= 0 {
+            var vtb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(vr), edit vtb)
+            let _u1 = g.out.addLine("        struct {")
+            var vf = st.snB.get(vr)
+            var fi: i64 = 0
+            while vf >= 0 {
+                var cty = Text.new()
+                var ctC = Text.new()
+                let _tc = cTypeFromSemaNode(st, st.snB.get(vf), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+                let _ac = appendCTypeAsC(cty.asStr(), edit ctC)
+                let _f1 = g.out.add("            ")
+                let _f2 = g.out.add(ctC.asStr())
+                let _f3 = g.out.add(" f")
+                let _f4 = g.out.addInt(fi)
+                let _f5 = g.out.addLine(";")
+                cty.free()
+                ctC.free()
+                fi = fi + 1
+                vf = st.snNext.get(vf)
+            }
+            let _u2 = g.out.add("        } ")
+            let _u3 = g.out.add(vtb.asStr())
+            let _u4 = g.out.addLine(";")
+            vtb.free()
+        }
+        vr = st.snNext.get(vr)
+    }
+    let _s7 = g.out.add("    } data;\n} ")
+    let _s8 = g.out.add(enumName)
+    let _s9 = g.out.addLine(";\n")
+    // Emit inline variant constructors
+    vr = st.snC.get(nd)
+    while vr >= 0 {
+        var vtb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(vr), edit vtb)
+        let vname = vtb.asStr()
+        if st.snB.get(vr) < 0 {
+            let _c1 = g.out.add("MULK_UNUSED static inline ")
+            let _c2 = g.out.add(enumName)
+            let _c3 = g.out.add(" ")
+            let _c4 = g.out.add(enumName)
+            let _c5 = g.out.add("_")
+            let _c6 = g.out.add(vname)
+            let _c7 = g.out.add("(void) { ")
+            let _c8 = g.out.add(enumName)
+            let _c9 = g.out.add(" out = {0}; out.tag = ")
+            let _c10 = g.out.add(enumName)
+            let _c11 = g.out.add("_Tag_")
+            let _c12 = g.out.add(vname)
+            let _c13 = g.out.addLine("; return out; }")
+        } else {
+            let _c1 = g.out.add("MULK_UNUSED static inline ")
+            let _c2 = g.out.add(enumName)
+            let _c3 = g.out.add(" ")
+            let _c4 = g.out.add(enumName)
+            let _c5 = g.out.add("_")
+            let _c6 = g.out.add(vname)
+            let _c7 = g.out.add("(")
+            var vf = st.snB.get(vr)
+            var fi: i64 = 0
+            while vf >= 0 {
+                if fi > 0 {
+                    let _cm = g.out.add(", ")
+                }
+                var cty = Text.new()
+                var ctC = Text.new()
+                let _tc = cTypeFromSemaNode(st, st.snB.get(vf), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+                let _ac = appendCTypeAsC(cty.asStr(), edit ctC)
+                let _p1 = g.out.add(ctC.asStr())
+                let _p2 = g.out.add(" f")
+                let _p3 = g.out.addInt(fi)
+                cty.free()
+                ctC.free()
+                fi = fi + 1
+                vf = st.snNext.get(vf)
+            }
+            let _c8 = g.out.add(") { ")
+            let _c9 = g.out.add(enumName)
+            let _c10 = g.out.add(" out = {0}; out.tag = ")
+            let _c11 = g.out.add(enumName)
+            let _c12 = g.out.add("_Tag_")
+            let _c13 = g.out.add(vname)
+            let _c14 = g.out.add("; ")
+            var k: i64 = 0
+            while k < fi {
+                let _a1 = g.out.add("out.data.")
+                let _a2 = g.out.add(vname)
+                let _a3 = g.out.add(".f")
+                let _a4 = g.out.addInt(k)
+                let _a5 = g.out.add(" = f")
+                let _a6 = g.out.addInt(k)
+                let _a7 = g.out.add("; ")
+                k = k + 1
+            }
+            let _c15 = g.out.addLine("return out; }")
+        }
+        vtb.free()
+        vr = st.snNext.get(vr)
+    }
+    let _nl = g.out.addByte(10)
+    return 0
+}
+
+/// Ensures built-in generic enum (`Option_<T>`, `Result_<T>_<E>`) or user generic enum C typedef exists in `fnTyBuf`.
+func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, baseName: str, argTypesCsv: str) -> i64
+    memory: heap
+    allow: []
+{
+    if g.emittedDefs.has(mangled) {
+        return 0
+    }
+    let _ea = g.emittedDefs.add(mangled)
+    let _en = g.enumNames.add(mangled)
+    let _pe = g.payloadEnums.add(mangled)
+    // Split comma-separated argument canonical CTypes
+    let args: List<TextBuf> = List.new()
+    always {
+        var ai: i64 = 0
+        while ai < args.len() {
+            var it = args.get(ai)
+            let _if = it.free()
+            ai = ai + 1
+        }
+        let _af = args.free()
+    }
+    let abs = Bytes.new()
+    abs.addStr(argTypesCsv)
+    var stIdx: i64 = 0
+    var depth: i64 = 0
+    var i: i64 = 0
+    while i <= abs.len() {
+        var endSeg = i == abs.len()
+        if !endSeg {
+            let ch = abs.get(i)
+            if ch == 60 || ch == 40 {
+                depth = depth + 1
+            } else {
+                if ch == 62 || ch == 41 {
+                    depth = depth - 1
+                } else {
+                    if ch == 44 && depth == 0 {
+                        endSeg = true
+                    }
+                }
+            }
+        }
+        if endSeg && i > stIdx {
+            var tb = Text.new()
+            var k = stIdx
+            while k < i {
+                let _b = tb.addByte(abs.get(k))
+                k = k + 1
+            }
+            let _aa = args.add(tb)
+            stIdx = i + 1
+        }
+        i = i + 1
+    }
+    abs.free()
+    if strEq(baseName, "Option") && args.len() >= 1 {
+        let a0 = args.get(0)
+        var tC = Text.new()
+        let _ac = appendCTypeAsC(a0.asStr(), edit tC)
+        let _1 = g.fnTyBuf.add("typedef enum { ")
+        let _2 = g.fnTyBuf.add(mangled)
+        let _3 = g.fnTyBuf.add("_Tag_Some, ")
+        let _4 = g.fnTyBuf.add(mangled)
+        let _5 = g.fnTyBuf.add("_Tag_None } ")
+        let _6 = g.fnTyBuf.add(mangled)
+        let _7 = g.fnTyBuf.addLine("_Tag;")
+        let _s1 = g.fnTyBuf.add("typedef struct ")
+        let _s2 = g.fnTyBuf.add(mangled)
+        let _s3 = g.fnTyBuf.add(" { ")
+        let _s4 = g.fnTyBuf.add(mangled)
+        let _s5 = g.fnTyBuf.add("_Tag tag; union { struct { ")
+        let _s6 = g.fnTyBuf.add(tC.asStr())
+        let _s7 = g.fnTyBuf.add(" f0; } Some; } data; } ")
+        let _s8 = g.fnTyBuf.add(mangled)
+        let _s9 = g.fnTyBuf.addLine(";")
+        let _f1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
+        let _f2 = g.fnTyBuf.add(mangled)
+        let _f3 = g.fnTyBuf.add(" ")
+        let _f4 = g.fnTyBuf.add(mangled)
+        let _f5 = g.fnTyBuf.add("_Some(")
+        let _f6 = g.fnTyBuf.add(tC.asStr())
+        let _f7 = g.fnTyBuf.add(" f0) { ")
+        let _f8 = g.fnTyBuf.add(mangled)
+        let _f9 = g.fnTyBuf.add(" out = {0}; out.tag = ")
+        let _f10 = g.fnTyBuf.add(mangled)
+        let _f11 = g.fnTyBuf.addLine("_Tag_Some; out.data.Some.f0 = f0; return out; }")
+        let _n1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
+        let _n2 = g.fnTyBuf.add(mangled)
+        let _n3 = g.fnTyBuf.add(" ")
+        let _n4 = g.fnTyBuf.add(mangled)
+        let _n5 = g.fnTyBuf.add("_None(void) { ")
+        let _n6 = g.fnTyBuf.add(mangled)
+        let _n7 = g.fnTyBuf.add(" out = {0}; out.tag = ")
+        let _n8 = g.fnTyBuf.add(mangled)
+        let _n9 = g.fnTyBuf.addLine("_Tag_None; return out; }\n")
+        tC.free()
+        return 0
+    }
+    if strEq(baseName, "Result") && args.len() >= 2 {
+        let a0 = args.get(0)
+        let a1 = args.get(1)
+        var tC = Text.new()
+        var eC = Text.new()
+        let _ac0 = appendCTypeAsC(a0.asStr(), edit tC)
+        let _ac1 = appendCTypeAsC(a1.asStr(), edit eC)
+        let _1 = g.fnTyBuf.add("typedef enum { ")
+        let _2 = g.fnTyBuf.add(mangled)
+        let _3 = g.fnTyBuf.add("_Tag_Ok, ")
+        let _4 = g.fnTyBuf.add(mangled)
+        let _5 = g.fnTyBuf.add("_Tag_Err } ")
+        let _6 = g.fnTyBuf.add(mangled)
+        let _7 = g.fnTyBuf.addLine("_Tag;")
+        let _s1 = g.fnTyBuf.add("typedef struct ")
+        let _s2 = g.fnTyBuf.add(mangled)
+        let _s3 = g.fnTyBuf.add(" { ")
+        let _s4 = g.fnTyBuf.add(mangled)
+        let _s5 = g.fnTyBuf.add("_Tag tag; union { struct { ")
+        let _s6 = g.fnTyBuf.add(tC.asStr())
+        let _s7 = g.fnTyBuf.add(" f0; } Ok; struct { ")
+        let _s8 = g.fnTyBuf.add(eC.asStr())
+        let _s9 = g.fnTyBuf.add(" f0; } Err; } data; } ")
+        let _s10 = g.fnTyBuf.add(mangled)
+        let _s11 = g.fnTyBuf.addLine(";")
+        let _f1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
+        let _f2 = g.fnTyBuf.add(mangled)
+        let _f3 = g.fnTyBuf.add(" ")
+        let _f4 = g.fnTyBuf.add(mangled)
+        let _f5 = g.fnTyBuf.add("_Ok(")
+        let _f6 = g.fnTyBuf.add(tC.asStr())
+        let _f7 = g.fnTyBuf.add(" f0) { ")
+        let _f8 = g.fnTyBuf.add(mangled)
+        let _f9 = g.fnTyBuf.add(" out = {0}; out.tag = ")
+        let _f10 = g.fnTyBuf.add(mangled)
+        let _f11 = g.fnTyBuf.addLine("_Tag_Ok; out.data.Ok.f0 = f0; return out; }")
+        let _n1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
+        let _n2 = g.fnTyBuf.add(mangled)
+        let _n3 = g.fnTyBuf.add(" ")
+        let _n4 = g.fnTyBuf.add(mangled)
+        let _n5 = g.fnTyBuf.add("_Err(")
+        let _n6 = g.fnTyBuf.add(eC.asStr())
+        let _n7 = g.fnTyBuf.add(" f0) { ")
+        let _n8 = g.fnTyBuf.add(mangled)
+        let _n9 = g.fnTyBuf.add(" out = {0}; out.tag = ")
+        let _n10 = g.fnTyBuf.add(mangled)
+        let _n11 = g.fnTyBuf.addLine("_Tag_Err; out.data.Err.f0 = f0; return out; }\n")
+        tC.free()
+        eC.free()
+        return 0
+    }
+    // User-defined generic enum
+    let genNd = g.genericEnumNodes.getOr(baseName, -1)
+    if genNd >= 0 {
+        let savedSub: Map<str, str> = g.tparamSubst
+        var subMap: Map<str, str> = Map.new()
+        var tp = st.snB.get(genNd)
+        var ai: i64 = 0
+        while tp >= 0 && ai < args.len() {
+            var ttb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(tp), edit ttb)
+            let argIt = args.get(ai)
+            let _ms = subMap.set(ttb.asStr(), argIt.asStr())
+            ttb.free()
+            ai = ai + 1
+            tp = st.snNext.get(tp)
+        }
+        // Temporarily emit into fnTyBuf by swapping out & fnTyBuf
+        g.tparamSubst = subMap
+        let savedOut = g.out
+        g.out = g.fnTyBuf
+        let _em = emitCEnumNode(st, edit g, mangled, genNd)
+        g.fnTyBuf = g.out
+        g.out = savedOut
+        var fSub = g.tparamSubst
+        let _fs = fSub.free()
+        g.tparamSubst = savedSub
+    }
+    return 0
+}
+
+/// Scans an AST type expression for generic enum instantiations (e.g. `Reading<i64>`) and ensures their C typedefs exist.
+func registerTypeNodeF1C(read st: SemaCtx, edit g: CGenCtx, tyNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 {
+        return 0
+    }
+    let tk = st.snKind.get(tyNd)
+    if tk == 13 {
+        let _r1 = registerTypeNodeF1C(st, edit g, st.snA.get(tyNd))
+        var cty = Text.new()
+        let _ct = cTypeFromSemaNode(st, tyNd, g.activeTparams, g.tparamSubst, g.recordSet, false, edit cty)
+        let _ec = ensureContainerCtxC(edit g, cty.asStr())
+        cty.free()
+        return 0
+    }
+    if tk != 10 {
+        return 0
+    }
+    let g0 = st.snB.get(tyNd)
+    if g0 < 0 {
+        var ntb0 = Text.new()
+        let _a0 = appendSidSema(st, st.snA.get(tyNd), edit ntb0)
+        if strEq(ntb0.asStr(), "TextBuf") || strEq(ntb0.asStr(), "Bytes") {
+            let _ec = ensureContainerCtxC(edit g, ntb0.asStr())
+        }
+        ntb0.free()
+        return 0
+    }
+    var ntb = Text.new()
+    always {
+        ntb.free()
+    }
+    let _a = appendSidSema(st, st.snA.get(tyNd), edit ntb)
+    let nm = ntb.asStr()
+    if strEq(nm, "Tensor") && st.snKind.get(g0) == 15 {
+        var tcty = Text.new()
+        let _tc = cTypeFromSemaNode(st, tyNd, g.activeTparams, g.tparamSubst, g.recordSet, false, edit tcty)
+        let _ec = ensureContainerCtxC(edit g, tcty.asStr())
+        tcty.free()
+        return 0
+    }
+    if strEq(nm, "Fn") || strEq(nm, "List") || strEq(nm, "Set") || strEq(nm, "Map") || strEq(nm, "Lock") || strEq(nm, "ReadWrite") || strEq(nm, "Atomic") || strEq(nm, "Own") || strEq(nm, "Option") || strEq(nm, "Array") {
+        var cg = g0
+        while cg >= 0 {
+            let ck = st.snKind.get(cg)
+            if ck == 10 || ck == 13 {
+                let _r = registerTypeNodeF1C(st, edit g, cg)
+            }
+            cg = st.snNext.get(cg)
+        }
+        var cty = Text.new()
+        let _ct = cTypeFromSemaNode(st, tyNd, g.activeTparams, g.tparamSubst, g.recordSet, false, edit cty)
+        let _ec = ensureContainerCtxC(edit g, cty.asStr())
+        cty.free()
+        return 0
+    }
+    if !strEq(nm, "StaticArena") && !strEq(nm, "Channel") && !strEq(nm, "Sealed") && !strEq(nm, "Muid") {
+        var mang = Text.new()
+        var argsCsv = Text.new()
+        let _m0 = mang.add(nm)
+        var cg = g0
+        var hasTy = false
+        while cg >= 0 {
+            let ck = st.snKind.get(cg)
+            if ck == 10 || ck == 13 {
+                let _r = registerTypeNodeF1C(st, edit g, cg)
+                var argC = Text.new()
+                let _ac = cTypeFromSemaNode(st, cg, g.activeTparams, g.tparamSubst, g.recordSet, false, edit argC)
+                let _mu = mang.add("_")
+                let _am = appendCTypeMangle(argC.asStr(), edit mang)
+                if hasTy {
+                    let _cm = argsCsv.add(",")
+                }
+                let _ag = argsCsv.add(argC.asStr())
+                hasTy = true
+                argC.free()
+            }
+            cg = st.snNext.get(cg)
+        }
+        if hasTy {
+            let _inst = ensureGenericEnumInstC(st, edit g, mang.asStr(), nm, argsCsv.asStr())
+        }
+        mang.free()
+        argsCsv.free()
+    }
+    return 0
+}
+
+/// Emits C23 `@schema` validation/check/parse/tryParse helpers into `g.out` for record AST node `nd`.
+func emitRecordSchemaFuncsC(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var allowUnknown = false
+    let recAux = st.snD.get(nd)
+    if recAux >= 0 {
+        var ann = st.snB.get(recAux)
+        while ann >= 0 {
+            var atb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(ann), edit atb)
+            if strContains(atb.asStr(), "allowUnknown") {
+                allowUnknown = true
+            }
+            atb.free()
+            ann = st.snNext.get(ann)
+        }
+    }
+    let _h1 = g.out.add("MULK_UNUSED static inline bool mulk_schema_validate_src_")
+    let _h2 = g.out.add(recName)
+    let _h3 = g.out.add("(int mode, const char* src, ")
+    let _h4 = g.out.add(recName)
+    let _h5 = g.out.addLine("* out_rec, size_t max_bytes, size_t max_depth) {")
+    let _h6 = g.out.addLine("    (void)out_rec;\n    mulk_schema_clear_err();")
+    let _h7 = g.out.addLine("    if (mode == 0 && !mulk_schema_scan_bounds(src, max_bytes, max_depth)) return false;")
+    // Count fields for allowUnknown guard
+    var fieldCnt: i64 = 0
+    var fl = st.snC.get(nd)
+    while fl >= 0 {
+        fieldCnt = fieldCnt + 1
+        fl = st.snNext.get(fl)
+    }
+    if fieldCnt > 0 && !allowUnknown {
+        let _u1 = g.out.addLine("    if (mode == 0) {")
+        let _u2 = g.out.add("        static const char* const allowed_keys[] = { ")
+        fl = st.snC.get(nd)
+        var first = true
+        while fl >= 0 {
+            if !first {
+                let _cm = g.out.add(", ")
+            }
+            first = false
+            var ftb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(fl), edit ftb)
+            let _q = appendCQuotedStr(ftb.asStr(), edit g.out)
+            ftb.free()
+            fl = st.snNext.get(fl)
+        }
+        let _u3 = g.out.addLine(" };")
+        let _u4 = g.out.addLine("        char bad_key[128] = {0};")
+        let _u5 = g.out.add("        if (mulk_schema_has_unknown_key(src, allowed_keys, ")
+        let _u6 = g.out.addInt(fieldCnt)
+        let _u7 = g.out.addLine(", bad_key, sizeof(bad_key))) {")
+        let _u8 = g.out.addLine("            mulk_schema_set_err(bad_key, \"unknown field rejected\");\n            return false;\n        }\n    }")
+    }
+    let _vb = g.out.addLine("    char val_buf[512];\n    bool is_str = false;")
+    fl = st.snC.get(nd)
+    while fl >= 0 {
+        var ftb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(fl), edit ftb)
+        let fname = ftb.asStr()
+        let tyNd = st.snB.get(fl)
+        var tyRaw = Text.new()
+        if tyNd >= 0 && st.snKind.get(tyNd) == 10 {
+            let _t = appendSidSema(st, st.snA.get(tyNd), edit tyRaw)
+        }
+        let isOpt = tyNd >= 0 && st.snC.get(tyNd) != 0
+        var cty = Text.new()
+        var ctyC = Text.new()
+        let _ct = cTypeFromSemaNode(st, tyNd, g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+        let _cc = appendCTypeAsC(cty.asStr(), edit ctyC)
+        let _k1 = g.out.add("    bool has_")
+        let _k2 = g.out.add(fname)
+        let _k3 = g.out.add(" = (mode == 0) ? mulk_schema_find_key(src, ")
+        let _k4 = appendCQuotedStr(fname, edit g.out)
+        let _k5 = g.out.add(", val_buf, sizeof(val_buf), &is_str) : (mode == 1) ? mulk_schema_find_form_key(src, ")
+        let _k6 = appendCQuotedStr(fname, edit g.out)
+        let _k7 = g.out.add(", val_buf, sizeof(val_buf), &is_str) : mulk_schema_find_env_key(src, ")
+        let _k8 = appendCQuotedStr(fname, edit g.out)
+        let _k9 = g.out.addLine(", val_buf, sizeof(val_buf), &is_str);")
+        if !isOpt {
+            let _r1 = g.out.add("    if (!has_")
+            let _r2 = g.out.add(fname)
+            let _r3 = g.out.add(") { mulk_schema_set_err(")
+            let _r4 = appendCQuotedStr(fname, edit g.out)
+            let _r5 = g.out.addLine(", \"missing required field\"); return false; }")
+        }
+        let _if1 = g.out.add("    if (has_")
+        let _if2 = g.out.add(fname)
+        let _if3 = g.out.addLine(") {")
+        let flFlags = st.snC.get(fl)
+        let isSecret = (flFlags % 2) != 0
+        let hasLim = ((flFlags / 4) % 2) != 0
+        let limNd = st.snD.get(fl)
+        var loTxt = Text.new()
+        var hiTxt = Text.new()
+        if hasLim && limNd >= 0 {
+            let _lo = evalConstLimitStrC(st, st.snA.get(limNd), edit loTxt)
+            let _hi = evalConstLimitStrC(st, st.snB.get(limNd), edit hiTxt)
+        }
+        let cs = cty.asStr()
+        let tr = tyRaw.asStr()
+        if strEq(cs, "str") || strEq(cs, "OptStr") {
+            let _s1 = g.out.add("        if (!is_str) { mulk_schema_set_err(")
+            let _s2 = appendCQuotedStr(fname, edit g.out)
+            let _s3 = g.out.addLine(", \"expected string value\"); return false; }")
+            if strEq(tr, "Email") {
+                let _e1 = g.out.add("        if (!mulk_schema_is_email(val_buf)) { mulk_schema_set_err(")
+                let _e2 = appendCQuotedStr(fname, edit g.out)
+                let _e3 = g.out.addLine(", \"invalid email format\"); return false; }")
+            } else {
+                if strEq(tr, "Uuid") {
+                    let _e1 = g.out.add("        if (!mulk_schema_is_uuid(val_buf)) { mulk_schema_set_err(")
+                    let _e2 = appendCQuotedStr(fname, edit g.out)
+                    let _e3 = g.out.addLine(", \"invalid uuid format\"); return false; }")
+                } else {
+                    if strEq(tr, "Muid") {
+                        let _e1 = g.out.add("        if (!mulk_schema_is_muid(val_buf)) { mulk_schema_set_err(")
+                        let _e2 = appendCQuotedStr(fname, edit g.out)
+                        let _e3 = g.out.addLine(", \"invalid MUID-256 format or checksum\"); return false; }")
+                    } else {
+                        if strEq(tr, "Url") {
+                            let _e1 = g.out.add("        if (!mulk_schema_is_url(val_buf)) { mulk_schema_set_err(")
+                            let _e2 = appendCQuotedStr(fname, edit g.out)
+                            let _e3 = g.out.addLine(", \"invalid url format\"); return false; }")
+                        } else {
+                            if strEq(tr, "Ipv4") {
+                                let _e1 = g.out.add("        if (!mulk_schema_is_ipv4(val_buf)) { mulk_schema_set_err(")
+                                let _e2 = appendCQuotedStr(fname, edit g.out)
+                                let _e3 = g.out.addLine(", \"invalid ipv4 format\"); return false; }")
+                            } else {
+                                if strEq(tr, "Hostname") {
+                                    let _e1 = g.out.add("        if (!mulk_schema_is_hostname(val_buf)) { mulk_schema_set_err(")
+                                    let _e2 = appendCQuotedStr(fname, edit g.out)
+                                    let _e3 = g.out.addLine(", \"invalid hostname format\"); return false; }")
+                                } else {
+                                    if strEq(tr, "Slug") {
+                                        let _e1 = g.out.add("        if (!mulk_schema_is_slug(val_buf)) { mulk_schema_set_err(")
+                                        let _e2 = appendCQuotedStr(fname, edit g.out)
+                                        let _e3 = g.out.addLine(", \"invalid slug format\"); return false; }")
+                                    } else {
+                                        if strEq(tr, "MacAddress") {
+                                            let _e1 = g.out.add("        if (!mulk_schema_is_mac(val_buf)) { mulk_schema_set_err(")
+                                            let _e2 = appendCQuotedStr(fname, edit g.out)
+                                            let _e3 = g.out.addLine(", \"invalid mac address format\"); return false; }")
+                                        } else {
+                                            if strEq(tr, "IsoDate") {
+                                                let _e1 = g.out.add("        if (!mulk_schema_is_isodate(val_buf)) { mulk_schema_set_err(")
+                                                let _e2 = appendCQuotedStr(fname, edit g.out)
+                                                let _e3 = g.out.addLine(", \"invalid ISO date (YYYY-MM-DD)\"); return false; }")
+                                            } else {
+                                                if strEq(tr, "SemVer") {
+                                                    let _e1 = g.out.add("        if (!mulk_schema_is_semver(val_buf)) { mulk_schema_set_err(")
+                                                    let _e2 = appendCQuotedStr(fname, edit g.out)
+                                                    let _e3 = g.out.addLine(", \"invalid SemVer (MAJOR.MINOR.PATCH)\"); return false; }")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if hasLim && loTxt.len() > 0 && hiTxt.len() > 0 {
+                let _sl = g.out.add("        size_t slen = strlen(val_buf);\n        if (slen < ")
+                let _sl2 = g.out.add(loTxt.asStr())
+                let _sl3 = g.out.add(" || slen > ")
+                let _sl4 = g.out.add(hiTxt.asStr())
+                let _sl5 = g.out.add(") { mulk_schema_set_err(")
+                let _sl6 = appendCQuotedStr(fname, edit g.out)
+                if isSecret {
+                    let _sl7 = g.out.add(", \"secret length out of bounds (")
+                    let _sl8 = g.out.add(loTxt.asStr())
+                    let _sl9 = g.out.add("..")
+                    let _sl10 = g.out.add(hiTxt.asStr())
+                    let _sl11 = g.out.add(") [REDACTED]\"); return false; }\n")
+                } else {
+                    let _sl7 = g.out.add(", \"length must be between ")
+                    let _sl8 = g.out.add(loTxt.asStr())
+                    let _sl9 = g.out.add(" and ")
+                    let _sl10 = g.out.add(hiTxt.asStr())
+                    let _sl11 = g.out.add("\"); return false; }\n")
+                }
+            }
+            let _out = g.out.add("        if (out_rec) out_rec->")
+            let _sf = appendCSafeField(fname, edit g.out)
+            if strEq(cs, "OptStr") {
+                let _o = g.out.addLine(" = mulk_some_str(mulk_schema_pool_strdup(val_buf));")
+            } else {
+                let _o = g.out.addLine(" = mulk_schema_pool_strdup(val_buf);")
+            }
+        } else {
+            if strEq(cs, "i8") || strEq(cs, "i16") || strEq(cs, "i32") || strEq(cs, "i64") || strEq(cs, "OptI64") {
+                let _s1 = g.out.add("        if (mode == 0 && is_str) { mulk_schema_set_err(")
+                let _s2 = appendCQuotedStr(fname, edit g.out)
+                let _s3 = g.out.addLine(", \"expected integer value\"); return false; }")
+                let _s4 = g.out.add("        char* endp = NULL; long long iv = strtoll(val_buf, &endp, 10);\n        if (!endp || *endp != '\\0') { mulk_schema_set_err(")
+                let _s5 = appendCQuotedStr(fname, edit g.out)
+                let _s6 = g.out.addLine(", \"invalid integer literal\"); return false; }")
+                if strEq(tr, "Port") && !hasLim {
+                    let _p1 = g.out.add("        if (iv < 1LL || iv > 65535LL) { mulk_schema_set_err(")
+                    let _p2 = appendCQuotedStr(fname, edit g.out)
+                    let _p3 = g.out.addLine(", \"port must be between 1 and 65535\"); return false; }")
+                }
+                if hasLim && loTxt.len() > 0 && hiTxt.len() > 0 {
+                    let _l1 = g.out.add("        if (iv < (long long)(")
+                    let _l2 = g.out.add(loTxt.asStr())
+                    let _l3 = g.out.add(") || iv > (long long)(")
+                    let _l4 = g.out.add(hiTxt.asStr())
+                    let _l5 = g.out.add(")) { mulk_schema_set_err(")
+                    let _l6 = appendCQuotedStr(fname, edit g.out)
+                    let _l7 = g.out.add(", \"must be between ")
+                    let _l8 = g.out.add(loTxt.asStr())
+                    let _l9 = g.out.add(" and ")
+                    let _l10 = g.out.add(hiTxt.asStr())
+                    let _l11 = g.out.addLine("\"); return false; }")
+                }
+                let _o1 = g.out.add("        if (out_rec) out_rec->")
+                let _o2 = appendCSafeField(fname, edit g.out)
+                if strEq(cs, "OptI64") {
+                    let _o3 = g.out.addLine(" = mulk_some_i64((int64_t)iv);")
+                } else {
+                    let _o3 = g.out.add(" = (")
+                    let _o4 = g.out.add(ctyC.asStr())
+                    let _o5 = g.out.addLine(")iv;")
+                }
+            } else {
+                if strEq(cs, "f32") || strEq(cs, "f64") || strEq(cs, "OptF64") {
+                    let _s1 = g.out.add("        if (mode == 0 && is_str) { mulk_schema_set_err(")
+                    let _s2 = appendCQuotedStr(fname, edit g.out)
+                    let _s3 = g.out.addLine(", \"expected number value\"); return false; }")
+                    let _s4 = g.out.add("        char* endp = NULL; double fv = strtod(val_buf, &endp);\n        if (!endp || *endp != '\\0') { mulk_schema_set_err(")
+                    let _s5 = appendCQuotedStr(fname, edit g.out)
+                    let _s6 = g.out.addLine(", \"invalid floating literal\"); return false; }")
+                    if hasLim && loTxt.len() > 0 && hiTxt.len() > 0 {
+                        let _l1 = g.out.add("        if (fv < (double)(")
+                        let _l2 = g.out.add(loTxt.asStr())
+                        let _l3 = g.out.add(") || fv > (double)(")
+                        let _l4 = g.out.add(hiTxt.asStr())
+                        let _l5 = g.out.add(")) { mulk_schema_set_err(")
+                        let _l6 = appendCQuotedStr(fname, edit g.out)
+                        let _l7 = g.out.addLine(", \"value out of range\"); return false; }")
+                    }
+                    let _o1 = g.out.add("        if (out_rec) out_rec->")
+                    let _o2 = appendCSafeField(fname, edit g.out)
+                    if strEq(cs, "OptF64") {
+                        let _o3 = g.out.addLine(" = mulk_some_f64(fv);")
+                    } else {
+                        let _o3 = g.out.add(" = (")
+                        let _o4 = g.out.add(ctyC.asStr())
+                        let _o5 = g.out.addLine(")fv;")
+                    }
+                } else {
+                    if strEq(cs, "u8") || strEq(cs, "u16") || strEq(cs, "u32") || strEq(cs, "u64") {
+                        let _s1 = g.out.add("        if (is_str) { mulk_schema_set_err(")
+                        let _s2 = appendCQuotedStr(fname, edit g.out)
+                        let _s3 = g.out.addLine(", \"expected unsigned integer\"); return false; }")
+                        let _s4 = g.out.add("        char* endp = NULL; unsigned long long uv = strtoull(val_buf, &endp, 10);\n        if (!endp || *endp != '\\0') { mulk_schema_set_err(")
+                        let _s5 = appendCQuotedStr(fname, edit g.out)
+                        let _s6 = g.out.addLine(", \"invalid unsigned integer literal\"); return false; }")
+                        let _o1 = g.out.add("        if (out_rec) out_rec->")
+                        let _o2 = appendCSafeField(fname, edit g.out)
+                        let _o3 = g.out.add(" = (")
+                        let _o4 = g.out.add(ctyC.asStr())
+                        let _o5 = g.out.addLine(")uv;")
+                    }
+                }
+            }
+        }
+        let _endIf = g.out.addLine("    }")
+        if isOpt {
+            let _uo1 = g.out.add("    (void)has_")
+            let _uo2 = g.out.add(fname)
+            let _uo3 = g.out.addLine(";")
+        }
+        loTxt.free()
+        hiTxt.free()
+        ftb.free()
+        tyRaw.free()
+        cty.free()
+        ctyC.free()
+        fl = st.snNext.get(fl)
+    }
+    let _endF = g.out.addLine("    return true;\n}\n")
+    // Emit validate / check / parse / tryParse wrappers
+    let _w1 = g.out.add("MULK_UNUSED static inline bool mulk_schema_validate_")
+    let _w2 = g.out.add(recName)
+    let _w3 = g.out.add("(const char* json, ")
+    let _w4 = g.out.add(recName)
+    let _w5 = g.out.add("* out_rec, size_t max_bytes, size_t max_depth) { return mulk_schema_validate_src_")
+    let _w6 = g.out.add(recName)
+    let _w7 = g.out.addLine("(0, json, out_rec, max_bytes, max_depth); }")
+    let _w8 = g.out.add("MULK_UNUSED static inline bool mulk_schema_check_")
+    let _w9 = g.out.add(recName)
+    let _w10 = g.out.add("(const char* json, size_t max_bytes, size_t max_depth) { ")
+    let _w11 = g.out.add(recName)
+    let _w12 = g.out.add(" tmp = {0}; return mulk_schema_validate_src_")
+    let _w13 = g.out.add(recName)
+    let _w14 = g.out.addLine("(0, json, &tmp, max_bytes, max_depth); }")
+    let _w15 = g.out.add("MULK_UNUSED static inline ")
+    let _w16 = g.out.add(recName)
+    let _w17 = g.out.add(" mulk_schema_parse_")
+    let _w18 = g.out.add(recName)
+    let _w19 = g.out.add("(const char* json, size_t max_bytes, size_t max_depth) { ")
+    let _w20 = g.out.add(recName)
+    let _w21 = g.out.add(" res = {0}; if (!mulk_schema_validate_src_")
+    let _w22 = g.out.add(recName)
+    let _w23 = g.out.add("(0, json, &res, max_bytes, max_depth)) { fprintf(stderr, \"panic: schema parse(")
+    let _w24 = g.out.add(recName)
+    let _w25 = g.out.addLine(") failed: %s\\n\", mulk_schema_last_error()); abort(); } return res; }")
+    let _w26 = g.out.add("MULK_UNUSED static inline MulkOpt_")
+    let _w27 = g.out.add(recName)
+    let _w28 = g.out.add(" mulk_schema_try_parse_")
+    let _w29 = g.out.add(recName)
+    let _w30 = g.out.add("(const char* json, size_t max_bytes, size_t max_depth) { MulkOpt_")
+    let _w31 = g.out.add(recName)
+    let _w32 = g.out.add(" res = {0}; if (mulk_schema_validate_src_")
+    let _w33 = g.out.add(recName)
+    let _w34 = g.out.addLine("(0, json, &res.value, max_bytes, max_depth)) res.has_value = true; return res; }")
+    let _w35 = g.out.add("MULK_UNUSED static inline bool mulk_schema_check_form_")
+    let _w36 = g.out.add(recName)
+    let _w37 = g.out.add("(const char* form) { ")
+    let _w38 = g.out.add(recName)
+    let _w39 = g.out.add(" tmp = {0}; return mulk_schema_validate_src_")
+    let _w40 = g.out.add(recName)
+    let _w41 = g.out.addLine("(1, form, &tmp, 65536, 16); }")
+    let _w42 = g.out.add("MULK_UNUSED static inline ")
+    let _w43 = g.out.add(recName)
+    let _w44 = g.out.add(" mulk_schema_parse_form_")
+    let _w45 = g.out.add(recName)
+    let _w46 = g.out.add("(const char* form) { ")
+    let _w47 = g.out.add(recName)
+    let _w48 = g.out.add(" res = {0}; if (!mulk_schema_validate_src_")
+    let _w49 = g.out.add(recName)
+    let _w50 = g.out.add("(1, form, &res, 65536, 16)) { fprintf(stderr, \"panic: schema parseForm(")
+    let _w51 = g.out.add(recName)
+    let _w52 = g.out.addLine(") failed: %s\\n\", mulk_schema_last_error()); abort(); } return res; }")
+    let _w53 = g.out.add("MULK_UNUSED static inline MulkOpt_")
+    let _w54 = g.out.add(recName)
+    let _w55 = g.out.add(" mulk_schema_try_parse_form_")
+    let _w56 = g.out.add(recName)
+    let _w57 = g.out.add("(const char* form) { MulkOpt_")
+    let _w58 = g.out.add(recName)
+    let _w59 = g.out.add(" res = {0}; if (mulk_schema_validate_src_")
+    let _w60 = g.out.add(recName)
+    let _w61 = g.out.addLine("(1, form, &res.value, 65536, 16)) res.has_value = true; return res; }")
+    let _w62 = g.out.add("MULK_UNUSED static inline bool mulk_schema_check_env_")
+    let _w63 = g.out.add(recName)
+    let _w64 = g.out.add("(const char* prefix) { ")
+    let _w65 = g.out.add(recName)
+    let _w66 = g.out.add(" tmp = {0}; return mulk_schema_validate_src_")
+    let _w67 = g.out.add(recName)
+    let _w68 = g.out.addLine("(2, prefix, &tmp, 65536, 16); }")
+    let _w69 = g.out.add("MULK_UNUSED static inline ")
+    let _w70 = g.out.add(recName)
+    let _w71 = g.out.add(" mulk_schema_parse_env_")
+    let _w72 = g.out.add(recName)
+    let _w73 = g.out.add("(const char* prefix) { ")
+    let _w74 = g.out.add(recName)
+    let _w75 = g.out.add(" res = {0}; if (!mulk_schema_validate_src_")
+    let _w76 = g.out.add(recName)
+    let _w77 = g.out.add("(2, prefix, &res, 65536, 16)) { fprintf(stderr, \"panic: schema parseEnv(")
+    let _w78 = g.out.add(recName)
+    let _w79 = g.out.addLine(") failed: %s\\n\", mulk_schema_last_error()); abort(); } return res; }")
+    let _w80 = g.out.add("MULK_UNUSED static inline MulkOpt_")
+    let _w81 = g.out.add(recName)
+    let _w82 = g.out.add(" mulk_schema_try_parse_env_")
+    let _w83 = g.out.add(recName)
+    let _w84 = g.out.add("(const char* prefix) { MulkOpt_")
+    let _w85 = g.out.add(recName)
+    let _w86 = g.out.add(" res = {0}; if (mulk_schema_validate_src_")
+    let _w87 = g.out.add(recName)
+    let _w88 = g.out.addLine("(2, prefix, &res.value, 65536, 16)) res.has_value = true; return res; }")
+    let _w89 = g.out.add("MULK_UNUSED static inline bool mulk_schema_check_wire_")
+    let _w90 = g.out.add(recName)
+    let _w91 = g.out.add("(const char* wire) { mulk_schema_clear_err(); return mulk_schema_wire_check(wire, ")
+    let _w92 = g.out.addInt(fieldCnt)
+    let _w93 = g.out.addLine("); }\n")
+    return 0
+}
+
+/// Emits C23 `mulk_db_migrate_<R>`, `mulk_db_insert_<R>`, and `mulk_db_hydrate_<R>` ORM helpers for `table record`.
+func emitRecordDbFuncsC(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var tbl = Text.new()
+    let _sn = appendSnakeCaseC(recName, edit tbl)
+    var createSql = Text.new()
+    var insCols = Text.new()
+    var insPlace = Text.new()
+    var hasOutbox = false
+    var compPk = Text.new()
+    var fkDefs = Text.new()
+    let recAux = st.snD.get(nd)
+    if recAux >= 0 {
+        var ann = st.snB.get(recAux)
+        while ann >= 0 {
+            var atb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(ann), edit atb)
+            if strEq(atb.asStr(), "@outbox") {
+                hasOutbox = true
+            }
+            if strStartsWith(atb.asStr(), "@primaryKey(") {
+                let pbs = Bytes.new()
+                pbs.addStr(atb.asStr())
+                var pi: i64 = 12
+                var tok = Text.new()
+                var firstPk = true
+                while pi <= pbs.len() {
+                    var b: i64 = 41
+                    if pi < pbs.len() {
+                        b = pbs.get(pi)
+                    }
+                    if b == 44 || b == 41 {
+                        if tok.len() > 0 {
+                            if !firstPk {
+                                let _cm = compPk.add(", ")
+                            }
+                            firstPk = false
+                            let _snk = appendSnakeCaseC(tok.asStr(), edit compPk)
+                            tok.clear()
+                        }
+                        if b == 41 {
+                            break
+                        }
+                    } else {
+                        if b != 32 && b != 9 {
+                            let _ba = tok.addByte(b)
+                        }
+                    }
+                    pi = pi + 1
+                }
+                tok.free()
+                pbs.free()
+            }
+            atb.free()
+            ann = st.snNext.get(ann)
+        }
+    }
+    let _cs1 = createSql.add("CREATE TABLE IF NOT EXISTS ")
+    let _cs2 = createSql.add(tbl.asStr())
+    let _cs3 = createSql.add(" (")
+    var fl = st.snC.get(nd)
+    var idx: i64 = 0
+    while fl >= 0 {
+        if idx > 0 {
+            let _c1 = createSql.add(", ")
+            let _c2 = insCols.add(", ")
+            let _c3 = insPlace.add(", ")
+        }
+        var ftb = Text.new()
+        let _fa = appendSidSema(st, st.snA.get(fl), edit ftb)
+        var col = Text.new()
+        let _csn = appendSnakeCaseC(ftb.asStr(), edit col)
+        let _ic = insCols.add(col.asStr())
+        let _ip = insPlace.add("?")
+        let _ip2 = insPlace.addInt(idx + 1)
+        var cty = Text.new()
+        let _ct = cTypeFromSemaNode(st, st.snB.get(fl), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+        let cs = cty.asStr()
+        let _cd1 = createSql.add(col.asStr())
+        if strEq(cs, "i8") || strEq(cs, "i16") || strEq(cs, "i32") || strEq(cs, "i64") || strEq(cs, "u8") || strEq(cs, "u16") || strEq(cs, "u32") || strEq(cs, "u64") || strEq(cs, "bool") {
+            let _cd2 = createSql.add(" INTEGER")
+        } else {
+            if strEq(cs, "f32") || strEq(cs, "f64") {
+                let _cd2 = createSql.add(" REAL")
+            } else {
+                let _cd2 = createSql.add(" TEXT")
+            }
+        }
+        let limNd = st.snD.get(fl)
+        var isPk = false
+        var isUniq = false
+        if limNd >= 0 {
+            var ann = st.snD.get(limNd)
+            while ann >= 0 {
+                var atb = Text.new()
+                let _aa = appendSidSema(st, st.snA.get(ann), edit atb)
+                if strEq(atb.asStr(), "@key") && compPk.len() == 0 {
+                    isPk = true
+                }
+                if strEq(atb.asStr(), "@unique") {
+                    isUniq = true
+                }
+                if strStartsWith(atb.asStr(), "@foreign(") {
+                    var fkRec = Text.new()
+                    var fkCol = Text.new()
+                    var fkDel = Text.new()
+                    let fbs = Bytes.new()
+                    fbs.addStr(atb.asStr())
+                    var fi: i64 = 9
+                    var dotAt: i64 = -1
+                    while fi < fbs.len() && fbs.get(fi) != 41 && fbs.get(fi) != 44 {
+                        let ch = fbs.get(fi)
+                        if ch == 46 {
+                            dotAt = fi
+                        } else {
+                            if ch != 32 && ch != 9 {
+                                if dotAt < 0 {
+                                    let _a = fkRec.addByte(ch)
+                                } else {
+                                    let _b = fkCol.addByte(ch)
+                                }
+                            }
+                        }
+                        fi = fi + 1
+                    }
+                    fbs.free()
+                    if strContains(atb.asStr(), "cascade") {
+                        let _d = fkDel.add(" ON DELETE CASCADE")
+                    } else {
+                        if strContains(atb.asStr(), "restrict") {
+                            let _d = fkDel.add(" ON DELETE RESTRICT")
+                        } else {
+                            if strContains(atb.asStr(), "setNull") {
+                                let _d = fkDel.add(" ON DELETE SET NULL")
+                            }
+                        }
+                    }
+                    if fkRec.len() > 0 && fkCol.len() > 0 {
+                        if fkDefs.len() > 0 {
+                            let _cm = fkDefs.add(", ")
+                        }
+                        let _1 = fkDefs.add("FOREIGN KEY (")
+                        let _2 = fkDefs.add(col.asStr())
+                        let _3 = fkDefs.add(") REFERENCES ")
+                        let _4 = appendSnakeCaseC(fkRec.asStr(), edit fkDefs)
+                        let _5 = fkDefs.add("(")
+                        let _6 = appendSnakeCaseC(fkCol.asStr(), edit fkDefs)
+                        let _7 = fkDefs.add(")")
+                        let _8 = fkDefs.add(fkDel.asStr())
+                    }
+                    fkRec.free()
+                    fkCol.free()
+                    fkDel.free()
+                }
+                atb.free()
+                ann = st.snNext.get(ann)
+            }
+        }
+        if isPk {
+            let _pk = createSql.add(" PRIMARY KEY")
+        }
+        if isUniq {
+            let _uq = createSql.add(" UNIQUE")
+        }
+        let tyNd = st.snB.get(fl)
+        if tyNd >= 0 && st.snC.get(tyNd) == 0 {
+            let _nn = createSql.add(" NOT NULL")
+        }
+        let fFlags = st.snC.get(fl)
+        let hasLimDb = ((fFlags / 4) % 2) != 0
+        if hasLimDb && limNd >= 0 {
+            var loDb = Text.new()
+            var hiDb = Text.new()
+            let okLoDb = evalConstLimitStrC(st, st.snA.get(limNd), edit loDb)
+            let okHiDb = evalConstLimitStrC(st, st.snB.get(limNd), edit hiDb)
+            if okLoDb && okHiDb {
+                if strEq(cs, "i8") || strEq(cs, "i16") || strEq(cs, "i32") || strEq(cs, "i64") || strEq(cs, "u8") || strEq(cs, "u16") || strEq(cs, "u32") || strEq(cs, "u64") || strEq(cs, "f32") || strEq(cs, "f64") {
+                    let _ck1 = createSql.add(" CHECK (")
+                    let _ck2 = createSql.add(col.asStr())
+                    let _ck3 = createSql.add(" >= ")
+                    let _ck4 = createSql.add(loDb.asStr())
+                    let _ck5 = createSql.add(" AND ")
+                    let _ck6 = createSql.add(col.asStr())
+                    let _ck7 = createSql.add(" <= ")
+                    let _ck8 = createSql.add(hiDb.asStr())
+                    let _ck9 = createSql.add(")")
+                } else {
+                    let _ck1 = createSql.add(" CHECK (length(")
+                    let _ck2 = createSql.add(col.asStr())
+                    let _ck3 = createSql.add(") >= ")
+                    let _ck4 = createSql.add(loDb.asStr())
+                    let _ck5 = createSql.add(" AND length(")
+                    let _ck6 = createSql.add(col.asStr())
+                    let _ck7 = createSql.add(") <= ")
+                    let _ck8 = createSql.add(hiDb.asStr())
+                    let _ck9 = createSql.add(")")
+                }
+            }
+            loDb.free()
+            hiDb.free()
+        }
+        ftb.free()
+        col.free()
+        cty.free()
+        idx = idx + 1
+        fl = st.snNext.get(fl)
+    }
+    if compPk.len() > 0 {
+        let _pk1 = createSql.add(", PRIMARY KEY (")
+        let _pk2 = createSql.add(compPk.asStr())
+        let _pk3 = createSql.add(")")
+    }
+    if fkDefs.len() > 0 {
+        let _fk1 = createSql.add(", ")
+        let _fk2 = createSql.add(fkDefs.asStr())
+    }
+    compPk.free()
+    fkDefs.free()
+    let _cs4 = createSql.add(")")
+    let _m1 = g.out.add("MULK_UNUSED static inline int64_t mulk_db_migrate_")
+    let _m2 = g.out.add(recName)
+    let _m3 = g.out.addLine("(int64_t conn) {")
+    let _m4 = g.out.add("    int64_t rc = mulk_db_exec(conn, ")
+    let _m5 = appendCQuotedStr(createSql.asStr(), edit g.out)
+    let _m6 = g.out.addLine(");\n    if (rc < 0) return rc;")
+    if hasOutbox {
+        let _ob = g.out.addLine("    rc = mulk_db_exec(conn, \"CREATE TABLE IF NOT EXISTS _mulk_outbox (key TEXT, value TEXT, amount INT)\");\n    if (rc < 0) return rc;")
+    }
+    let _m7 = g.out.addLine("    return 0;\n}\n")
+    var insSql = Text.new()
+    let _is1 = insSql.add("INSERT INTO ")
+    let _is2 = insSql.add(tbl.asStr())
+    let _is3 = insSql.add(" (")
+    let _is4 = insSql.add(insCols.asStr())
+    let _is5 = insSql.add(") VALUES (")
+    let _is6 = insSql.add(insPlace.asStr())
+    let _is7 = insSql.add(")")
+    let _in1 = g.out.add("MULK_UNUSED static inline int64_t mulk_db_insert_")
+    let _in2 = g.out.add(recName)
+    let _in3 = g.out.add("(int64_t conn, const ")
+    let _in4 = g.out.add(recName)
+    let _in5 = g.out.addLine("* row) {")
+    let _in6 = g.out.add("    if (!row) return -1;\n    int64_t st = mulk_db_prep_query(conn, ")
+    let _in7 = appendCQuotedStr(insSql.asStr(), edit g.out)
+    let _in8 = g.out.addLine(");\n    if (st < 0) return -1;")
+    fl = st.snC.get(nd)
+    var pos1: i64 = 1
+    while fl >= 0 {
+        var ftb = Text.new()
+        let _fa = appendSidSema(st, st.snA.get(fl), edit ftb)
+        var cty = Text.new()
+        let _ct = cTypeFromSemaNode(st, st.snB.get(fl), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+        let cs = cty.asStr()
+        if strEq(cs, "i8") || strEq(cs, "i16") || strEq(cs, "i32") || strEq(cs, "i64") || strEq(cs, "u8") || strEq(cs, "u16") || strEq(cs, "u32") || strEq(cs, "u64") || strEq(cs, "bool") {
+            let _b1 = g.out.add("    mulk_db_bind_i64(st, ")
+            let _b2 = g.out.addInt(pos1)
+            let _b3 = g.out.add(", (int64_t)row->")
+            let _b4 = appendCSafeField(ftb.asStr(), edit g.out)
+            let _b5 = g.out.addLine(");")
+        } else {
+            if strEq(cs, "f32") || strEq(cs, "f64") {
+                let _b1 = g.out.add("    mulk_db_bind_f64(st, ")
+                let _b2 = g.out.addInt(pos1)
+                let _b3 = g.out.add(", (double)row->")
+                let _b4 = appendCSafeField(ftb.asStr(), edit g.out)
+                let _b5 = g.out.addLine(");")
+            } else {
+                if strStartsWith(cs, "Named:") {
+                    var en = Text.new()
+                    let _ex = extractBracketInnerC(cs, 0, edit en)
+                    // strip Named: prefix
+                    var enReal = Text.new()
+                    let bs = Bytes.new()
+                    bs.addStr(cs)
+                    var bi: i64 = 6
+                    while bi < bs.len() {
+                        let _ba = enReal.addByte(bs.get(bi))
+                        bi = bi + 1
+                    }
+                    bs.free()
+                    if g.enumNames.has(enReal.asStr()) && !g.payloadEnums.has(enReal.asStr()) {
+                        let _b1 = g.out.add("    mulk_db_bind_i64(st, ")
+                        let _b2 = g.out.addInt(pos1)
+                        let _b3 = g.out.add(", (int64_t)row->")
+                        let _b4 = appendCSafeField(ftb.asStr(), edit g.out)
+                        let _b5 = g.out.addLine(");")
+                    } else {
+                        let _b1 = g.out.add("    mulk_db_bind_str(st, ")
+                        let _b2 = g.out.addInt(pos1)
+                        let _b3 = g.out.addLine(", \"\");")
+                    }
+                    enReal.free()
+                    en.free()
+                } else {
+                    let _b1 = g.out.add("    mulk_db_bind_str(st, ")
+                    let _b2 = g.out.addInt(pos1)
+                    let _b3 = g.out.add(", row->")
+                    let _b4 = appendCSafeField(ftb.asStr(), edit g.out)
+                    let _b5 = g.out.addLine(");")
+                }
+            }
+        }
+        ftb.free()
+        cty.free()
+        pos1 = pos1 + 1
+        fl = st.snNext.get(fl)
+    }
+    let _in9 = g.out.addLine("    int64_t rc = mulk_db_step(st);\n    mulk_db_finish(st);\n    return (rc >= 0) ? 0 : -1;\n}\n")
+    let _hy1 = g.out.add("MULK_UNUSED static inline MulkOpt_")
+    let _hy2 = g.out.add(recName)
+    let _hy3 = g.out.add(" mulk_db_hydrate_")
+    let _hy4 = g.out.add(recName)
+    let _hy5 = g.out.add("(int64_t st) {\n    MulkOpt_")
+    let _hy6 = g.out.add(recName)
+    let _hy7 = g.out.addLine(" out = {0};\n    if (st < 0) return out;\n    if (mulk_db_step(st) == 1) {\n        out.has_value = true;")
+    fl = st.snC.get(nd)
+    var colIdx: i64 = 0
+    while fl >= 0 {
+        var ftb = Text.new()
+        let _fa = appendSidSema(st, st.snA.get(fl), edit ftb)
+        var cty = Text.new()
+        let _ct = cTypeFromSemaNode(st, st.snB.get(fl), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+        let cs = cty.asStr()
+        if strEq(cs, "bool") {
+            let _c1 = g.out.add("        out.value.")
+            let _c2 = appendCSafeField(ftb.asStr(), edit g.out)
+            let _c3 = g.out.add(" = (mulk_db_col_i64(st, ")
+            let _c4 = g.out.addInt(colIdx)
+            let _c5 = g.out.addLine(") != 0);")
+        } else {
+            if strEq(cs, "i8") || strEq(cs, "i16") || strEq(cs, "i32") || strEq(cs, "i64") || strEq(cs, "u8") || strEq(cs, "u16") || strEq(cs, "u32") || strEq(cs, "u64") {
+                let _c1 = g.out.add("        out.value.")
+                let _c2 = appendCSafeField(ftb.asStr(), edit g.out)
+                let _c3 = g.out.add(" = mulk_db_col_i64(st, ")
+                let _c4 = g.out.addInt(colIdx)
+                let _c5 = g.out.addLine(");")
+            } else {
+                if strEq(cs, "f32") || strEq(cs, "f64") {
+                    let _c1 = g.out.add("        out.value.")
+                    let _c2 = appendCSafeField(ftb.asStr(), edit g.out)
+                    let _c3 = g.out.add(" = mulk_db_col_f64(st, ")
+                    let _c4 = g.out.addInt(colIdx)
+                    let _c5 = g.out.addLine(");")
+                } else {
+                    if !strStartsWith(cs, "Named:") {
+                        let _c1 = g.out.add("        out.value.")
+                        let _c2 = appendCSafeField(ftb.asStr(), edit g.out)
+                        let _c3 = g.out.add(" = mulk_db_col_str(st, ")
+                        let _c4 = g.out.addInt(colIdx)
+                        let _c5 = g.out.addLine(");")
+                    }
+                }
+            }
+        }
+        ftb.free()
+        cty.free()
+        colIdx = colIdx + 1
+        fl = st.snNext.get(fl)
+    }
+    let _hy8 = g.out.addLine("    }\n    mulk_db_finish(st);\n    return out;\n}\n")
+    tbl.free()
+    createSql.free()
+    insCols.free()
+    insPlace.free()
+    insSql.free()
+    return 0
+}
+
+/// Emits C23 `typedef struct <Rec>` + `MulkOpt_<Rec>` + schema/DB helpers into `g.out`.
+func emitCRecordNode(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let _s1 = g.out.add("typedef struct ")
+    let _s2 = g.out.add(recName)
+    let _s3 = g.out.addLine(" {")
+    var fl = st.snC.get(nd)
+    while fl >= 0 {
+        var ftb = Text.new()
+        let _fa = appendSidSema(st, st.snA.get(fl), edit ftb)
+        var cty = Text.new()
+        var ctyC = Text.new()
+        let _ct = cTypeFromSemaNode(st, st.snB.get(fl), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+        let _cc = appendCTypeAsC(cty.asStr(), edit ctyC)
+        let _f1 = g.out.add("    ")
+        let _f2 = g.out.add(ctyC.asStr())
+        let _f3 = g.out.add(" ")
+        let _f4 = appendCSafeField(ftb.asStr(), edit g.out)
+        let _f5 = g.out.addLine(";")
+        ftb.free()
+        cty.free()
+        ctyC.free()
+        fl = st.snNext.get(fl)
+    }
+    let _s4 = g.out.add("} ")
+    let _s5 = g.out.add(recName)
+    let _s6 = g.out.addLine(";\n")
+    let _o1 = g.out.add("typedef struct MulkOpt_")
+    let _o2 = g.out.add(recName)
+    let _o3 = g.out.add(" { bool has_value; ")
+    let _o4 = g.out.add(recName)
+    let _o5 = g.out.add(" value; } MulkOpt_")
+    let _o6 = g.out.add(recName)
+    let _o7 = g.out.addLine(";")
+    let _u1 = g.out.add("MULK_UNUSED static inline ")
+    let _u2 = g.out.add(recName)
+    let _u3 = g.out.add(" mulk_unwrap_or_")
+    let _u4 = g.out.add(recName)
+    let _u5 = g.out.add("(MulkOpt_")
+    let _u6 = g.out.add(recName)
+    let _u7 = g.out.add(" o, ")
+    let _u8 = g.out.add(recName)
+    let _u9 = g.out.addLine(" fb) { return o.has_value ? o.value : fb; }\n")
+    let _sc = emitRecordSchemaFuncsC(st, edit g, recName, nd)
+    if st.snB.get(nd) == 1 {
+        let _db = emitRecordDbFuncsC(st, edit g, recName, nd)
+    }
+    return 0
+}
+
+/// Resolves function `fi` C signature (`retC`, `paramsC`), registers parameter metadata in `g`, and writes `outRetC`/`outParamsC`.
+func resolveFuncSigC(read st: SemaCtx, edit g: CGenCtx, fi: i64, edit outRetC: TextBuf, edit outParamsC: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _pclr = popVarTypesScopeC(edit g, 0)
+    var vt = g.varTypes
+    let _vtc = vt.clear()
+    g.varTypes = vt
+    var vu = g.varUnits
+    let _vuc = vu.clear()
+    g.varUnits = vu
+    var aev = g.activeEditVars
+    let _aec = aev.clear()
+    g.activeEditVars = aev
+    var fnName = Text.new()
+    let _fn2 = appendSidSema(st, st.fnNameSid.get(fi), edit fnName)
+    var atp = g.activeTparams
+    let _atpc = atp.clear()
+    g.activeTparams = atp
+    let meta = st.fnMetaNd.get(fi)
+    var pmHead: i64 = -1
+    var retNd: i64 = -1
+    if meta >= 0 {
+        pmHead = st.snA.get(meta)
+        retNd = st.snB.get(meta)
+        let aux1 = st.snD.get(meta)
+        if aux1 >= 0 {
+            var tp = st.snA.get(aux1)
+            while tp >= 0 {
+                var ttb = Text.new()
+                let _ta = appendSidSema(st, st.snA.get(tp), edit ttb)
+                var atp2 = g.activeTparams
+                let _ta2 = atp2.add(ttb.asStr())
+                g.activeTparams = atp2
+                ttb.free()
+                tp = st.snNext.get(tp)
+            }
+        }
+    }
+    var crc = g.curReturnC
+    crc.clear()
+    let thrKey = fnName.asStr()
+    if g.funcThrows.has(thrKey) {
+        let info = g.funcThrows.getOr(thrKey, "")
+        // Format: structName|valCType
+        let bs = Bytes.new()
+        bs.addStr(info)
+        var bar: i64 = 0
+        while bar < bs.len() && bs.get(bar) != 124 {
+            let _a = outRetC.addByte(bs.get(bar))
+            bar = bar + 1
+        }
+        var cth = g.curThrowsStruct
+        cth.clear()
+        let _cs = cth.add(outRetC.asStr())
+        g.curThrowsStruct = cth
+        var ctv = g.curThrowsValC
+        ctv.clear()
+        var j = bar + 1
+        while j < bs.len() {
+            let _b = ctv.addByte(bs.get(j))
+            j = j + 1
+        }
+        let _cr = crc.add(ctv.asStr())
+        g.curThrowsValC = ctv
+        bs.free()
+    } else {
+        var cth = g.curThrowsStruct
+        cth.clear()
+        g.curThrowsStruct = cth
+        var ctv = g.curThrowsValC
+        ctv.clear()
+        g.curThrowsValC = ctv
+        if retNd >= 0 {
+            var rcty = Text.new()
+            let _rc = cTypeFromSemaNode(st, retNd, g.activeTparams, g.tparamSubst, g.recordSet, false, edit rcty)
+            let _cr = crc.add(rcty.asStr())
+            let _ac = appendCTypeAsC(rcty.asStr(), edit outRetC)
+            rcty.free()
+        } else {
+            let _av = outRetC.add("void")
+        }
+    }
+    g.curReturnC = crc
+    var pm = pmHead
+    var firstP = true
+    while pm >= 0 {
+        if !firstP {
+            let _cm = outParamsC.add(", ")
+        }
+        firstP = false
+        let mode = st.snA.get(pm)
+        var pName = Text.new()
+        let _pa = appendSidSema(st, st.snC.get(pm), edit pName)
+        var pCty = Text.new()
+        let pTyNd = st.snD.get(pm)
+        let _pc = cTypeFromSemaNode(st, pTyNd, g.activeTparams, g.tparamSubst, g.recordSet, false, edit pCty)
+        let _e1 = ensureContainerCtxC(edit g, pCty.asStr())
+        let _vts = setVarTypeC(edit g, pName.asStr(), pCty.asStr())
+        if pTyNd >= 0 && st.snKind.get(pTyNd) == 10 {
+            var utb = Text.new()
+            let _ua = appendSidSema(st, st.snA.get(pTyNd), edit utb)
+            if isAffineTempUnitC(utb.asStr()) {
+                var vu2 = g.varUnits
+                let _vus = vu2.set(pName.asStr(), utb.asStr())
+                g.varUnits = vu2
+            }
+            utb.free()
+        }
+        var pC = Text.new()
+        let _ac = appendCTypeAsC(pCty.asStr(), edit pC)
+        let _mu = outParamsC.add("MULK_UNUSED ")
+        let _ap = outParamsC.add(pC.asStr())
+        if mode == 2 && !strStartsWith(pCty.asStr(), "FixedArray<") {
+            let _star = outParamsC.add("*")
+            var aev2 = g.activeEditVars
+            let _aea = aev2.add(pName.asStr())
+            g.activeEditVars = aev2
+        }
+        let _sp = outParamsC.add(" ")
+        let _pn = appendCSafeVar(pName.asStr(), edit outParamsC)
+        pName.free()
+        pCty.free()
+        pC.free()
+        pm = st.snNext.get(pm)
+    }
+    if firstP {
+        let _vd = outParamsC.add("void")
+    }
+    fnName.free()
+    return 0
+}

@@ -1,6 +1,6 @@
 import time
 
-N = 200
+N = 400
 period = 0.0005
 t0 = time.perf_counter_ns()
 next_t = t0 + 500_000

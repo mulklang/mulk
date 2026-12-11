@@ -18,11 +18,11 @@ jobs:
 
       - name: Shell script syntax & ShellCheck audit
         run: |
-          for s in scripts/*.sh .githooks/pre-push examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh; do
+          for s in scripts/*.sh .githooks/pre-push examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh benchmarks/lang-suite/run_linux_x86_64.sh; do
             bash -n "$s"
           done
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S warning scripts/*.sh .githooks/pre-push examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh
+            shellcheck -S warning scripts/*.sh .githooks/pre-push examples/guarantee_rover/verify.sh benchmarks/ros2-vs-mulk/run_linux_rt_bench.sh benchmarks/lang-suite/run_linux_x86_64.sh
           fi
 
       - name: Cargo Clippy (-D warnings across workspace + all targets)
@@ -60,7 +60,13 @@ jobs:
           fi
           rm -f /tmp/san_probe
 
+      - name: Install SPIR-V tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y spirv-tools
+
       - name: Run full 9-phase Mulk Deep CI pipeline
+        env:
+          MULK_REQUIRE_SPIRV_VAL: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           chmod +x scripts/ci-deep.sh
           ./scripts/ci-deep.sh --ci

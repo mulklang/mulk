@@ -59,6 +59,8 @@
 ] @constant.builtin
 
 (attribute) @attribute
+((line_comment) @comment.documentation
+ (#match? @comment.documentation "^///|^//!"))
 (line_comment) @comment
 (block_comment) @comment
 (string_literal) @string
@@ -77,3 +79,6 @@
 
 ((identifier) @type.builtin
  (#match? @type.builtin "^(Own|List|Map|Set|TextBuf|Bytes|Lock|ReadWrite|Atomic|Option|Result|TempC|TempF|DeltaC|Kelvin|Muid|Uuid|StaticArena|Channel|Tensor)$"))
+
+((identifier) @function.builtin
+ (#match? @function.builtin "^(rtTicks|rtP99JitterNs|rtElapsedNs|rtOverruns|rtLastJitterNs|withinOk|raceWinner|raceCancelled|superviseRestarts|lockMemory|unlockMemory|setFifoPriority|pinCpu|sha3Digest256Hex|fips202SelfTest|mlkem768SelfTest|mlkem768DeriveShared|mldsa65SelfTest|mldsa65SignVerify|mldsa65SignDigest|ctSelect|aeadSeal|declassify)$"))

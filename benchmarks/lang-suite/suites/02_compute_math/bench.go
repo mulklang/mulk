@@ -47,10 +47,13 @@ func matmulTrace(n int) float64 {
 }
 
 func main() {
-	primes := countPrimes(250000)
+	var primes int64
 	var matAcc float64
-	for rep := 0; rep < 12; rep++ {
-		matAcc += matmulTrace(160)
+	for round := int64(0); round < 24; round++ {
+		primes += countPrimes(250000 + round)
+		for rep := 0; rep < 12; rep++ {
+			matAcc += matmulTrace(160)
+		}
 	}
 	check := primes
 	if matAcc > 1000.0 {

@@ -45,10 +45,13 @@ static double matmul_trace(int64_t n) {
 }
 
 int main(void) {
-    int64_t primes = count_primes(250000);
+    int64_t primes = 0;
     double mat_acc = 0.0;
-    for (int64_t rep = 0; rep < 12; ++rep) {
-        mat_acc += matmul_trace(160);
+    for (int64_t round = 0; round < 24; ++round) {
+        primes += count_primes(250000 + round);
+        for (int64_t rep = 0; rep < 12; ++rep) {
+            mat_acc += matmul_trace(160);
+        }
     }
     int64_t check = primes + ((mat_acc > 1000.0) ? 1 : 0);
     printf("BENCH sum=%lld\n", (long long)check);

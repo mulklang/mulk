@@ -133,7 +133,7 @@ static int parse_payload(const char* s, int64_t* uid, char* role, size_t rcap, i
 
 int main(void) {
     const char* payload = "{\"user\":{\"id\":42,\"role\":\"admin\",\"active\":true,\"tier\":\"enterprise\"},\"meta\":{\"region\":\"us-east-1\",\"retries\":3},\"tags\":[\"prod\",\"mlk\"]}";
-    const int64_t iters = 25000;
+    const int64_t iters = 2500000;
     uint64_t t0 = now_ns();
     volatile int64_t acc = 0;
     for (int64_t i = 0; i < iters; ++i) {

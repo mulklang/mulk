@@ -50,8 +50,30 @@ MULK_NET_UNUSED static inline size_t mulk_b64url_encode(
     const uint8_t* in, size_t len, char* out, size_t cap
 ) {
     static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    size_t pos = 0;
-    for (size_t i = 0; i < len; i += 3u) {
+    if (cap == 0u) return 0u;
+    size_t pos = 0u;
+    size_t i = 0u;
+    if (((len / 3u) * 4u + 5u) <= cap) {
+        for (; i + 3u <= len; i += 3u) {
+            uint32_t trip = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1u] << 8) | (uint32_t)in[i + 2u];
+            out[pos] = T[(trip >> 18) & 63u];
+            out[pos + 1u] = T[(trip >> 12) & 63u];
+            out[pos + 2u] = T[(trip >> 6) & 63u];
+            out[pos + 3u] = T[trip & 63u];
+            pos += 4u;
+        }
+        if (i < len) {
+            uint32_t a = in[i];
+            uint32_t b = (i + 1u < len) ? in[i + 1u] : 0u;
+            uint32_t trip = (a << 16) | (b << 8);
+            out[pos++] = T[(trip >> 18) & 63u];
+            out[pos++] = T[(trip >> 12) & 63u];
+            if (i + 1u < len) out[pos++] = T[(trip >> 6) & 63u];
+        }
+        out[pos] = '\0';
+        return pos;
+    }
+    for (; i < len; i += 3u) {
         uint32_t a = in[i];
         uint32_t b = (i + 1u < len) ? in[i + 1u] : 0u;
         uint32_t c = (i + 2u < len) ? in[i + 2u] : 0u;
@@ -66,6 +88,13 @@ MULK_NET_UNUSED static inline size_t mulk_b64url_encode(
     return pos;
 }
 
+typedef struct {
+    size_t slot_idx;
+    char slots[4][1024];
+} MulkJwtTls;
+
+MULK_NET_UNUSED static _Thread_local MulkJwtTls mulk_jwt_tls = {0u, {{0}}};
+
 /* Genuine cryptographic RFC 7519 HMAC-SHA256 JWT verifier */
 MULK_NET_UNUSED static inline int64_t mulk_auth_verify_bearer_hs256(
     const char* token, const char* secret_key
@@ -74,15 +103,25 @@ MULK_NET_UNUSED static inline int64_t mulk_auth_verify_bearer_hs256(
     size_t klen = strlen(secret_key);
     if (klen == 0) return 0;
 
-    const char* dot1 = strchr(token, '.');
-    if (!dot1 || dot1 == token) return 0;
-    const char* dot2 = strchr(dot1 + 1, '.');
-    if (!dot2 || dot2 == dot1 + 1) return 0;
-    if (strchr(dot2 + 1, '.') != NULL) return 0;
+    const char* dot1 = NULL;
+    const char* dot2 = NULL;
+    const char* p = token;
+    for (; *p; ++p) {
+        if (*p == '.') {
+            if (!dot1) {
+                dot1 = p;
+            } else if (!dot2) {
+                dot2 = p;
+            } else {
+                return 0;
+            }
+        }
+    }
+    if (!dot1 || dot1 == token || !dot2 || dot2 == dot1 + 1) return 0;
 
     size_t signing_len = (size_t)(dot2 - token);
     const char* sig_b64 = dot2 + 1;
-    size_t sig_b64_len = strlen(sig_b64);
+    size_t sig_b64_len = (size_t)(p - sig_b64);
     uint8_t sig_bytes[36];
     int64_t decoded_len = mulk_b64url_decode(sig_b64, sig_b64_len, sig_bytes, sizeof(sig_bytes));
     if (decoded_len != 32) return 0;
@@ -95,10 +134,9 @@ MULK_NET_UNUSED static inline int64_t mulk_auth_verify_bearer_hs256(
 MULK_NET_UNUSED static inline const char* mulk_auth_sign_jwt_hs256(
     const char* header_json, const char* payload_json, const char* secret_key
 ) {
-    static _Thread_local char token_slots[4][1024];
-    static _Thread_local size_t slot_idx = 0;
-    char* out = token_slots[slot_idx];
-    slot_idx = (slot_idx + 1u) % 4u;
+    MulkJwtTls* tls = &mulk_jwt_tls;
+    char* out = tls->slots[tls->slot_idx];
+    tls->slot_idx = (tls->slot_idx + 1u) & 3u;
     out[0] = '\0';
     if (!header_json || !payload_json || !secret_key) return out;
 

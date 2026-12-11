@@ -34,7 +34,7 @@ Doc comments are Markdown. `mulk doc` renders them, `mulk-lsp` shows them on hov
 | `# Example` | Almost always: a complete program in a ` ```mulk ` block | Checked by `mulk doc --test` |
 
 4. **Do not repeat the signature in prose.** Capabilities (`allow:`), memory policy, timing budgets and `secret` markers are rendered from the code by `mulk doc`, so they can never drift.
-5. **Examples are complete modules** (`module demo.x`, imports, then `func` or `test` items). `mulk doc --test` type-checks every ` ```mulk ` and bare ` ``` ` block in an `# Example` section. Tag a block ` ```mulk,ignore ` or ` ```text ` to skip it.
+5. **Examples are complete modules** (`module demo.x`, imports, then `func` or `test` items). `mulk doc --test` type-checks every ` ```mulk `, ` ```mlk ` and bare ` ``` ` block in an `# Example` section. Tag a block ` ```mulk,ignore ` or ` ```text ` to skip it.
 
 ## 2. Identifiers, Keywords & Literals
 

@@ -42,10 +42,13 @@ fn matmul_trace(n: usize) -> f64 {
 }
 
 fn main() {
-    let primes = count_primes(250000);
+    let mut primes = 0i64;
     let mut mat_acc = 0.0f64;
-    for _ in 0..12 {
-        mat_acc += matmul_trace(160);
+    for round in 0..24i64 {
+        primes += count_primes(250000 + round);
+        for _ in 0..12 {
+            mat_acc += matmul_trace(160);
+        }
     }
     let check = primes + if mat_acc > 1000.0 { 1 } else { 0 };
     println!("BENCH sum={check}");

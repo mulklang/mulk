@@ -1,0 +1,59 @@
+name: Publish VS Code Extension (mulk-lang)
+
+on:
+  push:
+    tags:
+      - "vscode-v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Package .vsix without publishing to marketplaces"
+        type: boolean
+        default: true
+
+jobs:
+  package-and-publish:
+    runs-on: ubuntu-latest
+    env:
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify extension manifest and package .vsix
+        working-directory: editors/vscode-mulk
+        run: |
+          EXT_VER="$(node -p "require('./package.json').version")"
+          echo "Packaging mulk-lang version $EXT_VER"
+          if [[ "${GITHUB_REF_NAME:-}" == vscode-v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#vscode-v}"
+            if [ "$TAG_VER" != "$EXT_VER" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match package.json version $EXT_VER" >&2
+              exit 1
+            fi
+          fi
+          npx --yes @vscode/vsce package --out "mulk-lang-${EXT_VER}.vsix"
+
+      - name: Upload packaged .vsix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mulk-lang-vsix
+          path: editors/vscode-mulk/mulk-lang-*.vsix
+
+      - name: Publish to VS Code Marketplace (requires VSCE_PAT secret)
+        if: inputs.dry_run != true && env.VSCE_PAT != ''
+        working-directory: editors/vscode-mulk
+        run: |
+          EXT_VER="$(node -p "require('./package.json').version")"
+          npx --yes @vscode/vsce publish --packagePath "mulk-lang-${EXT_VER}.vsix" -p "$VSCE_PAT"
+
+      - name: Publish to Open VSX Registry (requires OVSX_PAT secret)
+        if: inputs.dry_run != true && env.OVSX_PAT != ''
+        working-directory: editors/vscode-mulk
+        run: |
+          EXT_VER="$(node -p "require('./package.json').version")"
+          npx --yes ovsx publish "mulk-lang-${EXT_VER}.vsix" -p "$OVSX_PAT"

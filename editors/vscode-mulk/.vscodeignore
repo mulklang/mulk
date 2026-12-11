@@ -1,0 +1,6 @@
+*.vsix
+*.log
+.DS_Store
+node_modules/**
+.mulk-cache/**
+.git/**

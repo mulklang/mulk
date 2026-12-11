@@ -13,7 +13,7 @@ func main() {
 	hdr := []byte(`{"alg":"HS256","typ":"JWT"}`)
 	pay := []byte(`{"sub":"u1","role":"admin","exp":4102444800}`)
 	key := []byte("bench-hmac-secret-key-2026")
-	const iters = 10000
+	const iters = 400000
 	t0 := time.Now()
 	var acc int64
 	for i := 0; i < iters; i++ {

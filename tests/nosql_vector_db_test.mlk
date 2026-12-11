@@ -86,7 +86,8 @@ test "Native VectorDB cosine/l2/dot search, metadata filtering, Int8 quant & MVE
     assert(strContains(vecGetMeta(col, idC), "finance"))
     assertEq(vecQuantizeI8("1.0,0.5,-0.5,0.0", 4), 127 + 63 - 63)
     // Save & reload binary MVEC1 snapshot
-    let snapPath = "/tmp/mulk_test_vdb.mvec"
+    // Relative to the working directory so concurrent runs (e.g. `mulk selfhost` run parity) do not share one file.
+    let snapPath = "mulk_test_vdb.mvec"
     let _ = deleteFile(snapPath)
     assertEq(vecSaveSnapshot(col, snapPath), 3)
     assertEq(vecDelete(col, idA), 1)

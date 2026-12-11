@@ -10,7 +10,7 @@ if os.path.exists(path):
 
 t0 = time.perf_counter_ns()
 acc = 0
-for _ in range(400):
+for _ in range(2800):
     with open(path, "wb") as f:
         f.write(payload)
     with open(path, "rb") as f:
@@ -21,5 +21,5 @@ for _ in range(400):
 dt = time.perf_counter_ns() - t0
 if os.path.exists(path):
     os.remove(path)
-ops = 400.0 * 1e9 / max(dt, 1)
+ops = 2800.0 * 1e9 / max(dt, 1)
 print(f"BENCH ns={dt} val={ops:.1f} unit=files/s sum={acc}")

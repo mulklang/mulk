@@ -7,7 +7,7 @@ import (
 )
 
 func main() {
-	const N = 200
+	const N = 400
 	period := 500 * time.Microsecond
 	t0 := time.Now()
 	next := t0.Add(period)

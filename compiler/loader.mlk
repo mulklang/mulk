@@ -1,0 +1,841 @@
+//! `compiler.loader` — Pure-Mulk unbounded compiler I/O, arena buffers, manifest parser, and recursive project loader (`Stage-2.0`).
+//!
+//! Replaces fixed `1 MiB` / `2 MiB` C global buffers with growable heap `Text` / `List<TextBuf>` / `Set<str>`
+//! arenas, reads arbitrary-size `.mlk` and `Mulk.toml` files via chunked filesystem streaming,
+//! resolves workspace / `std.*` / `mulk.*` / `.mulk-cache/deps` imports transitively, and cleans
+//! all dynamic buffers deterministically via `always` blocks.
+module compiler.loader
+
+import std.fs.file.{fileExists, isDir, readFileChunk, writeFileStr, fsListDir}
+import std.core.str.{strLen, strEq, strStartsWith, strContains}
+import std.core.env.{envString}
+
+/// Parsed summary of a single workspace or stdlib module loaded during `Stage-2.0` traversal.
+record ModuleUnitSummary {
+    /// Zero-based sequential load index in the module graph.
+    moduleIndex: i64
+    /// Total byte length read into the dynamic `Text` arena.
+    byteLen: i64
+    /// Line count (`1 + '\n'` occurrences).
+    lineCount: i64
+    /// Number of non-virtual `import` directives scanned from this module.
+    importCount: i64
+}
+
+/// Returns `true` if byte `b` is a valid Mulk identifier character (`[A-Za-z0-9_]`).
+func isLoaderIdentByte(b: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    if b >= 97 && b <= 122 {
+        return true
+    }
+    if b >= 65 && b <= 90 {
+        return true
+    }
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    return b == 95
+}
+
+/// Reads an arbitrary-length file at `path` into a heap-allocated `Text` arena (zero 64 KiB / 1 MiB C cap).
+func readSourceUnbounded(path: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    let out = Text.new()
+    var offset: i64 = 0
+    while true {
+        let chunk = readFileChunk(path, offset)
+        let clen = strLen(chunk)
+        if clen <= 0 {
+            break
+        }
+        out.add(chunk)
+        offset = offset + clen
+        if clen < 65535 {
+            break
+        }
+    }
+    return out
+}
+
+/// Extracts byte range `[start, end)` from `src` into a new heap-allocated `Text` string.
+func sliceTextStage2(read src: TextBuf, start: i64, end: i64) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let out = Text.new()
+    let n = src.len()
+    var lo = start
+    var hi = end
+    if lo < 0 {
+        lo = 0
+    }
+    if hi > n {
+        hi = n
+    }
+    var i = lo
+    while i < hi {
+        out.addByte(src.byteAt(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Counts total lines (`1 + '\n'`) in unbounded source buffer `src`.
+func countTextLinesStage2(read src: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let n = src.len()
+    if n == 0 {
+        return 0
+    }
+    var lines: i64 = 1
+    var i: i64 = 0
+    while i < n {
+        if src.byteAt(i) == 10 {
+            lines = lines + 1
+        }
+        i = i + 1
+    }
+    return lines
+}
+
+/// Compares whether `src` at byte `pos` matches ASCII string literal `word` on identifier boundaries.
+func matchWordAtStage2(read src: TextBuf, pos: i64, word: str) -> bool
+    memory: heap
+    allow: []
+{
+    let wlen = strLen(word)
+    let slen = src.len()
+    if pos < 0 || pos + wlen > slen {
+        return false
+    }
+    if pos > 0 && isLoaderIdentByte(src.byteAt(pos - 1)) {
+        return false
+    }
+    if pos + wlen < slen && isLoaderIdentByte(src.byteAt(pos + wlen)) {
+        return false
+    }
+    let bs = Bytes.new()
+    bs.addStr(word)
+    var k: i64 = 0
+    var matched = true
+    while k < wlen {
+        if src.byteAt(pos + k) != bs.get(k) {
+            matched = false
+            break
+        }
+        k = k + 1
+    }
+    bs.free()
+    return matched
+}
+
+/// Extracts a quoted value (`key = "value"`) from TOML content `tomlSrc`, returning empty `Text` if absent.
+func extractTomlQuotedField(read tomlSrc: TextBuf, key: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let out = Text.new()
+    let n = tomlSrc.len()
+    var i: i64 = 0
+    while i < n {
+        if matchWordAtStage2(tomlSrc, i, key) {
+            var j = i + strLen(key)
+            while j < n && (tomlSrc.byteAt(j) == 32 || tomlSrc.byteAt(j) == 9) {
+                j = j + 1
+            }
+            if j < n && tomlSrc.byteAt(j) == 61 {
+                j = j + 1
+                while j < n && (tomlSrc.byteAt(j) == 32 || tomlSrc.byteAt(j) == 9) {
+                    j = j + 1
+                }
+                if j < n && tomlSrc.byteAt(j) == 34 {
+                    j = j + 1
+                    while j < n && tomlSrc.byteAt(j) != 34 && tomlSrc.byteAt(j) != 10 {
+                        out.addByte(tomlSrc.byteAt(j))
+                        j = j + 1
+                    }
+                    return out
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Parses `[package]` metadata (`name`, `edition`, `entry`) from `Mulk.toml` at `manifestPath`.
+func parseManifestSummary(manifestPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    let out = Text.new()
+    let src = readSourceUnbounded(manifestPath)
+    always {
+        src.free()
+    }
+    let pkg = extractTomlQuotedField(src, "name")
+    let ed = extractTomlQuotedField(src, "edition")
+    let ent = extractTomlQuotedField(src, "entry")
+    always {
+        pkg.free()
+        ed.free()
+        ent.free()
+    }
+    out.add(pkg.asStr())
+    out.add("|")
+    out.add(ed.asStr())
+    out.add("|")
+    out.add(ent.asStr())
+    return out
+}
+
+/// Strips filename suffix from `path`, returning parent directory (or `"."` if none).
+func pathParentDir(path: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let out = Text.new()
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(path)
+    let n = bs.len()
+    var end = n
+    while end > 0 && bs.get(end - 1) == 47 {
+        end = end - 1
+    }
+    var slashPos: i64 = -1
+    var i: i64 = 0
+    while i < end {
+        if bs.get(i) == 47 {
+            slashPos = i
+        }
+        i = i + 1
+    }
+    if slashPos < 0 {
+        out.add(".")
+        return out
+    }
+    if slashPos == 0 {
+        out.add("/")
+        return out
+    }
+    var k: i64 = 0
+    while k < slashPos {
+        out.addByte(bs.get(k))
+        k = k + 1
+    }
+    return out
+}
+
+/// Joins directory `dir` and relative path segment `child` cleanly (`/` separator).
+func joinPathStage2(dir: str, child: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let out = Text.new()
+    let dlen = strLen(dir)
+    if dlen == 0 || strEq(dir, ".") {
+        out.add(child)
+        return out
+    }
+    out.add(dir)
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(dir)
+    if bs.get(dlen - 1) != 47 {
+        out.add("/")
+    }
+    out.add(child)
+    return out
+}
+
+/// Locates workspace root by walking parent directories for `Mulk.toml` or `std/`.
+func findProjectRootStage2(entryPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    let cur = Text.new()
+    if isDir(entryPath) {
+        cur.add(entryPath)
+    } else {
+        let p = pathParentDir(entryPath)
+        cur.add(p.asStr())
+        p.free()
+    }
+    var steps: i64 = 0
+    while steps < 16 {
+        let mcand = joinPathStage2(cur.asStr(), "Mulk.toml")
+        let scand = joinPathStage2(cur.asStr(), "std")
+        let hasM = fileExists(mcand.asStr())
+        let hasS = isDir(scand.asStr())
+        mcand.free()
+        scand.free()
+        if hasM || hasS {
+            return cur
+        }
+        if strEq(cur.asStr(), ".") || strEq(cur.asStr(), "/") {
+            break
+        }
+        let nextDir = pathParentDir(cur.asStr())
+        let same = strEq(nextDir.asStr(), cur.asStr())
+        cur.clear()
+        cur.add(nextDir.asStr())
+        nextDir.free()
+        if same {
+            break
+        }
+        steps = steps + 1
+    }
+    cur.clear()
+    cur.add(".")
+    return cur
+}
+
+/// Scans `src` for `import ...` directives (skipping comments/strings/C headers/`hal.*`/`mulk.schema`), returning newline-separated dot-paths.
+func extractImportsStage2(read src: TextBuf) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let out = Text.new()
+    let n = src.len()
+    var i: i64 = 0
+    var inStr = false
+    var cmtDepth: i64 = 0
+    while i < n {
+        let b = src.byteAt(i)
+        if inStr {
+            if b == 92 && i + 1 < n {
+                i = i + 2
+                continue
+            }
+            if b == 34 {
+                inStr = false
+            }
+            i = i + 1
+            continue
+        }
+        if cmtDepth > 0 {
+            if b == 47 && i + 1 < n && src.byteAt(i + 1) == 42 {
+                cmtDepth = cmtDepth + 1
+                i = i + 2
+                continue
+            }
+            if b == 42 && i + 1 < n && src.byteAt(i + 1) == 47 {
+                cmtDepth = cmtDepth - 1
+                i = i + 2
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        if b == 47 && i + 1 < n {
+            let b1 = src.byteAt(i + 1)
+            if b1 == 47 {
+                i = i + 2
+                while i < n && src.byteAt(i) != 10 {
+                    i = i + 1
+                }
+                continue
+            }
+            if b1 == 42 {
+                cmtDepth = 1
+                i = i + 2
+                continue
+            }
+        }
+        if b == 34 {
+            inStr = true
+            i = i + 1
+            continue
+        }
+        if matchWordAtStage2(src, i, "import") {
+            var j = i + 6
+            while j < n && (src.byteAt(j) == 32 || src.byteAt(j) == 9) {
+                j = j + 1
+            }
+            // Skip `import c "..."` C header imports
+            if matchWordAtStage2(src, j, "c") {
+                var k = j + 1
+                while k < n && (src.byteAt(k) == 32 || src.byteAt(k) == 9) {
+                    k = k + 1
+                }
+                if k < n && src.byteAt(k) == 34 {
+                    i = k
+                    continue
+                }
+            }
+            let dotPath = Text.new()
+            while j < n {
+                let c = src.byteAt(j)
+                if isLoaderIdentByte(c) {
+                    dotPath.addByte(c)
+                    j = j + 1
+                } else {
+                    if c == 46 {
+                        if j + 1 < n && src.byteAt(j + 1) == 123 {
+                            break
+                        }
+                        dotPath.addByte(46)
+                        j = j + 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            let ps = dotPath.asStr()
+            if strLen(ps) > 0 && !strEq(ps, "hal") && !strStartsWith(ps, "hal.") && !strEq(ps, "mulk.schema") {
+                out.addLine(ps)
+            }
+            dotPath.free()
+            i = j
+            continue
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Converts a normalized dot-path (`mulk.*` mapped to `std.*`) to a slash-separated relative path inside `out`.
+func formatDotToSlash(dotPath: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    var skipPrefix: i64 = 0
+    if strStartsWith(dotPath, "mulk.") {
+        out.add("std/")
+        skipPrefix = 5
+    } else {
+        bs.addStr(dotPath)
+    }
+    if skipPrefix > 0 {
+        bs.addStr(dotPath)
+    }
+    var i = skipPrefix
+    let n = bs.len()
+    while i < n {
+        let b = bs.get(i)
+        if b == 46 {
+            out.addByte(47)
+        } else {
+            out.addByte(b)
+        }
+        i = i + 1
+    }
+    return out.len()
+}
+
+/// Lexicographical byte comparison between two strings (`< 0`, `0`, `> 0`) for sorted import ordering.
+func cmpPathStrLoader(a: str, b: str) -> i64
+    memory: heap
+    allow: []
+{
+    let ba = Bytes.new()
+    let bb = Bytes.new()
+    ba.addStr(a)
+    bb.addStr(b)
+    let na = ba.len()
+    let nb = bb.len()
+    var n = na
+    if nb < n {
+        n = nb
+    }
+    var res: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let ca = ba.get(i)
+        let cb = bb.get(i)
+        if ca != cb {
+            res = ca - cb
+            break
+        }
+        i = i + 1
+    }
+    if res == 0 {
+        res = na - nb
+    }
+    bb.free()
+    ba.free()
+    return res
+}
+
+/// Appends any matching `.mlk` files under directory `dirPath` into `outPaths` in sorted order (newline-separated).
+func collectDirMlkStage2(dirPath: str, edit outPaths: TextBuf) -> i64
+    memory: heap
+    allow: [fs]
+{
+    if !isDir(dirPath) {
+        return 0
+    }
+    let listing = fsListDir(dirPath)
+    let bs = Bytes.new()
+    let found: List<TextBuf> = List.new()
+    always {
+        bs.free()
+        var fi: i64 = 0
+        while fi < found.len() {
+            var item = found.get(fi)
+            let _ff = item.free()
+            fi = fi + 1
+        }
+        let _fl = found.free()
+    }
+    bs.addStr(listing)
+    let n = bs.len()
+    var i: i64 = 0
+    while i < n {
+        let name = Text.new()
+        while i < n && bs.get(i) != 10 && bs.get(i) != 13 {
+            name.addByte(bs.get(i))
+            i = i + 1
+        }
+        while i < n && (bs.get(i) == 10 || bs.get(i) == 13) {
+            i = i + 1
+        }
+        let nm = name.asStr()
+        let nl = strLen(nm)
+        if nl > 4 && strContains(nm, ".mlk") {
+            let tailCheck = name.len()
+            if tailCheck >= 4 && name.byteAt(tailCheck - 4) == 46 && name.byteAt(tailCheck - 3) == 109 && name.byteAt(tailCheck - 2) == 108 && name.byteAt(tailCheck - 1) == 107 {
+                let full = joinPathStage2(dirPath, nm)
+                if fileExists(full.asStr()) {
+                    let _fa = found.add(full)
+                } else {
+                    full.free()
+                }
+            }
+        }
+        name.free()
+    }
+    // Sort lexicographically to match stage0 `collect_mlk_in_dir` cross-platform ordering.
+    let order: List<i64> = List.new()
+    always {
+        let _ol = order.free()
+    }
+    var k: i64 = 0
+    while k < found.len() {
+        let _oa = order.add(k)
+        k = k + 1
+    }
+    k = 1
+    while k < order.len() {
+        let keyIdx = order.get(k)
+        let keyItem = found.get(keyIdx)
+        var j = k - 1
+        while j >= 0 {
+            let curItem = found.get(order.get(j))
+            if cmpPathStrLoader(curItem.asStr(), keyItem.asStr()) > 0 {
+                let _os = order.set(j + 1, order.get(j))
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        let _os2 = order.set(j + 1, keyIdx)
+        k = k + 1
+    }
+    k = 0
+    while k < order.len() {
+        let entry = found.get(order.get(k))
+        outPaths.addLine(entry.asStr())
+        k = k + 1
+    }
+    return order.len()
+}
+
+/// Resolves a single `import` dot-path across `rootDir`, `MULK_STD`, `MULK_HOME`, and `.mulk-cache/deps` into candidate `.mlk` files.
+func resolveImportCandidatesStage2(rootDir: str, dotPath: str) -> TextBuf
+    memory: heap
+    allow: [fs, env]
+{
+    var out = Text.new()
+    var rel = Text.new()
+    always {
+        rel.free()
+    }
+    let _r = formatDotToSlash(dotPath, edit rel)
+    let isStd = strStartsWith(dotPath, "std.") || strEq(dotPath, "std") || strStartsWith(dotPath, "mulk.")
+    if isStd {
+        let mulkStd = envString("MULK_STD", "")
+        if strLen(mulkStd) > 0 {
+            let stdParent = pathParentDir(mulkStd)
+            let base = joinPathStage2(stdParent.asStr(), rel.asStr())
+            let fileCand = Text.new()
+            fileCand.add(base.asStr())
+            fileCand.add(".mlk")
+            if fileExists(fileCand.asStr()) {
+                out.addLine(fileCand.asStr())
+            }
+            let _dc = collectDirMlkStage2(base.asStr(), edit out)
+            fileCand.free()
+            base.free()
+            stdParent.free()
+            if out.len() > 0 {
+                return out
+            }
+        }
+    }
+    // Check workspace root (`rootDir`) and `.`
+    let roots = Text.new()
+    roots.addLine(rootDir)
+    if !strEq(rootDir, ".") {
+        roots.addLine(".")
+    }
+    let mulkHome = envString("MULK_HOME", "")
+    if isStd && strLen(mulkHome) > 0 {
+        let share = joinPathStage2(mulkHome, "share/mulk")
+        roots.addLine(share.asStr())
+        roots.addLine(mulkHome)
+        share.free()
+    }
+    let rbs = Bytes.new()
+    rbs.addStr(roots.asStr())
+    roots.free()
+    let rn = rbs.len()
+    var ri: i64 = 0
+    while ri < rn {
+        let rline = Text.new()
+        while ri < rn && rbs.get(ri) != 10 {
+            rline.addByte(rbs.get(ri))
+            ri = ri + 1
+        }
+        ri = ri + 1
+        let baseRoot = rline.asStr()
+        if strLen(baseRoot) > 0 {
+            let base = joinPathStage2(baseRoot, rel.asStr())
+            let fileCand = Text.new()
+            fileCand.add(base.asStr())
+            fileCand.add(".mlk")
+            if fileExists(fileCand.asStr()) {
+                out.addLine(fileCand.asStr())
+            }
+            let _dc = collectDirMlkStage2(base.asStr(), edit out)
+            fileCand.free()
+            base.free()
+            if !isStd && out.len() == 0 {
+                // First segment as dependency package name in `.mulk-cache/deps/<pkg>`
+                let pkg = Text.new()
+                let pbs = Bytes.new()
+                pbs.addStr(dotPath)
+                var pi: i64 = 0
+                while pi < pbs.len() && pbs.get(pi) != 46 {
+                    pkg.addByte(pbs.get(pi))
+                    pi = pi + 1
+                }
+                pbs.free()
+                let depsBase = joinPathStage2(baseRoot, ".mulk-cache/deps")
+                let depPkg = joinPathStage2(depsBase.asStr(), pkg.asStr())
+                let depMod = joinPathStage2(depPkg.asStr(), "mod.mlk")
+                let depMain = joinPathStage2(depPkg.asStr(), "src/main.mlk")
+                if fileExists(depMod.asStr()) {
+                    out.addLine(depMod.asStr())
+                } else {
+                    if fileExists(depMain.asStr()) {
+                        out.addLine(depMain.asStr())
+                    }
+                }
+                let _ddc = collectDirMlkStage2(depPkg.asStr(), edit out)
+                depMain.free()
+                depMod.free()
+                depPkg.free()
+                depsBase.free()
+                pkg.free()
+            }
+        }
+        rline.free()
+        if out.len() > 0 {
+            break
+        }
+    }
+    rbs.free()
+    return out
+}
+
+/// Resolves an entry `.mlk` file from `entryOrDir` (supporting directories and `Mulk.toml` manifests).
+func resolveEntryFileStage2(entryOrDir: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    let out = Text.new()
+    if !isDir(entryOrDir) && !strContains(entryOrDir, "Mulk.toml") {
+        out.add(entryOrDir)
+        return out
+    }
+    var baseDir = entryOrDir
+    let dirHolder = Text.new()
+    always {
+        dirHolder.free()
+    }
+    if strContains(entryOrDir, "Mulk.toml") && !isDir(entryOrDir) {
+        let p = pathParentDir(entryOrDir)
+        dirHolder.add(p.asStr())
+        p.free()
+        baseDir = dirHolder.asStr()
+    }
+    var found = false
+    let mpath = joinPathStage2(baseDir, "Mulk.toml")
+    if fileExists(mpath.asStr()) {
+        let ms = readSourceUnbounded(mpath.asStr())
+        let ent = extractTomlQuotedField(ms, "entry")
+        ms.free()
+        if ent.len() > 0 {
+            let cand = joinPathStage2(baseDir, ent.asStr())
+            if fileExists(cand.asStr()) {
+                out.add(cand.asStr())
+                found = true
+            }
+            cand.free()
+        }
+        ent.free()
+    }
+    mpath.free()
+    if !found {
+        let srcMain = joinPathStage2(baseDir, "src/main.mlk")
+        if fileExists(srcMain.asStr()) {
+            out.add(srcMain.asStr())
+            found = true
+        }
+        srcMain.free()
+    }
+    if !found {
+        let directMain = joinPathStage2(baseDir, "main.mlk")
+        out.add(directMain.asStr())
+        directMain.free()
+    }
+    return out
+}
+
+/// Transitively loads a multi-file Mulk project starting at `entryOrDir` using dynamic heap arenas (`Text`, `List<TextBuf>`, `Set<str>`),
+/// emitting summary lines to `outPath` (if non-empty) and returning the count of loaded `.mlk` files.
+func loadProjectGraphStage2(entryOrDir: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env]
+{
+    let entryFile = resolveEntryFileStage2(entryOrDir)
+    let rootDir = findProjectRootStage2(entryFile.asStr())
+    let queue: List<TextBuf> = List.new()
+    let visited: Set<str> = Set.new()
+    let report = Text.new()
+    always {
+        entryFile.free()
+        rootDir.free()
+        var qi: i64 = 0
+        while qi < queue.len() {
+            var qitem = queue.get(qi)
+            let _f = qitem.free()
+            qi = qi + 1
+        }
+        let _ql = queue.free()
+        let _vs = visited.free()
+        report.free()
+    }
+    report.add("PRJ:root=")
+    report.addLine(rootDir.asStr())
+    let manifestPath = joinPathStage2(rootDir.asStr(), "Mulk.toml")
+    if fileExists(manifestPath.asStr()) {
+        let minfo = parseManifestSummary(manifestPath.asStr())
+        report.add("MANIFEST:")
+        report.add(manifestPath.asStr())
+        report.add(":")
+        report.addLine(minfo.asStr())
+        minfo.free()
+    }
+    manifestPath.free()
+    if !fileExists(entryFile.asStr()) {
+        report.addLine("PRJ:files=0:bytes=0")
+        if strLen(outPath) > 0 {
+            let _w0 = writeFileStr(outPath, report.asStr())
+        }
+        return 0
+    }
+    let _add0 = visited.add(entryFile.asStr())
+    let q0 = Text.new()
+    q0.add(entryFile.asStr())
+    let _q0 = queue.add(q0)
+    var qHead: i64 = 0
+    var loadedFiles: i64 = 0
+    var totalBytes: i64 = 0
+    while qHead < queue.len() {
+        let curPath = queue.get(qHead)
+        qHead = qHead + 1
+        let src = readSourceUnbounded(curPath.asStr())
+        let slen = src.len()
+        let lines = countTextLinesStage2(src)
+        let imps = extractImportsStage2(src)
+        src.free()
+        var impCount: i64 = 0
+        let ibs = Bytes.new()
+        ibs.addStr(imps.asStr())
+        let inlen = ibs.len()
+        var ii: i64 = 0
+        while ii < inlen {
+            let dotImp = Text.new()
+            while ii < inlen && ibs.get(ii) != 10 {
+                dotImp.addByte(ibs.get(ii))
+                ii = ii + 1
+            }
+            ii = ii + 1
+            if dotImp.len() > 0 {
+                impCount = impCount + 1
+                let cands = resolveImportCandidatesStage2(rootDir.asStr(), dotImp.asStr())
+                let cbs = Bytes.new()
+                cbs.addStr(cands.asStr())
+                let cn = cbs.len()
+                var ci: i64 = 0
+                while ci < cn {
+                    let cpath = Text.new()
+                    while ci < cn && cbs.get(ci) != 10 {
+                        cpath.addByte(cbs.get(ci))
+                        ci = ci + 1
+                    }
+                    ci = ci + 1
+                    if cpath.len() > 0 && !visited.has(cpath.asStr()) {
+                        let _vs1 = visited.add(cpath.asStr())
+                        let qp = Text.new()
+                        qp.add(cpath.asStr())
+                        let _qa = queue.add(qp)
+                    }
+                    cpath.free()
+                }
+                cbs.free()
+                cands.free()
+            }
+            dotImp.free()
+        }
+        ibs.free()
+        imps.free()
+        loadedFiles = loadedFiles + 1
+        totalBytes = totalBytes + slen
+        report.add("MOD:")
+        report.add(curPath.asStr())
+        report.add(":")
+        report.addInt(slen)
+        report.add(":")
+        report.addInt(lines)
+        report.add(":")
+        report.addInt(impCount)
+        report.addByte(10)
+    }
+    report.add("PRJ:files=")
+    report.addInt(loadedFiles)
+    report.add(":bytes=")
+    report.addInt(totalBytes)
+    report.addByte(10)
+    if strLen(outPath) > 0 {
+        let _wr = writeFileStr(outPath, report.asStr())
+    }
+    return loadedFiles
+}

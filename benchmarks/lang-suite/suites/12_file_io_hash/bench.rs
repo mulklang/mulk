@@ -78,7 +78,7 @@ fn main() {
 
     let t0 = Instant::now();
     let mut acc: i64 = 0;
-    for _ in 0..400 {
+    for _ in 0..2800 {
         fs::write(path, &payload).unwrap();
         let got = fs::read(path).unwrap();
         let dig = to_hex(&sha256(&got));
@@ -88,6 +88,6 @@ fn main() {
     }
     let dt = t0.elapsed().as_nanos() as u64;
     let _ = fs::remove_file(path);
-    let ops = 400.0 * 1e9 / (dt.max(1) as f64);
+    let ops = 2800.0 * 1e9 / (dt.max(1) as f64);
     println!("BENCH ns={dt} val={ops:.1} unit=files/s sum={acc}");
 }

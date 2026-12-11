@@ -39,7 +39,7 @@ fn main() {
 
     let t0 = Instant::now();
     let mut hits = 0i64;
-    for _ in 0..2000 {
+    for _ in 0..850_000 {
         let mut best_s = -1e9f32;
         let mut best_id = "";
         for p in &pts {
@@ -56,13 +56,13 @@ fn main() {
         }
     }
     let mut dot_acc = 0i64;
-    for k in 0..2_000_000i64 {
+    for k in 0..4_000_000i64 {
         let a = (k % 7) - 3;
         let b = (k % 5) - 2;
         dot_acc = dot_acc.wrapping_add(int8_dot4(a, 2, b, 1, 3, -1, 4, 2));
     }
     let dt = t0.elapsed().as_nanos() as u64;
     let total = hits + dot_acc;
-    let ops = (2_002_000.0f64) * 1e9 / (dt.max(1) as f64);
+    let ops = (4_850_000.0f64) * 1e9 / (dt.max(1) as f64);
     println!("BENCH ns={dt} val={ops:.1} unit=ops/s sum={total}");
 }

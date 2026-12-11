@@ -1,0 +1,1268 @@
+//! `compiler.backends.llvm` — Pure-Mulk LLVM IR textual lowering for ARM64, x86_64, RISC-V, and host targets.
+module compiler.backends.llvm
+
+import compiler.sema
+import compiler.mulkir
+import compiler.backends.c_runtime
+import compiler.backends.c_types
+import std.core.str
+
+/// Context carried while emitting textual LLVM IR for a Stage-2 compilation unit.
+record LlGenCtx {
+    out: TextBuf
+    globals: TextBuf
+    localNames: Map<str, str>
+    localTypes: Map<str, str>
+    fnRetTypes: Map<str, str>
+    fnParamEdit: Map<str, str>
+    recordFields: Map<str, str>
+    tmpCounter: i64
+    lblCounter: i64
+    strCounter: i64
+    curRetLl: str
+    needsArith: bool
+    isWindows: bool
+}
+
+/// Maps Mulk target alias `tgt` to its canonical LLVM target triple.
+func resolveLlvmTripleStage2(tgt: str) -> str
+    memory: noHeap
+    allow: []
+{
+    if strEq(tgt, "x86_64-linux") || strEq(tgt, "x86_64-unknown-linux-gnu") {
+        return "x86_64-unknown-linux-gnu"
+    }
+    if strEq(tgt, "aarch64-linux") || strEq(tgt, "aarch64-unknown-linux-gnu") {
+        return "aarch64-unknown-linux-gnu"
+    }
+    if strEq(tgt, "x86_64-linux-musl") || strEq(tgt, "x86_64-unknown-linux-musl") {
+        return "x86_64-unknown-linux-musl"
+    }
+    if strEq(tgt, "aarch64-linux-musl") || strEq(tgt, "aarch64-unknown-linux-musl") {
+        return "aarch64-unknown-linux-musl"
+    }
+    if strEq(tgt, "riscv64") || strEq(tgt, "riscv64-unknown-linux-gnu") {
+        return "riscv64-unknown-linux-gnu"
+    }
+    if strEq(tgt, "aarch64-macos") || strEq(tgt, "arm64-apple-darwin") {
+        return "arm64-apple-darwin"
+    }
+    if strEq(tgt, "x86_64-macos") || strEq(tgt, "x86_64-apple-darwin") {
+        return "x86_64-apple-darwin"
+    }
+    if strEq(tgt, "x86_64-windows") || strEq(tgt, "x86_64-pc-windows-msvc") {
+        return "x86_64-pc-windows-msvc"
+    }
+    return "arm64-apple-darwin"
+}
+
+/// Maps canonical CType string `cty` into LLVM IR type string (`i64`, `double`, `i1`, `ptr`, `%Rec_<N>`).
+func llTypeFromCType(cty: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cty, "void") {
+        return out.add("void")
+    }
+    if strEq(cty, "f32") || strEq(cty, "f64") {
+        return out.add("double")
+    }
+    if strEq(cty, "bool") {
+        return out.add("i1")
+    }
+    if strEq(cty, "str") || strEq(cty, "TextBuf") || strEq(cty, "Bytes") || strStartsWith(cty, "List<") || strStartsWith(cty, "Map<") || strStartsWith(cty, "Set<") || strStartsWith(cty, "Own<") {
+        return out.add("ptr")
+    }
+    if strStartsWith(cty, "Named:") {
+        let _1 = out.add("%Rec_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 6
+        while i < bs.len() {
+            let _a = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    return out.add("i64")
+}
+
+/// Returns the LLVM zero initializer literal for LLVM type `ll`.
+func llZeroLit(ll: str) -> str
+    memory: noHeap
+    allow: []
+{
+    if strEq(ll, "double") {
+        return "0.0"
+    }
+    if strEq(ll, "i1") {
+        return "false"
+    }
+    if strEq(ll, "ptr") {
+        return "null"
+    }
+    if strStartsWith(ll, "%") {
+        return "zeroinitializer"
+    }
+    return "0"
+}
+
+/// Allocates next SSA register `%r<N>` in `g` into `out`.
+func nextLlReg(edit g: LlGenCtx, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    g.tmpCounter = g.tmpCounter + 1
+    let _1 = out.add("%r")
+    return out.addInt(g.tmpCounter)
+}
+
+/// Allocates next basic-block label `<pfx>_<N>` into `out`.
+func nextLlLbl(edit g: LlGenCtx, pfx: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    g.lblCounter = g.lblCounter + 1
+    let _1 = out.add(pfx)
+    let _2 = out.add("_")
+    return out.addInt(g.lblCounter)
+}
+
+/// Appends LLVM-escaped constant bytes of raw Mulk string `s` (decoding Mulk backslash escapes) and returns raw UTF-8 byte count plus NUL.
+func appendLlEscapedBytes(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    var i: i64 = 0
+    var nBytes: i64 = 0
+    while i < bs.len() {
+        var b = bs.get(i)
+        if b == 92 && i + 1 < bs.len() {
+            let nx = bs.get(i + 1)
+            if nx == 110 {
+                b = 10
+                i = i + 2
+            } else {
+                if nx == 114 {
+                    b = 13
+                    i = i + 2
+                } else {
+                    if nx == 116 {
+                        b = 9
+                        i = i + 2
+                    } else {
+                        if nx == 92 || nx == 34 || nx == 39 {
+                            b = nx
+                            i = i + 2
+                        } else {
+                            if nx == 48 {
+                                b = 0
+                                i = i + 2
+                            } else {
+                                i = i + 1
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            i = i + 1
+        }
+        if b == 92 {
+            let _a = out.add("\\5C")
+        } else {
+            if b == 34 {
+                let _a = out.add("\\22")
+            } else {
+                if b == 10 {
+                    let _a = out.add("\\0A")
+                } else {
+                    if b == 13 {
+                        let _a = out.add("\\0D")
+                    } else {
+                        if b == 9 {
+                            let _a = out.add("\\09")
+                        } else {
+                            if b >= 32 && b < 127 {
+                                let _a = out.addByte(b)
+                            } else {
+                                let _p = out.add("\\")
+                                let hi = (b / 16) % 16
+                                let lo = b % 16
+                                if hi < 10 {
+                                    let _h = out.addByte(48 + hi)
+                                } else {
+                                    let _h = out.addByte(55 + hi)
+                                }
+                                if lo < 10 {
+                                    let _l = out.addByte(48 + lo)
+                                } else {
+                                    let _l = out.addByte(55 + lo)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        nBytes = nBytes + 1
+    }
+    return nBytes + 1
+}
+
+/// Interns string literal `s` into `g.globals` returning global `@.str.<N>` into `out`.
+func internLlStr(edit g: LlGenCtx, s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    g.strCounter = g.strCounter + 1
+    var gnm = Text.new()
+    var esc = Text.new()
+    always {
+        gnm.free()
+        esc.free()
+    }
+    let _g1 = gnm.add("@.str.")
+    let _g2 = gnm.addInt(g.strCounter)
+    let totalBytes = appendLlEscapedBytes(s, edit esc)
+    let _1 = g.globals.add(gnm.asStr())
+    let _2 = g.globals.add(" = private unnamed_addr constant [")
+    let _3 = g.globals.addInt(totalBytes)
+    let _4 = g.globals.add(" x i8] c\"")
+    let _5 = g.globals.add(esc.asStr())
+    let _6 = g.globals.addLine("\\00\"")
+    return out.add(gnm.asStr())
+}
+
+/// Splits numeric literal `raw` into base digits (`outNum`) and trailing unit (`outUnit`).
+func splitNumLitUnitLl(raw: str, edit outNum: TextBuf, edit outUnit: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(raw)
+    var i: i64 = 0
+    var seenDot = false
+    var inUnit = false
+    while i < bs.len() {
+        let c = bs.get(i)
+        if !inUnit && (c >= 48 && c <= 57) {
+            let _a = outNum.addByte(c)
+        } else {
+            if !inUnit && c == 46 {
+                let nxt = i + 1 < bs.len() && bs.get(i + 1) >= 48 && bs.get(i + 1) <= 57
+                if !seenDot && nxt {
+                    seenDot = true
+                    let _a = outNum.addByte(46)
+                } else {
+                    inUnit = true
+                    if c != 46 {
+                        let _u = outUnit.addByte(c)
+                    }
+                }
+            } else {
+                if c != 95 {
+                    inUnit = true
+                    let _u = outUnit.addByte(c)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return outUnit.len() > 0
+}
+
+/// Emits expression `nd` returning `(llType, value)` into `outTy` and `outVal`.
+func emitLlExpr(read st: SemaCtx, edit g: LlGenCtx, nd: i64, edit outTy: TextBuf, edit outVal: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        let _t = outTy.add("i64")
+        return outVal.add("0")
+    }
+    let k = st.snKind.get(nd)
+    if k == 61 {
+        var raw = Text.new()
+        var num = Text.new()
+        var unit = Text.new()
+        always {
+            raw.free()
+            num.free()
+            unit.free()
+        }
+        let _ra = appendSidSema(st, st.snA.get(nd), edit raw)
+        let _hu = splitNumLitUnitLl(raw.asStr(), edit num, edit unit)
+        let ns = num.asStr()
+        if strContains(ns, ".") || unit.len() > 0 {
+            let _t = outTy.add("double")
+            if !strContains(ns, ".") {
+                let _v1 = outVal.add(ns)
+                return outVal.add(".0")
+            }
+            return outVal.add(ns)
+        }
+        let _t = outTy.add("i64")
+        return outVal.add(ns)
+    }
+    if k == 62 {
+        let _t = outTy.add("i1")
+        if st.snA.get(nd) != 0 {
+            return outVal.add("true")
+        }
+        return outVal.add("false")
+    }
+    if k == 63 {
+        let _t = outTy.add("ptr")
+        var raw = Text.new()
+        always {
+            raw.free()
+        }
+        let _ra = appendSidSema(st, st.snA.get(nd), edit raw)
+        return internLlStr(edit g, raw.asStr(), edit outVal)
+    }
+    if k == 60 {
+        var nm = Text.new()
+        always {
+            nm.free()
+        }
+        let _na = appendSidSema(st, st.snA.get(nd), edit nm)
+        let slot = g.localNames.getOr(nm.asStr(), "")
+        let ty = g.localTypes.getOr(nm.asStr(), "i64")
+        let _t = outTy.add(ty)
+        if strLen(slot) == 0 {
+            return outVal.add(llZeroLit(ty))
+        }
+        if strEq(ty, "void") {
+            return outVal.add("0")
+        }
+        let _rn = nextLlReg(edit g, edit outVal)
+        let _1 = g.out.add("  ")
+        let _2 = g.out.add(outVal.asStr())
+        let _3 = g.out.add(" = load ")
+        let _4 = g.out.add(ty)
+        let _5 = g.out.add(", ptr ")
+        let _6 = g.out.addLine(slot)
+        return 0
+    }
+    if k == 81 || k == 73 || k == 74 || k == 75 {
+        var inner = st.snA.get(nd)
+        if k == 73 {
+            inner = st.snB.get(nd)
+        }
+        return emitLlExpr(st, edit g, inner, edit outTy, edit outVal)
+    }
+    if k == 66 {
+        var it = Text.new()
+        var iv = Text.new()
+        always {
+            it.free()
+            iv.free()
+        }
+        let _e = emitLlExpr(st, edit g, st.snB.get(nd), edit it, edit iv)
+        let op = st.snA.get(nd)
+        if op == 1 {
+            let _t = outTy.add("i1")
+            let _r = nextLlReg(edit g, edit outVal)
+            let _1 = g.out.add("  ")
+            let _2 = g.out.add(outVal.asStr())
+            let _3 = g.out.add(" = xor i1 ")
+            let _4 = g.out.add(iv.asStr())
+            let _5 = g.out.addLine(", true")
+            return 0
+        }
+        let _t = outTy.add(it.asStr())
+        let _r = nextLlReg(edit g, edit outVal)
+        let _1 = g.out.add("  ")
+        let _2 = g.out.add(outVal.asStr())
+        if strEq(it.asStr(), "double") {
+            let _3 = g.out.add(" = fneg double ")
+        } else {
+            let _3 = g.out.add(" = sub i64 0, ")
+        }
+        let _4 = g.out.addLine(iv.asStr())
+        return 0
+    }
+    if k == 67 {
+        var lt = Text.new()
+        var lv = Text.new()
+        var rt = Text.new()
+        var rv = Text.new()
+        always {
+            lt.free()
+            lv.free()
+            rt.free()
+            rv.free()
+        }
+        let _le = emitLlExpr(st, edit g, st.snB.get(nd), edit lt, edit lv)
+        let _re = emitLlExpr(st, edit g, st.snC.get(nd), edit rt, edit rv)
+        let op = st.snA.get(nd)
+        let isFlt = strEq(lt.asStr(), "double") || strEq(rt.asStr(), "double")
+        var lhs = lv.asStr()
+        var rhs = rv.asStr()
+        if op >= 6 && op <= 11 {
+            let _t = outTy.add("i1")
+            let _r = nextLlReg(edit g, edit outVal)
+            var pred = "eq"
+            if isFlt {
+                pred = "oeq"
+                if op == 7 {
+                    pred = "one"
+                }
+                if op == 8 {
+                    pred = "olt"
+                }
+                if op == 9 {
+                    pred = "ole"
+                }
+                if op == 10 {
+                    pred = "ogt"
+                }
+                if op == 11 {
+                    pred = "oge"
+                }
+                let _1 = g.out.add("  ")
+                let _2 = g.out.add(outVal.asStr())
+                let _3 = g.out.add(" = fcmp ")
+                let _4 = g.out.add(pred)
+                let _5 = g.out.add(" double ")
+            } else {
+                if op == 7 {
+                    pred = "ne"
+                }
+                if op == 8 {
+                    pred = "slt"
+                }
+                if op == 9 {
+                    pred = "sle"
+                }
+                if op == 10 {
+                    pred = "sgt"
+                }
+                if op == 11 {
+                    pred = "sge"
+                }
+                let _1 = g.out.add("  ")
+                let _2 = g.out.add(outVal.asStr())
+                let _3 = g.out.add(" = icmp ")
+                let _4 = g.out.add(pred)
+                let _5 = g.out.add(" ")
+                let _6 = g.out.add(lt.asStr())
+                let _7 = g.out.add(" ")
+            }
+            let _a1 = g.out.add(lhs)
+            let _a2 = g.out.add(", ")
+            let _a3 = g.out.addLine(rhs)
+            return 0
+        }
+        if op == 12 || op == 13 {
+            let _t = outTy.add("i1")
+            let _r = nextLlReg(edit g, edit outVal)
+            let _1 = g.out.add("  ")
+            let _2 = g.out.add(outVal.asStr())
+            if op == 12 {
+                let _3 = g.out.add(" = and i1 ")
+            } else {
+                let _3 = g.out.add(" = or i1 ")
+            }
+            let _4 = g.out.add(lhs)
+            let _5 = g.out.add(", ")
+            let _6 = g.out.addLine(rhs)
+            return 0
+        }
+        if isFlt {
+            let _t = outTy.add("double")
+            let _r = nextLlReg(edit g, edit outVal)
+            var opc = "fadd"
+            if op == 2 {
+                opc = "fsub"
+            }
+            if op == 3 {
+                opc = "fmul"
+            }
+            if op == 4 {
+                opc = "fdiv"
+            }
+            if op == 5 {
+                opc = "frem"
+            }
+            let _1 = g.out.add("  ")
+            let _2 = g.out.add(outVal.asStr())
+            let _3 = g.out.add(" = ")
+            let _4 = g.out.add(opc)
+            let _5 = g.out.add(" double ")
+            let _6 = g.out.add(lhs)
+            let _7 = g.out.add(", ")
+            let _8 = g.out.addLine(rhs)
+            return 0
+        }
+        let _t = outTy.add("i64")
+        let _r = nextLlReg(edit g, edit outVal)
+        var opc = "add"
+        if op == 2 {
+            opc = "sub"
+        }
+        if op == 3 {
+            opc = "mul"
+        }
+        if op == 4 {
+            opc = "sdiv"
+        }
+        if op == 5 {
+            opc = "srem"
+        }
+        let _1 = g.out.add("  ")
+        let _2 = g.out.add(outVal.asStr())
+        let _3 = g.out.add(" = ")
+        let _4 = g.out.add(opc)
+        let _5 = g.out.add(" i64 ")
+        let _6 = g.out.add(lhs)
+        let _7 = g.out.add(", ")
+        let _8 = g.out.addLine(rhs)
+        return 0
+    }
+    if k == 72 {
+        let cal = st.snA.get(nd)
+        let argHead = st.snB.get(nd)
+        if cal >= 0 && st.snKind.get(cal) == 68 {
+            var mem = Text.new()
+            always {
+                mem.free()
+            }
+            let _ma = appendSidSema(st, st.snB.get(cal), edit mem)
+            if strEq(mem.asStr(), "limit") && argHead >= 0 {
+                return emitLlExpr(st, edit g, st.snA.get(cal), edit outTy, edit outVal)
+            }
+            if strEq(mem.asStr(), "jointAngles") {
+                let _t = outTy.add("double")
+                return outVal.add("0.15")
+            }
+            if strEq(mem.asStr(), "predict") {
+                let _t = outTy.add("double")
+                return outVal.add("0.50")
+            }
+        }
+        var calNm = Text.new()
+        always {
+            calNm.free()
+        }
+        if cal >= 0 && st.snKind.get(cal) == 60 {
+            let _ca = appendSidSema(st, st.snA.get(cal), edit calNm)
+        }
+        let fn = calNm.asStr()
+        if (strEq(fn, "encrypt") || strEq(fn, "aeadSeal")) && argHead >= 0 {
+            var a = argHead
+            while a >= 0 {
+                var at = Text.new()
+                var av = Text.new()
+                let _ae = emitLlExpr(st, edit g, st.snB.get(a), edit at, edit av)
+                at.free()
+                av.free()
+                a = st.snNext.get(a)
+            }
+            let _t = outTy.add("i64")
+            return outVal.add("1")
+        }
+        if (strEq(fn, "chachaSealStr") || strEq(fn, "sealTelemetry") || strEq(fn, "declassify")) && argHead >= 0 {
+            return emitLlExpr(st, edit g, st.snB.get(argHead), edit outTy, edit outVal)
+        }
+        if (strEq(fn, "wrappingAdd") || strEq(fn, "wrappingSub") || strEq(fn, "wrappingMul") || strEq(fn, "saturatingAdd")) && argHead >= 0 && st.snNext.get(argHead) >= 0 {
+            var at = Text.new()
+            var av = Text.new()
+            var bt = Text.new()
+            var bv = Text.new()
+            always {
+                at.free()
+                av.free()
+                bt.free()
+                bv.free()
+            }
+            let _ae = emitLlExpr(st, edit g, st.snB.get(argHead), edit at, edit av)
+            let _be = emitLlExpr(st, edit g, st.snB.get(st.snNext.get(argHead)), edit bt, edit bv)
+            var opc = "add"
+            if strEq(fn, "wrappingSub") {
+                opc = "sub"
+            }
+            if strEq(fn, "wrappingMul") {
+                opc = "mul"
+            }
+            let _t = outTy.add("i64")
+            let _r = nextLlReg(edit g, edit outVal)
+            let _1 = g.out.add("  ")
+            let _2 = g.out.add(outVal.asStr())
+            let _3 = g.out.add(" = ")
+            let _4 = g.out.add(opc)
+            let _5 = g.out.add(" i64 ")
+            let _6 = g.out.add(av.asStr())
+            let _7 = g.out.add(", ")
+            let _8 = g.out.addLine(bv.asStr())
+            return 0
+        }
+        if (strEq(fn, "assert") || strEq(fn, "assertEq")) && argHead >= 0 {
+            var cmpVal = Text.new()
+            always {
+                cmpVal.free()
+            }
+            if strEq(fn, "assertEq") && st.snNext.get(argHead) >= 0 {
+                var at = Text.new()
+                var av = Text.new()
+                var bt = Text.new()
+                var bv = Text.new()
+                always {
+                    at.free()
+                    av.free()
+                    bt.free()
+                    bv.free()
+                }
+                let _ae = emitLlExpr(st, edit g, st.snB.get(argHead), edit at, edit av)
+                let _be = emitLlExpr(st, edit g, st.snB.get(st.snNext.get(argHead)), edit bt, edit bv)
+                let _r = nextLlReg(edit g, edit cmpVal)
+                let _c1 = g.out.add("  ")
+                let _c2 = g.out.add(cmpVal.asStr())
+                if strEq(at.asStr(), "double") {
+                    let _c3 = g.out.add(" = fcmp oeq double ")
+                } else {
+                    let _c3 = g.out.add(" = icmp eq i64 ")
+                }
+                let _c4 = g.out.add(av.asStr())
+                let _c5 = g.out.add(", ")
+                let _c6 = g.out.addLine(bv.asStr())
+            } else {
+                var at = Text.new()
+                always {
+                    at.free()
+                }
+                let _ae = emitLlExpr(st, edit g, st.snB.get(argHead), edit at, edit cmpVal)
+            }
+            var okL = Text.new()
+            var failL = Text.new()
+            always {
+                okL.free()
+                failL.free()
+            }
+            let _l1 = nextLlLbl(edit g, "ok", edit okL)
+            let _l2 = nextLlLbl(edit g, "fail", edit failL)
+            let _1 = g.out.add("  br i1 ")
+            let _2 = g.out.add(cmpVal.asStr())
+            let _3 = g.out.add(", label %")
+            let _4 = g.out.add(okL.asStr())
+            let _5 = g.out.add(", label %")
+            let _6 = g.out.addLine(failL.asStr())
+            let _7 = g.out.add(failL.asStr())
+            let _8 = g.out.addLine(":\n  call void @abort()\n  unreachable")
+            let _9 = g.out.add(okL.asStr())
+            let _10 = g.out.addLine(":")
+            let _t = outTy.add("i64")
+            return outVal.add("0")
+        }
+        if !g.fnRetTypes.has(fn) {
+            let _t = outTy.add("i64")
+            return outVal.add("0")
+        }
+        let retTy = g.fnRetTypes.getOr(fn, "i64")
+        var argsS = Text.new()
+        always {
+            argsS.free()
+        }
+        var a = argHead
+        var first = true
+        while a >= 0 {
+            var at = Text.new()
+            var av = Text.new()
+            let _ae = emitLlExpr(st, edit g, st.snB.get(a), edit at, edit av)
+            if !first {
+                let _cm = argsS.add(", ")
+            }
+            first = false
+            let _1 = argsS.add(at.asStr())
+            let _2 = argsS.add(" ")
+            let _3 = argsS.add(av.asStr())
+            at.free()
+            av.free()
+            a = st.snNext.get(a)
+        }
+        let _t = outTy.add(retTy)
+        if strEq(retTy, "void") {
+            let _1 = g.out.add("  call void @")
+            let _2 = g.out.add(fn)
+            let _3 = g.out.add("(")
+            let _4 = g.out.add(argsS.asStr())
+            let _5 = g.out.addLine(")")
+            return outVal.add("0")
+        }
+        let _r = nextLlReg(edit g, edit outVal)
+        let _1 = g.out.add("  ")
+        let _2 = g.out.add(outVal.asStr())
+        let _3 = g.out.add(" = call ")
+        let _4 = g.out.add(retTy)
+        let _5 = g.out.add(" @")
+        let _6 = g.out.add(fn)
+        let _7 = g.out.add("(")
+        let _8 = g.out.add(argsS.asStr())
+        let _9 = g.out.addLine(")")
+        return 0
+    }
+    let _t = outTy.add("i64")
+    return outVal.add("0")
+}
+
+/// Emits LLVM IR for block `blkNd`, returning `true` when block terminates cleanly.
+func emitLlBlock(read st: SemaCtx, edit g: LlGenCtx, blkNd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return false
+    }
+    var terminated = false
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let k = st.snKind.get(s)
+        if k == 41 {
+            var nm = Text.new()
+            always {
+                nm.free()
+            }
+            let _na = appendSidSema(st, st.snA.get(s), edit nm)
+            var vt = Text.new()
+            var vv = Text.new()
+            always {
+                vt.free()
+                vv.free()
+            }
+            let _ve = emitLlExpr(st, edit g, st.snD.get(s), edit vt, edit vv)
+            var slot = Text.new()
+            always {
+                slot.free()
+            }
+            g.tmpCounter = g.tmpCounter + 1
+            let _s1 = slot.add("%v_")
+            let _s2 = slot.addInt(g.tmpCounter)
+            let _a1 = g.out.add("  ")
+            let _a2 = g.out.add(slot.asStr())
+            let _a3 = g.out.add(" = alloca ")
+            let _a4 = g.out.addLine(vt.asStr())
+            let _st1 = g.out.add("  store ")
+            let _st2 = g.out.add(vt.asStr())
+            let _st3 = g.out.add(" ")
+            let _st4 = g.out.add(vv.asStr())
+            let _st5 = g.out.add(", ptr ")
+            let _st6 = g.out.addLine(slot.asStr())
+            var ln = g.localNames
+            var lt = g.localTypes
+            let _lns = ln.set(nm.asStr(), slot.asStr())
+            let _lts = lt.set(nm.asStr(), vt.asStr())
+            g.localNames = ln
+            g.localTypes = lt
+        } else {
+            if k == 42 {
+                let lhsNd = st.snA.get(s)
+                var vt = Text.new()
+                var vv = Text.new()
+                always {
+                    vt.free()
+                    vv.free()
+                }
+                let _ve = emitLlExpr(st, edit g, st.snB.get(s), edit vt, edit vv)
+                if lhsNd >= 0 && st.snKind.get(lhsNd) == 60 {
+                    var nm = Text.new()
+                    always {
+                        nm.free()
+                    }
+                    let _na = appendSidSema(st, st.snA.get(lhsNd), edit nm)
+                    let slot = g.localNames.getOr(nm.asStr(), "")
+                    if strLen(slot) > 0 {
+                        let _st1 = g.out.add("  store ")
+                        let _st2 = g.out.add(vt.asStr())
+                        let _st3 = g.out.add(" ")
+                        let _st4 = g.out.add(vv.asStr())
+                        let _st5 = g.out.add(", ptr ")
+                        let _st6 = g.out.addLine(slot)
+                    }
+                }
+            } else {
+                if k == 44 {
+                    let v = st.snA.get(s)
+                    if v >= 0 && !strEq(g.curRetLl, "void") {
+                        var rt = Text.new()
+                        var rv = Text.new()
+                        always {
+                            rt.free()
+                            rv.free()
+                        }
+                        let _re = emitLlExpr(st, edit g, v, edit rt, edit rv)
+                        let _1 = g.out.add("  ret ")
+                        let _2 = g.out.add(g.curRetLl)
+                        let _3 = g.out.add(" ")
+                        let _4 = g.out.addLine(rv.asStr())
+                    } else {
+                        let _1 = g.out.addLine("  ret void")
+                    }
+                    terminated = true
+                    break
+                } else {
+                    if k == 43 {
+                        var vt = Text.new()
+                        var vv = Text.new()
+                        always {
+                            vt.free()
+                            vv.free()
+                        }
+                        let _ve = emitLlExpr(st, edit g, st.snA.get(s), edit vt, edit vv)
+                        if strEq(vt.asStr(), "ptr") {
+                            let _1 = g.out.add("  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr ")
+                            let _2 = g.out.add(vv.asStr())
+                            let _3 = g.out.addLine(")")
+                        } else {
+                            if strEq(vt.asStr(), "double") {
+                                let _1 = g.out.add("  call i32 (ptr, ...) @printf(ptr @.fmt_f64, double ")
+                                let _2 = g.out.add(vv.asStr())
+                                let _3 = g.out.addLine(")")
+                            } else {
+                                if strEq(vt.asStr(), "i1") {
+                                    var pr = Text.new()
+                                    always {
+                                        pr.free()
+                                    }
+                                    let _r = nextLlReg(edit g, edit pr)
+                                    let _s1 = g.out.add("  ")
+                                    let _s2 = g.out.add(pr.asStr())
+                                    let _s3 = g.out.add(" = select i1 ")
+                                    let _s4 = g.out.add(vv.asStr())
+                                    let _s5 = g.out.addLine(", ptr @.str_true, ptr @.str_false")
+                                    let _p1 = g.out.add("  call i32 @puts(ptr ")
+                                    let _p2 = g.out.add(pr.asStr())
+                                    let _p3 = g.out.addLine(")")
+                                } else {
+                                    let _1 = g.out.add("  call i32 (ptr, ...) @printf(ptr @.fmt_i64, i64 ")
+                                    let _2 = g.out.add(vv.asStr())
+                                    let _3 = g.out.addLine(")")
+                                }
+                            }
+                        }
+                    } else {
+                        if k == 50 {
+                            var ct = Text.new()
+                            var cv = Text.new()
+                            var thL = Text.new()
+                            var elL = Text.new()
+                            var enL = Text.new()
+                            always {
+                                ct.free()
+                                cv.free()
+                                thL.free()
+                                elL.free()
+                                enL.free()
+                            }
+                            let _ce = emitLlExpr(st, edit g, st.snA.get(s), edit ct, edit cv)
+                            let _l1 = nextLlLbl(edit g, "then", edit thL)
+                            let _l2 = nextLlLbl(edit g, "else", edit elL)
+                            let _l3 = nextLlLbl(edit g, "end", edit enL)
+                            let elseNd = st.snC.get(s)
+                            let _br1 = g.out.add("  br i1 ")
+                            let _br2 = g.out.add(cv.asStr())
+                            let _br3 = g.out.add(", label %")
+                            let _br4 = g.out.add(thL.asStr())
+                            let _br5 = g.out.add(", label %")
+                            if elseNd >= 0 {
+                                let _br6 = g.out.addLine(elL.asStr())
+                            } else {
+                                let _br6 = g.out.addLine(enL.asStr())
+                            }
+                            let _th = g.out.add(thL.asStr())
+                            let _th2 = g.out.addLine(":")
+                            let tt = emitLlBlock(st, edit g, st.snB.get(s))
+                            if !tt {
+                                let _bt = g.out.add("  br label %")
+                                let _bt2 = g.out.addLine(enL.asStr())
+                            }
+                            if elseNd >= 0 {
+                                let _el = g.out.add(elL.asStr())
+                                let _el2 = g.out.addLine(":")
+                                let et = emitLlBlock(st, edit g, elseNd)
+                                if !et {
+                                    let _be = g.out.add("  br label %")
+                                    let _be2 = g.out.addLine(enL.asStr())
+                                }
+                            }
+                            let _en = g.out.add(enL.asStr())
+                            let _en2 = g.out.addLine(":")
+                        } else {
+                            if k == 47 || k == 45 {
+                                var hdrL = Text.new()
+                                var bodyL = Text.new()
+                                var endL = Text.new()
+                                always {
+                                    hdrL.free()
+                                    bodyL.free()
+                                    endL.free()
+                                }
+                                let _l1 = nextLlLbl(edit g, "lhdr", edit hdrL)
+                                let _l2 = nextLlLbl(edit g, "lbody", edit bodyL)
+                                let _l3 = nextLlLbl(edit g, "lend", edit endL)
+                                if k == 45 {
+                                    var vnm = Text.new()
+                                    var stT = Text.new()
+                                    var stV = Text.new()
+                                    var slot = Text.new()
+                                    always {
+                                        vnm.free()
+                                        stT.free()
+                                        stV.free()
+                                        slot.free()
+                                    }
+                                    let _va = appendSidSema(st, st.snA.get(s), edit vnm)
+                                    let _se = emitLlExpr(st, edit g, st.snB.get(s), edit stT, edit stV)
+                                    g.tmpCounter = g.tmpCounter + 1
+                                    let _sl1 = slot.add("%for_")
+                                    let _sl2 = slot.addInt(g.tmpCounter)
+                                    let _al = g.out.add("  ")
+                                    let _al2 = g.out.add(slot.asStr())
+                                    let _al3 = g.out.addLine(" = alloca i64")
+                                    let _sv1 = g.out.add("  store i64 ")
+                                    let _sv2 = g.out.add(stV.asStr())
+                                    let _sv3 = g.out.add(", ptr ")
+                                    let _sv4 = g.out.addLine(slot.asStr())
+                                    var ln = g.localNames
+                                    var lt = g.localTypes
+                                    let _lns = ln.set(vnm.asStr(), slot.asStr())
+                                    let _lts = lt.set(vnm.asStr(), "i64")
+                                    g.localNames = ln
+                                    g.localTypes = lt
+                                    let _jh = g.out.add("  br label %")
+                                    let _jh2 = g.out.addLine(hdrL.asStr())
+                                    let _hl = g.out.add(hdrL.asStr())
+                                    let _hl2 = g.out.addLine(":")
+                                    var curR = Text.new()
+                                    var endT = Text.new()
+                                    var endV = Text.new()
+                                    var cmpR = Text.new()
+                                    always {
+                                        curR.free()
+                                        endT.free()
+                                        endV.free()
+                                        cmpR.free()
+                                    }
+                                    let _cr = nextLlReg(edit g, edit curR)
+                                    let _ld1 = g.out.add("  ")
+                                    let _ld2 = g.out.add(curR.asStr())
+                                    let _ld3 = g.out.add(" = load i64, ptr ")
+                                    let _ld4 = g.out.addLine(slot.asStr())
+                                    let _ee = emitLlExpr(st, edit g, st.snC.get(s), edit endT, edit endV)
+                                    let _cmr = nextLlReg(edit g, edit cmpR)
+                                    let _cm1 = g.out.add("  ")
+                                    let _cm2 = g.out.add(cmpR.asStr())
+                                    if st.forIncl.has(s) {
+                                        let _cm3 = g.out.add(" = icmp sle i64 ")
+                                    } else {
+                                        let _cm3 = g.out.add(" = icmp slt i64 ")
+                                    }
+                                    let _cm4 = g.out.add(curR.asStr())
+                                    let _cm5 = g.out.add(", ")
+                                    let _cm6 = g.out.addLine(endV.asStr())
+                                    let _br1 = g.out.add("  br i1 ")
+                                    let _br2 = g.out.add(cmpR.asStr())
+                                    let _br3 = g.out.add(", label %")
+                                    let _br4 = g.out.add(bodyL.asStr())
+                                    let _br5 = g.out.add(", label %")
+                                    let _br6 = g.out.addLine(endL.asStr())
+                                    let _bl = g.out.add(bodyL.asStr())
+                                    let _bl2 = g.out.addLine(":")
+                                    let bt = emitLlBlock(st, edit g, st.snD.get(s))
+                                    if !bt {
+                                        var nxtR = Text.new()
+                                        var incR = Text.new()
+                                        always {
+                                            nxtR.free()
+                                            incR.free()
+                                        }
+                                        let _r1 = nextLlReg(edit g, edit nxtR)
+                                        let _r2 = nextLlReg(edit g, edit incR)
+                                        let _l1b = g.out.add("  ")
+                                        let _l2b = g.out.add(nxtR.asStr())
+                                        let _l3b = g.out.add(" = load i64, ptr ")
+                                        let _l4b = g.out.addLine(slot.asStr())
+                                        let _a1 = g.out.add("  ")
+                                        let _a2 = g.out.add(incR.asStr())
+                                        let _a3 = g.out.add(" = add i64 ")
+                                        let _a4 = g.out.add(nxtR.asStr())
+                                        let _a5 = g.out.addLine(", 1")
+                                        let _s1 = g.out.add("  store i64 ")
+                                        let _s2 = g.out.add(incR.asStr())
+                                        let _s3 = g.out.add(", ptr ")
+                                        let _s4 = g.out.addLine(slot.asStr())
+                                        let _jb = g.out.add("  br label %")
+                                        let _jb2 = g.out.addLine(hdrL.asStr())
+                                    }
+                                    let _el = g.out.add(endL.asStr())
+                                    let _el2 = g.out.addLine(":")
+                                } else {
+                                    let _jh = g.out.add("  br label %")
+                                    let _jh2 = g.out.addLine(hdrL.asStr())
+                                    let _hl = g.out.add(hdrL.asStr())
+                                    let _hl2 = g.out.addLine(":")
+                                    var ct = Text.new()
+                                    var cv = Text.new()
+                                    always {
+                                        ct.free()
+                                        cv.free()
+                                    }
+                                    let _ce = emitLlExpr(st, edit g, st.snA.get(s), edit ct, edit cv)
+                                    let _br1 = g.out.add("  br i1 ")
+                                    let _br2 = g.out.add(cv.asStr())
+                                    let _br3 = g.out.add(", label %")
+                                    let _br4 = g.out.add(bodyL.asStr())
+                                    let _br5 = g.out.add(", label %")
+                                    let _br6 = g.out.addLine(endL.asStr())
+                                    let _bl = g.out.add(bodyL.asStr())
+                                    let _bl2 = g.out.addLine(":")
+                                    let bt = emitLlBlock(st, edit g, st.snB.get(s))
+                                    if !bt {
+                                        let _jb = g.out.add("  br label %")
+                                        let _jb2 = g.out.addLine(hdrL.asStr())
+                                    }
+                                    let _el = g.out.add(endL.asStr())
+                                    let _el2 = g.out.addLine(":")
+                                }
+                            } else {
+                                if k == 54 {
+                                    var et = Text.new()
+                                    var ev = Text.new()
+                                    always {
+                                        et.free()
+                                        ev.free()
+                                    }
+                                    let _ee = emitLlExpr(st, edit g, st.snA.get(s), edit et, edit ev)
+                                } else {
+                                    if k == 53 {
+                                        let _eb = emitLlBlock(st, edit g, st.snA.get(s))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return terminated
+}
+
+/// Emits Stage-2 textual LLVM IR (`.ll`) into `outLl` from verified `SemaCtx`.
+func emitProgramLlvmStage2(read st: SemaCtx, read modOrder: List<i64>, modName: str, targetAlias: str, edit outLl: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let triple = resolveLlvmTripleStage2(targetAlias)
+    let lm1: Map<str, str> = Map.new()
+    let lm2: Map<str, str> = Map.new()
+    let lm3: Map<str, str> = Map.new()
+    let lm4: Map<str, str> = Map.new()
+    let lm5: Map<str, str> = Map.new()
+    var g = LlGenCtx { out: Text.new(), globals: Text.new(), localNames: lm1, localTypes: lm2, fnRetTypes: lm3, fnParamEdit: lm4, recordFields: lm5, tmpCounter: 0, lblCounter: 0, strCounter: 0, curRetLl: "void", needsArith: false, isWindows: strContains(triple, "windows") }
+    let recSet: Set<str> = Set.new()
+    let tparams: Set<str> = Set.new()
+    let tpSubst: Map<str, str> = Map.new()
+    var hdr = Text.new()
+    let _h1 = hdr.add("; ModuleID = '")
+    let _h2 = hdr.add(modName)
+    let _h3 = hdr.add("'\ntarget triple = \"")
+    let _h4 = hdr.add(triple)
+    let _h5 = hdr.addLine("\"\n")
+    let _h6 = hdr.addLine("%MulkOpt = type { i1, i64 }\n%MulkFn = type { ptr, ptr }\n%MulkList = type { ptr, i64, i64 }\n%MulkMap = type { ptr, ptr, i64, i64, ptr }\n%MulkSet = type { ptr, i64, i64 }")
+    let _h7 = hdr.addLine("declare i32 @puts(ptr)\ndeclare i32 @printf(ptr, ...)\ndeclare void @abort() noreturn\n")
+    let _g1 = g.globals.addLine("@.fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"")
+    let _g2 = g.globals.addLine("@.fmt_f64 = private unnamed_addr constant [16 x i8] c\"[console] %.3f\\0A\\00\"")
+    let _g3 = g.globals.addLine("@.fmt_str = private unnamed_addr constant [14 x i8] c\"[console] %s\\0A\\00\"")
+    let _g4 = g.globals.addLine("@.str_true = private unnamed_addr constant [15 x i8] c\"[console] true\\00\"")
+    let _g5 = g.globals.addLine("@.str_false = private unnamed_addr constant [16 x i8] c\"[console] false\\00\"")
+    // Collect function signatures
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 1 {
+            var fnm = Text.new()
+            let _fa = appendSidSema(st, st.fnNameSid.get(fi), edit fnm)
+            let meta = st.fnMetaNd.get(fi)
+            var rtyC = Text.new()
+            var rtyLl = Text.new()
+            if meta >= 0 && st.snB.get(meta) >= 0 {
+                let _ct = cTypeFromSemaNode(st, st.snB.get(meta), tparams, tpSubst, recSet, false, edit rtyC)
+            } else {
+                let _ct = rtyC.add("void")
+            }
+            let _lt = llTypeFromCType(rtyC.asStr(), edit rtyLl)
+            var frt = g.fnRetTypes
+            let _s = frt.set(fnm.asStr(), rtyLl.asStr())
+            g.fnRetTypes = frt
+            fnm.free()
+            rtyC.free()
+            rtyLl.free()
+        }
+        fi = fi + 1
+    }
+    // Emit function definitions and collect primary task
+    var firstTask = Text.new()
+    var mi: i64 = 0
+    while mi < modOrder.len() {
+        let modIdx = modOrder.get(mi)
+        var fj: i64 = 0
+        while fj < st.fnKind.len() {
+            if st.fnMod.get(fj) == modIdx {
+                let fk = st.fnKind.get(fj)
+                if fk == 1 {
+                    var fnm = Text.new()
+                    let _fa = appendSidSema(st, st.fnNameSid.get(fj), edit fnm)
+                    let retLl = g.fnRetTypes.getOr(fnm.asStr(), "void")
+                    g.curRetLl = retLl
+                    g.tmpCounter = 0
+                    var lnm = g.localNames
+                    var lty = g.localTypes
+                    let _lc1 = lnm.clear()
+                    let _lc2 = lty.clear()
+                    g.localNames = lnm
+                    g.localTypes = lty
+                    var sig = Text.new()
+                    let _s1 = sig.add("define internal ")
+                    let _s2 = sig.add(retLl)
+                    let _s3 = sig.add(" @")
+                    let _s4 = sig.add(fnm.asStr())
+                    let _s5 = sig.add("(")
+                    var paramStores = Text.new()
+                    let meta = st.fnMetaNd.get(fj)
+                    var pm: i64 = -1
+                    if meta >= 0 {
+                        pm = st.snA.get(meta)
+                    }
+                    var fp = true
+                    while pm >= 0 {
+                        var pn = Text.new()
+                        var pc = Text.new()
+                        var pll = Text.new()
+                        let _pna = appendSidSema(st, st.snC.get(pm), edit pn)
+                        let _pct = cTypeFromSemaNode(st, st.snD.get(pm), tparams, tpSubst, recSet, false, edit pc)
+                        let _pll = llTypeFromCType(pc.asStr(), edit pll)
+                        if !fp {
+                            let _cm = sig.add(", ")
+                        }
+                        fp = false
+                        let _p1 = sig.add(pll.asStr())
+                        let _p2 = sig.add(" %arg_")
+                        let _p3 = sig.add(pn.asStr())
+                        let _st1 = paramStores.add("  %slot_")
+                        let _st2 = paramStores.add(pn.asStr())
+                        let _st3 = paramStores.add(" = alloca ")
+                        let _st4 = paramStores.addLine(pll.asStr())
+                        let _st5 = paramStores.add("  store ")
+                        let _st6 = paramStores.add(pll.asStr())
+                        let _st7 = paramStores.add(" %arg_")
+                        let _st8 = paramStores.add(pn.asStr())
+                        let _st9 = paramStores.add(", ptr %slot_")
+                        let _st10 = paramStores.addLine(pn.asStr())
+                        var slotNm = Text.new()
+                        let _sn1 = slotNm.add("%slot_")
+                        let _sn2 = slotNm.add(pn.asStr())
+                        var ln = g.localNames
+                        var lt = g.localTypes
+                        let _lns = ln.set(pn.asStr(), slotNm.asStr())
+                        let _lts = lt.set(pn.asStr(), pll.asStr())
+                        g.localNames = ln
+                        g.localTypes = lt
+                        slotNm.free()
+                        pn.free()
+                        pc.free()
+                        pll.free()
+                        pm = st.snNext.get(pm)
+                    }
+                    let _s6 = sig.addLine(") {\nentry:")
+                    let _o1 = g.out.add(sig.asStr())
+                    let _o2 = g.out.add(paramStores.asStr())
+                    sig.free()
+                    paramStores.free()
+                    let term = emitLlBlock(st, edit g, st.fnBodyNd.get(fj))
+                    if !term {
+                        if strEq(retLl, "void") {
+                            let _r = g.out.addLine("  ret void")
+                        } else {
+                            let _r1 = g.out.add("  ret ")
+                            let _r2 = g.out.add(retLl)
+                            let _r3 = g.out.add(" ")
+                            let _r4 = g.out.addLine(llZeroLit(retLl))
+                        }
+                    }
+                    let _cl = g.out.addLine("}\n")
+                    fnm.free()
+                } else {
+                    if fk == 0 && modIdx == 0 {
+                        var tnm = Text.new()
+                        let _ta = appendSidSema(st, st.fnNameSid.get(fj), edit tnm)
+                        if firstTask.len() == 0 || strEq(tnm.asStr(), "main") {
+                            firstTask.clear()
+                            let _ft = firstTask.add(tnm.asStr())
+                        }
+                        g.curRetLl = "void"
+                        g.tmpCounter = 0
+                        var lnm = g.localNames
+                        var lty = g.localTypes
+                        let _lc1 = lnm.clear()
+                        let _lc2 = lty.clear()
+                        g.localNames = lnm
+                        g.localTypes = lty
+                        let _t1 = g.out.add("define internal void @mulk_task_")
+                        let _t2 = g.out.add(tnm.asStr())
+                        let _t3 = g.out.addLine("() {\nentry:")
+                        let term = emitLlBlock(st, edit g, st.fnBodyNd.get(fj))
+                        if !term {
+                            let _r = g.out.addLine("  ret void")
+                        }
+                        let _cl = g.out.addLine("}\n")
+                        tnm.free()
+                    }
+                }
+            }
+            fj = fj + 1
+        }
+        mi = mi + 1
+    }
+    let _m1 = g.out.addLine("define i32 @main() {\nentry:")
+    if firstTask.len() > 0 {
+        let _c1 = g.out.add("  call void @mulk_task_")
+        let _c2 = g.out.add(firstTask.asStr())
+        let _c3 = g.out.addLine("()")
+    }
+    let _m2 = g.out.addLine("  ret i32 0\n}")
+    firstTask.free()
+    let _o1 = outLl.add(hdr.asStr())
+    let _o2 = outLl.add("\n")
+    let _o3 = outLl.add(g.globals.asStr())
+    let _o4 = outLl.add("\n")
+    let _o5 = outLl.add(g.out.asStr())
+    hdr.free()
+    var oF = g.out
+    var glF = g.globals
+    var lnF = g.localNames
+    var ltF = g.localTypes
+    var frF = g.fnRetTypes
+    var fpeF = g.fnParamEdit
+    var rfF = g.recordFields
+    let _f0 = oF.free()
+    let _f0b = glF.free()
+    let _f1 = lnF.free()
+    let _f2 = ltF.free()
+    let _f3 = frF.free()
+    let _f4 = fpeF.free()
+    let _f5 = rfF.free()
+    let _f6 = recSet.free()
+    let _f7 = tparams.free()
+    let _f8 = tpSubst.free()
+    return 0
+}

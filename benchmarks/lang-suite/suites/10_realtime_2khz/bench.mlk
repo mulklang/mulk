@@ -3,19 +3,19 @@ import hal.{clock, console}
 
 task controlLoop
     every: 500.us
+    within: 250.us
     memory: noHeap
     allow: [clock, console]
 {
-    let j = rtLastJitterNs()
-    if j < 0 {
-        send j to console
+    let n = rtTicks()
+    if n == 400 {
+        let p99Ns = rtP99JitterNs()
+        let dt = rtElapsedNs()
+        send "BENCH_NS" to console
+        send dt to console
+        send "BENCH_VAL_NS" to console
+        send p99Ns to console
+        send "BENCH_SUM" to console
+        send n to console
     }
-}
-
-task main
-    memory: noHeap
-    allow: [clock, console]
-{
-    send "BENCH_SUM" to console
-    send 200 to console
 }

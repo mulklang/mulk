@@ -94,7 +94,7 @@ Each item shows:
 | **Q-38** | L2 | `func f() -> i64 memory: turbo allow: []` | `E0408` | Use `noHeap`, `arena` or `heap` (rover `n93`) |
 | **Q-39** | L3 | `let xs: List<i64> = List.new()` or `Own.new(...)` inside a `task ... every: 10.ms` | `E0401` | Pre-allocate outside the real-time task, or use a fixed array `[T; N]` (rover `n89`, `n90`) |
 | **Q-40** | L3 | `Lock<i64>.update(...)` inside an `every:` task | `E0404` | Use `Atomic<T>` or a channel; blocking locks are forbidden in hard real-time code (rover `n91`) |
-| **Q-41** | L2 | A closure call inside an expression (`return f(x) + 1`) builds with `error[E9000]` | `E9000` (known bug P0-26) | Not your bug. Rewrite as `let y = f(x)` then `return y + 1`, and report it (rover `n83`) |
+| **Q-41** | L2 | A closure call inside an expression (`return f(x) + 1`) previously hit `E9000` before `P0-26` was fixed (`n83` now compiles & runs cleanly) | Builds & runs (was `E9000` pre-`pr56`) | Write natural expression calls directly (`return f(x) + 1`); if any backend ever emits `E9000`, treat it as a compiler bug per `Q-36` |
 
 ---
 

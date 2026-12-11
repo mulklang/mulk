@@ -76,3 +76,19 @@ func fsListDir(path: str) -> str
     let _ = fs
     return mulk_fs_list_dir(path)
 }
+
+/// Returns `true` if `path` exists and is a directory.
+func isDir(path: str) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_is_dir(path)
+}
+
+/// Reads up to 64 KiB starting at byte `offset` from `path` (returns `""` at EOF).
+func readFileChunk(path: str, offset: i64) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_read_chunk(path, offset)
+}

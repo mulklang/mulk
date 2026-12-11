@@ -1,0 +1,2415 @@
+//! `compiler.sema_rt_db` — Self-hosted Pass 7 (Real-Time / WCET `E0401`–`E0408`) & Pass 8 (ORM / SQL / Routes `E0601`–`E0605`, `E0701`–`E0702`).
+//!
+//! Completes the 8-pass `Stage-2.3` semantic proof engine over unified `SemaCtx`:
+//! - Pass 7 (`checkRealtimeSema`): C header prototype & `@mulk-wcet-ns` extraction, host target WCET budgets, memory policy checks (`E0408`), `noHeap` allocation (`E0401`), unbounded loops (`E0402`), recursion (`E0403`), RT synchronization/concurrency (`E0404`), unbounded syscalls (`E0405`), implicit aborts / div-by-zero (`E0406`), and unannotated FFI / WCET deadline bounds (`E0407`).
+//! - Pass 8 (`checkDbSema`): `@tenantScoped` / `@foreign` schema validation (`E0601`–`E0602`), route conflict & 0-RTT safety (`E0701`–`E0702`), fluent ORM & SQL permission/projection/N+1 verification (`E0601`–`E0605`).
+module compiler.sema_rt_db
+
+import compiler.sema.{SemaCtx, internSema, appendSidSema, sidEqStrSema, pushErrorSema, allocSemaNode}
+import compiler.loader.{findProjectRootStage2}
+import std.core.str.{strLen, strEq, strStartsWith, strContains}
+import std.core.env.{envString}
+import std.fs.file.{fileExists}
+import c "std/core/io_rt.h"
+
+/// Hardware WCET cost profile (nanoseconds per construct).
+record WcetProfileSema {
+    /// Target profile label.
+    stmtNs: i64
+    /// Expression step baseline (ns).
+    exprNs: i64
+    /// Per-iteration loop overhead (ns).
+    loopIterNs: i64
+    /// Wait-free / synchronous send cost (ns).
+    sendNs: i64
+    /// Direct Mulk call overhead (ns).
+    callNs: i64
+    /// Cryptographic primitive cost (ns).
+    cryptoNs: i64
+    /// NPU/matrix kernel cost (ns).
+    npuNs: i64
+}
+
+/// Real-time verification state passed across AST walkers (`Pass 7`).
+record RtState {
+    /// C symbol set collected from `import c` headers.
+    cSyms: Set<str>
+    /// Annotated WCET nanoseconds per C symbol.
+    cWcets: Map<str, i64>
+    /// Local `StaticArena` variable SIDs in scope.
+    arenaVars: List<i64>
+    /// Active call stack of callable indices for recursion detection (`E0403`).
+    callStack: List<i64>
+    /// `true` inside `task ... every: ...` hard real-time scope.
+    isHardRt: bool
+    /// Target WCET cost profile.
+    prof: WcetProfileSema
+}
+
+/// Returns active `WcetProfileSema` for `MULK_TARGET` (or host default).
+func activeWcetProfileSema() -> WcetProfileSema
+    memory: heap
+    allow: [env]
+{
+    let tgt = envString("MULK_TARGET", "")
+    if strContains(tgt, "riscv") {
+        return WcetProfileSema { stmtNs: 35, exprNs: 30, loopIterNs: 20, sendNs: 1800, callNs: 420, cryptoNs: 18000, npuNs: 8500 }
+    }
+    if strContains(tgt, "thumbv8") || strContains(tgt, "cortex") {
+        return WcetProfileSema { stmtNs: 30, exprNs: 25, loopIterNs: 18, sendNs: 1500, callNs: 380, cryptoNs: 14000, npuNs: 7500 }
+    }
+    if strContains(tgt, "aarch64-linux") || strContains(tgt, "jetson") {
+        return WcetProfileSema { stmtNs: 12, exprNs: 8, loopIterNs: 6, sendNs: 320, callNs: 80, cryptoNs: 1500, npuNs: 700 }
+    }
+    if strContains(tgt, "x86_64") {
+        return WcetProfileSema { stmtNs: 14, exprNs: 10, loopIterNs: 8, sendNs: 450, callNs: 120, cryptoNs: 2200, npuNs: 1000 }
+    }
+    return WcetProfileSema { stmtNs: 8, exprNs: 6, loopIterNs: 4, sendNs: 180, callNs: 40, cryptoNs: 900, npuNs: 500 }
+}
+
+/// Releases heap buffers held inside `RtState`.
+func freeRtState(edit rt: RtState) -> i64
+    memory: heap
+    allow: []
+{
+    var cs = rt.cSyms
+    let _1 = cs.free()
+    var cw = rt.cWcets
+    let _2 = cw.free()
+    var av = rt.arenaVars
+    let _3 = av.free()
+    var i: i64 = 0
+    while i < 0 {
+        i = i + 1
+    }
+    var stk = rt.callStack
+    let _4 = stk.free()
+    return 0
+}
+
+/// Checks if `name` is an element of comma-free word list in C header keyword filter.
+func isCKeywordRt(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    if strEq(s, "if") || strEq(s, "else") || strEq(s, "for") || strEq(s, "while") || strEq(s, "do") {
+        return true
+    }
+    if strEq(s, "switch") || strEq(s, "return") || strEq(s, "sizeof") || strEq(s, "typeof") || strEq(s, "alignof") {
+        return true
+    }
+    if strEq(s, "__attribute__") || strEq(s, "__asm__") || strEq(s, "__extension__") || strEq(s, "defined") {
+        return true
+    }
+    return false
+}
+
+/// Parses `@mulk-wcet-ns: <N>` inside the first 24 lines of loaded C header `srcLen`.
+func parseHeaderWcetCommentRt(srcLen: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var foundWcet: i64 = -1
+    var i: i64 = 0
+    var lines: i64 = 0
+    while i < srcLen && lines < 24 && foundWcet < 0 {
+        let lineStart = i
+        while i < srcLen && mulk_io_source_byte(i) != 10 {
+            i = i + 1
+        }
+        let lineEnd = i
+        i = i + 1
+        lines = lines + 1
+        var lt = Text.new()
+        var j = lineStart
+        while j < lineEnd {
+            let _b = lt.addByte(mulk_io_source_byte(j))
+            j = j + 1
+        }
+        let ls = lt.asStr()
+        if strContains(ls, "@mulk-wcet-ns:") {
+            let bs = Bytes.new()
+            bs.addStr(ls)
+            var p: i64 = 0
+            while p + 14 < bs.len() && foundWcet < 0 {
+                if bs.get(p) == 64 && bs.get(p + 1) == 109 && bs.get(p + 5) == 45 && bs.get(p + 13) == 58 {
+                    var q = p + 14
+                    while q < bs.len() && (bs.get(q) == 32 || bs.get(q) == 9) {
+                        q = q + 1
+                    }
+                    var acc: i64 = 0
+                    var any = false
+                    while q < bs.len() {
+                        let ch = bs.get(q)
+                        if ch == 95 {
+                            q = q + 1
+                            continue
+                        }
+                        if ch >= 48 && ch <= 57 {
+                            any = true
+                            acc = acc * 10 + (ch - 48)
+                            q = q + 1
+                        } else {
+                            break
+                        }
+                    }
+                    if any {
+                        foundWcet = acc
+                        break
+                    }
+                }
+                p = p + 1
+            }
+            bs.free()
+        }
+        lt.free()
+    }
+    return foundWcet
+}
+
+/// Scans C prototypes and `#define NAME(` macros from currently loaded `mulk_io_source` buffer.
+func scanCHeaderSymbolsRt(srcLen: i64, impWcet: i64, edit rt: RtState) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var effWcet = impWcet
+    if effWcet < 0 {
+        effWcet = parseHeaderWcetCommentRt(srcLen)
+    }
+    var braceDepth: i64 = 0
+    var parenDepth: i64 = 0
+    var lastIdent = Text.new()
+    var hasLast = false
+    var i: i64 = 0
+    while i < srcLen {
+        let b = mulk_io_source_byte(i)
+        if b == 47 && i + 1 < srcLen && mulk_io_source_byte(i + 1) == 47 {
+            while i < srcLen && mulk_io_source_byte(i) != 10 {
+                i = i + 1
+            }
+            continue
+        }
+        if b == 47 && i + 1 < srcLen && mulk_io_source_byte(i + 1) == 42 {
+            i = i + 2
+            while i + 1 < srcLen {
+                if mulk_io_source_byte(i) == 42 && mulk_io_source_byte(i + 1) == 47 {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
+        if b == 34 || b == 39 {
+            let q = b
+            i = i + 1
+            while i < srcLen {
+                let c = mulk_io_source_byte(i)
+                if c == 92 {
+                    i = i + 2
+                    continue
+                }
+                i = i + 1
+                if c == q {
+                    break
+                }
+            }
+            hasLast = false
+            continue
+        }
+        if b == 35 {
+            i = i + 1
+            while i < srcLen && (mulk_io_source_byte(i) == 32 || mulk_io_source_byte(i) == 9) {
+                i = i + 1
+            }
+            var dir = Text.new()
+            while i < srcLen {
+                let c = mulk_io_source_byte(i)
+                if c == 10 {
+                    break
+                }
+                let _d = dir.addByte(c)
+                i = i + 1
+            }
+            if strStartsWith(dir.asStr(), "define ") || strStartsWith(dir.asStr(), "define\t") {
+                let dbs = Bytes.new()
+                dbs.addStr(dir.asStr())
+                var p: i64 = 6
+                while p < dbs.len() && (dbs.get(p) == 32 || dbs.get(p) == 9) {
+                    p = p + 1
+                }
+                var mnm = Text.new()
+                while p < dbs.len() {
+                    let ch = dbs.get(p)
+                    if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 {
+                        let _m = mnm.addByte(ch)
+                        p = p + 1
+                    } else {
+                        break
+                    }
+                }
+                if mnm.len() > 0 && p < dbs.len() && dbs.get(p) == 40 {
+                    let ms = mnm.asStr()
+                    let _a = rt.cSyms.add(ms)
+                    if effWcet >= 0 {
+                        let _w = rt.cWcets.set(ms, effWcet)
+                    }
+                }
+                mnm.free()
+                dbs.free()
+            }
+            dir.free()
+            hasLast = false
+            continue
+        }
+        if b == 123 {
+            braceDepth = braceDepth + 1
+            hasLast = false
+            i = i + 1
+            continue
+        }
+        if b == 125 {
+            if braceDepth > 0 {
+                braceDepth = braceDepth - 1
+            }
+            hasLast = false
+            i = i + 1
+            continue
+        }
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+            var id = Text.new()
+            let _i0 = id.addByte(b)
+            i = i + 1
+            while i < srcLen {
+                let c = mulk_io_source_byte(i)
+                if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
+                    let _ib = id.addByte(c)
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+            if braceDepth == 0 && parenDepth == 0 {
+                lastIdent.clear()
+                let _li = lastIdent.add(id.asStr())
+                hasLast = true
+            }
+            id.free()
+            continue
+        }
+        if b == 40 {
+            if braceDepth == 0 && parenDepth == 0 && hasLast {
+                let nm = lastIdent.asStr()
+                if !isCKeywordRt(nm) && !strStartsWith(nm, "MULK_") {
+                    let _a = rt.cSyms.add(nm)
+                    if effWcet >= 0 {
+                        let _w = rt.cWcets.set(nm, effWcet)
+                    }
+                }
+                hasLast = false
+            }
+            parenDepth = parenDepth + 1
+            i = i + 1
+            continue
+        }
+        if b == 41 {
+            if parenDepth > 0 {
+                parenDepth = parenDepth - 1
+            }
+            hasLast = false
+            i = i + 1
+            continue
+        }
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            hasLast = false
+        }
+        i = i + 1
+    }
+    lastIdent.free()
+    return 0
+}
+
+/// Resolves C header `hdrStr` relative to importing file or project root and loads its symbols.
+func loadCHeaderForModRt(read st: SemaCtx, modIdx: i64, hdrStr: str, impWcet: i64, edit rt: RtState) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var mfTb = Text.new()
+    let _1 = appendSidSema(st, st.modFileSid.get(modIdx), edit mfTb)
+    let entryRoot = findProjectRootStage2(mfTb.asStr())
+    var cand1 = Text.new()
+    let _c1a = cand1.add(entryRoot.asStr())
+    let _c1b = cand1.add("/")
+    let _c1c = cand1.add(hdrStr)
+    var resolved = Text.new()
+    if fileExists(hdrStr) {
+        let _r = resolved.add(hdrStr)
+    } else {
+        if fileExists(cand1.asStr()) {
+            let _r = resolved.add(cand1.asStr())
+        } else {
+            let stdEnv = envString("MULK_STD", "")
+            if strLen(stdEnv) > 0 && strStartsWith(hdrStr, "std/") {
+                var cand2 = Text.new()
+                let _c2a = cand2.add(stdEnv)
+                let _c2b = cand2.add("/../")
+                let _c2c = cand2.add(hdrStr)
+                if fileExists(cand2.asStr()) {
+                    let _r = resolved.add(cand2.asStr())
+                }
+                cand2.free()
+            }
+        }
+    }
+    if resolved.len() > 0 {
+        let srcLen = mulk_io_load_source(resolved.asStr())
+        if srcLen > 0 {
+            let _sc = scanCHeaderSymbolsRt(srcLen, impWcet, edit rt)
+        }
+    }
+    resolved.free()
+    cand1.free()
+    entryRoot.free()
+    mfTb.free()
+    return 0
+}
+
+/// Evaluates constant integer expression node `nd` (for bounded `for` trips), storing result in `outVal`.
+func evalConstIntRt(read st: SemaCtx, nd: i64, edit outVal: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return false
+    }
+    let k = st.snKind.get(nd)
+    if k == 68 {
+        return evalConstIntRt(st, st.snA.get(nd), edit outVal)
+    }
+    if k == 66 && st.snA.get(nd) == 0 {
+        var sub: i64 = 0
+        if evalConstIntRt(st, st.snB.get(nd), edit sub) {
+            outVal = 0 - sub
+            return true
+        }
+        return false
+    }
+    if k == 61 {
+        var tb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit tb)
+        let bs = Bytes.new()
+        bs.addStr(tb.asStr())
+        tb.free()
+        var ok = bs.len() > 0
+        var acc: i64 = 0
+        var any = false
+        var i: i64 = 0
+        while i < bs.len() && ok {
+            let b = bs.get(i)
+            if b == 95 {
+                i = i + 1
+                continue
+            }
+            if b == 46 || b < 48 || b > 57 {
+                ok = false
+                break
+            }
+            any = true
+            acc = acc * 10 + (b - 48)
+            i = i + 1
+        }
+        bs.free()
+        if ok && any {
+            outVal = acc
+            return true
+        }
+    }
+    return false
+}
+
+/// Saturating integer addition bounded at `1e15` ns for WCET cost accumulation.
+func satAddRt(a: i64, b: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    if a <= 0 {
+        return b
+    }
+    if b <= 0 {
+        return a
+    }
+    let lim = 1000000000000000
+    if a >= lim || b >= lim || a > lim - b {
+        return lim
+    }
+    return a + b
+}
+
+/// Saturating integer multiplication bounded at `1e15` ns for bounded loop WCET cost estimation.
+func satMulRt(a: i64, b: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    if a <= 0 || b <= 0 {
+        return 0
+    }
+    let lim = 1000000000000000
+    if a >= lim || b >= lim || a > lim / b {
+        return lim
+    }
+    return a * b
+}
+
+/// Checks if expression node `nd` is a literal integer `0` or float `0.0`.
+func isZeroLiteralRt(read st: SemaCtx, nd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return false
+    }
+    let k = st.snKind.get(nd)
+    if k == 81 {
+        return isZeroLiteralRt(st, st.snA.get(nd))
+    }
+    if k == 61 {
+        var tb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit tb)
+        let s = tb.asStr()
+        let bs = Bytes.new()
+        bs.addStr(s)
+        tb.free()
+        var hasDot = false
+        var allZero = bs.len() > 0
+        var i: i64 = 0
+        while i < bs.len() && allZero {
+            let b = bs.get(i)
+            if b == 95 || b == 48 {
+                i = i + 1
+                continue
+            }
+            if b == 46 && !hasDot {
+                hasDot = true
+                i = i + 1
+                continue
+            }
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+                break
+            }
+            allZero = false
+        }
+        bs.free()
+        return allZero
+    }
+    return false
+}
+
+/// Parses `every:` duration literal expression into nanoseconds, or `-1` if unknown.
+func parseTimeNsRt(read st: SemaCtx, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 || st.snKind.get(nd) != 61 {
+        return -1
+    }
+    var tb = Text.new()
+    let _a = appendSidSema(st, st.snA.get(nd), edit tb)
+    let bs = Bytes.new()
+    bs.addStr(tb.asStr())
+    tb.free()
+    var lastDot: i64 = -1
+    var i: i64 = 0
+    while i < bs.len() {
+        if bs.get(i) == 46 {
+            lastDot = i
+        }
+        i = i + 1
+    }
+    var outNs: i64 = -1
+    if lastDot >= 0 && lastDot + 1 < bs.len() {
+        var suf = Text.new()
+        var j = lastDot + 1
+        while j < bs.len() {
+            let _b = suf.addByte(bs.get(j))
+            j = j + 1
+        }
+        var mult: i64 = -1
+        let su = suf.asStr()
+        if strEq(su, "ns") {
+            mult = 1
+        } else {
+            if strEq(su, "us") || strEq(su, "Microseconds") {
+                mult = 1000
+            } else {
+                if strEq(su, "ms") || strEq(su, "Milliseconds") {
+                    mult = 1000000
+                } else {
+                    if strEq(su, "s") || strEq(su, "Seconds") {
+                        mult = 1000000000
+                    }
+                }
+            }
+        }
+        suf.free()
+        if mult > 0 {
+            var whole: i64 = 0
+            var frac: i64 = 0
+            var fracDiv: i64 = 1
+            var inFrac = false
+            var ok = true
+            var p: i64 = 0
+            while p < lastDot && ok {
+                let c = bs.get(p)
+                if c == 95 {
+                    p = p + 1
+                    continue
+                }
+                if c == 46 && !inFrac {
+                    inFrac = true
+                    p = p + 1
+                    continue
+                }
+                if c >= 48 && c <= 57 {
+                    if inFrac {
+                        if fracDiv < 1000000000 {
+                            frac = frac * 10 + (c - 48)
+                            fracDiv = fracDiv * 10
+                        }
+                    } else {
+                        whole = whole * 10 + (c - 48)
+                    }
+                } else {
+                    ok = false
+                }
+                p = p + 1
+            }
+            if ok {
+                outNs = whole * mult + (frac * mult) / fracDiv
+            }
+        }
+    }
+    bs.free()
+    return outNs
+}
+
+/// Checks if `name` belongs to disallowed RT heap APIs.
+func isHeapApiRt(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(s, "alloc") || strEq(s, "malloc") || strEq(s, "calloc") || strEq(s, "realloc") || strEq(s, "Box") || strEq(s, "Vec") || strEq(s, "heap") || strEq(s, "newHeap")
+}
+
+/// Checks if `name` is an RT-disallowed container `.new()` target.
+func isHeapNewTypeRt(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(s, "Own") || strEq(s, "List") || strEq(s, "Map") || strEq(s, "Set") || strEq(s, "Text") || strEq(s, "TextBuf") || strEq(s, "Bytes")
+}
+
+/// Checks if `name` belongs to blocking synchronization APIs (`E0404`).
+func isBlockingLockApiRt(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(s, "lock") || strEq(s, "mutex") || strEq(s, "condvar") || strEq(s, "sleep") || strEq(s, "wait") || strEq(s, "blockOn") || strEq(s, "join") || strEq(s, "withLock") || strEq(s, "withRead") || strEq(s, "withWrite") || strEq(s, "update")
+}
+
+/// Checks if `name` belongs to unbounded syscall / hard-RT blocking IO APIs (`E0405`).
+func isUnboundedSyscallRt(s: str, isHardRt: bool) -> bool
+    memory: noHeap
+    allow: []
+{
+    if strEq(s, "openFile") || strEq(s, "readFile") || strEq(s, "writeFile") || strEq(s, "dnsLookup") || strEq(s, "tcpConnect") || strEq(s, "accept") || strEq(s, "exec") || strEq(s, "spawn") {
+        return true
+    }
+    if isHardRt {
+        return strEq(s, "httpGet") || strEq(s, "httpPost") || strEq(s, "fetch") || strEq(s, "pgConnect") || strEq(s, "pgQuery") || strEq(s, "pgExec") || strEq(s, "sqliteOpen") || strEq(s, "sqliteExec") || strEq(s, "redisConnect") || strEq(s, "redisGet") || strEq(s, "redisSet") || strEq(s, "connect")
+    }
+    return false
+}
+
+/// Checks if `name` belongs to implicit abort primitives (`E0406`).
+func isImplicitAbortRt(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(s, "panic") || strEq(s, "abort") || strEq(s, "unwrap") || strEq(s, "unreachable")
+}
+
+/// Checks whether expression node chain contains `.from` or `.scoped` (for ORM `.join` exemption).
+func chainContainsOrmBuilderRt(read st: SemaCtx, nd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return false
+    }
+    let k = st.snKind.get(nd)
+    if k == 68 {
+        let memSid = st.snB.get(nd)
+        if sidEqStrSema(st, memSid, "from") || sidEqStrSema(st, memSid, "scoped") {
+            return true
+        }
+        return chainContainsOrmBuilderRt(st, st.snA.get(nd))
+    }
+    if k == 72 {
+        return chainContainsOrmBuilderRt(st, st.snA.get(nd))
+    }
+    return false
+}
+
+/// Checks if `arenaVars` contains variable `vSid`.
+func arenaVarsHasRt(read rt: RtState, vSid: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < rt.arenaVars.len() {
+        if rt.arenaVars.get(i) == vSid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Finds callable index in `st` matching call `calleeNd` in module `modIdx` (`-1` if not found).
+func resolveCallFnIdxRt(read st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if calleeNd < 0 {
+        return -1
+    }
+    let k = st.snKind.get(calleeNd)
+    let nFn = st.fnKind.len()
+    if k == 60 {
+        let fnSid = st.snA.get(calleeNd)
+        var i: i64 = 0
+        while i < nFn {
+            if st.fnKind.get(i) == 1 && st.fnMod.get(i) == modIdx && st.fnNameSid.get(i) == fnSid {
+                return i
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < nFn {
+            if st.fnKind.get(i) == 1 && st.fnNameSid.get(i) == fnSid {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+    if k == 68 {
+        let tgt = st.snA.get(calleeNd)
+        let memSid = st.snB.get(calleeNd)
+        if tgt >= 0 && st.snKind.get(tgt) == 60 {
+            let aliasSid = st.snA.get(tgt)
+            var aliasTb = Text.new()
+            let _a = appendSidSema(st, aliasSid, edit aliasTb)
+            let aliasS = aliasTb.asStr()
+            var foundFnIdx: i64 = -1
+            var i: i64 = 0
+            while i < nFn {
+                if st.fnKind.get(i) == 1 && st.fnNameSid.get(i) == memSid {
+                    var mtb = Text.new()
+                    let _m = appendSidSema(st, st.modNameSid.get(st.fnMod.get(i)), edit mtb)
+                    let ms = mtb.asStr()
+                    var matched = strEq(ms, aliasS)
+                    if !matched {
+                        var suf = Text.new()
+                        let _s1 = suf.add(".")
+                        let _s2 = suf.add(aliasS)
+                        if strContains(ms, suf.asStr()) {
+                            let bs = Bytes.new()
+                            bs.addStr(ms)
+                            let alBs = Bytes.new()
+                            alBs.addStr(aliasS)
+                            if bs.len() > alBs.len() + 1 && bs.get(bs.len() - alBs.len() - 1) == 46 {
+                                var okSuf = true
+                                var j: i64 = 0
+                                while j < alBs.len() {
+                                    if bs.get(bs.len() - alBs.len() + j) != alBs.get(j) {
+                                        okSuf = false
+                                        break
+                                    }
+                                    j = j + 1
+                                }
+                                matched = okSuf
+                            }
+                            alBs.free()
+                            bs.free()
+                        }
+                        suf.free()
+                    }
+                    mtb.free()
+                    if matched {
+                        foundFnIdx = i
+                        break
+                    }
+                }
+                i = i + 1
+            }
+            aliasTb.free()
+            return foundFnIdx
+        }
+    }
+    return -1
+}
+
+/// Verifies expression node `nd` inside RT context and accumulates WCET nanoseconds.
+func verifyExprRt(edit st: SemaCtx, modIdx: i64, nd: i64, edit rt: RtState) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 60 || k == 61 || k == 62 || k == 63 || k == 78 {
+        return 2
+    }
+    if k == 79 {
+        return verifyBlockRt(st, modIdx, st.snC.get(nd), edit rt)
+    }
+    if k == 80 {
+        return verifyBlockRt(st, modIdx, st.snA.get(nd), edit rt)
+    }
+    if k == 64 {
+        var total: i64 = 5
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            total = satAddRt(total, verifyExprRt(edit st, modIdx, it, edit rt))
+            it = st.snNext.get(it)
+        }
+        return total
+    }
+    if k == 65 {
+        var total: i64 = 5
+        var fl = st.snB.get(nd)
+        while fl >= 0 {
+            total = satAddRt(total, verifyExprRt(edit st, modIdx, st.snB.get(fl), edit rt))
+            fl = st.snNext.get(fl)
+        }
+        return total
+    }
+    if k == 66 || k == 73 || k == 74 || k == 81 {
+        if k == 66 || k == 73 {
+            return satAddRt(5, verifyExprRt(edit st, modIdx, st.snB.get(nd), edit rt))
+        }
+        return satAddRt(5, verifyExprRt(edit st, modIdx, st.snA.get(nd), edit rt))
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        let lhs = st.snB.get(nd)
+        let rhs = st.snC.get(nd)
+        if (op == 4 || op == 5) && isZeroLiteralRt(st, rhs) {
+            let _pe = pushErrorSema(edit st, "E0406", modIdx, st.snLine.get(rhs), st.snCol.get(rhs), "division/modulo by zero triggers an implicit runtime abort")
+        }
+        return satAddRt(10, satAddRt(verifyExprRt(edit st, modIdx, lhs, edit rt), verifyExprRt(edit st, modIdx, rhs, edit rt)))
+    }
+    if k == 68 || k == 69 {
+        return satAddRt(5, verifyExprRt(edit st, modIdx, st.snA.get(nd), edit rt))
+    }
+    if k == 71 {
+        return satAddRt(10, satAddRt(verifyExprRt(edit st, modIdx, st.snA.get(nd), edit rt), verifyExprRt(edit st, modIdx, st.snB.get(nd), edit rt)))
+    }
+    if k == 70 || k == 75 || k == 76 {
+        let p = verifyExprRt(edit st, modIdx, st.snA.get(nd), edit rt)
+        let f = verifyExprRt(edit st, modIdx, st.snB.get(nd), edit rt)
+        if p >= f {
+            return satAddRt(250, p)
+        }
+        return satAddRt(250, f)
+    }
+    if k == 77 {
+        let subj = verifyExprRt(edit st, modIdx, st.snA.get(nd), edit rt)
+        var armMax: i64 = 0
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            let c = verifyExprRt(edit st, modIdx, st.snC.get(arm), edit rt)
+            if c > armMax {
+                armMax = c
+            }
+            arm = st.snNext.get(arm)
+        }
+        return satAddRt(15, satAddRt(subj, armMax))
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        var total = verifyExprRt(edit st, modIdx, callee, edit rt)
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            total = satAddRt(total, verifyExprRt(edit st, modIdx, st.snB.get(arg), edit rt))
+            arg = st.snNext.get(arg)
+        }
+        var isArenaAlloc = false
+        var isOwnNew = false
+        var leafSid: i64 = -1
+        if callee >= 0 && st.snKind.get(callee) == 68 {
+            let tgt = st.snA.get(callee)
+            let memSid = st.snB.get(callee)
+            leafSid = memSid
+            if tgt >= 0 && st.snKind.get(tgt) == 60 {
+                let tSid = st.snA.get(tgt)
+                if sidEqStrSema(st, memSid, "alloc") && arenaVarsHasRt(rt, tSid) {
+                    isArenaAlloc = true
+                }
+                if sidEqStrSema(st, memSid, "new") {
+                    var ttb = Text.new()
+                    let _a = appendSidSema(st, tSid, edit ttb)
+                    if isHeapNewTypeRt(ttb.asStr()) {
+                        isOwnNew = true
+                        var msg = Text.new()
+                        let _1 = msg.add("`")
+                        let _2 = msg.add(ttb.asStr())
+                        let _3 = msg.add(".new(...)` heap allocation forbidden in `noHeap` / real-time context")
+                        let _pe = pushErrorSema(edit st, "E0401", modIdx, st.snLine.get(callee), st.snCol.get(callee), msg.asStr())
+                        msg.free()
+                    }
+                    ttb.free()
+                }
+            }
+        } else {
+            if callee >= 0 && st.snKind.get(callee) == 60 {
+                leafSid = st.snA.get(callee)
+            }
+        }
+        if leafSid >= 0 {
+            var ltb = Text.new()
+            let _a = appendSidSema(st, leafSid, edit ltb)
+            let leafS = ltb.asStr()
+            if isHeapApiRt(leafS) && !isArenaAlloc {
+                var msg = Text.new()
+                let _1 = msg.add("heap allocation primitive `")
+                let _2 = msg.add(leafS)
+                let _3 = msg.add("` forbidden in `noHeap` / real-time context")
+                let _pe = pushErrorSema(edit st, "E0401", modIdx, st.snLine.get(callee), st.snCol.get(callee), msg.asStr())
+                msg.free()
+            }
+            if isBlockingLockApiRt(leafS) {
+                var isOrmJoin = false
+                if strEq(leafS, "join") && callee >= 0 && st.snKind.get(callee) == 68 {
+                    isOrmJoin = chainContainsOrmBuilderRt(st, st.snA.get(callee))
+                }
+                if !isOrmJoin {
+                    var msg = Text.new()
+                    let _1 = msg.add("blocking synchronization `")
+                    let _2 = msg.add(leafS)
+                    let _3 = msg.add("` forbidden in hard real-time context")
+                    let _pe = pushErrorSema(edit st, "E0404", modIdx, st.snLine.get(callee), st.snCol.get(callee), msg.asStr())
+                    msg.free()
+                }
+            }
+            if isUnboundedSyscallRt(leafS, rt.isHardRt) {
+                var msg = Text.new()
+                let _1 = msg.add("unbounded blocking syscall `")
+                let _2 = msg.add(leafS)
+                let _3 = msg.add("` forbidden in hard real-time context")
+                let _pe = pushErrorSema(edit st, "E0405", modIdx, st.snLine.get(callee), st.snCol.get(callee), msg.asStr())
+                msg.free()
+            }
+            if isImplicitAbortRt(leafS) {
+                var msg = Text.new()
+                let _1 = msg.add("implicit abort primitive `")
+                let _2 = msg.add(leafS)
+                let _3 = msg.add("` forbidden in hard real-time context")
+                let _pe = pushErrorSema(edit st, "E0406", modIdx, st.snLine.get(callee), st.snCol.get(callee), msg.asStr())
+                msg.free()
+            }
+            let calFnIdx = resolveCallFnIdxRt(st, modIdx, callee)
+            if calFnIdx >= 0 {
+                var seenRec = false
+                var si: i64 = 0
+                while si < rt.callStack.len() {
+                    if rt.callStack.get(si) == calFnIdx {
+                        seenRec = true
+                        break
+                    }
+                    si = si + 1
+                }
+                if seenRec {
+                    var rmsg = Text.new()
+                    let _1 = rmsg.add("recursion detected calling `")
+                    let _2 = rmsg.add(leafS)
+                    let _3 = rmsg.add("` inside real-time context")
+                    let _pe = pushErrorSema(edit st, "E0403", modIdx, st.snLine.get(callee), st.snCol.get(callee), rmsg.asStr())
+                    rmsg.free()
+                } else {
+                    let _ps = rt.callStack.add(calFnIdx)
+                    let fCost = verifyBlockRt(edit st, st.fnMod.get(calFnIdx), st.fnBodyNd.get(calFnIdx), edit rt)
+                    let _pop = rt.callStack.pop()
+                    total = satAddRt(total, fCost)
+                }
+            } else {
+                if rt.cWcets.has(leafS) {
+                    let cwVal = rt.cWcets.get(leafS) ?? 0
+                    total = satAddRt(total, cwVal)
+                } else {
+                    if rt.isHardRt && rt.cSyms.has(leafS) {
+                        var wmsg = Text.new()
+                        let _1 = wmsg.add("unannotated C FFI call `")
+                        let _2 = wmsg.add(leafS)
+                        let _3 = wmsg.add("` lacks a `@wcet(ns: N)` bound in hard real-time context")
+                        let _pe = pushErrorSema(edit st, "E0407", modIdx, st.snLine.get(callee), st.snCol.get(callee), wmsg.asStr())
+                        wmsg.free()
+                    }
+                }
+            }
+            if strEq(leafS, "encrypt") || strEq(leafS, "seal") || strEq(leafS, "aeadSeal") {
+                total = satAddRt(total, rt.prof.cryptoNs)
+            } else {
+                if strEq(leafS, "hash") || strEq(leafS, "sha256") || strEq(leafS, "blake3") || strEq(leafS, "hmac") {
+                    total = satAddRt(total, rt.prof.cryptoNs / 2)
+                } else {
+                    if strEq(leafS, "predict") || strEq(leafS, "matmul") {
+                        total = satAddRt(total, rt.prof.npuNs)
+                    } else {
+                        total = satAddRt(total, rt.prof.callNs)
+                    }
+                }
+            }
+            ltb.free()
+        }
+        return total
+    }
+    return 0
+}
+
+/// Verifies statement node `s` inside RT context and returns estimated WCET nanoseconds.
+func verifyStmtRt(edit st: SemaCtx, modIdx: i64, s: i64, edit rt: RtState) -> i64
+    memory: heap
+    allow: []
+{
+    if s < 0 {
+        return 0
+    }
+    let k = st.snKind.get(s)
+    if k == 40 {
+        return verifyBlockRt(edit st, modIdx, s, edit rt)
+    }
+    if k == 41 {
+        let vSid = st.snA.get(s)
+        let tyNd = st.snC.get(s)
+        let valNd = st.snD.get(s)
+        if tyNd >= 0 && st.snKind.get(tyNd) == 10 && sidEqStrSema(st, st.snA.get(tyNd), "StaticArena") {
+            let _a = rt.arenaVars.add(vSid)
+        } else {
+            if valNd >= 0 && st.snKind.get(valNd) == 72 {
+                let cal = st.snA.get(valNd)
+                if cal >= 0 && st.snKind.get(cal) == 60 && (sidEqStrSema(st, st.snA.get(cal), "staticArena") || sidEqStrSema(st, st.snA.get(cal), "StaticArena")) {
+                    let _a = rt.arenaVars.add(vSid)
+                }
+            }
+        }
+        return satAddRt(10, verifyExprRt(edit st, modIdx, valNd, edit rt))
+    }
+    if k == 42 {
+        return satAddRt(10, satAddRt(verifyExprRt(edit st, modIdx, st.snA.get(s), edit rt), verifyExprRt(edit st, modIdx, st.snB.get(s), edit rt)))
+    }
+    if k == 43 {
+        return satAddRt(rt.prof.sendNs, satAddRt(verifyExprRt(edit st, modIdx, st.snA.get(s), edit rt), verifyExprRt(edit st, modIdx, st.snB.get(s), edit rt)))
+    }
+    if k == 44 || k == 54 {
+        return satAddRt(10, verifyExprRt(edit st, modIdx, st.snA.get(s), edit rt))
+    }
+    if k == 45 {
+        let stNd = st.snB.get(s)
+        let enNd = st.snC.get(s)
+        let bodyNd = st.snD.get(s)
+        let sCost = verifyExprRt(edit st, modIdx, stNd, edit rt)
+        let eCost = verifyExprRt(edit st, modIdx, enNd, edit rt)
+        var aVal: i64 = 0
+        var bVal: i64 = 0
+        var trips: i64 = 1
+        if evalConstIntRt(st, stNd, edit aVal) && evalConstIntRt(st, enNd, edit bVal) {
+            if bVal > aVal {
+                trips = bVal - aVal
+            } else {
+                trips = 0
+            }
+        } else {
+            let _pe = pushErrorSema(edit st, "E0402", modIdx, st.snLine.get(enNd), st.snCol.get(enNd), "loop bounds in real-time / `noHeap` task must be statically bounded integer constants")
+        }
+        let bCost = verifyBlockRt(edit st, modIdx, bodyNd, edit rt)
+        return satAddRt(satAddRt(sCost, eCost), satMulRt(trips, satAddRt(bCost, rt.prof.loopIterNs)))
+    }
+    if k == 46 {
+        let itCost = verifyExprRt(edit st, modIdx, st.snB.get(s), edit rt)
+        let _pe = pushErrorSema(edit st, "E0402", modIdx, st.snLine.get(s), st.snCol.get(s), "dynamic collection `for ... in` loop forbidden in real-time / `noHeap` context")
+        return satAddRt(30, satAddRt(itCost, verifyBlockRt(edit st, modIdx, st.snC.get(s), edit rt)))
+    }
+    if k == 47 {
+        let cCost = verifyExprRt(edit st, modIdx, st.snA.get(s), edit rt)
+        let _pe = pushErrorSema(edit st, "E0402", modIdx, st.snLine.get(s), st.snCol.get(s), "unbounded `while` loop forbidden in real-time / `noHeap` task")
+        return satAddRt(cCost, verifyBlockRt(edit st, modIdx, st.snB.get(s), edit rt))
+    }
+    if k == 48 || k == 49 {
+        return 1
+    }
+    if k == 50 {
+        let c = verifyExprRt(edit st, modIdx, st.snA.get(s), edit rt)
+        let t = verifyBlockRt(edit st, modIdx, st.snB.get(s), edit rt)
+        let e = verifyBlockRt(edit st, modIdx, st.snC.get(s), edit rt)
+        if t >= e {
+            return satAddRt(10, satAddRt(c, t))
+        }
+        return satAddRt(10, satAddRt(c, e))
+    }
+    if k == 51 {
+        let c = verifyExprRt(edit st, modIdx, st.snB.get(s), edit rt)
+        let t = verifyBlockRt(edit st, modIdx, st.snC.get(s), edit rt)
+        let e = verifyBlockRt(edit st, modIdx, st.snD.get(s), edit rt)
+        if t >= e {
+            return satAddRt(15, satAddRt(c, t))
+        }
+        return satAddRt(15, satAddRt(c, e))
+    }
+    if k == 52 {
+        let cKind = st.snA.get(s)
+        if cKind == 0 || cKind == 1 || cKind == 3 {
+            let _pe = pushErrorSema(edit st, "E0404", modIdx, st.snLine.get(s), st.snCol.get(s), "structured `parallel`/`race`/`supervise` concurrency is forbidden inside hard real-time `every:` / `noHeap` code")
+        }
+        return satAddRt(25, satAddRt(verifyExprRt(edit st, modIdx, st.snB.get(s), edit rt), verifyBlockRt(edit st, modIdx, st.snC.get(s), edit rt)))
+    }
+    if k == 53 {
+        return verifyBlockRt(edit st, modIdx, st.snB.get(s), edit rt)
+    }
+    return 0
+}
+
+/// Verifies statement block `blk` inside RT context and accumulates WCET cost.
+func verifyBlockRt(edit st: SemaCtx, modIdx: i64, blk: i64, edit rt: RtState) -> i64
+    memory: heap
+    allow: []
+{
+    if blk < 0 {
+        return 0
+    }
+    var cost: i64 = 0
+    var s = st.snA.get(blk)
+    while s >= 0 {
+        cost = satAddRt(cost, verifyStmtRt(edit st, modIdx, s, edit rt))
+        s = st.snNext.get(s)
+    }
+    return cost
+}
+
+/// Pass 7 (`Stage-2.3d`): Verifies real-time determinism (`noHeap`, bounded loops, zero recursion/blocking/unannotated FFI) and static WCET deadlines (`E0401`–`E0408`).
+func checkRealtimeSema(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    let csInit: Set<str> = Set.new()
+    let cwInit: Map<str, i64> = Map.new()
+    let avInit: List<i64> = List.new()
+    let stkInit: List<i64> = List.new()
+    var rt = RtState { cSyms: csInit, cWcets: cwInit, arenaVars: avInit, callStack: stkInit, isHardRt: false, prof: activeWcetProfileSema() }
+    always {
+        let _fr = freeRtState(edit rt)
+    }
+    let nImp = st.impMod.len()
+    var ii: i64 = 0
+    while ii < nImp {
+        let hdrSid = st.impCHdrSid.get(ii)
+        if hdrSid >= 0 {
+            var htb = Text.new()
+            let _h = appendSidSema(st, hdrSid, edit htb)
+            let _ld = loadCHeaderForModRt(st, st.impMod.get(ii), htb.asStr(), st.impWcetNs.get(ii), edit rt)
+            htb.free()
+        }
+        ii = ii + 1
+    }
+    let nFn = st.fnKind.len()
+    var fi: i64 = 0
+    while fi < nFn {
+        let fk = st.fnKind.get(fi)
+        let modIdx = st.fnMod.get(fi)
+        if st.modIsStd.get(modIdx) == 1 {
+            fi = fi + 1
+            continue
+        }
+        let meta = st.fnMetaNd.get(fi)
+        if meta < 0 {
+            fi = fi + 1
+            continue
+        }
+        let pNodes = st.snA.get(meta)
+        let aux1 = st.snD.get(meta)
+        let aux2 = st.snD.get(aux1)
+        let memSid = st.snA.get(aux2)
+        let everyNd = st.snB.get(aux2)
+        var isNoHeap = false
+        if memSid >= 0 {
+            var mtb = Text.new()
+            let _m = appendSidSema(st, memSid, edit mtb)
+            let ms = mtb.asStr()
+            if strLen(ms) > 0 {
+                if strEq(ms, "noHeap") {
+                    isNoHeap = true
+                } else {
+                    if !strEq(ms, "arena") && !strEq(ms, "heap") {
+                        let bNd = st.fnBodyNd.get(fi)
+                        var ln: i64 = 1
+                        var cl: i64 = 1
+                        if bNd >= 0 {
+                            ln = st.snLine.get(bNd)
+                            cl = st.snCol.get(bNd)
+                        }
+                        var msg = Text.new()
+                        let _1 = msg.add("unknown memory policy `")
+                        let _2 = msg.add(ms)
+                        let _3 = msg.add("` (expected `noHeap`, `arena`, or `heap`)")
+                        let _pe = pushErrorSema(edit st, "E0408", modIdx, ln, cl, msg.asStr())
+                        msg.free()
+                    }
+                }
+            }
+            mtb.free()
+        }
+        let isRt = (fk == 0 && everyNd >= 0) || isNoHeap
+        if isRt {
+            let _clrA = rt.arenaVars.clear()
+            var pm = pNodes
+            while pm >= 0 {
+                let pTy = st.snB.get(pm)
+                if pTy >= 0 && st.snKind.get(pTy) == 10 && sidEqStrSema(st, st.snA.get(pTy), "StaticArena") {
+                    let _pa = rt.arenaVars.add(st.snA.get(pm))
+                }
+                pm = st.snNext.get(pm)
+            }
+            let _clrs = rt.callStack.clear()
+            rt.isHardRt = fk == 0 && everyNd >= 0
+            if fk == 1 || fk == 2 {
+                let _pa = rt.callStack.add(fi)
+            }
+            let wcetNs = verifyBlockRt(edit st, modIdx, st.fnBodyNd.get(fi), edit rt)
+            if fk == 0 && everyNd >= 0 {
+                let deadNs = parseTimeNsRt(st, everyNd)
+                if deadNs > 0 && wcetNs > deadNs {
+                    var msg = Text.new()
+                    let _1 = msg.add("static WCET estimate (")
+                    let _2 = msg.addInt(wcetNs)
+                    let _3 = msg.add(" ns) exceeds `every:` deadline (")
+                    let _4 = msg.addInt(deadNs)
+                    let _5 = msg.add(" ns)")
+                    let _pe = pushErrorSema(edit st, "E0407", modIdx, st.snLine.get(everyNd), st.snCol.get(everyNd), msg.asStr())
+                    msg.free()
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    return st.errCount
+}
+
+/// Converts identifier `s` into lowercase `snake_case` inside `out`.
+func appendSnakeLowerDb(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        if ch >= 65 && ch <= 90 {
+            if i > 0 && bs.get(i - 1) != 95 {
+                let _u = out.addByte(95)
+            }
+            let _l = out.addByte(ch + 32)
+        } else {
+            let _o = out.addByte(ch)
+        }
+        i = i + 1
+    }
+    bs.free()
+    return 0
+}
+
+/// Converts `s` to ASCII lowercase inside `out`.
+func appendLowerDb(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        if ch >= 65 && ch <= 90 {
+            let _l = out.addByte(ch + 32)
+        } else {
+            let _o = out.addByte(ch)
+        }
+        i = i + 1
+    }
+    bs.free()
+    return 0
+}
+
+/// ORM & SQL table schema catalog + per-function DB capability state (`Pass 8`).
+record DbState {
+    /// Table declaration node indices in `st` (one per `table record`).
+    tblRecNd: List<i64>
+    /// SQL snake_case table name per table index.
+    tblSqlNames: List<TextBuf>
+    /// Mulk CamelCase record name SID per table index.
+    tblMulkSid: List<i64>
+    /// `@tenantScoped(col)` column name per table (`""` if none).
+    tblTenantCol: List<TextBuf>
+    /// Map from lowercase/snake name -> table index.
+    tblByName: Map<str, i64>
+    /// Map from record name -> decl node (`22`) for projection validation (`E0604`).
+    recByName: Map<str, i64>
+    /// True if enclosing callable holds `dbReadOnly` capability.
+    readOnly: bool
+    /// True if enclosing callable holds `@systemAdmin`.
+    systemAdmin: bool
+    /// Optional newline-delimited snake table allowlist (`hasAllowed == true`).
+    hasAllowed: bool
+    /// Allowed snake table set when `hasAllowed == true`.
+    allowedTables: Set<str>
+    /// Joined tables row variable names.
+    rowVarNames: List<TextBuf>
+    /// Joined tables newline-delimited list per row variable.
+    rowJoinTexts: List<TextBuf>
+}
+
+/// Releases heap buffers held inside `DbState`.
+func freeDbState(edit db: DbState) -> i64
+    memory: heap
+    allow: []
+{
+    var r = db.tblRecNd
+    let _1 = r.free()
+    var i: i64 = 0
+    while i < db.tblSqlNames.len() {
+        var t = db.tblSqlNames.get(i)
+        let _ft = t.free()
+        i = i + 1
+    }
+    var sn = db.tblSqlNames
+    let _2 = sn.free()
+    var ms = db.tblMulkSid
+    let _3 = ms.free()
+    var j: i64 = 0
+    while j < db.tblTenantCol.len() {
+        var tc = db.tblTenantCol.get(j)
+        let _fc = tc.free()
+        j = j + 1
+    }
+    var tcs = db.tblTenantCol
+    let _4 = tcs.free()
+    var bn = db.tblByName
+    let _5 = bn.free()
+    var rn = db.recByName
+    let _6 = rn.free()
+    var at = db.allowedTables
+    let _7 = at.free()
+    var ri: i64 = 0
+    while ri < db.rowVarNames.len() {
+        var rv = db.rowVarNames.get(ri)
+        var rj = db.rowJoinTexts.get(ri)
+        let _f1 = rv.free()
+        let _f2 = rj.free()
+        ri = ri + 1
+    }
+    var rvs = db.rowVarNames
+    let _8 = rvs.free()
+    var rjs = db.rowJoinTexts
+    let _9 = rjs.free()
+    return 0
+}
+
+/// Finds index of row variable `vName` in `db.rowVarNames`, or `-1`.
+func findRowVarIdxDb(read db: DbState, vName: str) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = db.rowVarNames.len() - 1
+    while i >= 0 {
+        let rv = db.rowVarNames.get(i)
+        if strEq(rv.asStr(), vName) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/// Clears tracked row variable join lists between callables.
+func clearRowVarsDb(edit db: DbState) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < db.rowVarNames.len() {
+        var rv = db.rowVarNames.get(i)
+        var rj = db.rowJoinTexts.get(i)
+        let _f1 = rv.free()
+        let _f2 = rj.free()
+        i = i + 1
+    }
+    let _c1 = db.rowVarNames.clear()
+    let _c2 = db.rowJoinTexts.clear()
+    return 0
+}
+
+/// Extracts `@tenantScoped(col)` argument from record attribute chain `recAnnH`, or `""` if absent.
+func extractTenantScopeColDb(read st: SemaCtx, recAnnH: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var foundScope: i64 = 0
+    var cur = recAnnH
+    while cur >= 0 && foundScope == 0 {
+        var tb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(cur), edit tb)
+        let s = tb.asStr()
+        if strStartsWith(s, "@tenantScoped(") {
+            let bs = Bytes.new()
+            bs.addStr(s)
+            var i: i64 = 14
+            while i < bs.len() && bs.get(i) != 41 && bs.get(i) != 44 {
+                let ch = bs.get(i)
+                if ch != 32 && ch != 34 {
+                    let _b = out.addByte(ch)
+                }
+                i = i + 1
+            }
+            bs.free()
+            foundScope = 1
+        }
+        tb.free()
+        cur = st.snNext.get(cur)
+    }
+    return foundScope
+}
+
+/// Checks if table `tblIdx` has a field matching column name `colStr` (raw or snake_case).
+func tableHasColumnDb(read st: SemaCtx, read db: DbState, tblIdx: i64, colStr: str) -> bool
+    memory: heap
+    allow: []
+{
+    let recNd = db.tblRecNd.get(tblIdx)
+    var snakeCol = Text.new()
+    let _sc = appendSnakeLowerDb(colStr, edit snakeCol)
+    var fl = st.snC.get(recNd)
+    var found = false
+    while fl >= 0 && !found {
+        var fnTb = Text.new()
+        let _f = appendSidSema(st, st.snA.get(fl), edit fnTb)
+        var fnSnake = Text.new()
+        let _fs = appendSnakeLowerDb(fnTb.asStr(), edit fnSnake)
+        if strEq(fnTb.asStr(), colStr) || strEq(fnSnake.asStr(), colStr) || strEq(fnSnake.asStr(), snakeCol.asStr()) {
+            found = true
+        }
+        fnSnake.free()
+        fnTb.free()
+        fl = st.snNext.get(fl)
+    }
+    snakeCol.free()
+    return found
+}
+
+/// Checks whether record `recNd` matches all column fields on table `tblIdx` (`E0604`).
+func verifySummaryProjectionDb(edit st: SemaCtx, modIdx: i64, read db: DbState, tblIdx: i64, sumRecNd: i64, errNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let tNameSid = db.tblMulkSid.get(tblIdx)
+    let rNameSid = st.snA.get(sumRecNd)
+    var sf = st.snC.get(sumRecNd)
+    while sf >= 0 {
+        var sfnTb = Text.new()
+        let _1 = appendSidSema(st, st.snA.get(sf), edit sfnTb)
+        if !tableHasColumnDb(st, db, tblIdx, sfnTb.asStr()) {
+            var msg = Text.new()
+            let _m1 = msg.add("projection `")
+            let _m2 = appendSidSema(st, rNameSid, edit msg)
+            let _m3 = msg.add(".")
+            let _m4 = msg.add(sfnTb.asStr())
+            let _m5 = msg.add("` does not match any column on table `")
+            let _m6 = appendSidSema(st, tNameSid, edit msg)
+            let _m7 = msg.add("`")
+            let _pe = pushErrorSema(edit st, "E0604", modIdx, st.snLine.get(errNd), st.snCol.get(errNd), msg.asStr())
+            msg.free()
+        }
+        sfnTb.free()
+        sf = st.snNext.get(sf)
+    }
+    return 0
+}
+
+/// Loads DB allow permissions (`dbReadOnly`, `db.only(tables: [...])`, `@systemAdmin`) into `db`.
+func loadFnDbPerms(read st: SemaCtx, fi: i64, edit db: DbState) -> i64
+    memory: heap
+    allow: []
+{
+    db.readOnly = false
+    db.hasAllowed = false
+    let _cl = db.allowedTables.clear()
+    let meta = st.fnMetaNd.get(fi)
+    var sysAdm = false
+    if meta >= 0 {
+        let aux1 = st.snD.get(meta)
+        let flags = st.snC.get(aux1)
+        if (flags / 2) % 2 == 1 {
+            sysAdm = true
+        }
+    }
+    db.systemAdmin = sysAdm
+    var aCur = st.fnAllowHead.get(fi)
+    while aCur >= 0 {
+        var ctb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(aCur), edit ctb)
+        let cs = ctb.asStr()
+        if strContains(cs, "dbReadOnly") || strContains(cs, "db.readOnly") {
+            db.readOnly = true
+        }
+        if (strContains(cs, "db.only(") || strContains(cs, "db.readOnly(")) && strContains(cs, "tables:") {
+            db.hasAllowed = true
+            let bs = Bytes.new()
+            bs.addStr(cs)
+            var pos: i64 = 0
+            while pos + 7 < bs.len() {
+                if bs.get(pos) == 116 && bs.get(pos + 5) == 115 && bs.get(pos + 6) == 58 {
+                    pos = pos + 7
+                    break
+                }
+                pos = pos + 1
+            }
+            var inQ = false
+            var cur = Text.new()
+            while pos < bs.len() {
+                let ch = bs.get(pos)
+                if ch == 34 {
+                    if inQ && cur.len() > 0 {
+                        var sk = Text.new()
+                        let _sk = appendSnakeLowerDb(cur.asStr(), edit sk)
+                        let _add = db.allowedTables.add(sk.asStr())
+                        sk.free()
+                        cur.clear()
+                    }
+                    inQ = !inQ
+                } else {
+                    if inQ {
+                        let _cb = cur.addByte(ch)
+                    }
+                }
+                pos = pos + 1
+            }
+            cur.free()
+            bs.free()
+        }
+        ctb.free()
+        aCur = st.snNext.get(aCur)
+    }
+    return 0
+}
+
+/// Validates schema declarations (`@tenantScoped`, `@foreign`, routes `E0701`–`E0702`).
+func checkSchemasAndRoutesDb(edit st: SemaCtx, edit db: DbState) -> i64
+    memory: heap
+    allow: []
+{
+    var r: i64 = 0
+    while r < st.declNodes.len() {
+        let recNd = st.declNodes.get(r)
+        let modIdx = st.declMod.get(r)
+        if st.snKind.get(recNd) == 22 && st.modIsStd.get(modIdx) == 0 && (st.snB.get(recNd) % 2) == 1 {
+            var tblIdx = -1
+            var nmTb = Text.new()
+            let _n = appendSidSema(st, st.snA.get(recNd), edit nmTb)
+            var skTb = Text.new()
+            let _s = appendSnakeLowerDb(nmTb.asStr(), edit skTb)
+            if db.tblByName.has(skTb.asStr()) {
+                tblIdx = db.tblByName.get(skTb.asStr()) ?? -1
+            }
+            if tblIdx >= 0 {
+                let tcItem = db.tblTenantCol.get(tblIdx)
+                if tcItem.len() > 0 {
+                    let sc = tcItem.asStr()
+                    if !tableHasColumnDb(st, db, tblIdx, sc) {
+                        var msg = Text.new()
+                        let _m1 = msg.add("`@tenantScoped(")
+                        let _m2 = msg.add(sc)
+                        let _m3 = msg.add(")` on table `")
+                        let _m4 = msg.add(nmTb.asStr())
+                        let _m5 = msg.add("` references missing column `")
+                        let _m6 = msg.add(sc)
+                        let _m7 = msg.add("`")
+                        let _pe = pushErrorSema(edit st, "E0602", modIdx, st.snLine.get(recNd), st.snCol.get(recNd), msg.asStr())
+                        msg.free()
+                    }
+                }
+            }
+            var fl = st.snC.get(recNd)
+            while fl >= 0 {
+                let fTy = st.snB.get(fl)
+                let fAux = st.snD.get(fl)
+                if fAux >= 0 {
+                    var fAnn = st.snD.get(fAux)
+                    while fAnn >= 0 {
+                        var atb = Text.new()
+                        let _a = appendSidSema(st, st.snA.get(fAnn), edit atb)
+                        let as = atb.asStr()
+                        if strStartsWith(as, "@foreign(") {
+                            let bs = Bytes.new()
+                            bs.addStr(as)
+                            var tblPart = Text.new()
+                            var colPart = Text.new()
+                            var seenDot = false
+                            var i: i64 = 9
+                            while i < bs.len() && bs.get(i) != 41 && bs.get(i) != 44 {
+                                let ch = bs.get(i)
+                                if ch == 46 {
+                                    seenDot = true
+                                } else {
+                                    if ch != 32 {
+                                        if seenDot {
+                                            let _c = colPart.addByte(ch)
+                                        } else {
+                                            let _t = tblPart.addByte(ch)
+                                        }
+                                    }
+                                }
+                                i = i + 1
+                            }
+                            if seenDot && tblPart.len() > 0 && colPart.len() > 0 {
+                                var tgtKey = Text.new()
+                                let _tk = appendSnakeLowerDb(tblPart.asStr(), edit tgtKey)
+                                if !db.tblByName.has(tgtKey.asStr()) {
+                                    var msg = Text.new()
+                                    let _1 = msg.add("`@foreign(...)` references unknown table `")
+                                    let _2 = msg.add(tblPart.asStr())
+                                    let _3 = msg.add("`")
+                                    let _pe = pushErrorSema(edit st, "E0601", modIdx, st.snLine.get(fl), st.snCol.get(fl), msg.asStr())
+                                    msg.free()
+                                } else {
+                                    let fkTbl = db.tblByName.get(tgtKey.asStr()) ?? -1
+                                    if fTy >= 0 && st.snKind.get(fTy) == 10 && sidEqStrSema(st, st.snA.get(fTy), "Muid") {
+                                        let gen = st.snB.get(fTy)
+                                        if gen >= 0 && st.snKind.get(gen) == 10 {
+                                            var phTb = Text.new()
+                                            let _p = appendSidSema(st, st.snA.get(gen), edit phTb)
+                                            var phKey = Text.new()
+                                            let _pk = appendSnakeLowerDb(phTb.asStr(), edit phKey)
+                                            if !strEq(phKey.asStr(), tgtKey.asStr()) {
+                                                var msg = Text.new()
+                                                let _1 = msg.add("`Muid<")
+                                                let _2 = msg.add(phTb.asStr())
+                                                let _3 = msg.add(">` does not match `@foreign(")
+                                                let _4 = msg.add(tblPart.asStr())
+                                                let _5 = msg.add(")`")
+                                                let _pe = pushErrorSema(edit st, "E0601", modIdx, st.snLine.get(fl), st.snCol.get(fl), msg.asStr())
+                                                msg.free()
+                                            }
+                                            phKey.free()
+                                            phTb.free()
+                                        }
+                                    }
+                                    if !tableHasColumnDb(st, db, fkTbl, colPart.asStr()) {
+                                        var msg = Text.new()
+                                        let _1 = msg.add("`@foreign(...)` references unknown column `")
+                                        let _2 = msg.add(colPart.asStr())
+                                        let _3 = msg.add("`")
+                                        let _pe = pushErrorSema(edit st, "E0601", modIdx, st.snLine.get(fl), st.snCol.get(fl), msg.asStr())
+                                        msg.free()
+                                    }
+                                }
+                                tgtKey.free()
+                            }
+                            colPart.free()
+                            tblPart.free()
+                            bs.free()
+                        }
+                        atb.free()
+                        fAnn = st.snNext.get(fAnn)
+                    }
+                }
+                fl = st.snNext.get(fl)
+            }
+            skTb.free()
+            nmTb.free()
+        }
+        r = r + 1
+    }
+    let seenRoutes: Set<str> = Set.new()
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 4 && st.modIsStd.get(st.fnMod.get(fi)) == 0 {
+            let modIdx = st.fnMod.get(fi)
+            let bNd = st.fnBodyNd.get(fi)
+            var ln: i64 = 1
+            var cl: i64 = 1
+            if bNd >= 0 {
+                ln = st.snLine.get(bNd)
+                cl = st.snCol.get(bNd)
+            }
+            var mTb = Text.new()
+            let _m = appendSidSema(st, st.fnTargetSid.get(fi), edit mTb)
+            var mLow = Text.new()
+            let _ml = appendLowerDb(mTb.asStr(), edit mLow)
+            var pTb = Text.new()
+            let _p = appendSidSema(st, st.fnNameSid.get(fi), edit pTb)
+            var rk = Text.new()
+            let _k1 = rk.add(mLow.asStr())
+            let _k2 = rk.add(" ")
+            let _k3 = rk.add(pTb.asStr())
+            if seenRoutes.has(rk.asStr()) {
+                var msg = Text.new()
+                let _1 = msg.add("duplicate route definition `")
+                let _2 = msg.add(rk.asStr())
+                let _3 = msg.add("`")
+                let _pe = pushErrorSema(edit st, "E0701", modIdx, ln, cl, msg.asStr())
+                msg.free()
+            } else {
+                let _sr = seenRoutes.add(rk.asStr())
+            }
+            let meta = st.fnMetaNd.get(fi)
+            if meta >= 0 {
+                let aux1 = st.snD.get(meta)
+                let flags = st.snC.get(aux1)
+                let isIdemp = (flags / 2) % 2 == 1
+                var hasZeroRtt = false
+                var ex = st.snA.get(aux1)
+                while ex >= 0 {
+                    var etb = Text.new()
+                    let _ea = appendSidSema(st, st.snA.get(ex), edit etb)
+                    if strContains(etb.asStr(), "zeroRtt") || strContains(etb.asStr(), "0rtt") {
+                        hasZeroRtt = true
+                    }
+                    etb.free()
+                    ex = st.snNext.get(ex)
+                }
+                let ms = mLow.asStr()
+                let isMut = strEq(ms, "post") || strEq(ms, "put") || strEq(ms, "patch") || strEq(ms, "delete")
+                if hasZeroRtt && isMut && !isIdemp {
+                    var msg = Text.new()
+                    let _1 = msg.add("mutating route `")
+                    let _2 = msg.add(rk.asStr())
+                    let _3 = msg.add("` exposed to QUIC 0-RTT must declare `@idempotent`")
+                    let _pe = pushErrorSema(edit st, "E0702", modIdx, ln, cl, msg.asStr())
+                    msg.free()
+                }
+            }
+            rk.free()
+            pTb.free()
+            mLow.free()
+            mTb.free()
+        }
+        fi = fi + 1
+    }
+    let _fsr = seenRoutes.free()
+    return 0
+}
+
+/// Verifies static SQL literal `sqlStr` against `db` table metadata (`E0601`, `E0602`, `E0603`).
+func verifyStaticSqlDb(edit st: SemaCtx, modIdx: i64, read db: DbState, sqlStr: str, errNd: i64, scoped: bool) -> i64
+    memory: heap
+    allow: []
+{
+    var low = Text.new()
+    let _l = appendLowerDb(sqlStr, edit low)
+    let ls = low.asStr()
+    let bs = Bytes.new()
+    bs.addStr(ls)
+    var pos: i64 = 0
+    while pos < bs.len() && (bs.get(pos) == 32 || bs.get(pos) == 9 || bs.get(pos) == 10) {
+        pos = pos + 1
+    }
+    var firstTok = Text.new()
+    while pos < bs.len() {
+        let ch = bs.get(pos)
+        if ch >= 97 && ch <= 122 {
+            let _ft = firstTok.addByte(ch)
+            pos = pos + 1
+        } else {
+            break
+        }
+    }
+    let ft = firstTok.asStr()
+    if db.readOnly && (strEq(ft, "insert") || strEq(ft, "update") || strEq(ft, "delete") || strEq(ft, "drop") || strEq(ft, "alter")) {
+        let _pe = pushErrorSema(edit st, "E0603", modIdx, st.snLine.get(errNd), st.snCol.get(errNd), "mutating SQL statement forbidden under `dbReadOnly` capability")
+    }
+    firstTok.free()
+    if db.tblSqlNames.len() > 0 {
+        let toks: List<TextBuf> = List.new()
+        var ti: i64 = 0
+        while ti < bs.len() {
+            let ch = bs.get(ti)
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 44 || ch == 40 || ch == 41 || ch == 59 {
+                ti = ti + 1
+                continue
+            }
+            var tok = Text.new()
+            while ti < bs.len() {
+                let c2 = bs.get(ti)
+                if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 || c2 == 44 || c2 == 40 || c2 == 41 || c2 == 59 {
+                    break
+                }
+                if c2 != 34 && c2 != 96 {
+                    let _tb = tok.addByte(c2)
+                }
+                ti = ti + 1
+            }
+            let _add = toks.add(tok)
+        }
+        let ctes: Set<str> = Set.new()
+        var ci: i64 = 0
+        while ci + 2 < toks.len() {
+            let t0 = toks.get(ci)
+            let t1 = toks.get(ci + 1)
+            let t2 = toks.get(ci + 2)
+            let tw = t0.asStr()
+            if (strEq(tw, "with") || strEq(tw, "recursive")) && strEq(t2.asStr(), "as") {
+                let _ac = ctes.add(t1.asStr())
+            }
+            ci = ci + 1
+        }
+        let refTbls: List<i64> = List.new()
+        var unkTbl = false
+        var k: i64 = 0
+        while k + 1 < toks.len() {
+            let tkKw = toks.get(k)
+            let kw = tkKw.asStr()
+            if strEq(kw, "from") || strEq(kw, "into") || strEq(kw, "update") || strEq(kw, "join") {
+                let tkTn = toks.get(k + 1)
+                let tn = tkTn.asStr()
+                if !ctes.has(tn) {
+                    var tKey = Text.new()
+                    let _tk = appendSnakeLowerDb(tn, edit tKey)
+                    if db.tblByName.has(tKey.asStr()) {
+                        let tidx = db.tblByName.get(tKey.asStr()) ?? -1
+                        let _ar = refTbls.add(tidx)
+                        let snTb = db.tblSqlNames.get(tidx)
+                        let sn = snTb.asStr()
+                        if db.hasAllowed && !db.allowedTables.has(sn) {
+                            var msg = Text.new()
+                            let _1 = msg.add("table `")
+                            let _2 = msg.add(sn)
+                            let _3 = msg.add("` is outside `db.only(tables: [...])` capability")
+                            let _pe = pushErrorSema(edit st, "E0603", modIdx, st.snLine.get(errNd), st.snCol.get(errNd), msg.asStr())
+                            msg.free()
+                        }
+                    } else {
+                        var msg = Text.new()
+                        let _1 = msg.add("SQL references unknown table `")
+                        let _2 = msg.add(tn)
+                        let _3 = msg.add("` (no matching `table record`)")
+                        let _pe = pushErrorSema(edit st, "E0601", modIdx, st.snLine.get(errNd), st.snCol.get(errNd), msg.asStr())
+                        msg.free()
+                        unkTbl = true
+                    }
+                    tKey.free()
+                }
+            }
+            k = k + 1
+        }
+        if !unkTbl && refTbls.len() > 0 {
+            let primary = refTbls.get(0)
+            var selIdx: i64 = -1
+            var fromIdx: i64 = -1
+            var p: i64 = 0
+            while p < toks.len() {
+                let tp = toks.get(p)
+                if strEq(tp.asStr(), "select") && selIdx < 0 {
+                    selIdx = p
+                } else {
+                    if strEq(tp.asStr(), "from") && fromIdx < 0 {
+                        fromIdx = p
+                    }
+                }
+                p = p + 1
+            }
+            if selIdx >= 0 && fromIdx > selIdx {
+                var q = selIdx + 1
+                while q < fromIdx {
+                    let colTok = toks.get(q)
+                    let colRaw = colTok.asStr()
+                    if !strEq(colRaw, "*") && !strEq(colRaw, "distinct") && !strStartsWith(colRaw, "\\(") && !strContains(colRaw, "<=>") && !strContains(colRaw, "(") && !strEq(colRaw, "as") {
+                        var bare = Text.new()
+                        let cbs = Bytes.new()
+                        cbs.addStr(colRaw)
+                        var ld: i64 = -1
+                        var x: i64 = 0
+                        while x < cbs.len() {
+                            if cbs.get(x) == 46 {
+                                ld = x
+                            }
+                            x = x + 1
+                        }
+                        var sx = ld + 1
+                        while sx < cbs.len() {
+                            let _bb = bare.addByte(cbs.get(sx))
+                            sx = sx + 1
+                        }
+                        cbs.free()
+                        let bStr = bare.asStr()
+                        var okCol = false
+                        var ri: i64 = 0
+                        while ri < refTbls.len() && !okCol {
+                            if tableHasColumnDb(st, db, refTbls.get(ri), bStr) {
+                                okCol = true
+                            }
+                            ri = ri + 1
+                        }
+                        if !okCol && !strEq(bStr, "as") {
+                            var msg = Text.new()
+                            let _1 = msg.add("column `")
+                            let _2 = msg.add(bStr)
+                            let _3 = msg.add("` does not exist on table")
+                            let _pe = pushErrorSema(edit st, "E0601", modIdx, st.snLine.get(errNd), st.snCol.get(errNd), msg.asStr())
+                            msg.free()
+                        }
+                        bare.free()
+                    }
+                    q = q + 1
+                }
+            }
+            let hasWhere = strContains(ls, "where")
+            var ri2: i64 = 0
+            while ri2 < refTbls.len() {
+                let tidx = refTbls.get(ri2)
+                let scTb = db.tblTenantCol.get(tidx)
+                let sc = scTb.asStr()
+                if strLen(sc) > 0 {
+                    var scLow = Text.new()
+                    let _l1 = appendLowerDb(sc, edit scLow)
+                    var scSn = Text.new()
+                    let _l2 = appendSnakeLowerDb(sc, edit scSn)
+                    let hasWhereScope = hasWhere && (strContains(ls, scLow.asStr()) || strContains(ls, scSn.asStr()))
+                    if !scoped && !db.systemAdmin && !hasWhereScope {
+                        var msg = Text.new()
+                        let _1 = msg.add("query against `@tenantScoped(")
+                        let _2 = msg.add(sc)
+                        let _3 = msg.add(")` table requires `db.scoped(to: org)` or tenant filter in WHERE")
+                        let _pe = pushErrorSema(edit st, "E0602", modIdx, st.snLine.get(errNd), st.snCol.get(errNd), msg.asStr())
+                        msg.free()
+                    }
+                    scSn.free()
+                    scLow.free()
+                }
+                ri2 = ri2 + 1
+            }
+            let _uPri = primary
+        }
+        var ti2: i64 = 0
+        while ti2 < toks.len() {
+            var f = toks.get(ti2)
+            let _ff = f.free()
+            ti2 = ti2 + 1
+        }
+        let _ftk = toks.free()
+        let _frt = refTbls.free()
+        let _fct = ctes.free()
+    }
+    bs.free()
+    low.free()
+    return 0
+}
+
+/// Collects fluent chain methods and first-argument node IDs in call order into `mSids`/`argNds`.
+func collectChainCallsDb(read st: SemaCtx, nd: i64, edit mSids: List<i64>, edit argNds: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 72 {
+        let cal = st.snA.get(nd)
+        let args = st.snB.get(nd)
+        var a0: i64 = -1
+        if args >= 0 {
+            a0 = st.snB.get(args)
+        }
+        if cal >= 0 && st.snKind.get(cal) == 68 {
+            let _r = collectChainCallsDb(st, st.snA.get(cal), edit mSids, edit argNds)
+            let _m = mSids.add(st.snB.get(cal))
+            let _a = argNds.add(a0)
+        } else {
+            if cal >= 0 && st.snKind.get(cal) == 60 {
+                let _m = mSids.add(st.snA.get(cal))
+                let _a = argNds.add(a0)
+            }
+        }
+        return 0
+    }
+    if k == 68 {
+        return collectChainCallsDb(st, st.snA.get(nd), edit mSids, edit argNds)
+    }
+    if k == 70 || k == 81 {
+        return collectChainCallsDb(st, st.snA.get(nd), edit mSids, edit argNds)
+    }
+    return 0
+}
+
+/// Verifies ORM fluent query chain (`db.scoped(...).from(...).select(...).all/first/exec/count`) (`E0601`–`E0604`).
+func verifyBuilderChainDb(edit st: SemaCtx, read db: DbState, modIdx: i64, read mSids: List<i64>, read argNds: List<i64>, spanNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var scoped = false
+    var ci: i64 = 0
+    while ci < mSids.len() {
+        if sidEqStrSema(st, mSids.get(ci), "scoped") {
+            scoped = true
+            break
+        }
+        ci = ci + 1
+    }
+    var priTbl: i64 = -1
+    ci = 0
+    while ci < mSids.len() {
+        let mSid = mSids.get(ci)
+        let a0 = argNds.get(ci)
+        let isTblOp = sidEqStrSema(st, mSid, "from") || sidEqStrSema(st, mSid, "join") || sidEqStrSema(st, mSid, "include") || sidEqStrSema(st, mSid, "update") || sidEqStrSema(st, mSid, "insert") || sidEqStrSema(st, mSid, "delete")
+        if isTblOp && a0 >= 0 && st.snKind.get(a0) == 60 {
+            var tnTb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(a0), edit tnTb)
+            var tKey = Text.new()
+            let _tk = appendSnakeLowerDb(tnTb.asStr(), edit tKey)
+            if db.tblByName.has(tKey.asStr()) {
+                let tidx = db.tblByName.get(tKey.asStr()) ?? -1
+                if sidEqStrSema(st, mSid, "from") {
+                    priTbl = tidx
+                }
+                let snTb = db.tblSqlNames.get(tidx)
+                let sn = snTb.asStr()
+                if db.hasAllowed && !db.allowedTables.has(sn) {
+                    var msg = Text.new()
+                    let _1 = msg.add("table `")
+                    let _2 = msg.add(sn)
+                    let _3 = msg.add("` is outside `db.only(tables: [...])` capability")
+                    let _pe = pushErrorSema(edit st, "E0603", modIdx, st.snLine.get(a0), st.snCol.get(a0), msg.asStr())
+                    msg.free()
+                }
+            } else {
+                if db.tblSqlNames.len() > 0 {
+                    var msg = Text.new()
+                    let _1 = msg.add("unknown `table record` `")
+                    let _2 = msg.add(tnTb.asStr())
+                    let _3 = msg.add("` in query builder")
+                    let _pe = pushErrorSema(edit st, "E0601", modIdx, st.snLine.get(a0), st.snCol.get(a0), msg.asStr())
+                    msg.free()
+                }
+            }
+            tKey.free()
+            tnTb.free()
+        }
+        if sidEqStrSema(st, mSid, "select") && priTbl >= 0 && a0 >= 0 && st.snKind.get(a0) == 60 {
+            var rnTb = Text.new()
+            let _r = appendSidSema(st, st.snA.get(a0), edit rnTb)
+            if db.recByName.has(rnTb.asStr()) {
+                let sumRec = db.recByName.get(rnTb.asStr()) ?? -1
+                let _vp = verifySummaryProjectionDb(edit st, modIdx, db, priTbl, sumRec, a0)
+            }
+            rnTb.free()
+        }
+        ci = ci + 1
+    }
+    if mSids.len() > 0 && priTbl >= 0 {
+        let lastM = mSids.get(mSids.len() - 1)
+        let isTerm = sidEqStrSema(st, lastM, "all") || sidEqStrSema(st, lastM, "first") || sidEqStrSema(st, lastM, "exec") || sidEqStrSema(st, lastM, "count")
+        let priTc = db.tblTenantCol.get(priTbl)
+        if isTerm && priTc.len() > 0 && !scoped && !db.systemAdmin {
+            var msg = Text.new()
+            let _1 = msg.add("query against `@tenantScoped(")
+            let _2 = msg.add(priTc.asStr())
+            let _3 = msg.add(")` table `")
+            let _4 = appendSidSema(st, db.tblMulkSid.get(priTbl), edit msg)
+            let _5 = msg.add("` requires `db.scoped(to: org)` (or `@systemAdmin`)")
+            let _pe = pushErrorSema(edit st, "E0602", modIdx, st.snLine.get(spanNd), st.snCol.get(spanNd), msg.asStr())
+            msg.free()
+        }
+    }
+    return 0
+}
+
+/// Checks if query chain records a `.from(Tbl)` binding for `varName` into `db.rowTable` / `db.rowJoins`.
+func recordInferredRowTableDb(read st: SemaCtx, vSid: i64, valNd: i64, edit db: DbState) -> i64
+    memory: heap
+    allow: []
+{
+    if valNd < 0 || st.snKind.get(valNd) != 72 {
+        return 0
+    }
+    var mSids: List<i64> = List.new()
+    var argNds: List<i64> = List.new()
+    let _cc = collectChainCallsDb(st, st.snA.get(valNd), edit mSids, edit argNds)
+    var hasFrom = false
+    var tblKey = Text.new()
+    var joins = Text.new()
+    var i: i64 = 0
+    while i < mSids.len() {
+        let mSid = mSids.get(i)
+        let a0 = argNds.get(i)
+        if sidEqStrSema(st, mSid, "from") && a0 >= 0 && st.snKind.get(a0) == 60 {
+            var tb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(a0), edit tb)
+            tblKey.clear()
+            let _sk = appendSnakeLowerDb(tb.asStr(), edit tblKey)
+            hasFrom = true
+            tb.free()
+        } else {
+            if (sidEqStrSema(st, mSid, "join") || sidEqStrSema(st, mSid, "include")) && a0 >= 0 && st.snKind.get(a0) == 60 {
+                var jb = Text.new()
+                let _a = appendSidSema(st, st.snA.get(a0), edit jb)
+                let _l = appendLowerDb(jb.asStr(), edit joins)
+                let _nl = joins.addByte(10)
+                jb.free()
+            }
+        }
+        i = i + 1
+    }
+    if hasFrom {
+        var vTb = Text.new()
+        let _va = appendSidSema(st, vSid, edit vTb)
+        let _rv1 = db.rowVarNames.add(vTb)
+        let _rv2 = db.rowJoinTexts.add(joins)
+        tblKey.free()
+    } else {
+        tblKey.free()
+        joins.free()
+    }
+    let _f1 = mSids.free()
+    let _f2 = argNds.free()
+    return 0
+}
+
+/// Checks expression node `nd` for DB permissions, static SQL, fluent chains, and lazy N+1 (`Pass 8`).
+func checkExprDbSema(edit st: SemaCtx, edit db: DbState, modIdx: i64, nd: i64, checkBuilder: bool) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 68 || k == 69 {
+        let tgt = st.snA.get(nd)
+        let _sub = checkExprDbSema(edit st, edit db, modIdx, tgt, checkBuilder)
+        if tgt >= 0 && st.snKind.get(tgt) == 60 {
+            var vTb = Text.new()
+            let _v = appendSidSema(st, st.snA.get(tgt), edit vTb)
+            let vs = vTb.asStr()
+            let rIdx = findRowVarIdxDb(db, vs)
+            if rIdx >= 0 {
+                var memTb = Text.new()
+                let _m = appendSidSema(st, st.snB.get(nd), edit memTb)
+                var memLow = Text.new()
+                let _ml = appendLowerDb(memTb.asStr(), edit memLow)
+                let mlS = memLow.asStr()
+                var mlPlusS = Text.new()
+                let _p1 = mlPlusS.add(mlS)
+                let _p2 = mlPlusS.add("s")
+                let isOtherTable = db.tblByName.has(mlS) || db.tblByName.has(mlPlusS.asStr())
+                if isOtherTable {
+                    let jTb = db.rowJoinTexts.get(rIdx)
+                    let jStr = jTb.asStr()
+                    var needle = Text.new()
+                    let _n1 = needle.add(mlS)
+                    let _n2 = needle.add("\n")
+                    var needle2 = Text.new()
+                    let _n3 = needle2.add(mlPlusS.asStr())
+                    let _n4 = needle2.add("\n")
+                    if !strContains(jStr, needle.asStr()) && !strContains(jStr, needle2.asStr()) {
+                        var msg = Text.new()
+                        let _e1 = msg.add("implicit lazy relation `")
+                        let _e2 = msg.add(vs)
+                        let _e3 = msg.add(".")
+                        let _e4 = msg.add(memTb.asStr())
+                        let _e5 = msg.add("` forbidden (N+1 prevention)")
+                        let _pe = pushErrorSema(edit st, "E0605", modIdx, st.snLine.get(nd), st.snCol.get(nd), msg.asStr())
+                        msg.free()
+                    }
+                    needle2.free()
+                    needle.free()
+                }
+                mlPlusS.free()
+                memLow.free()
+                memTb.free()
+            }
+            vTb.free()
+        }
+        return 0
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        let _c = checkExprDbSema(edit st, edit db, modIdx, callee, false)
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            let _a = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(arg), true)
+            arg = st.snNext.get(arg)
+        }
+        if checkBuilder {
+            var mSids: List<i64> = List.new()
+            var argNds: List<i64> = List.new()
+            let _cc = collectChainCallsDb(st, nd, edit mSids, edit argNds)
+            var hasFrom = false
+            var mi: i64 = 0
+            while mi < mSids.len() {
+                if sidEqStrSema(st, mSids.get(mi), "from") {
+                    hasFrom = true
+                    break
+                }
+                mi = mi + 1
+            }
+            if hasFrom {
+                let _vb = verifyBuilderChainDb(edit st, db, modIdx, mSids, argNds, nd)
+            }
+            let _f1 = mSids.free()
+            let _f2 = argNds.free()
+        }
+        var leafSid: i64 = -1
+        if callee >= 0 && st.snKind.get(callee) == 60 {
+            leafSid = st.snA.get(callee)
+        } else {
+            if callee >= 0 && st.snKind.get(callee) == 68 {
+                leafSid = st.snB.get(callee)
+            }
+        }
+        if leafSid >= 0 {
+            var ltb = Text.new()
+            let _l = appendSidSema(st, leafSid, edit ltb)
+            let ls = ltb.asStr()
+            if (strEq(ls, "dbSql") || strEq(ls, "sql") || strEq(ls, "dbQueryParam")) && st.snB.get(nd) >= 0 {
+                let a0 = st.snB.get(nd)
+                let a1 = st.snNext.get(a0)
+                var sqlArg = st.snB.get(a0)
+                if a1 >= 0 {
+                    sqlArg = st.snB.get(a1)
+                }
+                var scoped = false
+                var cmSids: List<i64> = List.new()
+                var cArgNds: List<i64> = List.new()
+                let _cc2 = collectChainCallsDb(st, callee, edit cmSids, edit cArgNds)
+                var si: i64 = 0
+                while si < cmSids.len() {
+                    if sidEqStrSema(st, cmSids.get(si), "scoped") {
+                        scoped = true
+                        break
+                    }
+                    si = si + 1
+                }
+                let _cf1 = cmSids.free()
+                let _cf2 = cArgNds.free()
+                if sqlArg >= 0 {
+                    let sk = st.snKind.get(sqlArg)
+                    if sk == 63 {
+                        var stb = Text.new()
+                        let _sa = appendSidSema(st, st.snA.get(sqlArg), edit stb)
+                        let _vs = verifyStaticSqlDb(edit st, modIdx, db, stb.asStr(), sqlArg, scoped)
+                        stb.free()
+                    } else {
+                        if sk == 60 {
+                            var msg = Text.new()
+                            let _1 = msg.add("dynamic runtime string passed to `")
+                            let _2 = msg.add(ls)
+                            let _3 = msg.add("`; use compile-time literal SQL")
+                            let _pe = pushErrorSema(edit st, "E0601", modIdx, st.snLine.get(sqlArg), st.snCol.get(sqlArg), msg.asStr())
+                            msg.free()
+                        }
+                    }
+                }
+            }
+            if db.readOnly && (strEq(ls, "dbInsertRow") || strEq(ls, "dbUpdateVersioned") || strEq(ls, "update") || strEq(ls, "insert") || strEq(ls, "delete") || strEq(ls, "decrement")) {
+                var msg = Text.new()
+                let _1 = msg.add("mutating DB operation `")
+                let _2 = msg.add(ls)
+                let _3 = msg.add("` forbidden under `dbReadOnly` capability")
+                let _pe = pushErrorSema(edit st, "E0603", modIdx, st.snLine.get(nd), st.snCol.get(nd), msg.asStr())
+                msg.free()
+            }
+            ltb.free()
+        }
+        return 0
+    }
+    if k == 79 {
+        return checkBlockDbSema(edit st, edit db, modIdx, st.snC.get(nd))
+    }
+    if k == 80 {
+        return checkBlockDbSema(edit st, edit db, modIdx, st.snA.get(nd))
+    }
+    if k == 67 {
+        let _l = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(nd), true)
+        return checkExprDbSema(edit st, edit db, modIdx, st.snC.get(nd), true)
+    }
+    if k == 70 {
+        let _t = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(nd), checkBuilder)
+        return checkExprDbSema(edit st, edit db, modIdx, st.snB.get(nd), true)
+    }
+    if k == 71 || k == 75 || k == 76 {
+        let _l = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(nd), true)
+        return checkExprDbSema(edit st, edit db, modIdx, st.snB.get(nd), true)
+    }
+    if k == 66 || k == 73 || k == 74 || k == 81 {
+        if k == 66 || k == 73 {
+            return checkExprDbSema(edit st, edit db, modIdx, st.snB.get(nd), true)
+        }
+        return checkExprDbSema(edit st, edit db, modIdx, st.snA.get(nd), checkBuilder)
+    }
+    if k == 64 {
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            let _i = checkExprDbSema(edit st, edit db, modIdx, it, true)
+            it = st.snNext.get(it)
+        }
+    }
+    if k == 65 {
+        var fl = st.snB.get(nd)
+        while fl >= 0 {
+            let _f = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(fl), true)
+            fl = st.snNext.get(fl)
+        }
+    }
+    if k == 77 {
+        let _s = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(nd), true)
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            let _b = checkExprDbSema(edit st, edit db, modIdx, st.snC.get(arm), true)
+            arm = st.snNext.get(arm)
+        }
+    }
+    return 0
+}
+
+/// Checks statement block `blk` in `modIdx` under DB/ORM rules (`Pass 8`).
+func checkBlockDbSema(edit st: SemaCtx, edit db: DbState, modIdx: i64, blk: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if blk < 0 {
+        return 0
+    }
+    var s = st.snA.get(blk)
+    while s >= 0 {
+        let k = st.snKind.get(s)
+        if k == 40 {
+            let _b = checkBlockDbSema(edit st, edit db, modIdx, s)
+        } else {
+            if k == 41 {
+                let valNd = st.snD.get(s)
+                let _e = checkExprDbSema(edit st, edit db, modIdx, valNd, true)
+                let _r = recordInferredRowTableDb(st, st.snA.get(s), valNd, edit db)
+            } else {
+                if k == 42 || k == 43 {
+                    let _e1 = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(s), true)
+                    let _e2 = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(s), true)
+                } else {
+                    if k == 44 || k == 54 {
+                        let _e = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(s), true)
+                    } else {
+                        if k == 45 {
+                            let _e1 = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(s), true)
+                            let _e2 = checkExprDbSema(edit st, edit db, modIdx, st.snC.get(s), true)
+                            let _b = checkBlockDbSema(edit st, edit db, modIdx, st.snD.get(s))
+                        } else {
+                            if k == 46 {
+                                let _e = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(s), true)
+                                let _b = checkBlockDbSema(edit st, edit db, modIdx, st.snC.get(s))
+                            } else {
+                                if k == 47 {
+                                    let _e = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(s), true)
+                                    let _b = checkBlockDbSema(edit st, edit db, modIdx, st.snB.get(s))
+                                } else {
+                                    if k == 50 {
+                                        let _e = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(s), true)
+                                        let _t = checkBlockDbSema(edit st, edit db, modIdx, st.snB.get(s))
+                                        let _eb = checkBlockDbSema(edit st, edit db, modIdx, st.snC.get(s))
+                                    } else {
+                                        if k == 51 {
+                                            let _e = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(s), true)
+                                            let _r = recordInferredRowTableDb(st, st.snA.get(s), st.snB.get(s), edit db)
+                                            let _t = checkBlockDbSema(edit st, edit db, modIdx, st.snC.get(s))
+                                            let _eb = checkBlockDbSema(edit st, edit db, modIdx, st.snD.get(s))
+                                        } else {
+                                            if k == 52 {
+                                                let _b = checkBlockDbSema(edit st, edit db, modIdx, st.snC.get(s))
+                                            } else {
+                                                if k == 53 {
+                                                    let _b = checkBlockDbSema(edit st, edit db, modIdx, st.snB.get(s))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Pass 8 (`Stage-2.3d`): Verifies `@tenantScoped`, `@foreign`, SQL queries, fluent ORM builders, N+1 relation access, and web routes (`E0601`–`E0605`, `E0701`–`E0702`).
+func checkDbSema(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: []
+{
+    let rNds: List<i64> = List.new()
+    let sNames: List<TextBuf> = List.new()
+    let mSds: List<i64> = List.new()
+    let tCols: List<TextBuf> = List.new()
+    let tMap: Map<str, i64> = Map.new()
+    let rMap: Map<str, i64> = Map.new()
+    let aTbls: Set<str> = Set.new()
+    let rvNames: List<TextBuf> = List.new()
+    let rjTexts: List<TextBuf> = List.new()
+    var db = DbState { tblRecNd: rNds, tblSqlNames: sNames, tblMulkSid: mSds, tblTenantCol: tCols, tblByName: tMap, recByName: rMap, readOnly: false, systemAdmin: false, hasAllowed: false, allowedTables: aTbls, rowVarNames: rvNames, rowJoinTexts: rjTexts }
+    always {
+        let _fd = freeDbState(edit db)
+    }
+    var r: i64 = 0
+    while r < st.declNodes.len() {
+        let dNd = st.declNodes.get(r)
+        if st.snKind.get(dNd) == 22 {
+            var rNameTb = Text.new()
+            let _rn = appendSidSema(st, st.snA.get(dNd), edit rNameTb)
+            let _setRec = db.recByName.set(rNameTb.asStr(), dNd)
+            if (st.snB.get(dNd) % 2) == 1 {
+                let tidx = db.tblRecNd.len()
+                let _ar = db.tblRecNd.add(dNd)
+                var sqlNm = Text.new()
+                let _sn = appendSnakeLowerDb(rNameTb.asStr(), edit sqlNm)
+                var lowNm = Text.new()
+                let _ln = appendLowerDb(rNameTb.asStr(), edit lowNm)
+                let _bn1 = db.tblByName.set(sqlNm.asStr(), tidx)
+                let _bn2 = db.tblByName.set(lowNm.asStr(), tidx)
+                let _am = db.tblMulkSid.add(st.snA.get(dNd))
+                var tCol = Text.new()
+                let recAux = st.snD.get(dNd)
+                if recAux >= 0 {
+                    let _tc = extractTenantScopeColDb(st, st.snB.get(recAux), edit tCol)
+                }
+                let _at = db.tblTenantCol.add(tCol)
+                let _as = db.tblSqlNames.add(sqlNm)
+                lowNm.free()
+            }
+            rNameTb.free()
+        }
+        r = r + 1
+    }
+    let _sc = checkSchemasAndRoutesDb(edit st, edit db)
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        let modIdx = st.fnMod.get(fi)
+        if st.modIsStd.get(modIdx) == 0 {
+            let _lp = loadFnDbPerms(st, fi, edit db)
+            let _cr = clearRowVarsDb(edit db)
+            let _cb = checkBlockDbSema(edit st, edit db, modIdx, st.fnBodyNd.get(fi))
+        }
+        fi = fi + 1
+    }
+    return st.errCount
+}

@@ -1801,7 +1801,7 @@ fn alpha6_stage2_selfhost_dap_mulkhub_sim_ota_otel_abi_end_to_end() {
     );
     let sh_stdout = String::from_utf8_lossy(&sh_out.stdout);
     assert!(sh_stdout.contains(r#""stage2_eq_stage3":true"#), "selfhost: {sh_stdout}");
-    assert!(sh_stdout.contains(r#""template_bootstrap":true"#), "selfhost: {sh_stdout}");
+    assert!(sh_stdout.contains(r#""template_bootstrap":false"#), "selfhost: {sh_stdout}");
 
     // 3. MulkDbg DAP server (`--check` + live DAP protocol with secret auto-redaction)
     let dbg_chk = Command::new(mulk_bin())
@@ -2633,11 +2633,23 @@ task t allow: [dbReadOnly, fs] {
     let dap_s = String::from_utf8_lossy(&dap_out.stdout);
     assert!(dap_s.contains("\"reason\":\"breakpoint\""), "dap={dap_s}");
 
-    // 6. Verify .vsix artifact exists and passes ZIP header check
-    let vsix = root.join("editors/vscode-mulk/mulk-lang-0.2.0.vsix");
-    assert!(vsix.is_file(), "VSIX archive missing at {}", vsix.display());
-    let vsix_bytes = fs::read(&vsix).unwrap();
-    assert!(vsix_bytes.starts_with(b"PK\x03\x04"), "VSIX invalid ZIP header");
+    // 6. Verify VS Code / Open VSX extension layout & Marketplace readiness (v0.5.0)
+    let vscode_dir = root.join("editors/vscode-mulk");
+    let pkg_json = fs::read_to_string(vscode_dir.join("package.json")).unwrap();
+    assert!(pkg_json.contains("\"name\": \"mulk-lang\""), "missing mulk-lang name");
+    assert!(pkg_json.contains("\"version\": \"0.5.0\""), "expected v0.5.0 package.json");
+    assert!(vscode_dir.join(".vscodeignore").is_file(), "missing .vscodeignore");
+    assert!(vscode_dir.join("extension.js").is_file(), "missing extension.js");
+    assert!(
+        vscode_dir.join("syntaxes/mulk.tmLanguage.json").is_file(),
+        "missing TextMate grammar"
+    );
+    assert!(
+        vscode_dir.join("snippets/mulk.code-snippets").is_file(),
+        "missing code snippets"
+    );
+    let icon_bytes = fs::read(vscode_dir.join("icon.png")).unwrap();
+    assert!(icon_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "extension icon invalid PNG header");
 }
 
 #[test]

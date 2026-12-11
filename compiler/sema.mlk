@@ -1,5 +1,17 @@
-//! `compiler.sema` — Stage-1 semantic rules for capabilities (`[E0501]`), secret taint (`[E0510]`), bounds (`[E0316]`), and contracts (`[E0315]`).
+//! `compiler.sema` — Self-hosted semantic proof engine (`Stage-2.3`) & Stage-1 rule kernels.
+//!
+//! Provides Stage-1 capability/taint/bounds kernels plus the `Stage-2.3` multi-module
+//! heap semantic analyzer (`SemaCtx`) consuming `compiler.fmt` ASTs and `compiler.loader`
+//! module graphs: whole-program capability & FFI verification (`E0501`) and extensible passes.
 module compiler.sema
+
+import compiler.fmt.{FmtArena, newFmtArena, freeFmtArena, parseModuleFmt}
+import compiler.lexer.{lexAllStage2}
+import compiler.loader.{findProjectRootStage2, resolveImportCandidatesStage2}
+import std.core.str.{strLen, strEq, strStartsWith, strContains}
+import std.core.env.{envString}
+import std.fs.file.{fileExists, writeFileStr}
+import c "std/core/io_rt.h"
 
 /// Encoded capability permission bitmask.
 record CapSet {
@@ -74,4 +86,2284 @@ func holdsStaticContract(cond: bool) -> bool
     allow: []
 {
     return cond
+}
+
+/// Unified multi-module `Stage-2.3` semantic context, string interner, AST node store, and diagnostic list.
+record SemaCtx {
+    /// Concatenated string pool bytes for interned names/paths.
+    spData: TextBuf
+    /// Start byte offset in `spData` per interned string ID.
+    spOff: List<i64>
+    /// Byte length per interned string ID.
+    spLen: List<i64>
+    /// Deduplication lookup map from C string to interned string ID.
+    spMap: Map<str, i64>
+    /// Per-line starting byte offset for current source buffer during AST ingestion.
+    lineStarts: List<i64>
+    /// Normalized AST node discriminant kinds (`snKind`).
+    snKind: List<i64>
+    /// 1-based line number per normalized AST node.
+    snLine: List<i64>
+    /// 1-based column number per normalized AST node.
+    snCol: List<i64>
+    /// Payload slot A per normalized AST node.
+    snA: List<i64>
+    /// Payload slot B per normalized AST node.
+    snB: List<i64>
+    /// Payload slot C per normalized AST node.
+    snC: List<i64>
+    /// Payload slot D per normalized AST node.
+    snD: List<i64>
+    /// Intrusive linked-list sibling pointer (`-1` terminates).
+    snNext: List<i64>
+    /// Source file path string ID per module.
+    modFileSid: List<i64>
+    /// Dotted module name string ID per module.
+    modNameSid: List<i64>
+    /// `1` if module lives in trusted toolchain `std/` / `mulk.*`, else `0`.
+    modIsStd: List<i64>
+    /// `1` if module has `import c "..."`, else `0`.
+    modHasC: List<i64>
+    /// Head node index of module's known capability names (SID list encoded via `SemaCtx` nodes).
+    modCapsHead: List<i64>
+    /// Owning module index per import record.
+    impMod: List<i64>
+    /// Target module path string ID per import record (`-1` for C imports).
+    impPathSid: List<i64>
+    /// Comma-separated or linked brace symbols head per import (`-1` if wildcard).
+    impSymHead: List<i64>
+    /// Owner callable category (`0=task, 1=func, 2=method, 3=test, 4=route`).
+    fnKind: List<i64>
+    /// Owning module index per callable.
+    fnMod: List<i64>
+    /// Short function/task/route name string ID.
+    fnNameSid: List<i64>
+    /// Impl target type name string ID (`-1` if not an `impl` method).
+    fnTargetSid: List<i64>
+    /// Linked list of parameter name string IDs for this callable.
+    fnParamsHead: List<i64>
+    /// Linked list of declared `allow:` capability string IDs for this callable.
+    fnAllowHead: List<i64>
+    /// `1` if `allow:` header is present (or always true for task/func/impl/route).
+    fnHasAllow: List<i64>
+    /// Normalized AST body block node ID (`-1` if none).
+    fnBodyNd: List<i64>
+    /// Normalized signature & RT header metadata node ID (`snKind == 290`).
+    fnMetaNd: List<i64>
+    /// Explicit module declaration line per module (`1` if omitted).
+    modLine: List<i64>
+    /// Explicit module declaration column per module.
+    modCol: List<i64>
+    /// `1` if `module ...` appeared explicitly in source, else `0`.
+    modExplicit: List<i64>
+    /// `@wcet(ns: N)` value on `import c "..."` (`-1` if omitted).
+    impWcetNs: List<i64>
+    /// C header string ID on `import c "..."` (`-1` for Mulk imports).
+    impCHdrSid: List<i64>
+    /// 1-based line number per import record.
+    impLine: List<i64>
+    /// 1-based column number per import record.
+    impCol: List<i64>
+    /// Top-level `Record` (`22`), `Enum` (`23`), `Trait` (`24`), `Impl` (`25`) AST nodes in `st`.
+    declNodes: List<i64>
+    /// Owning module index per entry in `declNodes`.
+    declMod: List<i64>
+    /// Accumulated newline-separated semantic diagnostics (`code:file:line:col:message`).
+    diagsOut: TextBuf
+    /// Set of `Stmt::For` AST node IDs using inclusive `..=` upper bounds.
+    forIncl: Set<i64>
+    /// Count of emitted semantic errors.
+    errCount: i64
+}
+
+/// Creates a blank `SemaCtx`.
+func newSemaCtx() -> SemaCtx
+    memory: heap
+    allow: []
+{
+    return SemaCtx { spData: Text.new(), spOff: List.new(), spLen: List.new(), spMap: Map.new(), lineStarts: List.new(), snKind: List.new(), snLine: List.new(), snCol: List.new(), snA: List.new(), snB: List.new(), snC: List.new(), snD: List.new(), snNext: List.new(), modFileSid: List.new(), modNameSid: List.new(), modIsStd: List.new(), modHasC: List.new(), modCapsHead: List.new(), impMod: List.new(), impPathSid: List.new(), impSymHead: List.new(), fnKind: List.new(), fnMod: List.new(), fnNameSid: List.new(), fnTargetSid: List.new(), fnParamsHead: List.new(), fnAllowHead: List.new(), fnHasAllow: List.new(), fnBodyNd: List.new(), fnMetaNd: List.new(), modLine: List.new(), modCol: List.new(), modExplicit: List.new(), impWcetNs: List.new(), impCHdrSid: List.new(), impLine: List.new(), impCol: List.new(), declNodes: List.new(), declMod: List.new(), diagsOut: Text.new(), forIncl: Set.new(), errCount: 0 }
+}
+
+/// Releases heap buffers held inside `SemaCtx`.
+func freeSemaCtx(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: []
+{
+    var b1 = st.spData
+    let _1 = b1.free()
+    var b2 = st.spOff
+    let _2 = b2.free()
+    var b3 = st.spLen
+    let _3 = b3.free()
+    var b4 = st.spMap
+    let _4 = b4.free()
+    var b5 = st.lineStarts
+    let _5 = b5.free()
+    var b6 = st.snKind
+    let _6 = b6.free()
+    var b7 = st.snLine
+    let _7 = b7.free()
+    var b8 = st.snCol
+    let _8 = b8.free()
+    var b9 = st.snA
+    let _9 = b9.free()
+    var b10 = st.snB
+    let _10 = b10.free()
+    var b11 = st.snC
+    let _11 = b11.free()
+    var b12 = st.snD
+    let _12 = b12.free()
+    var b13 = st.snNext
+    let _13 = b13.free()
+    var b14 = st.modFileSid
+    let _14 = b14.free()
+    var b15 = st.modNameSid
+    let _15 = b15.free()
+    var b16 = st.modIsStd
+    let _16 = b16.free()
+    var b17 = st.modHasC
+    let _17 = b17.free()
+    var b18 = st.modCapsHead
+    let _18 = b18.free()
+    var b19 = st.impMod
+    let _19 = b19.free()
+    var b20 = st.impPathSid
+    let _20 = b20.free()
+    var b21 = st.impSymHead
+    let _21 = b21.free()
+    var b22 = st.fnKind
+    let _22 = b22.free()
+    var b23 = st.fnMod
+    let _23 = b23.free()
+    var b24 = st.fnNameSid
+    let _24 = b24.free()
+    var b25 = st.fnTargetSid
+    let _25 = b25.free()
+    var b26 = st.fnParamsHead
+    let _26 = b26.free()
+    var b27 = st.fnAllowHead
+    let _27 = b27.free()
+    var b28 = st.fnHasAllow
+    let _28 = b28.free()
+    var b29 = st.fnBodyNd
+    let _29 = b29.free()
+    var b30 = st.fnMetaNd
+    let _30 = b30.free()
+    var b31 = st.modLine
+    let _31 = b31.free()
+    var b32 = st.modCol
+    let _32 = b32.free()
+    var b33 = st.modExplicit
+    let _33 = b33.free()
+    var b34 = st.impWcetNs
+    let _34 = b34.free()
+    var b35 = st.impCHdrSid
+    let _35 = b35.free()
+    var b36 = st.impLine
+    let _36 = b36.free()
+    var b37 = st.impCol
+    let _37 = b37.free()
+    var b38 = st.declNodes
+    let _38 = b38.free()
+    var b39 = st.declMod
+    let _39 = b39.free()
+    var b40 = st.diagsOut
+    let _40 = b40.free()
+    var b41 = st.forIncl
+    let _41 = b41.free()
+    return 0
+}
+
+/// Interns `val` into `st.spData` returning a unique integer string ID.
+func internSema(edit st: SemaCtx, val: str) -> i64
+    memory: heap
+    allow: []
+{
+    if st.spMap.has(val) {
+        return st.spMap.getOr(val, -1)
+    }
+    let id = st.spOff.len()
+    let off = st.spData.len()
+    let n = strLen(val)
+    let _1 = st.spData.add(val)
+    let _2 = st.spOff.add(off)
+    let _3 = st.spLen.add(n)
+    let _4 = st.spMap.set(val, id)
+    return id
+}
+
+/// Appends the interned string `sid` into `out`.
+func appendSidSema(read st: SemaCtx, sid: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if sid < 0 || sid >= st.spOff.len() {
+        return 0
+    }
+    let off = st.spOff.get(sid)
+    let n = st.spLen.get(sid)
+    var i: i64 = 0
+    while i < n {
+        let _ = out.addByte(st.spData.byteAt(off + i))
+        i = i + 1
+    }
+    return n
+}
+
+/// Returns `true` when interned string `sid` equals `target`.
+func sidEqStrSema(read st: SemaCtx, sid: i64, target: str) -> bool
+    memory: heap
+    allow: []
+{
+    if sid < 0 || sid >= st.spOff.len() {
+        return false
+    }
+    let n = st.spLen.get(sid)
+    if n != strLen(target) {
+        return false
+    }
+    var tmp = Text.new()
+    always {
+        tmp.free()
+    }
+    let _ = appendSidSema(st, sid, edit tmp)
+    return strEq(tmp.asStr(), target)
+}
+
+/// Copies token `tokIdx` text from loaded source bytes into `out` and interns it.
+func internTokSema(edit st: SemaCtx, tokIdx: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if tokIdx < 0 {
+        return -1
+    }
+    let off = mulk_io_tok2_off(tokIdx)
+    let n = mulk_io_tok2_text_len(tokIdx)
+    let tb = Text.new()
+    always {
+        tb.free()
+    }
+    var i: i64 = 0
+    while i < n {
+        let _ = tb.addByte(mulk_io_source_byte(off + i))
+        i = i + 1
+    }
+    return internSema(edit st, tb.asStr())
+}
+
+/// Interns string-literal token `tokIdx`, stripping outer quotes `"..."`.
+func internStrTokSema(edit st: SemaCtx, tokIdx: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if tokIdx < 0 {
+        return -1
+    }
+    let off = mulk_io_tok2_off(tokIdx)
+    let n = mulk_io_tok2_text_len(tokIdx)
+    var s: i64 = 0
+    var e: i64 = n
+    if n >= 2 && mulk_io_source_byte(off) == 34 && mulk_io_source_byte(off + n - 1) == 34 {
+        s = 1
+        e = n - 1
+    }
+    let tb = Text.new()
+    always {
+        tb.free()
+    }
+    var i: i64 = s
+    while i < e {
+        let _ = tb.addByte(mulk_io_source_byte(off + i))
+        i = i + 1
+    }
+    return internSema(edit st, tb.asStr())
+}
+
+/// Populates `st.lineStarts` for the currently loaded `srcLen` source bytes.
+func buildLineStartsSema(edit st: SemaCtx, srcLen: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let _c = st.lineStarts.clear()
+    let _0 = st.lineStarts.add(0)
+    var i: i64 = 0
+    while i < srcLen {
+        if mulk_io_source_byte(i) == 10 {
+            let _n = st.lineStarts.add(i + 1)
+        }
+        i = i + 1
+    }
+    return st.lineStarts.len()
+}
+
+/// Converts a byte `off` into 1-based line number using `st.lineStarts`.
+func lineForOffsetSema(read st: SemaCtx, off: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let n = st.lineStarts.len()
+    if n <= 0 {
+        return 1
+    }
+    var lo: i64 = 0
+    var hi = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if st.lineStarts.get(mid) <= off {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return lo + 1
+}
+
+/// Converts a byte `off` into 1-based column using `line` and `st.lineStarts`.
+func colForOffsetSema(read st: SemaCtx, off: i64, line: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let idx = line - 1
+    if idx < 0 || idx >= st.lineStarts.len() {
+        return 1
+    }
+    return (off - st.lineStarts.get(idx)) + 1
+}
+
+/// Allocates one normalized AST node in `st`.
+func allocSemaNode(edit st: SemaCtx, kind: i64, line: i64, col: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let id = st.snKind.len()
+    let _1 = st.snKind.add(kind)
+    let _2 = st.snLine.add(line)
+    let _3 = st.snCol.add(col)
+    let _4 = st.snA.add(-1)
+    let _5 = st.snB.add(-1)
+    let _6 = st.snC.add(-1)
+    let _7 = st.snD.add(-1)
+    let _8 = st.snNext.add(-1)
+    return id
+}
+
+/// Allocates a linked list element storing an integer payload in `snA`.
+func pushSidNodeSema(edit st: SemaCtx, head: i64, val: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let nd = allocSemaNode(edit st, 1, 0, 0)
+    let _1 = st.snA.set(nd, val)
+    if head < 0 {
+        return nd
+    }
+    var cur = head
+    while st.snNext.get(cur) >= 0 {
+        cur = st.snNext.get(cur)
+    }
+    let _2 = st.snNext.set(cur, nd)
+    return head
+}
+
+/// Records a semantic error diagnostic line in `st.diagsOut`.
+func pushErrorSema(edit st: SemaCtx, code: str, modIdx: i64, line: i64, col: i64, msg: str) -> i64
+    memory: heap
+    allow: []
+{
+    st.errCount = st.errCount + 1
+    let _1 = st.diagsOut.add(code)
+    let _2 = st.diagsOut.add(":")
+    if modIdx >= 0 && modIdx < st.modFileSid.len() {
+        var fTb = Text.new()
+        let _f = appendSidSema(st, st.modFileSid.get(modIdx), edit fTb)
+        let _f2 = st.diagsOut.add(fTb.asStr())
+        fTb.free()
+    }
+    let _3 = st.diagsOut.add(":")
+    let _4 = st.diagsOut.addInt(line)
+    let _5 = st.diagsOut.add(":")
+    let _6 = st.diagsOut.addInt(col)
+    let _7 = st.diagsOut.add(":")
+    let _8 = st.diagsOut.addLine(msg)
+    return st.errCount
+}
+
+/// Copies a `FmtArena` token chain (`ndKind == 3` or `300`) into a linked list of interned string ID nodes in `st`.
+func ingestTokChainSema(edit st: SemaCtx, read a: FmtArena, head: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var resHead: i64 = -1
+    var cur = head
+    while cur >= 0 {
+        let k = a.ndKind.get(cur)
+        if k == 300 {
+            let tb = Text.new()
+            var ti = a.ndA.get(cur)
+            let te = a.ndB.get(cur)
+            while ti < te {
+                let toff = mulk_io_tok2_off(ti)
+                let tlen = mulk_io_tok2_text_len(ti)
+                var j: i64 = 0
+                while j < tlen {
+                    let _ = tb.addByte(mulk_io_source_byte(toff + j))
+                    j = j + 1
+                }
+                ti = ti + 1
+            }
+            let sid = internSema(edit st, tb.asStr())
+            tb.free()
+            resHead = pushSidNodeSema(edit st, resHead, sid)
+        } else {
+            let sid = internTokSema(edit st, a.ndA.get(cur))
+            resHead = pushSidNodeSema(edit st, resHead, sid)
+        }
+        cur = a.ndNext.get(cur)
+    }
+    return resHead
+}
+
+/// Joins a `FmtArena` dot-separated token chain (`modNode` / `import` path) and interns it.
+func internDotChainSema(edit st: SemaCtx, read a: FmtArena, head: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let tb = Text.new()
+    always {
+        tb.free()
+    }
+    var cur = head
+    var first = true
+    while cur >= 0 {
+        if !first {
+            let _ = tb.add(".")
+        }
+        first = false
+        let tk = a.ndA.get(cur)
+        let toff = mulk_io_tok2_off(tk)
+        let tlen = mulk_io_tok2_text_len(tk)
+        var i: i64 = 0
+        while i < tlen {
+            let _ = tb.addByte(mulk_io_source_byte(toff + i))
+            i = i + 1
+        }
+        cur = a.ndNext.get(cur)
+    }
+    return internSema(edit st, tb.asStr())
+}
+
+/// Recursively ingests a `FmtArena` expression node into `st`'s unified AST node arena.
+///
+/// Normalized `snKind` codes mirror `FmtArena` expr kinds (`60`..`81`, `650`, `720`, `770`, `790`),
+/// with token indices converted into interned string IDs and source offsets mapped to `(line, col)`.
+func ingestExprSema(edit st: SemaCtx, read a: FmtArena, nd: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if nd < 0 {
+        return -1
+    }
+    let k = a.ndKind.get(nd)
+    let off = a.ndOff.get(nd)
+    let ln = lineForOffsetSema(st, off)
+    let cl = colForOffsetSema(st, off, ln)
+    if k == 60 || k == 61 || k == 78 {
+        let out = allocSemaNode(edit st, k, ln, cl)
+        let sid = internTokSema(edit st, a.ndA.get(nd))
+        let _1 = st.snA.set(out, sid)
+        return out
+    }
+    if k == 63 {
+        let out = allocSemaNode(edit st, 63, ln, cl)
+        let sid = internStrTokSema(edit st, a.ndA.get(nd))
+        let _1 = st.snA.set(out, sid)
+        return out
+    }
+    if k == 62 {
+        let out = allocSemaNode(edit st, 62, ln, cl)
+        let _1 = st.snA.set(out, a.ndA.get(nd))
+        return out
+    }
+    if k == 64 {
+        let out = allocSemaNode(edit st, 64, ln, cl)
+        var head: i64 = -1
+        var tail: i64 = -1
+        var it = a.ndA.get(nd)
+        while it >= 0 {
+            let cn = ingestExprSema(edit st, a, it)
+            if head < 0 {
+                head = cn
+            } else {
+                let _nx = st.snNext.set(tail, cn)
+            }
+            tail = cn
+            it = a.ndNext.get(it)
+        }
+        let _1 = st.snA.set(out, head)
+        return out
+    }
+    if k == 65 {
+        let out = allocSemaNode(edit st, 65, ln, cl)
+        let tySid = internTokSema(edit st, a.ndA.get(nd))
+        let _1 = st.snA.set(out, tySid)
+        var head: i64 = -1
+        var tail: i64 = -1
+        var rf = a.ndB.get(nd)
+        while rf >= 0 {
+            let rfn = allocSemaNode(edit st, 650, ln, cl)
+            let _ra = st.snA.set(rfn, internTokSema(edit st, a.ndA.get(rf)))
+            let _rb = st.snB.set(rfn, ingestExprSema(edit st, a, a.ndB.get(rf)))
+            if head < 0 {
+                head = rfn
+            } else {
+                let _nx = st.snNext.set(tail, rfn)
+            }
+            tail = rfn
+            rf = a.ndNext.get(rf)
+        }
+        let _2 = st.snB.set(out, head)
+        return out
+    }
+    if k == 66 || k == 73 {
+        let out = allocSemaNode(edit st, k, ln, cl)
+        let _1 = st.snA.set(out, a.ndA.get(nd))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        return out
+    }
+    if k == 67 {
+        let out = allocSemaNode(edit st, 67, ln, cl)
+        let _1 = st.snA.set(out, a.ndA.get(nd))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        let _3 = st.snC.set(out, ingestExprSema(edit st, a, a.ndC.get(nd)))
+        return out
+    }
+    if k == 68 || k == 69 {
+        let out = allocSemaNode(edit st, k, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, internTokSema(edit st, a.ndB.get(nd)))
+        return out
+    }
+    if k == 70 || k == 71 || k == 75 || k == 76 {
+        let out = allocSemaNode(edit st, k, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        return out
+    }
+    if k == 72 {
+        let out = allocSemaNode(edit st, 72, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        var head: i64 = -1
+        var tail: i64 = -1
+        var arg = a.ndB.get(nd)
+        while arg >= 0 {
+            let aln = lineForOffsetSema(st, a.ndOff.get(arg))
+            let acl = colForOffsetSema(st, a.ndOff.get(arg), aln)
+            let an = allocSemaNode(edit st, 720, aln, acl)
+            let _aa = st.snA.set(an, internTokSema(edit st, a.ndA.get(arg)))
+            let _ab = st.snB.set(an, ingestExprSema(edit st, a, a.ndB.get(arg)))
+            if head < 0 {
+                head = an
+            } else {
+                let _nx = st.snNext.set(tail, an)
+            }
+            tail = an
+            arg = a.ndNext.get(arg)
+        }
+        let _2 = st.snB.set(out, head)
+        return out
+    }
+    if k == 74 || k == 81 {
+        let out = allocSemaNode(edit st, k, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        return out
+    }
+    if k == 77 {
+        let out = allocSemaNode(edit st, 77, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        var armHead: i64 = -1
+        var armTail: i64 = -1
+        var arm = a.ndB.get(nd)
+        while arm >= 0 {
+            let an = allocSemaNode(edit st, 770, ln, cl)
+            let _a1 = st.snA.set(an, internDotChainSema(edit st, a, a.ndA.get(arm)))
+            let _a2 = st.snB.set(an, ingestTokChainSema(edit st, a, a.ndB.get(arm)))
+            let _a3 = st.snC.set(an, ingestExprSema(edit st, a, a.ndC.get(arm)))
+            if armHead < 0 {
+                armHead = an
+            } else {
+                let _nx = st.snNext.set(armTail, an)
+            }
+            armTail = an
+            arm = a.ndNext.get(arm)
+        }
+        let _2 = st.snB.set(out, armHead)
+        return out
+    }
+    if k == 79 {
+        let out = allocSemaNode(edit st, 79, ln, cl)
+        var pHead: i64 = -1
+        var pTail: i64 = -1
+        var cp = a.ndB.get(nd)
+        while cp >= 0 {
+            let cpNd = allocSemaNode(edit st, 790, ln, cl)
+            let _c1 = st.snA.set(cpNd, internTokSema(edit st, a.ndA.get(cp)))
+            let _c2 = st.snB.set(cpNd, ingestTypeExprSema(edit st, a, a.ndB.get(cp)))
+            if pHead < 0 {
+                pHead = cpNd
+            } else {
+                let _nx = st.snNext.set(pTail, cpNd)
+            }
+            pTail = cpNd
+            cp = a.ndNext.get(cp)
+        }
+        let _1 = st.snA.set(out, a.ndA.get(nd))
+        let _2 = st.snB.set(out, pHead)
+        let _3 = st.snC.set(out, ingestBlockSema(edit st, a, a.ndD.get(nd)))
+        let _4 = st.snD.set(out, ingestTypeExprSema(edit st, a, a.ndC.get(nd)))
+        return out
+    }
+    if k == 80 {
+        let out = allocSemaNode(edit st, 80, ln, cl)
+        let _1 = st.snA.set(out, ingestBlockSema(edit st, a, a.ndA.get(nd)))
+        return out
+    }
+    return -1
+}
+
+/// Recursively ingests a `FmtArena` statement node into `st`'s unified AST node arena.
+func ingestStmtSema(edit st: SemaCtx, read a: FmtArena, nd: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if nd < 0 {
+        return -1
+    }
+    let k = a.ndKind.get(nd)
+    let off = a.ndOff.get(nd)
+    let ln = lineForOffsetSema(st, off)
+    let cl = colForOffsetSema(st, off, ln)
+    if k == 40 {
+        return ingestBlockSema(edit st, a, nd)
+    }
+    if k == 41 {
+        let out = allocSemaNode(edit st, 41, ln, cl)
+        let _1 = st.snA.set(out, internTokSema(edit st, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, a.ndB.get(nd))
+        let _tc = st.snC.set(out, ingestTypeExprSema(edit st, a, a.ndC.get(nd)))
+        let _3 = st.snD.set(out, ingestExprSema(edit st, a, a.ndD.get(nd)))
+        return out
+    }
+    if k == 42 || k == 43 {
+        let out = allocSemaNode(edit st, k, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        return out
+    }
+    if k == 44 || k == 54 {
+        let out = allocSemaNode(edit st, k, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        return out
+    }
+    if k == 45 {
+        let out = allocSemaNode(edit st, 45, ln, cl)
+        let _1 = st.snA.set(out, internTokSema(edit st, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndC.get(nd)))
+        let _3 = st.snC.set(out, ingestExprSema(edit st, a, a.ndD.get(nd)))
+        let _4 = st.snD.set(out, ingestBlockSema(edit st, a, a.ndE.get(nd)))
+        if a.ndB.get(nd) != 0 {
+            let _fi = st.forIncl.add(out)
+        }
+        return out
+    }
+    if k == 46 {
+        let out = allocSemaNode(edit st, 46, ln, cl)
+        let _1 = st.snA.set(out, internTokSema(edit st, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        let _3 = st.snC.set(out, ingestBlockSema(edit st, a, a.ndC.get(nd)))
+        return out
+    }
+    if k == 47 {
+        let out = allocSemaNode(edit st, 47, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestBlockSema(edit st, a, a.ndB.get(nd)))
+        return out
+    }
+    if k == 48 || k == 49 {
+        return allocSemaNode(edit st, k, ln, cl)
+    }
+    if k == 50 {
+        let out = allocSemaNode(edit st, 50, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestBlockSema(edit st, a, a.ndB.get(nd)))
+        let _3 = st.snC.set(out, ingestBlockSema(edit st, a, a.ndC.get(nd)))
+        return out
+    }
+    if k == 51 {
+        let out = allocSemaNode(edit st, 51, ln, cl)
+        let _1 = st.snA.set(out, internTokSema(edit st, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        let _3 = st.snC.set(out, ingestBlockSema(edit st, a, a.ndC.get(nd)))
+        let _4 = st.snD.set(out, ingestBlockSema(edit st, a, a.ndD.get(nd)))
+        return out
+    }
+    if k == 52 {
+        let out = allocSemaNode(edit st, 52, ln, cl)
+        let _1 = st.snA.set(out, a.ndA.get(nd))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        let _3 = st.snC.set(out, ingestBlockSema(edit st, a, a.ndC.get(nd)))
+        return out
+    }
+    if k == 53 {
+        let out = allocSemaNode(edit st, 53, ln, cl)
+        let _1 = st.snA.set(out, a.ndA.get(nd))
+        let _2 = st.snB.set(out, ingestBlockSema(edit st, a, a.ndB.get(nd)))
+        return out
+    }
+    return -1
+}
+
+/// Recursively ingests a `FmtArena` `NK_BLOCK` (`kind == 40`) into `st`.
+func ingestBlockSema(edit st: SemaCtx, read a: FmtArena, blk: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if blk < 0 {
+        return -1
+    }
+    let off = a.ndOff.get(blk)
+    let ln = lineForOffsetSema(st, off)
+    let cl = colForOffsetSema(st, off, ln)
+    let out = allocSemaNode(edit st, 40, ln, cl)
+    var sHead: i64 = -1
+    var sTail: i64 = -1
+    var cur = a.ndA.get(blk)
+    while cur >= 0 {
+        let sn = ingestStmtSema(edit st, a, cur)
+        if sn >= 0 {
+            if sHead < 0 {
+                sHead = sn
+            } else {
+                let _nx = st.snNext.set(sTail, sn)
+            }
+            sTail = sn
+        }
+        cur = a.ndNext.get(cur)
+    }
+    let _1 = st.snA.set(out, sHead)
+    return out
+}
+
+/// Parses an ASCII non-negative decimal integer from interned string `sid` (`-1` if invalid).
+func parsePosIntStrSema(read st: SemaCtx, sid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if sid < 0 || sid >= st.spOff.len() {
+        return -1
+    }
+    let off = st.spOff.get(sid)
+    let n = st.spLen.get(sid)
+    if n <= 0 {
+        return -1
+    }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let b = st.spData.byteAt(off + i)
+        if b < 48 || b > 57 {
+            return -1
+        }
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+/// Ingests a `FmtArena` `TypeExpr` / `TypeArg` (`10`..`16`) into `st`'s unified AST node arena.
+func ingestTypeExprSema(edit st: SemaCtx, read a: FmtArena, nd: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if nd < 0 {
+        return -1
+    }
+    let k = a.ndKind.get(nd)
+    let off = a.ndOff.get(nd)
+    let ln = lineForOffsetSema(st, off)
+    let cl = colForOffsetSema(st, off, ln)
+    if k == 10 {
+        let out = allocSemaNode(edit st, 10, ln, cl)
+        let _1 = st.snA.set(out, internTokSema(edit st, a.ndA.get(nd)))
+        var gHead: i64 = -1
+        var gTail: i64 = -1
+        var g = a.ndB.get(nd)
+        while g >= 0 {
+            let gn = ingestTypeExprSema(edit st, a, g)
+            if gn >= 0 {
+                if gHead < 0 {
+                    gHead = gn
+                } else {
+                    let _nx = st.snNext.set(gTail, gn)
+                }
+                gTail = gn
+            }
+            g = a.ndNext.get(g)
+        }
+        let _2 = st.snB.set(out, gHead)
+        let _3 = st.snC.set(out, a.ndC.get(nd))
+        return out
+    }
+    if k == 11 {
+        let out = allocSemaNode(edit st, 11, ln, cl)
+        var fHead: i64 = -1
+        var fTail: i64 = -1
+        var f = a.ndA.get(nd)
+        while f >= 0 {
+            let fn2 = allocSemaNode(edit st, 16, ln, cl)
+            let _fa = st.snA.set(fn2, internTokSema(edit st, a.ndA.get(f)))
+            let _fb = st.snB.set(fn2, ingestTypeExprSema(edit st, a, a.ndB.get(f)))
+            if fHead < 0 {
+                fHead = fn2
+            } else {
+                let _nx = st.snNext.set(fTail, fn2)
+            }
+            fTail = fn2
+            f = a.ndNext.get(f)
+        }
+        let _1 = st.snA.set(out, fHead)
+        let _3 = st.snC.set(out, a.ndC.get(nd))
+        return out
+    }
+    if k == 12 {
+        let out = allocSemaNode(edit st, 12, ln, cl)
+        let _1 = st.snA.set(out, ingestTypeExprSema(edit st, a, a.ndA.get(nd)))
+        let dimNd = ingestTypeExprSema(edit st, a, a.ndB.get(nd))
+        let _2 = st.snB.set(out, dimNd)
+        let _3 = st.snC.set(out, a.ndC.get(nd))
+        return out
+    }
+    if k == 13 {
+        let out = allocSemaNode(edit st, 13, ln, cl)
+        var pHead: i64 = -1
+        var pTail: i64 = -1
+        var pt = a.ndA.get(nd)
+        while pt >= 0 {
+            let pn = ingestTypeExprSema(edit st, a, pt)
+            if pn >= 0 {
+                if pHead < 0 {
+                    pHead = pn
+                } else {
+                    let _nx = st.snNext.set(pTail, pn)
+                }
+                pTail = pn
+            }
+            pt = a.ndNext.get(pt)
+        }
+        let _1 = st.snA.set(out, pHead)
+        let _2 = st.snB.set(out, ingestTypeExprSema(edit st, a, a.ndB.get(nd)))
+        let _3 = st.snC.set(out, a.ndC.get(nd))
+        return out
+    }
+    if k == 14 {
+        let out = allocSemaNode(edit st, 14, ln, cl)
+        let _1 = st.snA.set(out, internTokSema(edit st, a.ndA.get(nd)))
+        return out
+    }
+    if k == 15 {
+        let out = allocSemaNode(edit st, 15, ln, cl)
+        var dHead: i64 = -1
+        var dTail: i64 = -1
+        var dm = a.ndA.get(nd)
+        while dm >= 0 {
+            let dn = allocSemaNode(edit st, 14, ln, cl)
+            let _1 = st.snA.set(dn, internTokSema(edit st, a.ndA.get(dm)))
+            if dHead < 0 {
+                dHead = dn
+            } else {
+                let _nx = st.snNext.set(dTail, dn)
+            }
+            dTail = dn
+            dm = a.ndNext.get(dm)
+        }
+        let _1 = st.snA.set(out, dHead)
+        return out
+    }
+    return -1
+}
+
+/// Ingests a `FmtArena` parameter list (`210`) into linked `210` nodes in `st`.
+func ingestParamsSema(edit st: SemaCtx, read a: FmtArena, head: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var resHead: i64 = -1
+    var resTail: i64 = -1
+    var pm = head
+    while pm >= 0 {
+        let off = a.ndOff.get(pm)
+        let ln = lineForOffsetSema(st, off)
+        let cl = colForOffsetSema(st, off, ln)
+        let out = allocSemaNode(edit st, 210, ln, cl)
+        let _1 = st.snA.set(out, a.ndB.get(pm) % 4)
+        let _2 = st.snB.set(out, (a.ndB.get(pm) / 4) % 2)
+        let _3 = st.snC.set(out, internTokSema(edit st, a.ndA.get(pm)))
+        let _4 = st.snD.set(out, ingestTypeExprSema(edit st, a, a.ndC.get(pm)))
+        if resHead < 0 {
+            resHead = out
+        } else {
+            let _nx = st.snNext.set(resTail, out)
+        }
+        resTail = out
+        pm = a.ndNext.get(pm)
+    }
+    return resHead
+}
+
+/// Ingests a linked list of `where T: Trait` bounds (`211`) into `st`.
+func ingestWhereSema(edit st: SemaCtx, read a: FmtArena, head: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var resHead: i64 = -1
+    var resTail: i64 = -1
+    var bd = head
+    while bd >= 0 {
+        let off = a.ndOff.get(bd)
+        let ln = lineForOffsetSema(st, off)
+        let cl = colForOffsetSema(st, off, ln)
+        let out = allocSemaNode(edit st, 211, ln, cl)
+        let _1 = st.snA.set(out, internTokSema(edit st, a.ndA.get(bd)))
+        let _2 = st.snB.set(out, internTokSema(edit st, a.ndB.get(bd)))
+        if resHead < 0 {
+            resHead = out
+        } else {
+            let _nx = st.snNext.set(resTail, out)
+        }
+        resTail = out
+        bd = a.ndNext.get(bd)
+    }
+    return resHead
+}
+
+/// Ingests a linked list of `Expr` nodes (`requires:` / `ensures:`) into `st`.
+func ingestExprListSema(edit st: SemaCtx, read a: FmtArena, head: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var resHead: i64 = -1
+    var resTail: i64 = -1
+    var cur = head
+    while cur >= 0 {
+        let ex = ingestExprSema(edit st, a, cur)
+        if ex >= 0 {
+            if resHead < 0 {
+                resHead = ex
+            } else {
+                let _nx = st.snNext.set(resTail, ex)
+            }
+            resTail = ex
+        }
+        cur = a.ndNext.get(cur)
+    }
+    return resHead
+}
+
+/// Packs full signature/header/contract/RT metadata node `290` for a callable item.
+func packFnMetaSema(edit st: SemaCtx, pNodes: i64, retTyNd: i64, thrTyNd: i64, tpHead: i64, whereHead: i64, flags: i64, memSid: i64, everyNd: i64, reqHead: i64, ensHead: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let aux2 = allocSemaNode(edit st, 292, 0, 0)
+    let _1 = st.snA.set(aux2, memSid)
+    let _2 = st.snB.set(aux2, everyNd)
+    let _3 = st.snC.set(aux2, reqHead)
+    let _4 = st.snD.set(aux2, ensHead)
+    let aux1 = allocSemaNode(edit st, 291, 0, 0)
+    let _5 = st.snA.set(aux1, tpHead)
+    let _6 = st.snB.set(aux1, whereHead)
+    let _7 = st.snC.set(aux1, flags)
+    let _8 = st.snD.set(aux1, aux2)
+    let meta = allocSemaNode(edit st, 290, 0, 0)
+    let _9 = st.snA.set(meta, pNodes)
+    let _10 = st.snB.set(meta, retTyNd)
+    let _11 = st.snC.set(meta, thrTyNd)
+    let _12 = st.snD.set(meta, aux1)
+    return meta
+}
+
+/// Ingests `@attr(...)` / `expose` string-pool chain (`a.ndKind == 99`) into `st` (`snKind == 99, snA == sid`).
+func ingestAnnStrChainSema(edit st: SemaCtx, read a: FmtArena, annHead: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var head: i64 = -1
+    var tail: i64 = -1
+    var cur = annHead
+    while cur >= 0 {
+        let pst = a.ndA.get(cur)
+        let plen = a.ndB.get(cur)
+        var tb = Text.new()
+        var j: i64 = 0
+        while j < plen {
+            let _b = tb.addByte(a.strPool.byteAt(pst + j))
+            j = j + 1
+        }
+        let sid = internSema(edit st, tb.asStr())
+        tb.free()
+        let nd = allocSemaNode(edit st, 99, 0, 0)
+        let _1 = st.snA.set(nd, sid)
+        if head < 0 {
+            head = nd
+        } else {
+            let _nx = st.snNext.set(tail, nd)
+        }
+        tail = nd
+        cur = a.ndNext.get(cur)
+    }
+    return head
+}
+
+/// Checks if annotation chain `annHead` in `a` contains `@encrypted`.
+func hasEncryptedAnnFmt(read a: FmtArena, annHead: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = annHead
+    while cur >= 0 {
+        let pst = a.ndA.get(cur)
+        let plen = a.ndB.get(cur)
+        if plen >= 10 && a.strPool.byteAt(pst) == 64 && a.strPool.byteAt(pst + 1) == 101 && a.strPool.byteAt(pst + 2) == 110 && a.strPool.byteAt(pst + 3) == 99 {
+            return 1
+        }
+        cur = a.ndNext.get(cur)
+    }
+    return 0
+}
+
+/// Returns `true` if string ID `nameSid` is a built-in Mulk intrinsic/constructor (never an FFI C symbol).
+func isBuiltinIntrinsicSema(read st: SemaCtx, nameSid: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var tb = Text.new()
+    always {
+        tb.free()
+    }
+    let _ = appendSidSema(st, nameSid, edit tb)
+    let s = tb.asStr()
+    if strEq(s, "assert") || strEq(s, "assertEq") || strEq(s, "some") || strEq(s, "none") || strEq(s, "ok") || strEq(s, "err") {
+        return true
+    }
+    if strEq(s, "matmul") || strEq(s, "tensorZeros") || strEq(s, "tensorOnes") || strEq(s, "tensorScale") || strEq(s, "staticArena") || strEq(s, "predict") {
+        return true
+    }
+    if strEq(s, "channel") || strEq(s, "spawn") || strEq(s, "await") || strEq(s, "ctSelect") || strEq(s, "ctSelectU64") {
+        return true
+    }
+    if strEq(s, "aeadSeal") || strEq(s, "aeadOpen") || strEq(s, "encrypt") || strEq(s, "decrypt") || strEq(s, "seal") || strEq(s, "sealTelemetry") || strEq(s, "sealedTagU64") || strEq(s, "sealedHex") || strEq(s, "hmac") || strEq(s, "hmacSha256Hex") {
+        return true
+    }
+    if strEq(s, "wrappingAdd") || strEq(s, "wrappingSub") || strEq(s, "wrappingMul") || strEq(s, "saturatingAdd") || strEq(s, "saturatingSub") || strEq(s, "saturatingMul") || strEq(s, "checkedAdd") || strEq(s, "checkedSub") || strEq(s, "checkedMul") {
+        return true
+    }
+    if strEq(s, "sha256") || strEq(s, "blake3") || strEq(s, "check") || strEq(s, "parse") || strEq(s, "tryParse") || strEq(s, "toJsonSchema") || strEq(s, "toOpenApiSchema") || strEq(s, "schemaLastError") || strEq(s, "schemaAgentHint") || strEq(s, "checkForm") || strEq(s, "parseForm") || strEq(s, "checkEnv") || strEq(s, "parseEnv") || strEq(s, "checkWire") {
+        return true
+    }
+    if strEq(s, "fromFrames") || strEq(s, "transform") || strEq(s, "transformFrame") || strEq(s, "supervisorTick") || strEq(s, "dbAutoMigrate") || strEq(s, "dbInsertRecord") || strEq(s, "sql") || strEq(s, "dbTransaction") || strEq(s, "step") || strEq(s, "waitSignal") || strEq(s, "declassify") {
+        return true
+    }
+    if strEq(s, "nil") || strEq(s, "LidarFrame") || strEq(s, "BodyFrame") || strEq(s, "WorldFrame") || strEq(s, "JointSpace") || strEq(s, "SensorFrame") || strEq(s, "toKelvin") || strEq(s, "toCelsius") || strEq(s, "sse") || strEq(s, "fleet") || strEq(s, "withinOk") || strEq(s, "raceWinner") || strEq(s, "raceCancelled") || strEq(s, "superviseRestarts") || strEq(s, "rtOverruns") || strEq(s, "rtLastJitterNs") || strEq(s, "rtTicks") || strEq(s, "rtP99JitterNs") || strEq(s, "rtElapsedNs") || strEq(s, "Option") || strEq(s, "Result") || strEq(s, "Some") || strEq(s, "None") || strEq(s, "Ok") || strEq(s, "Err") || strEq(s, "TextBuf") {
+        return true
+    }
+    return strStartsWith(s, "muid")
+}
+
+/// Seeds module's known capability names (builtin HAL capabilities + `hal`/`io`/`net`/`fs`/`env`/`clock` imports).
+func buildModKnownCapsSema(edit st: SemaCtx, modIdx: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var head: i64 = -1
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "canBus"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "npu0"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "npu1"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "gpu0"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "radio"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "net"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "fs"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "files"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "env"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "clock"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "console"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "stdout"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "stderr"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "log"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "print"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "println"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "gpio"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "uart"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "spi"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "i2c"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "socket"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "db"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "dbReadOnly"))
+    head = pushSidNodeSema(edit st, head, internSema(edit st, "ffi"))
+    var ii: i64 = 0
+    while ii < st.impMod.len() {
+        if st.impMod.get(ii) == modIdx && st.impPathSid.get(ii) >= 0 {
+            var pb = Text.new()
+            let _ = appendSidSema(st, st.impPathSid.get(ii), edit pb)
+            let pStr = pb.asStr()
+            let isCapRoot = strStartsWith(pStr, "hal.") || strEq(pStr, "hal") || strStartsWith(pStr, "io.") || strEq(pStr, "io") || strStartsWith(pStr, "net.") || strEq(pStr, "net") || strStartsWith(pStr, "fs.") || strEq(pStr, "fs") || strStartsWith(pStr, "env.") || strEq(pStr, "env") || strStartsWith(pStr, "clock.") || strEq(pStr, "clock")
+            if isCapRoot {
+                let syms = st.impSymHead.get(ii)
+                if syms < 0 {
+                    // Add last path segment
+                    let bs = Bytes.new()
+                    bs.addStr(pStr)
+                    var lastDot: i64 = -1
+                    var k: i64 = 0
+                    while k < bs.len() {
+                        if bs.get(k) == 46 {
+                            lastDot = k
+                        }
+                        k = k + 1
+                    }
+                    let last = Text.new()
+                    var m = lastDot + 1
+                    while m < bs.len() {
+                        let _ = last.addByte(bs.get(m))
+                        m = m + 1
+                    }
+                    if last.len() > 0 {
+                        head = pushSidNodeSema(edit st, head, internSema(edit st, last.asStr()))
+                    }
+                    last.free()
+                    bs.free()
+                } else {
+                    var sc = syms
+                    while sc >= 0 {
+                        head = pushSidNodeSema(edit st, head, st.snA.get(sc))
+                        sc = st.snNext.get(sc)
+                    }
+                }
+            }
+            pb.free()
+        }
+        ii = ii + 1
+    }
+    return head
+}
+
+/// Returns `true` when `sid` appears in linked `snA` SID list `head`.
+func sidListHasSema(read st: SemaCtx, head: i64, sid: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var cur = head
+    while cur >= 0 {
+        if st.snA.get(cur) == sid {
+            return true
+        }
+        cur = st.snNext.get(cur)
+    }
+    return false
+}
+
+/// Ingests parsed `FmtArena` module at `filePath` into `st` and returns list of non-C imported dotted module strings (`\n`-delimited).
+func ingestParsedModuleSema(edit st: SemaCtx, filePath: str, read a: FmtArena, modRoot: i64, edit outImports: TextBuf) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let modIdx = st.modFileSid.len()
+    let fSid = internSema(edit st, filePath)
+    let _1 = st.modFileSid.add(fSid)
+    var mNameSid = fSid
+    var mLn: i64 = 1
+    var mCl: i64 = 1
+    var mExpl: i64 = 0
+    let mDecl = a.ndA.get(modRoot)
+    if mDecl >= 0 {
+        mNameSid = internDotChainSema(edit st, a, a.ndA.get(mDecl))
+        let mOff = a.ndOff.get(mDecl)
+        mLn = lineForOffsetSema(st, mOff)
+        mCl = colForOffsetSema(st, mOff, mLn)
+        mExpl = 1
+    }
+    let _2 = st.modNameSid.add(mNameSid)
+    let _ml = st.modLine.add(mLn)
+    let _mc = st.modCol.add(mCl)
+    let _me = st.modExplicit.add(mExpl)
+    var mTb = Text.new()
+    let _mt = appendSidSema(st, mNameSid, edit mTb)
+    let isStdPath = strStartsWith(mTb.asStr(), "std.") || strStartsWith(mTb.asStr(), "mulk.")
+    let isToolchainStd = strContains(filePath, "/std/") || strStartsWith(filePath, "std/")
+    var stdFlag: i64 = 0
+    if isStdPath && isToolchainStd {
+        stdFlag = 1
+    }
+    mTb.free()
+    let _3 = st.modIsStd.add(stdFlag)
+    var hasC: i64 = 0
+    var imp = a.ndB.get(modRoot)
+    while imp >= 0 {
+        let ioff = a.ndOff.get(imp)
+        let iln = lineForOffsetSema(st, ioff)
+        let icl = colForOffsetSema(st, ioff, iln)
+        var wNs: i64 = -1
+        let wTok = a.ndB.get(imp)
+        if wTok >= 0 {
+            let wSid = internTokSema(edit st, wTok)
+            wNs = parsePosIntStrSema(st, wSid)
+        }
+        if a.ndA.get(imp) >= 0 {
+            hasC = 1
+            let hdrSid = internStrTokSema(edit st, a.ndA.get(imp))
+            let _i1 = st.impMod.add(modIdx)
+            let _i2 = st.impPathSid.add(-1)
+            let _i3 = st.impSymHead.add(-1)
+            let _iw = st.impWcetNs.add(wNs)
+            let _ic = st.impCHdrSid.add(hdrSid)
+            let _il = st.impLine.add(iln)
+            let _ilc = st.impCol.add(icl)
+        } else {
+            let impSid = internDotChainSema(edit st, a, a.ndC.get(imp))
+            let symH = ingestTokChainSema(edit st, a, a.ndD.get(imp))
+            let _i1 = st.impMod.add(modIdx)
+            let _i2 = st.impPathSid.add(impSid)
+            let _i3 = st.impSymHead.add(symH)
+            let _iw = st.impWcetNs.add(wNs)
+            let _ic = st.impCHdrSid.add(-1)
+            let _il = st.impLine.add(iln)
+            let _ilc = st.impCol.add(icl)
+            var itb = Text.new()
+            let _it = appendSidSema(st, impSid, edit itb)
+            if !strStartsWith(itb.asStr(), "hal.") && !strEq(itb.asStr(), "hal") && !strEq(itb.asStr(), "c") {
+                let _ol = outImports.addLine(itb.asStr())
+            }
+            itb.free()
+        }
+        imp = a.ndNext.get(imp)
+    }
+    let _4 = st.modHasC.add(hasC)
+    let capsHead = buildModKnownCapsSema(edit st, modIdx)
+    let _5 = st.modCapsHead.add(capsHead)
+    // Ingest top-level items: Task(20), Func(21), Record(22), Enum(23), Trait(24), Impl(25), Test(26), Route(27)
+    var item = a.ndC.get(modRoot)
+    while item >= 0 {
+        let ik = a.ndKind.get(item)
+        let dOff = a.ndOff.get(item)
+        let dLn = lineForOffsetSema(st, dOff)
+        let dCl = colForOffsetSema(st, dOff, dLn)
+        if ik == 20 {
+            let h1 = a.ndC.get(item)
+            let h2 = a.ndD.get(item)
+            let _k = st.fnKind.add(0)
+            let _m = st.fnMod.add(modIdx)
+            let _n = st.fnNameSid.add(internTokSema(edit st, a.ndA.get(item)))
+            let _t = st.fnTargetSid.add(-1)
+            var pH: i64 = -1
+            var pm = a.ndA.get(h2)
+            while pm >= 0 {
+                pH = pushSidNodeSema(edit st, pH, internTokSema(edit st, a.ndA.get(pm)))
+                pm = a.ndNext.get(pm)
+            }
+            let _p = st.fnParamsHead.add(pH)
+            let _a = st.fnAllowHead.add(ingestTokChainSema(edit st, a, a.ndE.get(h1)))
+            let _ha = st.fnHasAllow.add(a.ndD.get(h1))
+            let _b = st.fnBodyNd.add(ingestBlockSema(edit st, a, a.ndE.get(item)))
+            let pNodes = ingestParamsSema(edit st, a, a.ndA.get(h2))
+            let retNd = ingestTypeExprSema(edit st, a, a.ndB.get(h2))
+            let thrNd = ingestTypeExprSema(edit st, a, a.ndC.get(h2))
+            let evNd = ingestExprSema(edit st, a, a.ndA.get(h1))
+            var evFlag: i64 = 0
+            if a.ndA.get(h1) >= 0 {
+                evFlag = 8
+            }
+            let memS = internTokSema(edit st, a.ndC.get(h1))
+            let rHead = ingestExprListSema(edit st, a, a.ndD.get(h2))
+            let eHead = ingestExprListSema(edit st, a, a.ndE.get(h2))
+            let meta = packFnMetaSema(edit st, pNodes, retNd, thrNd, -1, -1, a.ndB.get(item) * 2 + evFlag, memS, evNd, rHead, eHead)
+            let _fm = st.fnMetaNd.add(meta)
+        } else {
+            if ik == 21 {
+                let hdr = a.ndC.get(item)
+                let h2 = a.ndE.get(item)
+                let _k = st.fnKind.add(1)
+                let _m = st.fnMod.add(modIdx)
+                let _n = st.fnNameSid.add(internTokSema(edit st, a.ndA.get(item)))
+                let _t = st.fnTargetSid.add(-1)
+                var pH: i64 = -1
+                var pm = a.ndB.get(hdr)
+                while pm >= 0 {
+                    pH = pushSidNodeSema(edit st, pH, internTokSema(edit st, a.ndA.get(pm)))
+                    pm = a.ndNext.get(pm)
+                }
+                let _p = st.fnParamsHead.add(pH)
+                let _a = st.fnAllowHead.add(ingestTokChainSema(edit st, a, a.ndC.get(h2)))
+                let _ha = st.fnHasAllow.add(a.ndB.get(h2))
+                let _b = st.fnBodyNd.add(ingestBlockSema(edit st, a, a.ndD.get(item)))
+                let pNodes = ingestParamsSema(edit st, a, a.ndB.get(hdr))
+                let retNd = ingestTypeExprSema(edit st, a, a.ndC.get(hdr))
+                let thrNd = ingestTypeExprSema(edit st, a, a.ndD.get(hdr))
+                let tpH = ingestTokChainSema(edit st, a, a.ndA.get(hdr))
+                let whH = ingestWhereSema(edit st, a, a.ndE.get(hdr))
+                let memS = internTokSema(edit st, a.ndA.get(h2))
+                let rHead = ingestExprListSema(edit st, a, a.ndD.get(h2))
+                let eHead = ingestExprListSema(edit st, a, a.ndE.get(h2))
+                let meta = packFnMetaSema(edit st, pNodes, retNd, thrNd, tpH, whH, a.ndB.get(item), memS, -1, rHead, eHead)
+                let _fm = st.fnMetaNd.add(meta)
+            } else {
+                if ik == 22 {
+                    let aux = a.ndE.get(item)
+                    let rec = allocSemaNode(edit st, 22, dLn, dCl)
+                    let _r1 = st.snA.set(rec, internTokSema(edit st, a.ndA.get(item)))
+                    let _r2 = st.snB.set(rec, a.ndB.get(item))
+                    var fHead: i64 = -1
+                    var fTail: i64 = -1
+                    var fl = a.ndA.get(aux)
+                    while fl >= 0 {
+                        let fOff = a.ndOff.get(fl)
+                        let fln = lineForOffsetSema(st, fOff)
+                        let fcl = colForOffsetSema(st, fOff, fln)
+                        let fNd = allocSemaNode(edit st, 220, fln, fcl)
+                        let _1 = st.snA.set(fNd, internTokSema(edit st, a.ndA.get(fl)))
+                        let _2 = st.snB.set(fNd, ingestTypeExprSema(edit st, a, a.ndC.get(fl)))
+                        let fAux = a.ndE.get(fl)
+                        var hasLim: i64 = 0
+                        let limNd = allocSemaNode(edit st, 221, fln, fcl)
+                        if a.ndA.get(fAux) >= 0 && a.ndB.get(fAux) >= 0 {
+                            hasLim = 1
+                            let _l1 = st.snA.set(limNd, ingestExprSema(edit st, a, a.ndA.get(fAux)))
+                            let _l2 = st.snB.set(limNd, ingestExprSema(edit st, a, a.ndB.get(fAux)))
+                        }
+                        let _l3 = st.snC.set(limNd, ingestExprSema(edit st, a, a.ndC.get(fAux)))
+                        let _l4 = st.snD.set(limNd, ingestAnnStrChainSema(edit st, a, a.ndD.get(fl)))
+                        let isEnc = hasEncryptedAnnFmt(a, a.ndD.get(fl))
+                        let _3 = st.snC.set(fNd, a.ndB.get(fl) + isEnc * 2 + hasLim * 4)
+                        let _4 = st.snD.set(fNd, limNd)
+                        if fHead < 0 {
+                            fHead = fNd
+                        } else {
+                            let _nx = st.snNext.set(fTail, fNd)
+                        }
+                        fTail = fNd
+                        fl = a.ndNext.get(fl)
+                    }
+                    let _r3 = st.snC.set(rec, fHead)
+                    var ensH: i64 = -1
+                    var ensT: i64 = -1
+                    var en = a.ndB.get(aux)
+                    while en >= 0 {
+                        let cnd = ingestExprSema(edit st, a, a.ndA.get(en))
+                        if cnd >= 0 {
+                            if ensH < 0 {
+                                ensH = cnd
+                            } else {
+                                let _nx = st.snNext.set(ensT, cnd)
+                            }
+                            ensT = cnd
+                        }
+                        en = a.ndNext.get(en)
+                    }
+                    let recAux = allocSemaNode(edit st, 224, dLn, dCl)
+                    let _ra1 = st.snA.set(recAux, ensH)
+                    let _ra2 = st.snB.set(recAux, ingestAnnStrChainSema(edit st, a, a.ndC.get(item)))
+                    let _r4 = st.snD.set(rec, recAux)
+                    let _da = st.declNodes.add(rec)
+                    let _dm = st.declMod.add(modIdx)
+                } else {
+                    if ik == 23 {
+                        let en = allocSemaNode(edit st, 23, dLn, dCl)
+                        let _e1 = st.snA.set(en, internTokSema(edit st, a.ndA.get(item)))
+                        let _e2 = st.snB.set(en, ingestTokChainSema(edit st, a, a.ndB.get(item)))
+                        var vHead: i64 = -1
+                        var vTail: i64 = -1
+                        var vr = a.ndC.get(item)
+                        while vr >= 0 {
+                            let vOff = a.ndOff.get(vr)
+                            let vln = lineForOffsetSema(st, vOff)
+                            let vcl = colForOffsetSema(st, vOff, vln)
+                            let vn = allocSemaNode(edit st, 230, vln, vcl)
+                            let _v1 = st.snA.set(vn, internTokSema(edit st, a.ndA.get(vr)))
+                            var vfHead: i64 = -1
+                            var vfTail: i64 = -1
+                            var vf = a.ndB.get(vr)
+                            while vf >= 0 {
+                                let vfn = allocSemaNode(edit st, 231, vln, vcl)
+                                let _vf1 = st.snA.set(vfn, internTokSema(edit st, a.ndA.get(vf)))
+                                let _vf2 = st.snB.set(vfn, ingestTypeExprSema(edit st, a, a.ndB.get(vf)))
+                                if vfHead < 0 {
+                                    vfHead = vfn
+                                } else {
+                                    let _nx = st.snNext.set(vfTail, vfn)
+                                }
+                                vfTail = vfn
+                                vf = a.ndNext.get(vf)
+                            }
+                            let _v2 = st.snB.set(vn, vfHead)
+                            if vHead < 0 {
+                                vHead = vn
+                            } else {
+                                let _nx = st.snNext.set(vTail, vn)
+                            }
+                            vTail = vn
+                            vr = a.ndNext.get(vr)
+                        }
+                        let _e3 = st.snC.set(en, vHead)
+                        let _da = st.declNodes.add(en)
+                        let _dm = st.declMod.add(modIdx)
+                    } else {
+                        if ik == 24 {
+                            let tr = allocSemaNode(edit st, 24, dLn, dCl)
+                            let _t1 = st.snA.set(tr, internTokSema(edit st, a.ndA.get(item)))
+                            let _t2 = st.snB.set(tr, ingestTokChainSema(edit st, a, a.ndB.get(item)))
+                            var mHead: i64 = -1
+                            var mTail: i64 = -1
+                            var ms = a.ndC.get(item)
+                            while ms >= 0 {
+                                let mOff = a.ndOff.get(ms)
+                                let mln = lineForOffsetSema(st, mOff)
+                                let mcl = colForOffsetSema(st, mOff, mln)
+                                let mn = allocSemaNode(edit st, 240, mln, mcl)
+                                let _m1 = st.snA.set(mn, internTokSema(edit st, a.ndA.get(ms)))
+                                let _m2 = st.snB.set(mn, ingestParamsSema(edit st, a, a.ndC.get(ms)))
+                                let _m3 = st.snC.set(mn, ingestTypeExprSema(edit st, a, a.ndD.get(ms)))
+                                if mHead < 0 {
+                                    mHead = mn
+                                } else {
+                                    let _nx = st.snNext.set(mTail, mn)
+                                }
+                                mTail = mn
+                                ms = a.ndNext.get(ms)
+                            }
+                            let _t3 = st.snC.set(tr, mHead)
+                            let _da = st.declNodes.add(tr)
+                            let _dm = st.declMod.add(modIdx)
+                        } else {
+                            if ik == 25 {
+                                let tgtTy = a.ndC.get(item)
+                                let tgtSid = internTokSema(edit st, a.ndA.get(tgtTy))
+                                let trSid = internTokSema(edit st, a.ndA.get(item))
+                                let im = allocSemaNode(edit st, 25, dLn, dCl)
+                                let _im1 = st.snA.set(im, trSid)
+                                let _im2 = st.snB.set(im, tgtSid)
+                                let _im3 = st.snC.set(im, ingestTokChainSema(edit st, a, a.ndB.get(item)))
+                                var mNamesH: i64 = -1
+                                var mn = a.ndD.get(item)
+                                while mn >= 0 {
+                                    let hdr = a.ndC.get(mn)
+                                    let h2 = a.ndE.get(mn)
+                                    let mSid = internTokSema(edit st, a.ndA.get(mn))
+                                    mNamesH = pushSidNodeSema(edit st, mNamesH, mSid)
+                                    let _k = st.fnKind.add(2)
+                                    let _m = st.fnMod.add(modIdx)
+                                    let _n = st.fnNameSid.add(mSid)
+                                    let _t = st.fnTargetSid.add(tgtSid)
+                                    var pH: i64 = -1
+                                    var pm = a.ndB.get(hdr)
+                                    while pm >= 0 {
+                                        pH = pushSidNodeSema(edit st, pH, internTokSema(edit st, a.ndA.get(pm)))
+                                        pm = a.ndNext.get(pm)
+                                    }
+                                    let _p = st.fnParamsHead.add(pH)
+                                    let _a = st.fnAllowHead.add(ingestTokChainSema(edit st, a, a.ndC.get(h2)))
+                                    let _ha = st.fnHasAllow.add(a.ndB.get(h2))
+                                    let _b = st.fnBodyNd.add(ingestBlockSema(edit st, a, a.ndD.get(mn)))
+                                    let pNodes = ingestParamsSema(edit st, a, a.ndB.get(hdr))
+                                    let retNd = ingestTypeExprSema(edit st, a, a.ndC.get(hdr))
+                                    let thrNd = ingestTypeExprSema(edit st, a, a.ndD.get(hdr))
+                                    let tpH = ingestTokChainSema(edit st, a, a.ndA.get(hdr))
+                                    let whH = ingestWhereSema(edit st, a, a.ndE.get(hdr))
+                                    let memS = internTokSema(edit st, a.ndA.get(h2))
+                                    let rHead = ingestExprListSema(edit st, a, a.ndD.get(h2))
+                                    let eHead = ingestExprListSema(edit st, a, a.ndE.get(h2))
+                                    let meta = packFnMetaSema(edit st, pNodes, retNd, thrNd, tpH, whH, a.ndB.get(mn), memS, -1, rHead, eHead)
+                                    let _fm = st.fnMetaNd.add(meta)
+                                    mn = a.ndNext.get(mn)
+                                }
+                                let _im4 = st.snD.set(im, mNamesH)
+                                let _da = st.declNodes.add(im)
+                                let _dm = st.declMod.add(modIdx)
+                            } else {
+                                if ik == 26 {
+                                    let _k = st.fnKind.add(3)
+                                    let _m = st.fnMod.add(modIdx)
+                                    let _n = st.fnNameSid.add(internTokSema(edit st, a.ndA.get(item)))
+                                    let _t = st.fnTargetSid.add(-1)
+                                    let _p = st.fnParamsHead.add(-1)
+                                    let _a = st.fnAllowHead.add(ingestTokChainSema(edit st, a, a.ndC.get(item)))
+                                    let _ha = st.fnHasAllow.add(a.ndB.get(item))
+                                    let _b = st.fnBodyNd.add(ingestBlockSema(edit st, a, a.ndD.get(item)))
+                                    let meta = packFnMetaSema(edit st, -1, -1, -1, -1, -1, 0, -1, -1, -1, -1)
+                                    let _fm = st.fnMetaNd.add(meta)
+                                } else {
+                                    if ik == 27 {
+                                        let h1 = a.ndC.get(item)
+                                        let h2 = a.ndD.get(item)
+                                        let _k = st.fnKind.add(4)
+                                        let _m = st.fnMod.add(modIdx)
+                                        let _n = st.fnNameSid.add(internTokSema(edit st, a.ndB.get(item)))
+                                        let _t = st.fnTargetSid.add(internTokSema(edit st, a.ndA.get(item)))
+                                        var rp: i64 = -1
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "db"))
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "req"))
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "path"))
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "query"))
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "headers"))
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "body"))
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "auth"))
+                                        rp = pushSidNodeSema(edit st, rp, internSema(edit st, "net"))
+                                        let _p = st.fnParamsHead.add(rp)
+                                        let _a = st.fnAllowHead.add(ingestTokChainSema(edit st, a, a.ndA.get(h2)))
+                                        let _ha = st.fnHasAllow.add(a.ndE.get(h1))
+                                        let _b = st.fnBodyNd.add(ingestBlockSema(edit st, a, a.ndE.get(item)))
+                                        let retNd = ingestTypeExprSema(edit st, a, a.ndD.get(h2))
+                                        let wthNd = ingestExprSema(edit st, a, a.ndB.get(h2))
+                                        let expHead = ingestAnnStrChainSema(edit st, a, a.ndC.get(h1))
+                                        let meta = packFnMetaSema(edit st, -1, retNd, -1, expHead, -1, a.ndA.get(h1), -1, wthNd, -1, -1)
+                                        let _fm = st.fnMetaNd.add(meta)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item = a.ndNext.get(item)
+    }
+    return modIdx
+}
+
+/// Checks whether a capability entry `allowStr` satisfies required capability `reqStr`.
+func capEntrySatisfiesSema(allowStr: str, reqStr: str) -> bool
+    memory: heap
+    allow: []
+{
+    if strEq(allowStr, reqStr) {
+        return true
+    }
+    if strEq(allowStr, "db") && strEq(reqStr, "dbReadOnly") {
+        return true
+    }
+    // Dotted prefix: allowStr `db` satisfies `db.only(...)`, or `allowStr = db.only(...)` has base `db`
+    let bs = Bytes.new()
+    bs.addStr(reqStr)
+    var dotAt: i64 = -1
+    var i: i64 = 0
+    while i < bs.len() {
+        if bs.get(i) == 46 || bs.get(i) == 40 {
+            dotAt = i
+            break
+        }
+        i = i + 1
+    }
+    if dotAt > 0 {
+        let pref = Text.new()
+        var j: i64 = 0
+        while j < dotAt {
+            let _ = pref.addByte(bs.get(j))
+            j = j + 1
+        }
+        let ok = strEq(allowStr, pref.asStr())
+        pref.free()
+        bs.free()
+        if ok {
+            return true
+        }
+    } else {
+        bs.free()
+    }
+    // Also check if allowStr itself is `db.only(...)` matching `db` or `dbReadOnly`
+    let abs = Bytes.new()
+    abs.addStr(allowStr)
+    var aDot: i64 = -1
+    var k: i64 = 0
+    while k < abs.len() {
+        if abs.get(k) == 46 || abs.get(k) == 40 {
+            aDot = k
+            break
+        }
+        k = k + 1
+    }
+    var ok2 = false
+    if aDot > 0 {
+        let apref = Text.new()
+        var j2: i64 = 0
+        while j2 < aDot {
+            let _ = apref.addByte(abs.get(j2))
+            j2 = j2 + 1
+        }
+        ok2 = strEq(apref.asStr(), reqStr) || (strEq(apref.asStr(), "db") && strEq(reqStr, "dbReadOnly"))
+        apref.free()
+    }
+    abs.free()
+    return ok2
+}
+
+/// Checks if declared allow list `allowHead` satisfies `reqCapSid`.
+func allowListSatisfiesSema(read st: SemaCtx, allowHead: i64, reqCapSid: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var reqTb = Text.new()
+    var alTb = Text.new()
+    let _r = appendSidSema(st, reqCapSid, edit reqTb)
+    let reqStr = reqTb.asStr()
+    var ok = false
+    var cur = allowHead
+    while cur >= 0 {
+        let _cl = alTb.clear()
+        let _a = appendSidSema(st, st.snA.get(cur), edit alTb)
+        if capEntrySatisfiesSema(alTb.asStr(), reqStr) {
+            ok = true
+            break
+        }
+        cur = st.snNext.get(cur)
+    }
+    reqTb.free()
+    alTb.free()
+    return ok
+}
+
+/// Resolves callee expression node `calleeNd` in module `modIdx` to matching callable IDs (`head` list of `snA = fnId`).
+func resolveCalleeIdsSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if calleeNd < 0 {
+        return -1
+    }
+    let ck = st.snKind.get(calleeNd)
+    if ck == 60 {
+        let nmSid = st.snA.get(calleeNd)
+        var head: i64 = -1
+        // Same-module functions
+        var fi: i64 = 0
+        while fi < st.fnKind.len() {
+            if st.fnKind.get(fi) == 1 && st.fnMod.get(fi) == modIdx && st.fnNameSid.get(fi) == nmSid {
+                head = pushSidNodeSema(edit st, head, fi)
+            }
+            fi = fi + 1
+        }
+        if head >= 0 {
+            return head
+        }
+        // Explicitly imported module symbols
+        var ii: i64 = 0
+        while ii < st.impMod.len() {
+            if st.impMod.get(ii) == modIdx && st.impPathSid.get(ii) >= 0 {
+                let syms = st.impSymHead.get(ii)
+                if syms < 0 || sidListHasSema(st, syms, nmSid) {
+                    let impPathSid = st.impPathSid.get(ii)
+                    var mi: i64 = 0
+                    while mi < st.modNameSid.len() {
+                        if st.modNameSid.get(mi) == impPathSid {
+                            var fj: i64 = 0
+                            while fj < st.fnKind.len() {
+                                if st.fnKind.get(fj) == 1 && st.fnMod.get(fj) == mi && st.fnNameSid.get(fj) == nmSid {
+                                    head = pushSidNodeSema(edit st, head, fj)
+                                }
+                                fj = fj + 1
+                            }
+                        }
+                        mi = mi + 1
+                    }
+                }
+            }
+            ii = ii + 1
+        }
+        return head
+    }
+    if ck == 68 {
+        let tgt = st.snA.get(calleeNd)
+        let memSid = st.snB.get(calleeNd)
+        if tgt >= 0 && st.snKind.get(tgt) == 60 {
+            let prefSid = st.snA.get(tgt)
+            var head: i64 = -1
+            var fi: i64 = 0
+            while fi < st.fnKind.len() {
+                if st.fnKind.get(fi) == 2 && st.fnMod.get(fi) == modIdx && st.fnTargetSid.get(fi) == prefSid && st.fnNameSid.get(fi) == memSid {
+                    head = pushSidNodeSema(edit st, head, fi)
+                }
+                fi = fi + 1
+            }
+            var ii: i64 = 0
+            while ii < st.impMod.len() {
+                if st.impMod.get(ii) == modIdx && st.impPathSid.get(ii) >= 0 {
+                    let syms = st.impSymHead.get(ii)
+                    let symOk = syms < 0 || sidListHasSema(st, syms, prefSid) || sidListHasSema(st, syms, memSid)
+                    if symOk {
+                        let impPathSid = st.impPathSid.get(ii)
+                        var mi: i64 = 0
+                        while mi < st.modNameSid.len() {
+                            if st.modNameSid.get(mi) == impPathSid {
+                                var fj: i64 = 0
+                                while fj < st.fnKind.len() {
+                                    if st.fnKind.get(fj) == 2 && st.fnMod.get(fj) == mi && st.fnTargetSid.get(fj) == prefSid && st.fnNameSid.get(fj) == memSid {
+                                        head = pushSidNodeSema(edit st, head, fj)
+                                    }
+                                    fj = fj + 1
+                                }
+                            }
+                            mi = mi + 1
+                        }
+                    }
+                }
+                ii = ii + 1
+            }
+            return head
+        }
+    }
+    return -1
+}
+
+/// Collects direct capability accesses (`outCapNodes`: `snA = capSid`, line/col copied) and callee edges (`outCallNodes`: `snA = fnId`) inside an AST subtree.
+func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64, edit outCaps: List<i64>, edit outCalls: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    let ln = st.snLine.get(nd)
+    let cl = st.snCol.get(nd)
+    if k == 60 {
+        let nmSid = st.snA.get(nd)
+        if !sidListHasSema(st, localsHead, nmSid) && sidListHasSema(st, st.modCapsHead.get(modIdx), nmSid) {
+            let rec = allocSemaNode(edit st, 2, ln, cl)
+            let _1 = st.snA.set(rec, nmSid)
+            let _2 = outCaps.add(rec)
+        }
+        return 0
+    }
+    if k == 64 {
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            let _ = collectCapsExprSema(edit st, modIdx, it, localsHead, edit outCaps, edit outCalls)
+            it = st.snNext.get(it)
+        }
+        return 0
+    }
+    if k == 65 {
+        var rf = st.snB.get(nd)
+        while rf >= 0 {
+            let _ = collectCapsExprSema(edit st, modIdx, st.snB.get(rf), localsHead, edit outCaps, edit outCalls)
+            rf = st.snNext.get(rf)
+        }
+        return 0
+    }
+    if k == 66 || k == 68 || k == 69 || k == 73 || k == 74 || k == 81 {
+        let inner = st.snA.get(nd)
+        if k == 66 || k == 73 {
+            return collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, edit outCaps, edit outCalls)
+        }
+        return collectCapsExprSema(edit st, modIdx, inner, localsHead, edit outCaps, edit outCalls)
+    }
+    if k == 67 {
+        let _1 = collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, edit outCaps, edit outCalls)
+        return collectCapsExprSema(edit st, modIdx, st.snC.get(nd), localsHead, edit outCaps, edit outCalls)
+    }
+    if k == 70 || k == 71 || k == 75 || k == 76 {
+        let _1 = collectCapsExprSema(edit st, modIdx, st.snA.get(nd), localsHead, edit outCaps, edit outCalls)
+        return collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, edit outCaps, edit outCalls)
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        let resolved = resolveCalleeIdsSema(edit st, modIdx, callee)
+        if resolved >= 0 {
+            var rcur = resolved
+            while rcur >= 0 {
+                let cn = allocSemaNode(edit st, 2, ln, cl)
+                let _1 = st.snA.set(cn, st.snA.get(rcur))
+                let _2 = st.snB.set(cn, nd)
+                let _3 = outCalls.add(cn)
+                rcur = st.snNext.get(rcur)
+            }
+        } else {
+            // Check direct C FFI call or member target cap (e.g. `canBus.jointAngles()` or `mulk_str_len(...)`)
+            if callee >= 0 && st.snKind.get(callee) == 60 {
+                let cSid = st.snA.get(callee)
+                if st.modIsStd.get(modIdx) == 0 && st.modHasC.get(modIdx) != 0 && !sidListHasSema(st, localsHead, cSid) && !isBuiltinIntrinsicSema(st, cSid) && !sidListHasSema(st, st.modCapsHead.get(modIdx), cSid) {
+                    let ffiSid = internSema(edit st, "ffi")
+                    let rec = allocSemaNode(edit st, 2, ln, cl)
+                    let _1 = st.snA.set(rec, ffiSid)
+                    let _2 = outCaps.add(rec)
+                }
+            }
+            let _ce = collectCapsExprSema(edit st, modIdx, callee, localsHead, edit outCaps, edit outCalls)
+        }
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            let _ae = collectCapsExprSema(edit st, modIdx, st.snB.get(arg), localsHead, edit outCaps, edit outCalls)
+            arg = st.snNext.get(arg)
+        }
+        return 0
+    }
+    if k == 77 {
+        let _s = collectCapsExprSema(edit st, modIdx, st.snA.get(nd), localsHead, edit outCaps, edit outCalls)
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            var alocs = localsHead
+            var bd = st.snB.get(arm)
+            while bd >= 0 {
+                let bSid = st.snA.get(bd)
+                if !sidEqStrSema(st, bSid, "_") {
+                    let bnd = allocSemaNode(edit st, 1, 0, 0)
+                    let _1 = st.snA.set(bnd, bSid)
+                    let _2 = st.snNext.set(bnd, alocs)
+                    alocs = bnd
+                }
+                bd = st.snNext.get(bd)
+            }
+            let _ae = collectCapsExprSema(edit st, modIdx, st.snC.get(arm), alocs, edit outCaps, edit outCalls)
+            arm = st.snNext.get(arm)
+        }
+        return 0
+    }
+    if k == 79 {
+        var clocs = localsHead
+        var cp = st.snB.get(nd)
+        while cp >= 0 {
+            let pnd = allocSemaNode(edit st, 1, 0, 0)
+            let _1 = st.snA.set(pnd, st.snA.get(cp))
+            let _2 = st.snNext.set(pnd, clocs)
+            clocs = pnd
+            cp = st.snNext.get(cp)
+        }
+        return collectCapsBlockSema(edit st, modIdx, st.snC.get(nd), clocs, edit outCaps, edit outCalls)
+    }
+    if k == 80 {
+        return collectCapsBlockSema(edit st, modIdx, st.snA.get(nd), localsHead, edit outCaps, edit outCalls)
+    }
+    return 0
+}
+
+/// Collects direct capabilities and outgoing calls across all statements in block node `blkNd`.
+func collectCapsBlockSema(edit st: SemaCtx, modIdx: i64, blkNd: i64, localsIn: i64, edit outCaps: List<i64>, edit outCalls: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var curLocals = localsIn
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let sk = st.snKind.get(s)
+        if sk == 40 {
+            let _ = collectCapsBlockSema(edit st, modIdx, s, curLocals, edit outCaps, edit outCalls)
+        } else {
+            if sk == 41 {
+                let _v = collectCapsExprSema(edit st, modIdx, st.snD.get(s), curLocals, edit outCaps, edit outCalls)
+                let lnd = allocSemaNode(edit st, 1, 0, 0)
+                let _1 = st.snA.set(lnd, st.snA.get(s))
+                let _2 = st.snNext.set(lnd, curLocals)
+                curLocals = lnd
+            } else {
+                if sk == 42 || sk == 43 {
+                    let _a = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
+                    let _b = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                } else {
+                    if sk == 44 || sk == 54 {
+                        let _a = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
+                    } else {
+                        if sk == 45 {
+                            let _s1 = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                            let _s2 = collectCapsExprSema(edit st, modIdx, st.snC.get(s), curLocals, edit outCaps, edit outCalls)
+                            let lnd = allocSemaNode(edit st, 1, 0, 0)
+                            let _1 = st.snA.set(lnd, st.snA.get(s))
+                            let _2 = st.snNext.set(lnd, curLocals)
+                            let _b = collectCapsBlockSema(edit st, modIdx, st.snD.get(s), lnd, edit outCaps, edit outCalls)
+                        } else {
+                            if sk == 46 {
+                                let _it = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                let lnd = allocSemaNode(edit st, 1, 0, 0)
+                                let _1 = st.snA.set(lnd, st.snA.get(s))
+                                let _2 = st.snNext.set(lnd, curLocals)
+                                let _b = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), lnd, edit outCaps, edit outCalls)
+                            } else {
+                                if sk == 47 {
+                                    let _c = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
+                                    let _b = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                } else {
+                                    if sk == 50 {
+                                        let _c = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
+                                        let _t = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                        let _e = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), curLocals, edit outCaps, edit outCalls)
+                                    } else {
+                                        if sk == 51 {
+                                            let _ex = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                            let lnd = allocSemaNode(edit st, 1, 0, 0)
+                                            let _1 = st.snA.set(lnd, st.snA.get(s))
+                                            let _2 = st.snNext.set(lnd, curLocals)
+                                            let _t = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), lnd, edit outCaps, edit outCalls)
+                                            let _e = collectCapsBlockSema(edit st, modIdx, st.snD.get(s), curLocals, edit outCaps, edit outCalls)
+                                        } else {
+                                            if sk == 52 {
+                                                let _d = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                                let _b = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), curLocals, edit outCaps, edit outCalls)
+                                            } else {
+                                                if sk == 53 {
+                                                    let _b = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Runs Pass 1 (`[E0501]`) whole-program cross-module capability and FFI verification across all loaded modules in `st`.
+func checkCapabilitiesSema(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: []
+{
+    let nFn = st.fnKind.len()
+    let fnCallHeads: List<i64> = List.new()
+    let fnEffCaps: List<i64> = List.new()
+    var directCaps: List<i64> = List.new()
+    var directCalls: List<i64> = List.new()
+    always {
+        let _1 = fnCallHeads.free()
+        let _2 = fnEffCaps.free()
+        let _3 = directCaps.free()
+        let _4 = directCalls.free()
+    }
+    // Seed direct caps & edges per callable
+    var i: i64 = 0
+    while i < nFn {
+        let _clr1 = directCaps.clear()
+        let _clr2 = directCalls.clear()
+        let midx = st.fnMod.get(i)
+        let _col = collectCapsBlockSema(edit st, midx, st.fnBodyNd.get(i), st.fnParamsHead.get(i), edit directCaps, edit directCalls)
+        var ch: i64 = -1
+        var ci: i64 = 0
+        while ci < directCalls.len() {
+            let rec = directCalls.get(ci)
+            ch = pushSidNodeSema(edit st, ch, st.snA.get(rec))
+            ci = ci + 1
+        }
+        let _f1 = fnCallHeads.add(ch)
+        var eh: i64 = -1
+        var ah = st.fnAllowHead.get(i)
+        while ah >= 0 {
+            let capSid = st.snA.get(ah)
+            if !sidListHasSema(st, eh, capSid) {
+                eh = pushSidNodeSema(edit st, eh, capSid)
+            }
+            ah = st.snNext.get(ah)
+        }
+        var dc: i64 = 0
+        while dc < directCaps.len() {
+            let rec = directCaps.get(dc)
+            let capSid = st.snA.get(rec)
+            if !sidListHasSema(st, eh, capSid) {
+                eh = pushSidNodeSema(edit st, eh, capSid)
+            }
+            dc = dc + 1
+        }
+        let _f2 = fnEffCaps.add(eh)
+        i = i + 1
+    }
+    // Pass 1b: fixed-point transitive closure over call graph
+    var changed = true
+    while changed {
+        changed = false
+        var u: i64 = 0
+        while u < nFn {
+            var uEff = fnEffCaps.get(u)
+            var ce = fnCallHeads.get(u)
+            while ce >= 0 {
+                let v = st.snA.get(ce)
+                if v >= 0 && v < nFn {
+                    var ve = fnEffCaps.get(v)
+                    while ve >= 0 {
+                        let reqSid = st.snA.get(ve)
+                        if !sidListHasSema(st, uEff, reqSid) {
+                            uEff = pushSidNodeSema(edit st, uEff, reqSid)
+                            let _upd = fnEffCaps.set(u, uEff)
+                            changed = true
+                        }
+                        ve = st.snNext.get(ve)
+                    }
+                }
+                ce = st.snNext.get(ce)
+            }
+            u = u + 1
+        }
+    }
+    // Pass 1c: check each callable's direct capabilities and outgoing calls against its `allow:`
+    var fi: i64 = 0
+    while fi < nFn {
+        let kind = st.fnKind.get(fi)
+        if kind != 3 || st.fnHasAllow.get(fi) != 0 {
+            let _clr1 = directCaps.clear()
+            let _clr2 = directCalls.clear()
+            let midx = st.fnMod.get(fi)
+            let aHead = st.fnAllowHead.get(fi)
+            let _col = collectCapsBlockSema(edit st, midx, st.fnBodyNd.get(fi), st.fnParamsHead.get(fi), edit directCaps, edit directCalls)
+            var dc: i64 = 0
+            while dc < directCaps.len() {
+                let rec = directCaps.get(dc)
+                let reqSid = st.snA.get(rec)
+                if !allowListSatisfiesSema(st, aHead, reqSid) {
+                    var msg = Text.new()
+                    let _m1 = msg.add("undeclared capability `")
+                    let _m2 = appendSidSema(st, reqSid, edit msg)
+                    let _m3 = msg.add("` accessed inside `")
+                    let _m4 = appendSidSema(st, st.fnNameSid.get(fi), edit msg)
+                    let _m5 = msg.add("`")
+                    let _pe = pushErrorSema(edit st, "E0501", midx, st.snLine.get(rec), st.snCol.get(rec), msg.asStr())
+                    msg.free()
+                }
+                dc = dc + 1
+            }
+            var cc: i64 = 0
+            while cc < directCalls.len() {
+                let rec = directCalls.get(cc)
+                let calleeId = st.snA.get(rec)
+                if calleeId >= 0 && calleeId < nFn {
+                    var ce = fnEffCaps.get(calleeId)
+                    while ce >= 0 {
+                        let reqSid = st.snA.get(ce)
+                        if !allowListSatisfiesSema(st, aHead, reqSid) {
+                            var msg = Text.new()
+                            let _m1 = msg.add("call to `")
+                            let _m2 = appendSidSema(st, st.fnNameSid.get(calleeId), edit msg)
+                            let _m3 = msg.add("` requires capability `")
+                            let _m4 = appendSidSema(st, reqSid, edit msg)
+                            let _m5 = msg.add("` not allowed on `")
+                            let _m6 = appendSidSema(st, st.fnNameSid.get(fi), edit msg)
+                            let _m7 = msg.add("`")
+                            let _pe = pushErrorSema(edit st, "E0501", midx, st.snLine.get(rec), st.snCol.get(rec), msg.asStr())
+                            msg.free()
+                        }
+                        ce = st.snNext.get(ce)
+                    }
+                    // Verify closure arguments passed to `fn(...)` parameters (`n87` laundering guard)
+                    let callNd = st.snB.get(rec)
+                    if callNd >= 0 {
+                        let meta = st.fnMetaNd.get(calleeId)
+                        var pm = -1
+                        if meta >= 0 {
+                            pm = st.snA.get(meta)
+                        }
+                        var arg = st.snB.get(callNd)
+                        while pm >= 0 && arg >= 0 {
+                            let pTy = st.snD.get(pm)
+                            let aVal = st.snB.get(arg)
+                            if pTy >= 0 && st.snKind.get(pTy) == 13 && aVal >= 0 && st.snKind.get(aVal) == 79 {
+                                var cCaps: List<i64> = List.new()
+                                var cCalls: List<i64> = List.new()
+                                var cLocs = st.fnParamsHead.get(fi)
+                                var cp = st.snB.get(aVal)
+                                while cp >= 0 {
+                                    let pnd = allocSemaNode(edit st, 1, 0, 0)
+                                    let _1 = st.snA.set(pnd, st.snA.get(cp))
+                                    let _2 = st.snNext.set(pnd, cLocs)
+                                    cLocs = pnd
+                                    cp = st.snNext.get(cp)
+                                }
+                                let _cc = collectCapsBlockSema(edit st, midx, st.snC.get(aVal), cLocs, edit cCaps, edit cCalls)
+                                var k0: i64 = 0
+                                while k0 < cCaps.len() {
+                                    let crc = cCaps.get(k0)
+                                    var cmsg = Text.new()
+                                    let _1 = cmsg.add("closure argument requires capability `")
+                                    let _2 = appendSidSema(st, st.snA.get(crc), edit cmsg)
+                                    let _3 = cmsg.add("` not allowed by `fn(...)`")
+                                    let _pe = pushErrorSema(edit st, "E0501", midx, st.snLine.get(aVal), st.snCol.get(aVal), cmsg.asStr())
+                                    cmsg.free()
+                                    k0 = k0 + 1
+                                }
+                                var k1: i64 = 0
+                                while k1 < cCalls.len() {
+                                    let scId = st.snA.get(cCalls.get(k1))
+                                    if scId >= 0 && scId < nFn {
+                                        var sce = fnEffCaps.get(scId)
+                                        while sce >= 0 {
+                                            var cmsg2 = Text.new()
+                                            let _1 = cmsg2.add("closure argument calls function requiring capability `")
+                                            let _2 = appendSidSema(st, st.snA.get(sce), edit cmsg2)
+                                            let _3 = cmsg2.add("` not allowed by `fn(...)`")
+                                            let _pe = pushErrorSema(edit st, "E0501", midx, st.snLine.get(aVal), st.snCol.get(aVal), cmsg2.asStr())
+                                            cmsg2.free()
+                                            sce = st.snNext.get(sce)
+                                        }
+                                    }
+                                    k1 = k1 + 1
+                                }
+                                let _fc1 = cCaps.free()
+                                let _fc2 = cCalls.free()
+                            }
+                            pm = st.snNext.get(pm)
+                            arg = st.snNext.get(arg)
+                        }
+                    }
+                }
+                cc = cc + 1
+            }
+        }
+        fi = fi + 1
+    }
+    return st.errCount
+}
+
+/// Loads `entryPath` and its transitive Mulk module graph into `st`, returning loaded module count.
+func loadProgramSema(entryPath: str, edit st: SemaCtx) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    let rootDir = findProjectRootStage2(entryPath)
+    let queue: List<TextBuf> = List.new()
+    let visited: Set<str> = Set.new()
+    always {
+        rootDir.free()
+        var qi: i64 = 0
+        while qi < queue.len() {
+            var qitem = queue.get(qi)
+            let _qf = qitem.free()
+            qi = qi + 1
+        }
+        let _ql = queue.free()
+        let _vs = visited.free()
+    }
+    let _v0 = visited.add(entryPath)
+    let q0 = Text.new()
+    let _q0a = q0.add(entryPath)
+    let _q0b = queue.add(q0)
+    var qHead: i64 = 0
+    while qHead < queue.len() {
+        let curPath = queue.get(qHead)
+        qHead = qHead + 1
+        let srcLen = mulk_io_load_source(curPath.asStr())
+        if srcLen <= 0 {
+            if qHead == 1 {
+                let _pe = pushErrorSema(edit st, "E0290", -1, 1, 1, "cannot read entry source file")
+            }
+            continue
+        }
+        let _ls = buildLineStartsSema(edit st, srcLen)
+        let ntoks = lexAllStage2(srcLen, false)
+        var arena = newFmtArena(srcLen, ntoks)
+        let modRoot = parseModuleFmt(edit arena)
+        let synTok = arena.synErrTok
+        var impsOut = Text.new()
+        let curModIdxLex = ingestParsedModuleSema(edit st, curPath.asStr(), arena, modRoot, edit impsOut)
+        let _fa = freeFmtArena(edit arena)
+        var ltIdx: i64 = 0
+        while ltIdx < ntoks {
+            let tg = mulk_io_tok2_tag(ltIdx)
+            if tg == 98 {
+                let _le5 = pushErrorSema(edit st, "E0105", curModIdxLex, mulk_io_tok2_line(ltIdx), mulk_io_tok2_col(ltIdx), "unexpected single `&`; use `&&` for logical AND")
+            } else {
+                if tg == 99 {
+                    let _le = pushErrorSema(edit st, "E0100", curModIdxLex, mulk_io_tok2_line(ltIdx), mulk_io_tok2_col(ltIdx), "unexpected character in source")
+                }
+            }
+            ltIdx = ltIdx + 1
+        }
+        if synTok >= 0 {
+            let _se = pushErrorSema(edit st, "E0200", curModIdxLex, mulk_io_tok2_line(synTok), mulk_io_tok2_col(synTok), "expected top-level declaration")
+        }
+        let ibs = Bytes.new()
+        ibs.addStr(impsOut.asStr())
+        impsOut.free()
+        let inlen = ibs.len()
+        var ii: i64 = 0
+        while ii < inlen {
+            let dotImp = Text.new()
+            while ii < inlen && ibs.get(ii) != 10 {
+                dotImp.addByte(ibs.get(ii))
+                ii = ii + 1
+            }
+            ii = ii + 1
+            if dotImp.len() > 0 {
+                let cands = resolveImportCandidatesStage2(rootDir.asStr(), dotImp.asStr())
+                let cbs = Bytes.new()
+                cbs.addStr(cands.asStr())
+                cands.free()
+                let cn = cbs.len()
+                var resolvedAny = false
+                var ci: i64 = 0
+                while ci < cn {
+                    let cpath = Text.new()
+                    while ci < cn && cbs.get(ci) != 10 {
+                        cpath.addByte(cbs.get(ci))
+                        ci = ci + 1
+                    }
+                    ci = ci + 1
+                    if cpath.len() > 0 {
+                        resolvedAny = true
+                        if !visited.has(cpath.asStr()) {
+                            let _va = visited.add(cpath.asStr())
+                            let qp = Text.new()
+                            let _qpa = qp.add(cpath.asStr())
+                            let _qpb = queue.add(qp)
+                        }
+                    }
+                    cpath.free()
+                }
+                if !resolvedAny && !strEq(dotImp.asStr(), "mulk.schema") {
+                    let curModIdx = st.modFileSid.len() - 1
+                    var msg = Text.new()
+                    let _m1 = msg.add("cannot resolve imported module `")
+                    let _m2 = msg.add(dotImp.asStr())
+                    let _m3 = msg.add("`")
+                    let _pe = pushErrorSema(edit st, "E0290", curModIdx, 1, 1, msg.asStr())
+                    msg.free()
+                }
+                cbs.free()
+            }
+            dotImp.free()
+        }
+        ibs.free()
+    }
+    return st.modFileSid.len()
+}
+
+/// Writes structured `Stage-2.3` diagnostic report to `outPath` (if non-empty).
+func writeSemaReportSema(read st: SemaCtx, outPath: str) -> i64
+    memory: heap
+    allow: [fs]
+{
+    if strLen(outPath) > 0 {
+        let rep = Text.new()
+        let _r1 = rep.add("SEMA_ERRORS:")
+        let _r2 = rep.addInt(st.errCount)
+        let _r3 = rep.addByte(10)
+        if st.diagsOut.len() > 0 {
+            let _r4 = rep.add(st.diagsOut.asStr())
+        }
+        let _w = writeFileStr(outPath, rep.asStr())
+        rep.free()
+    }
+    return st.errCount
+}
+
+/// Runs `Stage-2.3` multi-module Pass 1 semantic verification starting at `entryPath`, writing structured diagnostics to `outPath` (if non-empty).
+func runSemaStage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var st = newSemaCtx()
+    always {
+        let _sf = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    let errs = checkCapabilitiesSema(edit st)
+    let _wr = writeSemaReportSema(st, outPath)
+    return errs
 }

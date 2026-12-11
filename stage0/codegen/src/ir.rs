@@ -75,11 +75,233 @@ pub struct IrEnumDef {
     pub variants: Vec<(String, Vec<IrType>)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrOp {
+    Let {
+        name: String,
+        ty: IrType,
+    },
+    Assign {
+        target: String,
+    },
+    Call {
+        callee: String,
+        arg_count: usize,
+    },
+    Send {
+        target: String,
+    },
+    Return {
+        has_value: bool,
+    },
+    Branch {
+        then_ops: Vec<IrOp>,
+        else_ops: Vec<IrOp>,
+    },
+    Loop {
+        kind: &'static str,
+        body_ops: Vec<IrOp>,
+    },
+    Structured {
+        kind: String,
+        deadline_ns: Option<u64>,
+        body_ops: Vec<IrOp>,
+    },
+    Cleanup {
+        kind: &'static str,
+        body_ops: Vec<IrOp>,
+    },
+    Switch {
+        arm_count: usize,
+        arm_ops: Vec<Vec<IrOp>>,
+    },
+    Jump {
+        kind: &'static str,
+    },
+    Arith {
+        op: &'static str,
+    },
+    Construct {
+        record: String,
+    },
+}
+
+/// Static 2D Tensor kernel dimensions `(M, N, K)` and element type extracted into `MulkIR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrTensorShape {
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub elem: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct IrFunc {
     pub name: String,
     pub params: Vec<(String, IrType)>,
     pub ret: IrType,
+    pub no_heap: bool,
+    pub uses_tensor: bool,
+    pub tensor_shape: Option<IrTensorShape>,
+    pub allow: Vec<String>,
+    pub body_ops: Vec<IrOp>,
+}
+
+/// Unified Tensor operation classification derived directly from verified `IrOp` SSA graphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrTensorOpKind {
+    Add,
+    Sub,
+    Mul,
+    Matmul,
+    MatmulAdd,
+}
+
+#[derive(Default)]
+struct TensorOpSummary {
+    has_matmul: bool,
+    has_add: bool,
+    has_sub: bool,
+    has_mul: bool,
+}
+
+fn scan_tensor_ops_rec(ops: &[IrOp], summary: &mut TensorOpSummary) {
+    for op in ops {
+        match op {
+            IrOp::Call { callee, .. } if callee == "matmul" => summary.has_matmul = true,
+            IrOp::Arith { op: arith_op } => match *arith_op {
+                "+" | "add" => summary.has_add = true,
+                "-" | "sub" => summary.has_sub = true,
+                "*" | "mul" => summary.has_mul = true,
+                _ => {}
+            },
+            IrOp::Branch { then_ops, else_ops } => {
+                scan_tensor_ops_rec(then_ops, summary);
+                scan_tensor_ops_rec(else_ops, summary);
+            }
+            IrOp::Loop { body_ops, .. }
+            | IrOp::Structured { body_ops, .. }
+            | IrOp::Cleanup { body_ops, .. } => {
+                scan_tensor_ops_rec(body_ops, summary);
+            }
+            IrOp::Switch { arm_ops, .. } => {
+                for arm in arm_ops {
+                    scan_tensor_ops_rec(arm, summary);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inspects verified `IrOp` sequences recursively to determine the dominant Tensor kernel operation.
+pub fn detect_tensor_op_in_ir_ops(ops: &[IrOp]) -> IrTensorOpKind {
+    let mut summary = TensorOpSummary::default();
+    scan_tensor_ops_rec(ops, &mut summary);
+    if summary.has_matmul {
+        if summary.has_add {
+            IrTensorOpKind::MatmulAdd
+        } else {
+            IrTensorOpKind::Matmul
+        }
+    } else if summary.has_sub {
+        IrTensorOpKind::Sub
+    } else if summary.has_mul {
+        IrTensorOpKind::Mul
+    } else {
+        IrTensorOpKind::Add
+    }
+}
+
+/// Returns verified Tensor functions paired with their lowered `IrTensorOpKind`.
+pub fn collect_tensor_ir_funcs(ir: &IrModule) -> Vec<(&IrFunc, IrTensorOpKind)> {
+    ir.funcs
+        .iter()
+        .filter(|f| f.uses_tensor)
+        .map(|f| (f, detect_tensor_op_in_ir_ops(&f.body_ops)))
+        .collect()
+}
+
+/// Returns verified Tensor kernel descriptors `(IrFunc, IrTensorOpKind, IrTensorShape)` from `MulkIR`.
+pub fn collect_tensor_kernel_plans(ir: &IrModule) -> Vec<(&IrFunc, IrTensorOpKind, IrTensorShape)> {
+    ir.funcs
+        .iter()
+        .filter(|f| f.uses_tensor)
+        .map(|f| {
+            let op = detect_tensor_op_in_ir_ops(&f.body_ops);
+            let shape = f.tensor_shape.clone().unwrap_or(IrTensorShape {
+                m: 4,
+                n: 4,
+                k: 4,
+                elem: "f32".to_string(),
+            });
+            (f, op, shape)
+        })
+        .collect()
+}
+
+fn parse_tensor_2d(ty: &TypeExpr) -> Option<(usize, usize, String)> {
+    if ty.name != "Tensor" {
+        return None;
+    }
+    let mut dims = (4usize, 4usize);
+    let mut elem = "f32".to_string();
+    for g in &ty.generics {
+        match g {
+            TypeArg::Shape(sh) if sh.len() == 2 => {
+                if let (DimArg::Const(r), DimArg::Const(c)) = (&sh[0], &sh[1]) {
+                    dims = (*r, *c);
+                }
+            }
+            TypeArg::Type(t) => elem = t.name.clone(),
+            _ => {}
+        }
+    }
+    Some((dims.0, dims.1, elem))
+}
+
+fn extract_func_tensor_shape(params: &[Param], ret: Option<&TypeExpr>) -> Option<IrTensorShape> {
+    let mut tensors: Vec<(usize, usize, String)> = Vec::new();
+    for p in params {
+        if let Some(d) = parse_tensor_2d(&p.ty) {
+            tensors.push(d);
+        }
+    }
+    if tensors.is_empty() {
+        return ret.and_then(parse_tensor_2d).map(|(m, n, elem)| IrTensorShape {
+            m,
+            n,
+            k: n,
+            elem,
+        });
+    }
+    if tensors.len() >= 2 && tensors[0].1 == tensors[1].0 && tensors[0].0 != tensors[1].1 {
+        return Some(IrTensorShape {
+            m: tensors[0].0,
+            n: tensors[1].1,
+            k: tensors[0].1,
+            elem: tensors[0].2.clone(),
+        });
+    }
+    if tensors.len() >= 2 && tensors[0].1 == tensors[1].0 {
+        let out_dims = ret.and_then(parse_tensor_2d);
+        if let Some((om, on, _)) = out_dims {
+            if om == tensors[0].0 && on == tensors[1].1 {
+                return Some(IrTensorShape {
+                    m: tensors[0].0,
+                    n: tensors[1].1,
+                    k: tensors[0].1,
+                    elem: tensors[0].2.clone(),
+                });
+            }
+        }
+    }
+    Some(IrTensorShape {
+        m: tensors[0].0,
+        n: tensors[0].1,
+        k: tensors[0].1,
+        elem: tensors[0].2.clone(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +309,9 @@ pub struct IrTask {
     pub name: String,
     pub period_ns: Option<u64>,
     pub no_heap: bool,
+    pub allow: Vec<String>,
     pub locals: Vec<(String, IrType)>,
+    pub body_ops: Vec<IrOp>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,11 +546,64 @@ pub fn lower_to_mulk_ir(
                         .as_ref()
                         .map(|t| map_type_expr_to_ir(t, &rec_names, &enum_names))
                         .unwrap_or(IrType::Void);
+                    let uses_tensor = f.params.iter().any(|p| p.ty.name == "Tensor")
+                        || f.return_type.as_ref().is_some_and(|r| r.name == "Tensor");
+                    let tensor_shape = if uses_tensor {
+                        extract_func_tensor_shape(&f.params, f.return_type.as_ref())
+                    } else {
+                        None
+                    };
+                    let body_ops = lower_block_to_ir_ops(&f.body, &rec_names, &enum_names);
                     funcs.push(IrFunc {
                         name: f.name.clone(),
                         params,
                         ret,
+                        no_heap: f.memory.as_deref() == Some("noHeap"),
+                        uses_tensor,
+                        tensor_shape,
+                        allow: f.allow.clone().unwrap_or_default(),
+                        body_ops,
                     });
+                }
+                Item::Impl(im) => {
+                    for meth in &im.methods {
+                        let mangled = format!("{}_{}", im.target.name, meth.name);
+                        if seen_funcs.insert(mangled.clone()) {
+                            let params = meth
+                                .params
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.name.clone(),
+                                        map_type_expr_to_ir(&p.ty, &rec_names, &enum_names),
+                                    )
+                                })
+                                .collect();
+                            let ret = meth
+                                .return_type
+                                .as_ref()
+                                .map(|t| map_type_expr_to_ir(t, &rec_names, &enum_names))
+                                .unwrap_or(IrType::Void);
+                            let uses_tensor = meth.params.iter().any(|p| p.ty.name == "Tensor")
+                                || meth.return_type.as_ref().is_some_and(|r| r.name == "Tensor");
+                            let tensor_shape = if uses_tensor {
+                                extract_func_tensor_shape(&meth.params, meth.return_type.as_ref())
+                            } else {
+                                None
+                            };
+                            let body_ops = lower_block_to_ir_ops(&meth.body, &rec_names, &enum_names);
+                            funcs.push(IrFunc {
+                                name: mangled,
+                                params,
+                                ret,
+                                no_heap: meth.memory.as_deref() == Some("noHeap"),
+                                uses_tensor,
+                                tensor_shape,
+                                allow: meth.allow.clone().unwrap_or_default(),
+                                body_ops,
+                            });
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -338,11 +615,14 @@ pub fn lower_to_mulk_ir(
             let period_ns = t.every.as_ref().and_then(eval_period_ns);
             let mut locals = Vec::new();
             collect_block_ir_locals(&t.body, &rec_names, &enum_names, &mut locals);
+            let body_ops = lower_block_to_ir_ops(&t.body, &rec_names, &enum_names);
             tasks.push(IrTask {
                 name: t.name.clone(),
                 period_ns,
                 no_heap: t.memory.as_deref() == Some("noHeap") || period_ns.is_some(),
+                allow: t.allow.clone().unwrap_or_default(),
                 locals,
+                body_ops,
             });
         }
     }
@@ -388,6 +668,225 @@ fn collect_block_ir_locals(
     }
 }
 
+fn expr_target_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Ident(s) => s.clone(),
+        ExprKind::Member { target, member } => format!("{}.{}", expr_target_name(target), member),
+        _ => "<expr>".to_string(),
+    }
+}
+
+fn collect_expr_calls_ir(expr: &Expr, out: &mut Vec<IrOp>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            for a in args {
+                collect_expr_calls_ir(&a.value, out);
+            }
+            out.push(IrOp::Call {
+                callee: expr_target_name(callee),
+                arg_count: args.len(),
+            });
+        }
+        ExprKind::Binary { op, left, right } => {
+            collect_expr_calls_ir(left, out);
+            collect_expr_calls_ir(right, out);
+            let op_s = match op {
+                BinaryOp::Add => "add",
+                BinaryOp::Sub => "sub",
+                BinaryOp::Mul => "mul",
+                BinaryOp::Div => "div",
+                BinaryOp::Mod => "mod",
+                BinaryOp::Eq => "eq",
+                BinaryOp::Ne => "ne",
+                BinaryOp::Lt => "lt",
+                BinaryOp::Le => "le",
+                BinaryOp::Gt => "gt",
+                BinaryOp::Ge => "ge",
+                BinaryOp::And => "and",
+                BinaryOp::Or => "or",
+            };
+            out.push(IrOp::Arith { op: op_s });
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Paren(inner)
+        | ExprKind::Ownership { expr: inner, .. }
+        | ExprKind::Secret(inner) => collect_expr_calls_ir(inner, out),
+        ExprKind::OrFail { expr: inner, err } => {
+            collect_expr_calls_ir(inner, out);
+            collect_expr_calls_ir(err, out);
+        }
+        ExprKind::Index { target, index } => {
+            collect_expr_calls_ir(target, out);
+            collect_expr_calls_ir(index, out);
+        }
+        ExprKind::Member { target, .. } | ExprKind::OptionalChain { target, .. } => {
+            collect_expr_calls_ir(target, out)
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                collect_expr_calls_ir(it, out);
+            }
+        }
+        ExprKind::RecordLit { name, fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_calls_ir(v, out);
+            }
+            out.push(IrOp::Construct {
+                record: name.clone(),
+            });
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_expr_calls_ir(subject, out);
+            let mut arm_ops = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let mut a_ops = Vec::new();
+                collect_expr_calls_ir(&arm.body, &mut a_ops);
+                arm_ops.push(a_ops);
+            }
+            out.push(IrOp::Switch {
+                arm_count: arms.len(),
+                arm_ops,
+            });
+        }
+        ExprKind::Latest { expr: a, fallback: b } | ExprKind::Coalesce { opt: a, fallback: b } => {
+            collect_expr_calls_ir(a, out);
+            collect_expr_calls_ir(b, out);
+        }
+        _ => {}
+    }
+}
+
+fn lower_block_to_ir_ops(
+    block: &Block,
+    records: &HashSet<String>,
+    enums: &HashSet<String>,
+) -> Vec<IrOp> {
+    let mut ops = Vec::new();
+    for st in &block.stmts {
+        match st {
+            Stmt::Let { name, ty, value, .. } => {
+                collect_expr_calls_ir(value, &mut ops);
+                let ir_ty = ty
+                    .as_ref()
+                    .map(|te| map_type_expr_to_ir(te, records, enums))
+                    .unwrap_or(IrType::I64);
+                ops.push(IrOp::Let {
+                    name: name.clone(),
+                    ty: ir_ty,
+                });
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_expr_calls_ir(value, &mut ops);
+                ops.push(IrOp::Assign {
+                    target: expr_target_name(target),
+                });
+            }
+            Stmt::Expr { expr, .. } => collect_expr_calls_ir(expr, &mut ops),
+            Stmt::Send { target, value, .. } => {
+                collect_expr_calls_ir(value, &mut ops);
+                ops.push(IrOp::Send {
+                    target: expr_target_name(target),
+                });
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    collect_expr_calls_ir(v, &mut ops);
+                }
+                ops.push(IrOp::Return {
+                    has_value: value.is_some(),
+                });
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_expr_calls_ir(cond, &mut ops);
+                ops.push(IrOp::Branch {
+                    then_ops: lower_block_to_ir_ops(then_block, records, enums),
+                    else_ops: else_block
+                        .as_ref()
+                        .map(|eb| lower_block_to_ir_ops(eb, records, enums))
+                        .unwrap_or_default(),
+                });
+            }
+            Stmt::IfLet {
+                expr,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_expr_calls_ir(expr, &mut ops);
+                ops.push(IrOp::Branch {
+                    then_ops: lower_block_to_ir_ops(then_block, records, enums),
+                    else_ops: else_block
+                        .as_ref()
+                        .map(|eb| lower_block_to_ir_ops(eb, records, enums))
+                        .unwrap_or_default(),
+                });
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                collect_expr_calls_ir(start, &mut ops);
+                collect_expr_calls_ir(end, &mut ops);
+                ops.push(IrOp::Loop {
+                    kind: "for",
+                    body_ops: lower_block_to_ir_ops(body, records, enums),
+                });
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_expr_calls_ir(iter, &mut ops);
+                ops.push(IrOp::Loop {
+                    kind: "foreach",
+                    body_ops: lower_block_to_ir_ops(body, records, enums),
+                });
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_expr_calls_ir(cond, &mut ops);
+                ops.push(IrOp::Loop {
+                    kind: "while",
+                    body_ops: lower_block_to_ir_ops(body, records, enums),
+                });
+            }
+            Stmt::Structured {
+                kind,
+                deadline,
+                body,
+                ..
+            } => {
+                let kname = match kind {
+                    ConcurrencyKind::Parallel => "parallel",
+                    ConcurrencyKind::Race => "race",
+                    ConcurrencyKind::Supervise => "supervise",
+                    ConcurrencyKind::Within => "within",
+                };
+                let d_ns = deadline.as_ref().and_then(crate::parse_time_ns);
+                ops.push(IrOp::Structured {
+                    kind: kname.to_string(),
+                    deadline_ns: d_ns,
+                    body_ops: lower_block_to_ir_ops(body, records, enums),
+                });
+            }
+            Stmt::Cleanup { kind, body, .. } => {
+                let kname = match kind {
+                    CleanupKind::Always => "always",
+                    CleanupKind::OnFail => "onFail",
+                };
+                ops.push(IrOp::Cleanup {
+                    kind: kname,
+                    body_ops: lower_block_to_ir_ops(body, records, enums),
+                });
+            }
+            Stmt::Block(b) => ops.extend(lower_block_to_ir_ops(b, records, enums)),
+            Stmt::Break { .. } => ops.push(IrOp::Jump { kind: "break" }),
+            Stmt::Continue { .. } => ops.push(IrOp::Jump { kind: "continue" }),
+        }
+    }
+    ops
+}
+
 fn eval_period_ns(expr: &Expr) -> Option<u64> {
     match &expr.kind {
         ExprKind::Int { raw, unit } => {
@@ -414,6 +913,18 @@ fn eval_period_ns(expr: &Expr) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+pub fn verify_backend_ir(
+    main_module: &Module,
+    imported_modules: &[Module],
+    target: Option<&str>,
+) -> IrModule {
+    let ir = lower_to_mulk_ir(main_module, imported_modules, target);
+    if let Err(errs) = verify_mulk_ir(&ir, main_module, imported_modules) {
+        panic!("MulkIR verification failed prior to backend lowering: {}", errs.join("; "));
+    }
+    ir
 }
 
 pub fn verify_mulk_ir(
@@ -466,10 +977,88 @@ pub fn verify_mulk_ir(
         }
     }
 
+    for f in &ir.funcs {
+        verify_ir_ops(&f.body_ops, &func_map, &f.ret, false, &mut errors);
+    }
+    for t in &ir.tasks {
+        verify_ir_ops(&t.body_ops, &func_map, &IrType::Void, false, &mut errors);
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn verify_ir_ops(
+    ops: &[IrOp],
+    func_map: &HashMap<&str, &IrFunc>,
+    expected_ret: &IrType,
+    in_loop: bool,
+    errors: &mut Vec<String>,
+) {
+    for op in ops {
+        match op {
+            IrOp::Return { has_value } => {
+                if *expected_ret != IrType::Void && !has_value {
+                    errors.push(format!(
+                        "MulkIR lowered return violation: expected `{}` value",
+                        expected_ret.display_name()
+                    ));
+                }
+            }
+            IrOp::Structured {
+                kind,
+                deadline_ns: Some(0),
+                ..
+            } if kind == "within" => {
+                errors.push("MulkIR structured `within` requires positive deadline_ns".to_string());
+            }
+            IrOp::Branch {
+                then_ops,
+                else_ops,
+            } => {
+                verify_ir_ops(then_ops, func_map, expected_ret, in_loop, errors);
+                verify_ir_ops(else_ops, func_map, expected_ret, in_loop, errors);
+            }
+            IrOp::Loop { body_ops, .. } => {
+                verify_ir_ops(body_ops, func_map, expected_ret, true, errors);
+            }
+            IrOp::Structured { body_ops, .. }
+            | IrOp::Cleanup { body_ops, .. } => {
+                verify_ir_ops(body_ops, func_map, expected_ret, in_loop, errors);
+            }
+            IrOp::Switch { arm_ops, .. } => {
+                for aops in arm_ops {
+                    verify_ir_ops(aops, func_map, expected_ret, in_loop, errors);
+                }
+            }
+            IrOp::Jump { kind } => {
+                if !in_loop {
+                    errors.push(format!("MulkIR lowered `{}` outside loop", kind));
+                }
+            }
+            IrOp::Call { callee, arg_count } => {
+                if !callee.contains('.') {
+                    if let Some(ir_fn) = func_map.get(callee.as_str()) {
+                        if *arg_count != ir_fn.params.len() {
+                            errors.push(format!(
+                                "MulkIR call arity mismatch for `{}`: expected {}, got {}",
+                                callee,
+                                ir_fn.params.len(),
+                                arg_count
+                            ));
+                        }
+                    }
+                }
+            }
+            IrOp::Let { .. }
+            | IrOp::Assign { .. }
+            | IrOp::Send { .. }
+            | IrOp::Arith { .. }
+            | IrOp::Construct { .. } => {}
+        }
     }
 }
 
@@ -524,10 +1113,90 @@ fn verify_block_ir(
     }
 }
 
+fn format_ir_ops(ops: &[IrOp], indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    for op in ops {
+        match op {
+            IrOp::Let { name, ty } => {
+                out.push_str(&format!("{}let %{}: {}\n", pad, name, ty.display_name()));
+            }
+            IrOp::Assign { target } => {
+                out.push_str(&format!("{}store %{}\n", pad, target));
+            }
+            IrOp::Call { callee, arg_count } => {
+                out.push_str(&format!("{}call @{}({} args)\n", pad, callee, arg_count));
+            }
+            IrOp::Send { target } => {
+                out.push_str(&format!("{}send -> %{}\n", pad, target));
+            }
+            IrOp::Return { has_value } => {
+                if *has_value {
+                    out.push_str(&format!("{}ret val\n", pad));
+                } else {
+                    out.push_str(&format!("{}ret void\n", pad));
+                }
+            }
+            IrOp::Branch { then_ops, else_ops } => {
+                out.push_str(&format!("{}br_then {{\n", pad));
+                format_ir_ops(then_ops, indent + 2, out);
+                if else_ops.is_empty() {
+                    out.push_str(&format!("{}}}\n", pad));
+                } else {
+                    out.push_str(&format!("{}}} br_else {{\n", pad));
+                    format_ir_ops(else_ops, indent + 2, out);
+                    out.push_str(&format!("{}}}\n", pad));
+                }
+            }
+            IrOp::Loop { kind, body_ops } => {
+                out.push_str(&format!("{}loop {} {{\n", pad, kind));
+                format_ir_ops(body_ops, indent + 2, out);
+                out.push_str(&format!("{}}}\n", pad));
+            }
+            IrOp::Structured {
+                kind,
+                deadline_ns,
+                body_ops,
+            } => {
+                if let Some(d) = deadline_ns {
+                    out.push_str(&format!("{}structured {} [deadline_ns={}] {{\n", pad, kind, d));
+                } else {
+                    out.push_str(&format!("{}structured {} {{\n", pad, kind));
+                }
+                format_ir_ops(body_ops, indent + 2, out);
+                out.push_str(&format!("{}}}\n", pad));
+            }
+            IrOp::Cleanup { kind, body_ops } => {
+                out.push_str(&format!("{}cleanup {} {{\n", pad, kind));
+                format_ir_ops(body_ops, indent + 2, out);
+                out.push_str(&format!("{}}}\n", pad));
+            }
+            IrOp::Switch { arm_count, arm_ops } => {
+                out.push_str(&format!("{}switch ({} arms) {{\n", pad, arm_count));
+                for (i, aops) in arm_ops.iter().enumerate() {
+                    if !aops.is_empty() {
+                        out.push_str(&format!("{}  arm {}:\n", pad, i));
+                        format_ir_ops(aops, indent + 4, out);
+                    }
+                }
+                out.push_str(&format!("{}}}\n", pad));
+            }
+            IrOp::Jump { kind } => {
+                out.push_str(&format!("{}jump {}\n", pad, kind));
+            }
+            IrOp::Arith { op } => {
+                out.push_str(&format!("{}arith {}\n", pad, op));
+            }
+            IrOp::Construct { record } => {
+                out.push_str(&format!("{}construct %Rec_{}\n", pad, record));
+            }
+        }
+    }
+}
+
 pub fn format_mulk_ir(ir: &IrModule) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "; MulkIR v0.1 module={} target={}\n\n",
+        "; MulkIR v0.2 module={} target={}\n\n",
         ir.name, ir.target_triple
     ));
     let mut rec_names: Vec<&String> = ir.records.keys().collect();
@@ -568,25 +1237,52 @@ pub fn format_mulk_ir(ir: &IrModule) -> String {
             .iter()
             .map(|(n, t)| format!("%{}: {}", n, t.display_name()))
             .collect();
-        out.push_str(&format!(
-            "func @{}({}) -> {}\n",
-            f.name,
-            ps.join(", "),
-            f.ret.display_name()
-        ));
+        let allow_s = if f.allow.is_empty() {
+            "none".to_string()
+        } else {
+            f.allow.join(",")
+        };
+        if f.body_ops.is_empty() {
+            out.push_str(&format!(
+                "func @{}({}) -> {} [no_heap={}, allow={}]\n",
+                f.name,
+                ps.join(", "),
+                f.ret.display_name(),
+                f.no_heap,
+                allow_s
+            ));
+        } else {
+            out.push_str(&format!(
+                "func @{}({}) -> {} [no_heap={}, allow={}] {{\n",
+                f.name,
+                ps.join(", "),
+                f.ret.display_name(),
+                f.no_heap,
+                allow_s
+            ));
+            format_ir_ops(&f.body_ops, 2, &mut out);
+            out.push_str("}\n");
+        }
     }
     for t in &ir.tasks {
+        let allow_s = if t.allow.is_empty() {
+            "none".to_string()
+        } else {
+            t.allow.join(",")
+        };
         out.push_str(&format!(
-            "task @mulk_task_{} [period_ns={}, no_heap={}]\n",
+            "task @mulk_task_{} [period_ns={}, no_heap={}, allow={}]\n",
             t.name,
             t.period_ns
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "oneshot".to_string()),
-            t.no_heap
+            t.no_heap,
+            allow_s
         ));
         for (ln, lt) in &t.locals {
             out.push_str(&format!("  local %{}: {}\n", ln, lt.display_name()));
         }
+        format_ir_ops(&t.body_ops, 2, &mut out);
     }
     out
 }

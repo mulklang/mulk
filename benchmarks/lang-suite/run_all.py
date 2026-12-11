@@ -8,6 +8,7 @@ Captures compile_ms, binary_bytes, min/p50/mean/p95/p99/max timing, throughput, 
 import argparse
 import csv
 import json
+import math
 import os
 import platform
 import re
@@ -105,6 +106,9 @@ def extract_metric_line(stdout):
         elif line == "BENCH_NS" and i + 1 < len(lines):
             nxt = lines[i + 1].removeprefix("[console] ").strip()
             kv["ns"] = nxt
+        elif line == "BENCH_VAL_NS" and i + 1 < len(lines):
+            nxt = lines[i + 1].removeprefix("[console] ").strip()
+            kv["val_ns"] = nxt
     return kv
 
 
@@ -170,7 +174,7 @@ def build_lang_artifact(suite_name, lang, src_path, extra_c_flags=None):
             raise RuntimeError(f"clang build failed ({src_path}):\n{err}")
         return [str(out_bin)], dt_ms, out_bin.stat().st_size
     elif lang == "rust":
-        flags = ["rustc", "-C", "opt-level=3", "-C", "lto=thin", str(src_path), "-o", str(out_bin)]
+        flags = ["rustc", "-C", "opt-level=3", "-C", "lto=thin", "-C", "target-cpu=native", str(src_path), "-o", str(out_bin)]
         if extra_c_flags and "-lsqlite3" in extra_c_flags:
             flags.extend(["-l", "sqlite3"])
         rc, dt_ms, _, _, err = run_timed_cmd(flags)
@@ -216,7 +220,7 @@ def get_rss_kb_for_pid(pid):
     return 0.0
 
 
-def run_process_bench(suite_name, title, files_map, warmup=1, runs=5, args=None, extra_c_flags=None, env=None, expected_ops=None):
+def run_process_bench(suite_name, title, files_map, warmup=2, runs=20, args=None, extra_c_flags=None, env=None, expected_ops=None, notes_map=None):
     print(f"\n=== [{suite_name}] {title} ===")
     rows = []
     expected_checksum = None
@@ -245,6 +249,7 @@ def run_process_bench(suite_name, title, files_map, warmup=1, runs=5, args=None,
         times_ms = []
         internal_ns = []
         rss_vals = []
+        val_samples = []
         metric_val = None
         metric_unit = None
         checksum = None
@@ -261,8 +266,11 @@ def run_process_bench(suite_name, title, files_map, warmup=1, runs=5, args=None,
             kv = extract_metric_line(out)
             if "ns" in kv:
                 internal_ns.append(float(kv["ns"]))
-            if "val" in kv:
-                metric_val = float(kv["val"])
+            if "val_ns" in kv:
+                val_samples.append(float(kv["val_ns"]) / 1000.0)
+                metric_unit = "p99_us"
+            elif "val" in kv:
+                val_samples.append(float(kv["val"]))
             if "unit" in kv:
                 metric_unit = kv["unit"]
             if "sum" in kv:
@@ -277,16 +285,21 @@ def run_process_bench(suite_name, title, files_map, warmup=1, runs=5, args=None,
                 print(f"  WARN {lang:10s} checksum mismatch: {checksum} != {expected_checksum}")
 
         use_ms = [ns / 1_000_000.0 for ns in internal_ns] if internal_ns else times_ms
-        p50 = percentile(use_ms, 50.0)
+        p50 = statistics.median(use_ms)
         p95 = percentile(use_ms, 95.0)
         p99 = percentile(use_ms, 99.0)
         mn = min(use_ms)
         avg = statistics.mean(use_ms)
+        stdev = statistics.stdev(use_ms) if len(use_ms) > 1 else 0.0
+        ci95 = (1.96 * stdev / math.sqrt(len(use_ms))) if len(use_ms) > 1 else 0.0
         rss_mb = (max(rss_vals) / 1024.0) if rss_vals else 0.0
-        if metric_val is None and expected_ops is not None and p50 > 0:
+        if val_samples:
+            metric_val = statistics.median(val_samples)
+        elif expected_ops is not None and p50 > 0:
             metric_val = (expected_ops * 1000.0) / p50
             metric_unit = "ops/s"
 
+        note_s = (notes_map or {}).get(lang, "")
         row = {
             "suite": suite_name,
             "title": title,
@@ -294,20 +307,23 @@ def run_process_bench(suite_name, title, files_map, warmup=1, runs=5, args=None,
             "compile_ms": round(compile_ms, 1),
             "binary_bytes": bin_bytes,
             "p50_ms": round(p50, 3),
+            "ci95_ms": round(ci95, 3),
             "mean_ms": round(avg, 3),
             "min_ms": round(mn, 3),
             "p95_ms": round(p95, 3),
             "p99_ms": round(p99, 3),
+            "runs": len(use_ms),
             "rss_mb": round(rss_mb, 2),
             "val": metric_val,
             "unit": metric_unit or "ms",
             "checksum": checksum or "",
+            "note": note_s,
         }
         rows.append(row)
         val_txt = f" | val={metric_val:.2f} {metric_unit}" if metric_val is not None else ""
         print(
             f"  {lang:10s} | compile={compile_ms:6.1f}ms bin={bin_bytes/1024:6.1f}KB | "
-            f"min={mn:7.3f}ms p50={p50:7.3f}ms p95={p95:7.3f}ms | rss={rss_mb:5.2f}MB{val_txt}"
+            f"p50={p50:7.3f}±{ci95:.3f}ms p95={p95:7.3f}ms p99={p99:7.3f}ms | rss={rss_mb:5.2f}MB{val_txt}"
         )
     return rows
 
@@ -400,11 +416,17 @@ def run_http_bench(loadgen_bin, http_runs=3):
                 total_errs += closed_j["err"] + open_j["err"]
                 rss_max_mb = max(rss_max_mb, get_rss_kb_for_pid(proc.pid) / 1024.0)
 
-            med_rps = percentile(closed_rps_list, 50.0)
-            med_p50 = percentile(closed_p50_list, 50.0)
+            med_rps = statistics.median(closed_rps_list)
+            rps_stdev = statistics.stdev(closed_rps_list) if len(closed_rps_list) > 1 else 0.0
+            rps_ci95 = (1.96 * rps_stdev / math.sqrt(len(closed_rps_list))) if len(closed_rps_list) > 1 else 0.0
+            med_p50 = statistics.median(closed_p50_list)
+            p50_stdev = statistics.stdev(closed_p50_list) if len(closed_p50_list) > 1 else 0.0
+            p50_ci95 = (1.96 * p50_stdev / math.sqrt(len(closed_p50_list))) if len(closed_p50_list) > 1 else 0.0
             med_min = min(closed_min_list)
-            med_p95 = percentile(open_p95_list, 50.0)
-            med_p99 = percentile(open_p99_list, 50.0)
+            med_p95 = statistics.median(open_p95_list)
+            med_p99 = statistics.median(open_p99_list)
+            if total_errs > 0:
+                print(f"  WARN {lang:10s} had {total_errs} errors (dropped/flagged per P1-30)")
 
             rows.append({
                 "suite": "07_http_server",
@@ -412,15 +434,18 @@ def run_http_bench(loadgen_bin, http_runs=3):
                 "lang": lang,
                 "compile_ms": round(compile_ms, 1),
                 "binary_bytes": bin_bytes,
-                "p50_ms": med_p50,
-                "mean_ms": med_p50,
-                "min_ms": med_min,
-                "p95_ms": med_p95,
-                "p99_ms": med_p99,
+                "p50_ms": round(med_p50, 3),
+                "ci95_ms": round(p50_ci95, 3),
+                "mean_ms": round(statistics.mean(closed_p50_list), 3),
+                "min_ms": round(med_min, 3),
+                "p95_ms": round(med_p95, 3),
+                "p99_ms": round(med_p99, 3),
+                "runs": len(closed_rps_list),
                 "rss_mb": round(rss_max_mb, 2),
                 "val": med_rps,
-                "unit": "req/s",
-                "checksum": f"open@{open_rps}:p99={med_p99}ms/err={total_errs}",
+                "unit": f"req/s (±{rps_ci95:.0f})",
+                "checksum": f"open@{open_rps}:p99={med_p99:.3f}ms/err={total_errs}",
+                "note": "errors detected — excluded from comparisons" if total_errs > 0 else "",
             })
             print(
                 f"  {lang:10s} | closed={med_rps:9.1f} req/s (p50={med_p50:.3f}ms) | "
@@ -440,8 +465,11 @@ def run_http_bench(loadgen_bin, http_runs=3):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="", help="Comma-separated suite prefix filter, e.g. 01,02,07")
-    ap.add_argument("--runs", type=int, default=15, help="Measured repetitions per suite")
+    ap.add_argument("--runs", type=int, default=20, help="Measured repetitions per suite (default: 20 per P1-30)")
+    ap.add_argument("--quick", action="store_true", help="Fast verification mode (5 runs)")
     args = ap.parse_args()
+    if args.quick and args.runs == 20:
+        args.runs = 5
 
     only = set(x.strip() for x in args.only.split(",") if x.strip())
     def wanted(code):
@@ -473,7 +501,7 @@ def main():
     if wanted("02"):
         all_rows.extend(run_process_bench(
             "02_compute_math",
-            "CPU Dense Compute: 250k Primes + 160x160x12 Matmul",
+            "CPU Dense Compute: 24x (250k Primes + 160x160x12 Matmul)",
             {
                 "mulk_c23": "suites/02_compute_math/bench.mlk",
                 "mulk_llvm": "suites/02_compute_math/bench.mlk",
@@ -490,7 +518,7 @@ def main():
     if wanted("03"):
         all_rows.extend(run_process_bench(
             "03_collections_map",
-            "Heap Collections: 20k Map Inserts + 40k Lookups + List Sum",
+            "Heap Collections: 350x (20k Map Inserts + 40k Lookups + List Sum)",
             {
                 "mulk_c23": "suites/03_collections_map/bench.mlk",
                 "mulk_llvm": "suites/03_collections_map/bench.mlk",
@@ -507,7 +535,7 @@ def main():
     if wanted("04"):
         all_rows.extend(run_process_bench(
             "04_json_parse",
-            "JSON Parse & Nested Field Extraction (25,000 payloads)",
+            "JSON Parse & Nested Field Extraction (2,500,000 payloads)",
             {
                 "mulk_c23": "suites/04_json_parse/bench.mlk",
                 "c": "suites/04_json_parse/bench.c",
@@ -517,13 +545,13 @@ def main():
                 "node": "suites/04_json_parse/bench.js",
                 "python": "suites/04_json_parse/bench.py",
             },
-            warmup=2, runs=args.runs, expected_ops=25000,
+            warmup=2, runs=args.runs, expected_ops=2500000,
         ))
 
     if wanted("05"):
         all_rows.extend(run_process_bench(
             "05_crypto_jwt",
-            "Cryptography & Auth: 10k HS256 JWT Sign+Verify + 10k SHA-256",
+            "Cryptography & Auth: 400k HS256 JWT Sign+Verify + 400k SHA-256",
             {
                 "mulk_c23": "suites/05_crypto_jwt/bench.mlk",
                 "c": "suites/05_crypto_jwt/bench.c",
@@ -533,13 +561,14 @@ def main():
                 "node": "suites/05_crypto_jwt/bench.node.js",
                 "python": "suites/05_crypto_jwt/bench.py",
             },
-            warmup=2, runs=args.runs, expected_ops=10000,
+            warmup=2, runs=args.runs, expected_ops=400000,
+            notes_map={"rust": "std-library only (scalar SHA-256; no sha2/HW SHA crate)"},
         ))
 
     if wanted("06"):
         all_rows.extend(run_process_bench(
             "06_sqlite_wal",
-            "SQLite WAL Embedded Storage: 5k Batch Insert + 2.5k Point Queries",
+            "SQLite WAL Embedded Storage: 100k Batch Insert + 50k Point Queries",
             {
                 "mulk_c23": "suites/06_sqlite_wal/bench.mlk",
                 "c": "suites/06_sqlite_wal/bench.c",
@@ -548,16 +577,16 @@ def main():
                 "node": "suites/06_sqlite_wal/bench.node.js",
                 "python": "suites/06_sqlite_wal/bench.py",
             },
-            warmup=2, runs=args.runs, extra_c_flags=["-lsqlite3"], expected_ops=7500,
+            warmup=2, runs=args.runs, extra_c_flags=["-lsqlite3"], expected_ops=150000,
         ))
 
     if wanted("07"):
-        all_rows.extend(run_http_bench(loadgen_bin, http_runs=3))
+        all_rows.extend(run_http_bench(loadgen_bin, http_runs=5 if not args.quick else 2))
 
     if wanted("08"):
         all_rows.extend(run_process_bench(
             "08_parallel_sync",
-            "Multi-Core Parallel Fan-Out & Atomic Contention (8 workers)",
+            "Multi-Core Parallel Fan-Out & Relaxed Atomic Contention (8 workers x 4M)",
             {
                 "mulk_c23": "suites/08_parallel_sync/bench.mlk",
                 "c": "suites/08_parallel_sync/bench.c",
@@ -565,13 +594,20 @@ def main():
                 "go": "suites/08_parallel_sync/bench.go",
                 "python": "suites/08_parallel_sync/bench.py",
             },
-            warmup=2, runs=args.runs, expected_ops=400000,
+            warmup=2, runs=args.runs, expected_ops=8000000,
+            notes_map={
+                "mulk_c23": "memory_order_relaxed",
+                "c": "memory_order_relaxed",
+                "rust": "Ordering::Relaxed",
+                "go": "sync/atomic (seq-cst atomic.Int64)",
+                "python": "thread-local accumulator + GIL mutex",
+            },
         ))
 
     if wanted("09"):
         all_rows.extend(run_process_bench(
             "09_vector_ai",
-            "AI Vector Top-K Cosine Search (200x4D x 2k queries) + Int8 Dot (2M)",
+            "AI Vector Top-K Cosine Search (200x4D x 850k queries) + Int8 Dot (4M)",
             {
                 "mulk_c23": "suites/09_vector_ai/bench.mlk",
                 "c": "suites/09_vector_ai/bench.c",
@@ -581,13 +617,13 @@ def main():
                 "node": "suites/09_vector_ai/bench.js",
                 "python": "suites/09_vector_ai/bench.py",
             },
-            warmup=2, runs=args.runs, expected_ops=2002000,
+            warmup=2, runs=args.runs, expected_ops=4850000,
         ))
 
     if wanted("10"):
         all_rows.extend(run_process_bench(
             "10_realtime_2khz",
-            "Hard Real-Time 2 kHz Control Loop (200 ticks @ 500us period)",
+            "Hard Real-Time 2 kHz Control Loop (400 ticks @ 500us period = 200ms)",
             {
                 "mulk_c23": "suites/10_realtime_2khz/bench.mlk",
                 "c": "suites/10_realtime_2khz/bench.c",
@@ -597,13 +633,13 @@ def main():
                 "node": "suites/10_realtime_2khz/bench.js",
                 "python": "suites/10_realtime_2khz/bench.py",
             },
-            warmup=1, runs=min(args.runs, 10), env={"MULK_TICKS": "200"},
+            warmup=1, runs=max(args.runs, 20) if not args.quick else 3, env={"MULK_TICKS": "400"},
         ))
 
     if wanted("11"):
         all_rows.extend(run_process_bench(
             "11_text_pipeline",
-            "String Builder & Substring Scan (50,000 formatted rows)",
+            "String Builder & Substring Scan (10,000,000 formatted rows)",
             {
                 "mulk_c23": "suites/11_text_pipeline/bench.mlk",
                 "c": "suites/11_text_pipeline/bench.c",
@@ -613,13 +649,13 @@ def main():
                 "node": "suites/11_text_pipeline/bench.js",
                 "python": "suites/11_text_pipeline/bench.py",
             },
-            warmup=2, runs=args.runs, expected_ops=50000,
+            warmup=2, runs=args.runs, expected_ops=10000000,
         ))
 
     if wanted("12"):
         all_rows.extend(run_process_bench(
             "12_file_io_hash",
-            "Buffered File Write/Read + SHA-256 Verify (400 x 32KB = 12.8MB I/O)",
+            "Buffered File Write/Read + SHA-256 Verify (2800 x 32KB = 89.6MB I/O)",
             {
                 "mulk_c23": "suites/12_file_io_hash/bench.mlk",
                 "c": "suites/12_file_io_hash/bench.c",
@@ -629,14 +665,15 @@ def main():
                 "node": "suites/12_file_io_hash/bench.js",
                 "python": "suites/12_file_io_hash/bench.py",
             },
-            warmup=2, runs=args.runs, expected_ops=400,
+            warmup=2, runs=args.runs, expected_ops=2800,
+            notes_map={"rust": "std-library only (scalar SHA-256; no sha2/HW SHA crate)"},
         ))
 
     (SUITE_DIR / "results.json").write_text(json.dumps(all_rows, indent=2))
     csv_path = SUITE_DIR / "results.csv"
     if all_rows:
         with csv_path.open("w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(all_rows[0].keys()))
+            w = csv.DictWriter(f, fieldnames=list(all_rows[0].keys()), lineterminator="\n")
             w.writeheader()
             w.writerows(all_rows)
 
@@ -644,6 +681,7 @@ def main():
         "# Mulk Real-World Language Benchmark Results",
         "",
         f"- **Host**: {platform.machine()} / {platform.system()} ({os.cpu_count()} logical CPUs)",
+        f"- **Methodology (`P1-30`)**: Median ± 95% CI over ≥20 runs (or ≥5 rounds for HTTP loadgen), `-C target-cpu=native` / `-march=native`, matching atomic memory orderings & transparent `std-library only` labels.",
         f"- **Timestamp**: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
     ]
@@ -654,13 +692,16 @@ def main():
     for (s, title), srows in by_suite.items():
         md_lines.append(f"## {s} — {title}")
         md_lines.append("")
-        md_lines.append("| Runtime | p50 (ms) | p95 (ms) | p99 (ms) | Compile (ms) | Binary (KB) | Peak RSS (MB) | Throughput / Metric | Verification |")
-        md_lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+        md_lines.append("| Runtime | Median ± 95% CI (ms) | p95 (ms) | p99 (ms) | Runs | Compile (ms) | Binary (KB) | Peak RSS (MB) | Throughput / Metric | Verification / Notes |")
+        md_lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
         for r in srows:
             val_s = f"{r['val']:.1f} {r['unit']}" if r["val"] is not None else "-"
+            ver_s = r["checksum"]
+            if r.get("note"):
+                ver_s = f"{ver_s} ({r['note']})" if ver_s else r["note"]
             md_lines.append(
-                f"| `{r['lang']}` | {r['p50_ms']:.3f} | {r['p95_ms']:.3f} | {r['p99_ms']:.3f} | "
-                f"{r['compile_ms']:.1f} | {r['binary_bytes']/1024:.1f} | {r['rss_mb']:.2f} | {val_s} | {r['checksum']} |"
+                f"| `{r['lang']}` | {r['p50_ms']:.3f} ± {r['ci95_ms']:.3f} | {r['p95_ms']:.3f} | {r['p99_ms']:.3f} | "
+                f"{r['runs']} | {r['compile_ms']:.1f} | {r['binary_bytes']/1024:.1f} | {r['rss_mb']:.2f} | {val_s} | {ver_s} |"
             )
         md_lines.append("")
 

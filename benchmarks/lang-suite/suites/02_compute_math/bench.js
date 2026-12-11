@@ -38,10 +38,13 @@ function matmulTrace(n) {
   return diagSum;
 }
 
-const primes = countPrimes(250000);
+let primes = 0;
 let matAcc = 0.0;
-for (let rep = 0; rep < 12; rep++) {
-  matAcc += matmulTrace(160);
+for (let round = 0; round < 24; round++) {
+  primes += countPrimes(250000 + round);
+  for (let rep = 0; rep < 12; rep++) {
+    matAcc += matmulTrace(160);
+  }
 }
 const check = primes + (matAcc > 1000.0 ? 1 : 0);
 console.log(`BENCH sum=${check}`);

@@ -63,13 +63,13 @@ static int64_t cmap_get_or(const CMap* mp, int64_t k, int64_t fb) {
     return fb;
 }
 
-int main(void) {
+static int64_t run_round(int64_t r) {
     const int64_t n = 20000;
     int64_t cap = 16, len = 0;
     int64_t* xs = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
     CMap mp = {0};
     for (int64_t i = 0; i < n; ++i) {
-        int64_t k = (i * 2654435761LL) % 100000007LL;
+        int64_t k = (i * 2654435761LL + r) % 100000007LL;
         if (len >= cap) {
             cap *= 2;
             xs = (int64_t*)realloc(xs, (size_t)cap * sizeof(int64_t));
@@ -85,7 +85,15 @@ int main(void) {
     for (int64_t i = 0; i < len; ++i) {
         acc += (xs[i] % 97);
     }
-    printf("BENCH sum=%lld\n", (long long)acc);
     free(xs); free(mp.keys); free(mp.vals); free(mp.states);
+    return acc;
+}
+
+int main(void) {
+    int64_t total = 0;
+    for (int64_t r = 0; r < 350; ++r) {
+        total += run_round(r);
+    }
+    printf("BENCH sum=%lld\n", (long long)total);
     return 0;
 }

@@ -12,7 +12,7 @@ task main
     parallel {
         {
             var s: i64 = 1
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }
@@ -20,7 +20,7 @@ task main
         }
         {
             var s: i64 = 2
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }
@@ -28,7 +28,7 @@ task main
         }
         {
             var s: i64 = 3
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }
@@ -36,7 +36,7 @@ task main
         }
         {
             var s: i64 = 4
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }
@@ -44,7 +44,7 @@ task main
         }
         {
             var s: i64 = 5
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }
@@ -52,7 +52,7 @@ task main
         }
         {
             var s: i64 = 6
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }
@@ -60,7 +60,7 @@ task main
         }
         {
             var s: i64 = 7
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }
@@ -68,7 +68,7 @@ task main
         }
         {
             var s: i64 = 8
-            for i in 0..<200000 {
+            for i in 0..<4000000 {
                 s = wrappingAdd(s, (i * 17) + 31)
                 if (i % 4) == 0 { let _h = hits.add(1) }
             }

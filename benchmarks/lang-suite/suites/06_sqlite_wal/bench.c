@@ -27,7 +27,7 @@ int main(void) {
 
     sqlite3_stmt* ins = NULL;
     sqlite3_prepare_v2(db, "INSERT INTO _mulk_kv (tbl, col_key, col_val, amount) VALUES (?1, ?2, ?3, ?4);", -1, &ins, NULL);
-    for (int64_t i = 0; i < 5000; ++i) {
+    for (int64_t i = 0; i < 100000; ++i) {
         sqlite3_reset(ins);
         sqlite3_bind_text(ins, 1, "items", -1, SQLITE_STATIC);
         sqlite3_bind_text(ins, 2, keys[i % 20], -1, SQLITE_STATIC);
@@ -47,7 +47,7 @@ int main(void) {
     sqlite3_stmt* sel = NULL;
     sqlite3_prepare_v2(db, "SELECT col_val FROM _mulk_kv WHERE tbl = ?1 AND col_key = ?2 ORDER BY rowid DESC LIMIT 1;", -1, &sel, NULL);
     int64_t hits = 0;
-    for (int64_t q = 0; q < 2500; ++q) {
+    for (int64_t q = 0; q < 50000; ++q) {
         sqlite3_reset(sel);
         sqlite3_bind_text(sel, 1, "items", -1, SQLITE_STATIC);
         sqlite3_bind_text(sel, 2, keys[q % 20], -1, SQLITE_STATIC);

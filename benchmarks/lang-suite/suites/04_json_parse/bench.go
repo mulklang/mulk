@@ -22,7 +22,7 @@ type Payload struct {
 
 func main() {
 	raw := []byte(`{"user":{"id":42,"role":"admin","active":true,"tier":"enterprise"},"meta":{"region":"us-east-1","retries":3},"tags":["prod","mlk"]}`)
-	const iters = 25000
+	const iters = 2500000
 	t0 := time.Now()
 	var acc int64
 	for i := 0; i < iters; i++ {

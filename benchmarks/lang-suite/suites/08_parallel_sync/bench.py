@@ -8,7 +8,7 @@ def worker(seed: int):
     global hits
     s = seed
     local_hits = 0
-    for i in range(200000):
+    for i in range(4000000):
         s += (i * 17) + 31
         if (i & 3) == 0:
             local_hits += 1

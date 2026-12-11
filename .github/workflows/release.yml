@@ -65,3 +65,34 @@ jobs:
             dist/*.tar.gz.sha256
             dist/*.deb
             dist/*.deb.sha256
+
+      - name: Share tarball checksums for Homebrew formula generation
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums-${{ matrix.target }}
+          path: dist/*.tar.gz.sha256
+
+  homebrew-formula:
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release tarball checksums
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-checksums-*
+          path: dist
+          merge-multiple: true
+
+      - name: Render updated packaging/homebrew/mulk.rb
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x scripts/update-homebrew-formula.sh
+          ./scripts/update-homebrew-formula.sh "$TAG_VERSION" dist packaging/homebrew/mulk.rb
+
+      - name: Attach rendered mulk.rb formula to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            packaging/homebrew/mulk.rb

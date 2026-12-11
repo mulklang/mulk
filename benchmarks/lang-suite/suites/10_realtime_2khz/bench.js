@@ -1,4 +1,4 @@
-const N = 200;
+const N = 400;
 const periodNs = 500_000n;
 const jit = [];
 const t0 = process.hrtime.bigint();

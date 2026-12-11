@@ -46,7 +46,7 @@ int main(void) {
     sb.data[0] = '\0';
     uint64_t t0 = now_ns();
     int64_t acc = 0;
-    for (int64_t r = 0; r < 5; ++r) {
+    for (int64_t r = 0; r < 1000; ++r) {
         sb.len = 0;
         sb.data[0] = '\0';
         for (int64_t i = 0; i < 10000; ++i) {
@@ -61,7 +61,7 @@ int main(void) {
     }
     uint64_t dt = now_ns() - t0;
     free(sb.data);
-    double ops = 50000.0 * 1e9 / (double)(dt ? dt : 1);
+    double ops = 10000000.0 * 1e9 / (double)(dt ? dt : 1);
     printf("BENCH ns=%llu val=%.1f unit=rows/s sum=%lld\n", (unsigned long long)dt, ops, (long long)acc);
     return 0;
 }

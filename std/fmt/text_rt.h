@@ -375,8 +375,11 @@ done_parse:
 static inline const MulkJsonIdxCache* mulk_jidx_match_or_warm(const char* json) {
     if (!json) return NULL;
     MulkJsonIdxCache* c = &mulk_jidx_cache;
-    if (c->valid && strncmp(c->copy, json, c->len + 1u) == 0) {
-        return c;
+    if (c->valid && c->copy[0] == json[0]) {
+        const char* nul = (const char*)memchr(json, '\0', c->len + 1u);
+        if (nul && (size_t)(nul - json) == c->len && memcmp(c->copy, json, c->len) == 0) {
+            return c;
+        }
     }
     return NULL;
 }

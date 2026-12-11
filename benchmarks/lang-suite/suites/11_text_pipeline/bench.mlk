@@ -14,7 +14,7 @@ task main
     let t0 = monotonicNs()
     var acc: i64 = 0
     var r: i64 = 0
-    while r < 5 {
+    while r < 1000 {
         let _c = tb.clear()
         var i: i64 = 0
         while i < 10000 {

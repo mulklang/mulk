@@ -14,6 +14,23 @@ pub fn check_program_contracts_and_safety(
     c_symbols: &[String],
     diags: &mut Vec<Diagnostic>,
 ) {
+    let empty_protos = HashMap::new();
+    check_program_contracts_and_safety_with_c_protos(
+        module,
+        imported,
+        c_symbols,
+        &empty_protos,
+        diags,
+    );
+}
+
+pub fn check_program_contracts_and_safety_with_c_protos(
+    module: &Module,
+    imported: &[Module],
+    c_symbols: &[String],
+    c_ret_types: &HashMap<String, Option<CProtoRetType>>,
+    diags: &mut Vec<Diagnostic>,
+) {
     let mut enums: HashMap<String, Vec<String>> = HashMap::new();
     let mut enum_decls: HashMap<String, &EnumDecl> = HashMap::new();
     let mut traits: HashMap<String, &TraitDecl> = HashMap::new();
@@ -41,7 +58,7 @@ pub fn check_program_contracts_and_safety(
         "muidMask", "muidUnmask", "muidIsValid", "muidTimestampMs", "muidSeedDeterministic",
         "step", "waitSignal", "sse", "fleet",
         "withinOk", "raceWinner", "raceCancelled", "superviseRestarts",
-        "rtOverruns", "rtLastJitterNs",
+        "rtOverruns", "rtLastJitterNs", "rtTicks", "rtP99JitterNs", "rtElapsedNs",
         "toKelvin", "toCelsius",
         "Own", "Option", "Result", "Some", "None", "Ok", "Err",
         "List", "Map", "Set", "Text", "TextBuf", "Bytes", "Lock", "ReadWrite", "Atomic",
@@ -128,6 +145,7 @@ pub fn check_program_contracts_and_safety(
         impl_methods,
         known_globals,
         has_unloaded_c_headers: has_c_imports && c_symbols.is_empty(),
+        c_ret_types: c_ret_types.clone(),
         diags,
         in_throws: false,
         in_contract: false,
@@ -210,6 +228,10 @@ fn collect_generic_order_tparams(f: &FuncDecl) -> HashSet<String> {
 enum SimpleType {
     /// Used strictly for external C header FFI calls / generic `T` / untyped polymorphic builtins
     External,
+    /// Void (`()` / C `void`) return type — invalid in value/sink positions
+    Void,
+    /// Imported C function whose prototype return type could not be determined
+    UnknownC,
     /// Sentinel after emitting `E0308` so downstream checks do not cascade
     Error,
     Int,
@@ -273,6 +295,7 @@ struct SafetyChecker<'a> {
     impl_methods: HashMap<(String, String), &'a FuncDecl>,
     known_globals: HashSet<String>,
     has_unloaded_c_headers: bool,
+    c_ret_types: HashMap<String, Option<CProtoRetType>>,
     diags: &'a mut Vec<Diagnostic>,
     in_throws: bool,
     in_contract: bool,
@@ -738,6 +761,28 @@ impl<'a> SafetyChecker<'a> {
                                 return self.resolve_type(rt);
                             }
                         }
+                        if let Some(proto_ret) = self.c_ret_types.get(fn_name.as_str()) {
+                            return match proto_ret {
+                                Some(
+                                    CProtoRetType::I8
+                                    | CProtoRetType::I16
+                                    | CProtoRetType::I32
+                                    | CProtoRetType::I64
+                                    | CProtoRetType::U8
+                                    | CProtoRetType::U16
+                                    | CProtoRetType::U32
+                                    | CProtoRetType::U64,
+                                ) => SimpleType::Int,
+                                Some(CProtoRetType::F32 | CProtoRetType::F64) => SimpleType::Float,
+                                Some(CProtoRetType::Bool) => SimpleType::Bool,
+                                Some(CProtoRetType::Str) => SimpleType::Str,
+                                Some(CProtoRetType::Void) => SimpleType::Void,
+                                Some(CProtoRetType::Sealed) => {
+                                    SimpleType::Sealed(Box::new(SimpleType::External))
+                                }
+                                None => SimpleType::UnknownC,
+                            };
+                        }
                     }
                 }
                 if let ExprKind::Member { target, .. } = &callee.kind {
@@ -946,6 +991,16 @@ impl<'a> SafetyChecker<'a> {
                         env.fixed_lens.insert(name.clone(), cap);
                     }
                 } else {
+                    if matches!(inferred, SimpleType::Void | SimpleType::UnknownC) {
+                        self.diags.push(Diagnostic::error(
+                            "E0308",
+                            format!(
+                                "cannot infer type for `{}` from C call with void or unknown return type",
+                                name
+                            ),
+                            value.span,
+                        ));
+                    }
                     env.var_types.insert(name.clone(), inferred);
                     if let Some(en) = self.infer_enum_from_expr(value, env) {
                         env.enum_types.insert(name.clone(), en);
@@ -1008,6 +1063,14 @@ impl<'a> SafetyChecker<'a> {
             }
             Stmt::Send { value, target, .. } => {
                 self.check_expr(value, env);
+                let val_ty = self.infer_simple_expr_type(value, env);
+                if matches!(val_ty, SimpleType::Void | SimpleType::UnknownC) {
+                    self.diags.push(Diagnostic::error(
+                        "E0308",
+                        "cannot send value from C FFI call with void or unknown return type",
+                        value.span,
+                    ));
+                }
                 self.check_expr(target, env);
             }
             Stmt::Return { value, .. } => {

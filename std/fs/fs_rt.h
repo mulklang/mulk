@@ -25,7 +25,9 @@
 #include <direct.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -37,6 +39,58 @@
 enum { MULK_FS_READ_BUF_CAP = 65536, MULK_FS_SLOTS = 4 };
 static char mulk_fs_read_slots[MULK_FS_SLOTS][MULK_FS_READ_BUF_CAP];
 static size_t mulk_fs_slot_idx = 0;
+
+MULK_FS_UNUSED static inline bool mulk_fs_is_dir(const char* path) {
+    if (!path || !*path) return false;
+#if defined(_WIN32)
+    DWORD attr = GetFileAttributesA(path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    return S_ISDIR(st.st_mode);
+#endif
+}
+
+MULK_FS_UNUSED static inline const char* mulk_fs_read_chunk(const char* path, int64_t offset) {
+    char* buf = mulk_fs_read_slots[mulk_fs_slot_idx];
+    mulk_fs_slot_idx = (mulk_fs_slot_idx + 1u) % MULK_FS_SLOTS;
+    buf[0] = '\0';
+    if (!path || !*path || offset < 0) return buf;
+#if defined(_WIN32)
+    FILE* f = fopen(path, "rb");
+    if (!f) return buf;
+    if (_fseeki64(f, offset, SEEK_SET) != 0) {
+        fclose(f);
+        return buf;
+    }
+    size_t n = fread(buf, 1, MULK_FS_READ_BUF_CAP - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    return buf;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return buf;
+    if (offset > 0 && lseek(fd, (off_t)offset, SEEK_SET) == (off_t)-1) {
+        close(fd);
+        return buf;
+    }
+    size_t total = 0u;
+    while (total < MULK_FS_READ_BUF_CAP - 1u) {
+        ssize_t n = read(fd, buf + total, (MULK_FS_READ_BUF_CAP - 1u) - total);
+        if (n > 0) {
+            total += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(fd);
+    buf[total] = '\0';
+    return buf;
+#endif
+}
 
 MULK_FS_UNUSED static inline bool mulk_fs_exists(const char* path) {
     if (!path || !*path) return false;
@@ -64,22 +118,60 @@ MULK_FS_UNUSED static inline const char* mulk_fs_read_str(const char* path) {
     mulk_fs_slot_idx = (mulk_fs_slot_idx + 1u) % MULK_FS_SLOTS;
     buf[0] = '\0';
     if (!path || !*path) return buf;
+#if defined(_WIN32)
     FILE* f = fopen(path, "rb");
     if (!f) return buf;
     size_t n = fread(buf, 1, MULK_FS_READ_BUF_CAP - 1u, f);
     fclose(f);
     buf[n] = '\0';
     return buf;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return buf;
+    size_t total = 0u;
+    while (total < MULK_FS_READ_BUF_CAP - 1u) {
+        ssize_t n = read(fd, buf + total, (MULK_FS_READ_BUF_CAP - 1u) - total);
+        if (n > 0) {
+            total += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(fd);
+    buf[total] = '\0';
+    return buf;
+#endif
 }
 
 MULK_FS_UNUSED static inline int64_t mulk_fs_write_mode(const char* path, const char* content, const char* mode) {
     if (!path || !*path || !content) return -1;
+#if defined(_WIN32)
     FILE* f = fopen(path, mode);
     if (!f) return -1;
     size_t len = strlen(content);
     size_t wrote = fwrite(content, 1, len, f);
     fclose(f);
     return (wrote == len) ? (int64_t)wrote : -1;
+#else
+    int flags = O_WRONLY | O_CREAT | ((mode && mode[0] == 'a') ? O_APPEND : O_TRUNC);
+    int fd = open(path, flags, 0644);
+    if (fd < 0) return -1;
+    size_t len = strlen(content);
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, content + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    close(fd);
+    return (int64_t)len;
+#endif
 }
 
 MULK_FS_UNUSED static inline int64_t mulk_fs_write_str(const char* path, const char* content) {
