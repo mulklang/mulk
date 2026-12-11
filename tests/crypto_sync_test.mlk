@@ -3,6 +3,7 @@
 module tests.crypto_sync_test
 
 import std.crypto
+import std.crypto.pq
 import std.sync
 import std.core.str
 import std.fs.file
@@ -77,4 +78,14 @@ test "Language encrypt/decrypt ChaCha20-Poly1305 Sealed<T> round-trip"
     assert(strEq(decrypt(sS, using: kStr), "hello-aead"))
     let mac = hmacSha256Hex("key", "msg")
     assert(strEq(mac, hmacSha256Hex("key", "msg")))
+}
+
+test "NIST FIPS 202/203/204 Post-Quantum SHA3, ML-KEM-768 and ML-DSA-65"
+    allow: []
+{
+    assert(fips202SelfTest())
+    assert(mlkem768SelfTest())
+    assert(mldsa65SelfTest())
+    let secret seed: u64 = 987654321
+    assert(mldsa65SignVerify(seed, "mulk-mldsa65-message"))
 }

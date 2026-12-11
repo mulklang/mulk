@@ -37,6 +37,7 @@ Never leave partial updates behind. Before opening a PR or pushing, update **eve
 | **CLI subcommand or flags (`stage0/cli/`)** | [README.md](README.md), [docs.md](docs.md) §8.1, `stage0/cli/src/main.rs` `--help`, and `editors/vscode-mulk/` commands/package menus, plus [CHANGELOG.md](CHANGELOG.md). |
 | **Standard library (`std/*/*.mlk` & `std/*/*.h`)** | `//!` module & `///` item docstrings in `.mlk`, `stage0/lsp/src/intel.rs` completion/hover tables, strict `-std=c17 -Wall -Wextra -Werror` (+ `-DMULK_NO_HEAP`) C header cleanliness, native `tests/*.mlk`, and [docs/std-reference.md](docs/std-reference.md) (`mulk doc std`). |
 | **Documentation or `.mlk` examples** | Run `mulk fmt --check`, `bash course/check_snippets.sh`, and verify relative Markdown links across root, `docs/`, `spec/`, `book/`, `course/`, and `examples/`. |
+| **Roadmap milestones, performance runs, or Stage-2 progress** | Keep [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [compiler/README.md](compiler/README.md), [feedback.md](feedback.md), [benchmarks/lang-suite/RESULTS.md](benchmarks/lang-suite/RESULTS.md), and [docs.md](docs.md) §5.7/§8.1 strictly synchronized—never mark a milestone complete without updating its corresponding verification notes. |
 | **Version bump or release packaging** | `stage0/Cargo.toml` (workspace crates), [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), [SECURITY.md](SECURITY.md), `editors/vscode-mulk/package.json`, and `packaging/homebrew/mulk.rb`. |
 
 ### Doc Comment Standard

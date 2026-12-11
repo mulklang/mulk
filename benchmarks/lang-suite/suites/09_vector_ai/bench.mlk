@@ -11,6 +11,10 @@ task main
 {
     let col = vecOpen("ai_bench", 4, "cosine")
     assert(col >= 0)
+    let idBuf = Text.new()
+    always {
+        idBuf.free()
+    }
     var i: i64 = 0
     while i < 200 {
         let f0 = 0.90 - ((i % 10) * 0.05)
@@ -20,7 +24,10 @@ task main
         if i == 17 {
             let _u = vecUpsert4(col, "vec_best", "{\"tag\":\"ai\"}", 0.99, 0.10, 0.05, 0.0)
         } else {
-            let _u = vecUpsert4(col, "vec_other", "{\"tag\":\"ai\"}", f0, f1, f2, f3)
+            let _cl0 = idBuf.clear()
+            let _a0 = idBuf.add("vec_")
+            let _a1 = idBuf.addInt(i)
+            let _u = vecUpsert4(col, idBuf.asStr(), "{\"tag\":\"ai\"}", f0, f1, f2, f3)
         }
         i = i + 1
     }
@@ -28,7 +35,7 @@ task main
     let t0 = monotonicNs()
     var hits: i64 = 0
     var q: i64 = 0
-    while q < 2000 {
+    while q < 850000 {
         let best = vecBestId(col, "0.99,0.10,0.05,0.0", "tag", "ai")
         if strEq(best, "vec_best") {
             hits = hits + 1
@@ -38,7 +45,7 @@ task main
 
     var dotAcc: i64 = 0
     var k: i64 = 0
-    while k < 2000000 {
+    while k < 4000000 {
         let a = (k % 7) - 3
         let b = (k % 5) - 2
         dotAcc = wrappingAdd(dotAcc, dotInt8Quad(a, 2, b, 1, 3, -1, 4, 2))

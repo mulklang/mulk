@@ -127,21 +127,91 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
 
 ## Module `std.crypto.pq` (`std/crypto/pq.mlk`)
 
-`std.crypto.pq` — Prototype post-quantum ChaCha20 + NTT sealing wrapper.
-
-NOTE: Experimental wrapper combining branchless ChaCha20 with a lightweight NTT
-domain-separation helper; full FIPS 203/204 backends are tracked on `ROADMAP.md`.
+`std.crypto.pq` — NIST FIPS 202 (SHA3-256 / SHAKE), NIST FIPS 203 ML-KEM-768, NIST FIPS 204 ML-DSA-65, and PQ ChaCha20 helpers.
 
 **Imports:**
 - `import c "std/crypto/pq_aead_rt.h"`
+- `import c "std/crypto/fips203_rt.h"`
+- `import c "std/crypto/fips204_rt.h"`
 
+- **`func sha3Digest256Hex(msg: str) -> str`** — `allow: []`
+  > Computes the hex-encoded NIST FIPS 202 SHA3-256 digest of `msg`.
+  >
+  > **Parameters**
+  > - `msg`: Input UTF-8 string to hash.
+  >
+  > **Returns**
+  > Lowercase 64-character hexadecimal SHA3-256 digest.
+- **`func fips202SelfTest() -> bool`** — `allow: []`
+  > Runs NIST FIPS 202 Known-Answer Tests (`SHA3-256("")`, `SHAKE128("")`, `SHA3-512("abc")`).
+  >
+  > **Returns**
+  > `true` when every FIPS 202 reference KAT vector matches byte-for-byte.
+- **`func mlkem768SelfTest() -> bool`** — `allow: []`
+  > Runs NIST FIPS 203 ML-KEM-768 roundtrip and implicit-rejection tamper self-tests.
+  >
+  > **Returns**
+  > `true` when KeyGen -> Encaps -> Decaps match identically and tampered ciphertexts trigger rejection.
+- **`func mlkem768DeriveShared(secret keySeed: u64, msgSeed: u64) -> u64`** — `allow: []`
+  > Derives a 64-bit shared-secret fold via full FIPS 203 ML-KEM-768 encapsulation + decapsulation.
+  >
+  > **Parameters**
+  > - `keySeed`: Secret 64-bit key seed (`secret` tainted).
+  > - `msgSeed`: Message entropy seed.
+  >
+  > **Security**
+  > Uses zero-heap, branchless NTT and constant-time FO implicit rejection (`fips203_rt.h`).
+  > Because `keySeed` is `secret`, the returned value stays tainted (`E0510` if sent to a sink).
+  >
+  > **Returns**
+  > 64-bit fold of the derived ML-KEM-768 shared secret (keeps `secret` taint).
 - **`func sealPostQuantum(secret key: u64, msg: u64, nonce: u64) -> u64`** — `allow: []`
   > Seals scalar `msg` using `secret key` and an NTT-mixed `nonce` checksum.
   >
   > **Security**
-  > Prototype only: this is **not** a FIPS 203/204 implementation and must not protect production data.
-  > The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
-  > sending it to a console, file or network sink (`E0510`).
+  > Scalar demo wrapper over `mulk_aead_chacha_seal`; the result stays `secret` (`E0510` on sinks).
+- **`func mldsa65SelfTest() -> bool`** — `allow: []`
+  > Runs NIST FIPS 204 ML-DSA-65 keygen, signing, verification, and tamper-rejection self-tests.
+  >
+  > **Returns**
+  > `true` when keypair generation, signing, verification, and message/signature/key tamper rejection all succeed.
+  >
+  > **Example**
+  > ```mulk
+  > module doc.pq_mldsa_example
+  > import std.crypto.pq.{mldsa65SelfTest}
+  >
+  > func ok() -> bool
+  >     allow: []
+  > {
+  >     return mldsa65SelfTest()
+  > }
+  > ```
+- **`func mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool`** — `allow: []`
+  > Derives an ML-DSA-65 keypair from `keySeed`, signs `msg`, and verifies the resulting signature.
+  >
+  > **Parameters**
+  > - `keySeed`: Secret 64-bit signing key seed (`secret` tainted).
+  > - `msg`: Input UTF-8 message string to sign and verify.
+  >
+  > **Security**
+  > Executes zero-heap, constant-time NIST FIPS 204 NTT arithmetic and constant-time challenge-hash comparison in `fips204_rt.h`.
+  > The `secret` seed stays non-leaking; only boolean verification success (`bool`) is returned.
+  >
+  > **Returns**
+  > `true` when signing and signature verification succeed.
+- **`func mldsa65SignDigest(secret keySeed: u64, msg: str) -> u64`** — `allow: []`
+  > Signs `msg` with ML-DSA-65 derived from `keySeed` and returns a 64-bit signature digest fold.
+  >
+  > **Parameters**
+  > - `keySeed`: Secret 64-bit signing key seed (`secret` tainted).
+  > - `msg`: Input UTF-8 message string to sign.
+  >
+  > **Security**
+  > Returns a 64-bit signature fold that retains `secret` taint (`E0510` if sent to a sink without `declassify`).
+  >
+  > **Returns**
+  > Verified 64-bit signature fold derived from `keySeed`.
 
 ## Module `std.data.bullmq` (`std/data/bullmq.mlk`)
 
@@ -600,6 +670,10 @@ Paired with compiler passes (`[E0601]`–`[E0605]`) that enforce parameterized b
   > Renames or moves `srcPath` to `dstPath`, returning `0` on success.
 - **`func fsListDir(path: str) -> str`** — `allow: [fs]`
   > Lists newline-separated directory entry names at `path`.
+- **`func isDir(path: str) -> bool`** — `allow: [fs]`
+  > Returns `true` if `path` exists and is a directory.
+- **`func readFileChunk(path: str, offset: i64) -> str`** — `allow: [fs]`
+  > Reads up to 64 KiB starting at byte `offset` from `path` (returns `""` at EOF).
 
 ## Module `std.id` (`std/id/id.mlk`)
 
@@ -769,6 +843,10 @@ remote JWKS fetching requires `allow: [net]`.
 
 `std.net.http` — Cloud-agnostic HTTP/HTTPS client, chunked/SSE stream reader & local HTTP/3/TCP server helpers.
 
+**TLS Policy (`P1-39`):** All TLS backends (OpenSSL/LibreSSL and macOS SecureTransport fallback)
+enforce **TLS 1.3 minimum by default** and fail closed on custom `MULK_TLS_CA` parse errors.
+TLS 1.2 is strictly opt-in via `MULK_TLS_MIN_VERSION=1.2` or `MULK_TLS_ALLOW_TLS12=1`.
+
 **Imports:**
 - `import c "std/net/http3_uring_rt.h"`
 - `import c "std/net/http_client_rt.h"`
@@ -793,6 +871,7 @@ remote JWKS fetching requires `allow: [net]`.
   > Closes a bound HTTP TCP listener or socket descriptor `fd`.
 - **`func httpRequest(method: str, url: str, extraHeaders: str, body: str) -> str`** — `allow: [net]`
   > Executes an HTTP/HTTPS TLS 1.3 request (`method`, `url`, CRLF `extraHeaders`, `body`), returning body.
+  > Set `MULK_TLS_MIN_VERSION=1.2` to opt into TLS 1.2 or `MULK_TLS_CA` to pin a PEM CA bundle (fails closed on invalid/untrusted CAs).
 - **`func httpGet(url: str) -> str`** — `allow: [net]`
   > Performs an HTTP/HTTPS TLS 1.3 `GET` request to `url`.
 - **`func httpPost(url: str, contentType: str, body: str) -> str`** — `allow: [net]`
@@ -867,6 +946,9 @@ remote JWKS fetching requires `allow: [net]`.
 ## Module `std.net.socket` (`std/net/socket.mlk`)
 
 `std.net.socket` — General-purpose TCP and TLS 1.3 SNI client sockets (`allow: [net]`).
+
+Enforces TLS 1.3 minimum across all backends unless `MULK_TLS_MIN_VERSION=1.2` or
+`MULK_TLS_ALLOW_TLS12=1` is explicitly set; custom `MULK_TLS_CA` paths fail closed if invalid.
 
 **Imports:**
 - `import c "std/net/socket_rt.h"`
@@ -1021,6 +1103,92 @@ simulation (`stderr` notice printed cleanly).
   > Closes an opened SocketCAN-FD `bus` handle cleanly.
 - **`func exchangeEcatPdo(slaveIdx: i64, cmdMnm: i64) -> i64`** — `allow: [canBus]`
   > Performs synchronous cyclic EtherCAT PDO exchange for `slaveIdx`, returning feedback status.
+- **`func rxCanFdTorque(bus: i64, canId: i64, timeoutMs: i64) -> i64`** — `allow: [canBus]`
+  > Receives a torque telemetry frame (mNm) from an opened SocketCAN-FD `bus` handle.
+  >
+  > **Parameters**
+  > - `bus`: Opened CAN-FD handle from `openCanFd`.
+  > - `canId`: Expected arbitration ID (or `-1` to accept any).
+  > - `timeoutMs`: Poll timeout in milliseconds (`0` for non-blocking).
+  >
+  > **Returns**
+  > Decoded torque (`mNm`), `-11` (`-EAGAIN`) on timeout/mismatch, or `-19` (`-ENODEV`) in strict mode.
+- **`func sendCanOpenTorque(bus: i64, nodeId: i64, controlWord: i64, torqueMnm: i64) -> i64`** — `allow: [canBus]`
+  > Sends a CiA 402 CANopen RPDO1 frame (`0x200 + nodeId`) with `controlWord` and torque (`mNm`).
+  >
+  > **Parameters**
+  > - `bus`: Opened CAN-FD handle from `openCanFd`.
+  > - `nodeId`: CANopen node identifier (`1..127`).
+  > - `controlWord`: CiA 402 16-bit controlword (e.g., `15` for Enable Operation).
+  > - `torqueMnm`: Target torque in milli-Newton-meters.
+  >
+  > **Returns**
+  > Transmitted CANopen COB-ID (`0x200 + nodeId`), `-22` on invalid `nodeId`, or `-19` in strict mode.
+- **`func scaleDbcSignal(raw: i64, factorNum: i64, factorDen: i64, offset: i64) -> i64`** — `allow: []`
+  > Applies integer DBC linear signal scaling: `(raw * factorNum) / factorDen + offset`.
+- **`func exchangeEcatPdoOn(iface: str, slaveIdx: i64, cmdMnm: i64) -> i64`** — `allow: [canBus]`
+  > Performs IEEE 802.3 raw EtherCAT (`0x88A4`) PDO exchange bound to `iface` (returns `-19` in strict mode without NIC).
+
+## Module `std.robot.realtime` (`std/robot/realtime.mlk`)
+
+`std.robot.realtime` — Deterministic memory locking (`mlockall`), `SCHED_FIFO` priority, and CPU affinity.
+
+Designed for hard real-time control loops running on Linux `PREEMPT_RT`, macOS, and Windows.
+
+**Imports:**
+- `import c "std/robot/realtime_rt.h"`
+
+- **`func lockMemory() -> i64`** — `allow: []`
+  > Locks process memory pages into RAM and prefaults the active stack to prevent page faults.
+  >
+  > **Returns**
+  > - **Linux**: `0` when `mlockall(MCL_CURRENT | MCL_FUTURE)` succeeds, or `-errno` (`-1` / `-EPERM` if unprivileged, `-12` / `-ENOMEM` if `RLIMIT_MEMLOCK` is exceeded).
+  > - **Windows**: `0` when `SetProcessWorkingSetSize` and `VirtualLock` both pin the real-time page region, or `-ENOTSUP` (`-95`/`-10045`) on quota rejection.
+  > - **macOS**: Always returns `-ENOTSUP` (`-45`); XNU does not support `mlockall`.
+  >
+  > **Security**
+  > Does not allocate heap memory and touches only a bounded stack guard.
+  >
+  > **Example**
+  > ```mlk
+  > module rt_lock_ex
+  > import std.robot.realtime.{lockMemory, unlockMemory}
+  >
+  > task main
+  >     allow: []
+  > {
+  >     let rc = lockMemory()
+  >     let _ = unlockMemory()
+  >     assert(rc <= 0)
+  > }
+  > ```
+- **`func unlockMemory() -> i64`** — `allow: []`
+  > Releases process memory page locks acquired by `lockMemory`.
+  >
+  > **Returns**
+  > - **Linux**: `0` when `munlockall()` succeeds, or `-errno`.
+  > - **Windows**: `0` when `VirtualUnlock` succeeds, or `-ENOTSUP`.
+  > - **macOS**: Always returns `-ENOTSUP` (`-45`).
+- **`func setFifoPriority(prio: i64) -> i64`** — `allow: []`
+  > Elevates the calling thread to hard real-time scheduling.
+  >
+  > **Parameters**
+  > - `prio`: Requested real-time priority (`1..99`, mapped to platform scheduling tiers).
+  >
+  > **Returns**
+  > - **Linux**: `0` when `SCHED_FIFO` is active (`pthread_setschedparam`), `-22` (`-EINVAL`) if out of range, or `-1` (`-EPERM`) without `CAP_SYS_NICE`.
+  > - **macOS**: `0` only when `THREAD_TIME_CONSTRAINT_POLICY` is granted by XNU, `-22` if out of range, or `-ENOTSUP` (`-45`) on rejection.
+  > - **Windows**: `0` when `THREAD_PRIORITY_TIME_CRITICAL` succeeds (note: Windows does not implement POSIX `SCHED_FIFO`), `-22` if out of range, or `-ENOTSUP`.
+- **`func pinCpu(cpu: i64) -> i64`** — `allow: []`
+  > Pins the calling real-time thread to a specific CPU core or affinity domain (`0..63`).
+  >
+  > **Parameters**
+  > - `cpu`: Zero-based CPU index (`0..63`).
+  >
+  > **Returns**
+  > - **Linux**: `0` when `pthread_setaffinity_np` binds the core, `-22` (`-EINVAL`) on invalid index, or `-errno`.
+  > - **macOS**: `0` only on Intel Macs when `THREAD_AFFINITY_POLICY` succeeds; always returns `-ENOTSUP` (`-45`) on Apple Silicon where XNU forbids core pinning.
+  > - **Windows**: `0` when `SetThreadAffinityMask` succeeds, `-22` on invalid index, or `-ENOTSUP`.
 
 ## Module `std.robot.supervisor` (`std/robot/supervisor.mlk`)
 

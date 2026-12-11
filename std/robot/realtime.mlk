@@ -1,0 +1,81 @@
+//! `std.robot.realtime` — Deterministic memory locking (`mlockall`), `SCHED_FIFO` priority, and CPU affinity.
+//!
+//! Designed for hard real-time control loops running on Linux `PREEMPT_RT`, macOS, and Windows.
+module std.robot.realtime
+
+import c "std/robot/realtime_rt.h"
+
+/// Locks process memory pages into RAM and prefaults the active stack to prevent page faults.
+///
+/// # Returns
+/// - **Linux**: `0` when `mlockall(MCL_CURRENT | MCL_FUTURE)` succeeds, or `-errno` (`-1` / `-EPERM` if unprivileged, `-12` / `-ENOMEM` if `RLIMIT_MEMLOCK` is exceeded).
+/// - **Windows**: `0` when `SetProcessWorkingSetSize` and `VirtualLock` both pin the real-time page region, or `-ENOTSUP` (`-95`/`-10045`) on quota rejection.
+/// - **macOS**: Always returns `-ENOTSUP` (`-45`); XNU does not support `mlockall`.
+///
+/// # Security
+/// Does not allocate heap memory and touches only a bounded stack guard.
+///
+/// # Example
+/// ```mlk
+/// module rt_lock_ex
+/// import std.robot.realtime.{lockMemory, unlockMemory}
+///
+/// task main
+///     allow: []
+/// {
+///     let rc = lockMemory()
+///     let _ = unlockMemory()
+///     assert(rc <= 0)
+/// }
+/// ```
+func lockMemory() -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_rt_lock_memory()
+}
+
+/// Releases process memory page locks acquired by `lockMemory`.
+///
+/// # Returns
+/// - **Linux**: `0` when `munlockall()` succeeds, or `-errno`.
+/// - **Windows**: `0` when `VirtualUnlock` succeeds, or `-ENOTSUP`.
+/// - **macOS**: Always returns `-ENOTSUP` (`-45`).
+func unlockMemory() -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_rt_unlock_memory()
+}
+
+/// Elevates the calling thread to hard real-time scheduling.
+///
+/// # Parameters
+/// - `prio`: Requested real-time priority (`1..99`, mapped to platform scheduling tiers).
+///
+/// # Returns
+/// - **Linux**: `0` when `SCHED_FIFO` is active (`pthread_setschedparam`), `-22` (`-EINVAL`) if out of range, or `-1` (`-EPERM`) without `CAP_SYS_NICE`.
+/// - **macOS**: `0` only when `THREAD_TIME_CONSTRAINT_POLICY` is granted by XNU, `-22` if out of range, or `-ENOTSUP` (`-45`) on rejection.
+/// - **Windows**: `0` when `THREAD_PRIORITY_TIME_CRITICAL` succeeds (note: Windows does not implement POSIX `SCHED_FIFO`), `-22` if out of range, or `-ENOTSUP`.
+func setFifoPriority(prio: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_rt_set_fifo_priority(prio)
+}
+
+/// Pins the calling real-time thread to a specific CPU core or affinity domain (`0..63`).
+///
+/// # Parameters
+/// - `cpu`: Zero-based CPU index (`0..63`).
+///
+/// # Returns
+/// - **Linux**: `0` when `pthread_setaffinity_np` binds the core, `-22` (`-EINVAL`) on invalid index, or `-errno`.
+/// - **macOS**: `0` only on Intel Macs when `THREAD_AFFINITY_POLICY` succeeds; always returns `-ENOTSUP` (`-45`) on Apple Silicon where XNU forbids core pinning.
+/// - **Windows**: `0` when `SetThreadAffinityMask` succeeds, `-22` on invalid index, or `-ENOTSUP`.
+func pinCpu(cpu: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_rt_pin_cpu(cpu)
+}

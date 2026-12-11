@@ -16,14 +16,20 @@ fn sha256(msg: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
-    let mut data = msg.to_vec();
+    let mut stack = [0u8; 512];
+    let total_len = (msg.len() + 9 + 63) & !63;
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if total_len <= stack.len() {
+        &mut stack[..total_len]
+    } else {
+        heap.resize(total_len, 0u8);
+        &mut heap[..total_len]
+    };
+    buf[..msg.len()].copy_from_slice(msg);
+    buf[msg.len()] = 0x80;
     let bit_len = (msg.len() as u64) * 8;
-    data.push(0x80);
-    while (data.len() % 64) != 56 {
-        data.push(0);
-    }
-    data.extend_from_slice(&bit_len.to_be_bytes());
-    for blk in data.chunks_exact(64) {
+    buf[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
+    for blk in buf.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
@@ -92,7 +98,7 @@ fn main() {
     let hdr = br#"{"alg":"HS256","typ":"JWT"}"#;
     let pay = br#"{"sub":"u1","role":"admin","exp":4102444800}"#;
     let key = b"bench-hmac-secret-key-2026";
-    let iters = 10000usize;
+    let iters = 400000usize;
     let t0 = Instant::now();
     let mut acc = 0i64;
     for _ in 0..iters {

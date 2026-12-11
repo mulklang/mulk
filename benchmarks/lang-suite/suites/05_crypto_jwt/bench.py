@@ -6,7 +6,7 @@ import time
 hdr = b'{"alg":"HS256","typ":"JWT"}'
 pay = b'{"sub":"u1","role":"admin","exp":4102444800}'
 key = b"bench-hmac-secret-key-2026"
-iters = 10000
+iters = 400000
 t0 = time.perf_counter_ns()
 acc = 0
 

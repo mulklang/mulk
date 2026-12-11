@@ -1,0 +1,656 @@
+//! `compiler.cproto` — Reads `import c "..."` headers and records the return type of every C function they declare.
+//!
+//! Port of `stage0/ast/src/c_proto.rs` (`extract_c_header_prototypes` / `extract_local_c_includes`) and of the
+//! header search in `stage0/codegen/src/lib.rs`, so the stage-2 C backend types `import c` results exactly
+//! like stage 0 (`uint64_t` → `u64`, `const char*` → `str`, `bool` → `bool`, …) instead of defaulting to `f64`.
+//! Unknown or opaque returns (typedefs, struct pointers, `void`) are left out, and callers keep their old default.
+module compiler.cproto
+
+import compiler.sema.{SemaCtx, appendSidSema}
+import compiler.loader.{readSourceUnbounded, joinPathStage2, pathParentDir}
+import std.fs.file.{fileExists, isDir}
+import std.core.str.{strLen, strEq, strStartsWith}
+import std.core.env.{envString}
+
+/// Returns `true` for C keywords that look like a call when followed by `(` (`if`, `sizeof`, `struct`, …).
+func isCStmtOrAttrKwCp(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(s, "if") || strEq(s, "for") || strEq(s, "while") || strEq(s, "switch") || strEq(s, "return") || strEq(s, "sizeof") || strEq(s, "typeof") || strEq(s, "__typeof__") || strEq(s, "defined") || strEq(s, "_Static_assert") || strEq(s, "__attribute__") || strEq(s, "__declspec") || strEq(s, "__asm__") || strEq(s, "_Alignas") || strEq(s, "static") || strEq(s, "inline") || strEq(s, "__inline") || strEq(s, "__inline__") || strEq(s, "__forceinline") || strEq(s, "extern") || strEq(s, "const") || strEq(s, "volatile") || strEq(s, "restrict") || strEq(s, "__restrict") || strEq(s, "__restrict__") || strEq(s, "struct") || strEq(s, "enum") || strEq(s, "union") || strEq(s, "typedef")
+}
+
+/// Returns `true` for attribute-like keywords whose parenthesised argument is skipped (`__attribute__((...))`).
+func isAttrWithParensCp(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(s, "__attribute__") || strEq(s, "__declspec") || strEq(s, "__typeof__") || strEq(s, "typeof") || strEq(s, "_Alignas") || strEq(s, "__asm__")
+}
+
+/// Returns `true` for qualifiers, linkage keywords and `MULK_*` macros that do not change a return type.
+func isCQualifierCp(s: str) -> bool
+    memory: heap
+    allow: []
+{
+    if strEq(s, "static") || strEq(s, "inline") || strEq(s, "__inline") || strEq(s, "__inline__") || strEq(s, "__forceinline") || strEq(s, "extern") || strEq(s, "const") || strEq(s, "volatile") || strEq(s, "restrict") || strEq(s, "__restrict") || strEq(s, "__restrict__") || strEq(s, "__extension__") {
+        return true
+    }
+    if !strStartsWith(s, "MULK_") {
+        return false
+    }
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    var allOk = true
+    var i: i64 = 0
+    while i < bs.len() {
+        let b = bs.get(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            allOk = false
+            break
+        }
+        i = i + 1
+    }
+    return allOk
+}
+
+/// Returns `true` if byte `b` can start a C identifier (`[A-Za-z_]`).
+func isIdentStartCp(b: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// Returns `true` if byte `b` can continue a C identifier (`[A-Za-z0-9_]`).
+func isIdentCharCp(b: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    return isIdentStartCp(b) || (b >= 48 && b <= 57)
+}
+
+/// Returns `true` for ASCII whitespace (space, tab, newline, CR, VT, FF).
+func isSpaceCp(b: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+/// Maps the non-pointer, unqualified C type words `t` (space-joined) to a Mulk type name in `out`; `false` if unknown.
+func mapCScalarCp(t: str, edit out: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    if strEq(t, "bool") || strEq(t, "_Bool") {
+        let _1 = out.add("bool")
+        return true
+    }
+    if strEq(t, "double") || strEq(t, "long double") {
+        let _1 = out.add("f64")
+        return true
+    }
+    if strEq(t, "float") {
+        let _1 = out.add("f32")
+        return true
+    }
+    if strEq(t, "MulkSealed") {
+        let _1 = out.add("Sealed<f64>")
+        return true
+    }
+    if strEq(t, "int64_t") || strEq(t, "int_least64_t") || strEq(t, "int_fast64_t") || strEq(t, "ssize_t") || strEq(t, "ptrdiff_t") || strEq(t, "intptr_t") || strEq(t, "intmax_t") || strEq(t, "long") || strEq(t, "long int") || strEq(t, "signed long") || strEq(t, "signed long int") || strEq(t, "long long") || strEq(t, "long long int") || strEq(t, "signed long long") || strEq(t, "signed long long int") {
+        let _1 = out.add("i64")
+        return true
+    }
+    if strEq(t, "uint64_t") || strEq(t, "uint_least64_t") || strEq(t, "uint_fast64_t") || strEq(t, "size_t") || strEq(t, "uintptr_t") || strEq(t, "uintmax_t") || strEq(t, "unsigned long") || strEq(t, "unsigned long int") || strEq(t, "unsigned long long") || strEq(t, "unsigned long long int") {
+        let _1 = out.add("u64")
+        return true
+    }
+    if strEq(t, "int32_t") || strEq(t, "int_least32_t") || strEq(t, "int_fast32_t") || strEq(t, "int") || strEq(t, "signed") || strEq(t, "signed int") {
+        let _1 = out.add("i32")
+        return true
+    }
+    if strEq(t, "uint32_t") || strEq(t, "uint_least32_t") || strEq(t, "uint_fast32_t") || strEq(t, "unsigned") || strEq(t, "unsigned int") {
+        let _1 = out.add("u32")
+        return true
+    }
+    if strEq(t, "int16_t") || strEq(t, "int_least16_t") || strEq(t, "int_fast16_t") || strEq(t, "short") || strEq(t, "short int") || strEq(t, "signed short") || strEq(t, "signed short int") {
+        let _1 = out.add("i16")
+        return true
+    }
+    if strEq(t, "uint16_t") || strEq(t, "uint_least16_t") || strEq(t, "uint_fast16_t") || strEq(t, "unsigned short") || strEq(t, "unsigned short int") {
+        let _1 = out.add("u16")
+        return true
+    }
+    if strEq(t, "int8_t") || strEq(t, "int_least8_t") || strEq(t, "int_fast8_t") || strEq(t, "signed char") {
+        let _1 = out.add("i8")
+        return true
+    }
+    if strEq(t, "uint8_t") || strEq(t, "uint_least8_t") || strEq(t, "uint_fast8_t") || strEq(t, "unsigned char") {
+        let _1 = out.add("u8")
+        return true
+    }
+    return false
+}
+
+/// Classifies the space-separated return-type tokens `toks` (declaration minus its name) into a Mulk type in `out`.
+///
+/// Returns `false` for `void`, typedefs, struct/other pointers, and anything else stage 0 also leaves untyped.
+func classifyCRetCp(toks: str, edit out: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    var tok = Text.new()
+    var nonPtr = Text.new()
+    always {
+        bs.free()
+        tok.free()
+        nonPtr.free()
+    }
+    bs.addStr(toks)
+    var stars: i64 = 0
+    var words: i64 = 0
+    var isTypedef = false
+    var i: i64 = 0
+    while i <= bs.len() {
+        var b: i64 = 32
+        if i < bs.len() {
+            b = bs.get(i)
+        }
+        if b == 32 {
+            if tok.len() > 0 {
+                let t = tok.asStr()
+                if strEq(t, "typedef") {
+                    isTypedef = true
+                    break
+                }
+                if strEq(t, "*") {
+                    stars = stars + 1
+                } else {
+                    if !isCQualifierCp(t) {
+                        if words > 0 {
+                            let _s = nonPtr.add(" ")
+                        }
+                        let _w = nonPtr.add(t)
+                        words = words + 1
+                    }
+                }
+                tok.clear()
+            }
+        } else {
+            let _a = tok.addByte(b)
+        }
+        i = i + 1
+    }
+    if isTypedef || stars + words == 0 {
+        return false
+    }
+    if stars > 0 {
+        if stars == 1 && strEq(nonPtr.asStr(), "char") {
+            let _1 = out.add("str")
+            return true
+        }
+        return false
+    }
+    return mapCScalarCp(nonPtr.asStr(), edit out)
+}
+
+/// Copies bytes `[start, end)` of `src` into `out`.
+func copyRangeCp(read src: TextBuf, start: i64, end: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var i = start
+    while i < end {
+        let _a = out.addByte(src.byteAt(i))
+        i = i + 1
+    }
+    return 0
+}
+
+/// Records `name\ttype\n` in `out` unless `name` already has a type (first typed declaration wins, as in stage 0).
+func recordCProtoCp(name: str, ty: str, edit seen: Set<str>, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if seen.has(name) {
+        return 0
+    }
+    let _s = seen.add(name)
+    let _1 = out.add(name)
+    let _2 = out.add("\t")
+    let _3 = out.add(ty)
+    let _4 = out.add("\n")
+    return 0
+}
+
+/// Scans C header text `src` for function declarations/definitions at file scope and records typed ones.
+func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var toks = Text.new()
+    var line = Text.new()
+    var word = Text.new()
+    var name = Text.new()
+    var prefix = Text.new()
+    var ty = Text.new()
+    var condStack: List<i64> = List.new()
+    always {
+        toks.free()
+        line.free()
+        word.free()
+        name.free()
+        prefix.free()
+        ty.free()
+        let _c = condStack.free()
+    }
+    let n = src.len()
+    var i: i64 = 0
+    var braceDepth: i64 = 0
+    var parenDepth: i64 = 0
+    var lastStart: i64 = 0
+    var hasTypedef = false
+    while i < n {
+        let b = src.byteAt(i)
+        // `// ...` comment
+        if b == 47 && i + 1 < n && src.byteAt(i + 1) == 47 {
+            while i < n && src.byteAt(i) != 10 {
+                i = i + 1
+            }
+            continue
+        }
+        // `/* ... */` comment
+        if b == 47 && i + 1 < n && src.byteAt(i + 1) == 42 {
+            i = i + 2
+            while i + 1 < n && !(src.byteAt(i) == 42 && src.byteAt(i + 1) == 47) {
+                i = i + 1
+            }
+            i = i + 2
+            if i > n {
+                i = n
+            }
+            continue
+        }
+        // String / char literal
+        if b == 34 || b == 39 {
+            let quote = b
+            i = i + 1
+            while i < n {
+                let c = src.byteAt(i)
+                if c == 92 {
+                    i = i + 2
+                    continue
+                }
+                if c == quote {
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            if i > n {
+                i = n
+            }
+            toks.clear()
+            hasTypedef = false
+            continue
+        }
+        // Preprocessor line
+        if b == 35 {
+            var ls = i + 1
+            while i < n && src.byteAt(i) != 10 {
+                i = i + 1
+            }
+            while ls < i && (src.byteAt(ls) == 32 || src.byteAt(ls) == 9) {
+                ls = ls + 1
+            }
+            word.clear()
+            var we = ls
+            while we < i && isIdentCharCp(src.byteAt(we)) {
+                let _w = word.addByte(src.byteAt(we))
+                we = we + 1
+            }
+            let d = word.asStr()
+            if strEq(d, "if") || strEq(d, "ifdef") || strEq(d, "ifndef") {
+                let _p1 = condStack.add(braceDepth)
+                let _p2 = condStack.add(parenDepth)
+            } else {
+                if strStartsWith(d, "elif") || strEq(d, "else") {
+                    let cn = condStack.len()
+                    if cn >= 2 {
+                        braceDepth = condStack.get(cn - 2)
+                        parenDepth = condStack.get(cn - 1)
+                    }
+                } else {
+                    if strEq(d, "endif") && condStack.len() >= 2 {
+                        let _q1 = condStack.pop()
+                        let _q2 = condStack.pop()
+                    }
+                }
+            }
+            toks.clear()
+            hasTypedef = false
+            continue
+        }
+        if b == 123 {
+            braceDepth = braceDepth + 1
+            toks.clear()
+            hasTypedef = false
+            i = i + 1
+            continue
+        }
+        if b == 125 {
+            if braceDepth > 0 {
+                braceDepth = braceDepth - 1
+            }
+            toks.clear()
+            hasTypedef = false
+            i = i + 1
+            continue
+        }
+        if isIdentStartCp(b) {
+            let start = i
+            i = i + 1
+            while i < n && isIdentCharCp(src.byteAt(i)) {
+                i = i + 1
+            }
+            if braceDepth == 0 && parenDepth == 0 {
+                word.clear()
+                let _cw = copyRangeCp(src, start, i, edit word)
+                if isAttrWithParensCp(word.asStr()) {
+                    while i < n && isSpaceCp(src.byteAt(i)) {
+                        i = i + 1
+                    }
+                    if i < n && src.byteAt(i) == 40 {
+                        var depth: i64 = 0
+                        while i < n {
+                            let c = src.byteAt(i)
+                            if c == 40 {
+                                depth = depth + 1
+                            } else {
+                                if c == 41 {
+                                    depth = depth - 1
+                                    if depth <= 0 {
+                                        i = i + 1
+                                        break
+                                    }
+                                }
+                            }
+                            i = i + 1
+                        }
+                    }
+                    continue
+                }
+                if strEq(word.asStr(), "typedef") {
+                    hasTypedef = true
+                }
+                if toks.len() > 0 {
+                    let _sp = toks.add(" ")
+                }
+                lastStart = toks.len()
+                let _tw = toks.add(word.asStr())
+            }
+            continue
+        }
+        if braceDepth == 0 && parenDepth == 0 && b == 42 {
+            if toks.len() > 0 {
+                let _sp = toks.add(" ")
+            }
+            lastStart = toks.len()
+            let _ts = toks.add("*")
+            i = i + 1
+            continue
+        }
+        if b == 40 {
+            if braceDepth == 0 && parenDepth == 0 {
+                if !hasTypedef && toks.len() > 0 {
+                    name.clear()
+                    prefix.clear()
+                    let _cn = copyRangeCp(toks, lastStart, toks.len(), edit name)
+                    let nm = name.asStr()
+                    if !isCStmtOrAttrKwCp(nm) && !strEq(nm, "*") && !strStartsWith(nm, "MULK_") {
+                        if lastStart > 0 {
+                            let _cp = copyRangeCp(toks, 0, lastStart - 1, edit prefix)
+                        }
+                        ty.clear()
+                        if classifyCRetCp(prefix.asStr(), edit ty) {
+                            let _r = recordCProtoCp(nm, ty.asStr(), edit seen, edit out)
+                        }
+                    }
+                }
+                toks.clear()
+                hasTypedef = false
+            }
+            parenDepth = parenDepth + 1
+            i = i + 1
+            continue
+        }
+        if b == 41 {
+            if parenDepth > 0 {
+                parenDepth = parenDepth - 1
+            }
+            toks.clear()
+            hasTypedef = false
+            i = i + 1
+            continue
+        }
+        if b == 59 || b == 44 || b == 61 {
+            if parenDepth == 0 {
+                toks.clear()
+                hasTypedef = false
+            }
+        } else {
+            if !isSpaceCp(b) && parenDepth == 0 {
+                toks.clear()
+                hasTypedef = false
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/// Appends every quoted `#include "..."` path in `src` to `out`, one per line.
+func extractLocalIncludesCp(read src: TextBuf, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let n = src.len()
+    var i: i64 = 0
+    while i < n {
+        // Start of a line: skip indentation, then expect `#`, optional spaces, `include`, spaces, `"`.
+        var j = i
+        while j < n && (src.byteAt(j) == 32 || src.byteAt(j) == 9) {
+            j = j + 1
+        }
+        if j < n && src.byteAt(j) == 35 {
+            j = j + 1
+            while j < n && (src.byteAt(j) == 32 || src.byteAt(j) == 9) {
+                j = j + 1
+            }
+            if j + 7 <= n && src.byteAt(j) == 105 && src.byteAt(j + 1) == 110 && src.byteAt(j + 2) == 99 && src.byteAt(j + 3) == 108 && src.byteAt(j + 4) == 117 && src.byteAt(j + 5) == 100 && src.byteAt(j + 6) == 101 {
+                j = j + 7
+                while j < n && (src.byteAt(j) == 32 || src.byteAt(j) == 9) {
+                    j = j + 1
+                }
+                if j < n && src.byteAt(j) == 34 {
+                    j = j + 1
+                    let s = j
+                    while j < n && src.byteAt(j) != 34 && src.byteAt(j) != 10 {
+                        j = j + 1
+                    }
+                    if j < n && src.byteAt(j) == 34 && j > s {
+                        let _c = copyRangeCp(src, s, j, edit out)
+                        let _nl = out.add("\n")
+                    }
+                }
+            }
+        }
+        while i < n && src.byteAt(i) != 10 {
+            i = i + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/// Returns `true` if `path` names an existing regular file.
+func isFileCp(path: str) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    return strLen(path) > 0 && fileExists(path) && !isDir(path)
+}
+
+/// Copies line `idx` (0-based) of newline-separated `list` into `out`; returns `false` past the end.
+func nthLineCp(list: str, idx: i64, edit out: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    out.clear()
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(list)
+    var cur: i64 = 0
+    var ended = false
+    var i: i64 = 0
+    while i < bs.len() {
+        let b = bs.get(i)
+        if b == 10 {
+            if cur == idx {
+                ended = true
+                break
+            }
+            cur = cur + 1
+        } else {
+            if cur == idx {
+                let _a = out.addByte(b)
+            }
+        }
+        i = i + 1
+    }
+    return ended || (cur == idx && out.len() > 0)
+}
+
+/// Reads header `path`, follows its local `#include "..."` files first (depth ≤ 16), then records its prototypes.
+func collectHeaderFileCp(path: str, roots: str, depth: i64, edit visited: Set<str>, edit seen: Set<str>, edit out: TextBuf) -> i64
+    memory: heap
+    allow: [fs]
+{
+    if depth > 16 || visited.has(path) {
+        return 0
+    }
+    let _v = visited.add(path)
+    var src = readSourceUnbounded(path)
+    var incs = Text.new()
+    var inc = Text.new()
+    var root = Text.new()
+    var parent = pathParentDir(path)
+    always {
+        src.free()
+        incs.free()
+        inc.free()
+        root.free()
+        parent.free()
+    }
+    if src.len() == 0 {
+        return 0
+    }
+    let _ei = extractLocalIncludesCp(src, edit incs)
+    var k: i64 = 0
+    while nthLineCp(incs.asStr(), k, edit inc) {
+        var c1 = joinPathStage2(parent.asStr(), inc.asStr())
+        if isFileCp(c1.asStr()) {
+            let _r1 = collectHeaderFileCp(c1.asStr(), roots, depth + 1, edit visited, edit seen, edit out)
+        } else {
+            var r: i64 = 0
+            while nthLineCp(roots, r, edit root) {
+                var c2 = joinPathStage2(root.asStr(), inc.asStr())
+                let found = isFileCp(c2.asStr())
+                if found {
+                    let _r2 = collectHeaderFileCp(c2.asStr(), roots, depth + 1, edit visited, edit seen, edit out)
+                }
+                c2.free()
+                if found {
+                    break
+                }
+                r = r + 1
+            }
+        }
+        c1.free()
+        k = k + 1
+    }
+    let _ex = extractCProtosCp(src, edit seen, edit out)
+    return 0
+}
+
+/// Collects return types for every C function declared by the program's `import c "..."` headers.
+///
+/// Writes one `name\ttype\n` line per typed function into `out` (Mulk type names: `i64`, `u64`, `i32`, `bool`,
+/// `str`, `f64`, `Sealed<f64>`, …). Headers are searched as given, then next to `entryPath`, in the working
+/// directory, under `std/`, and under `$MULK_STD` and its parent — the same order as stage 0.
+func collectCHeaderRetTypesStage2(read st: SemaCtx, entryPath: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: [fs, env]
+{
+    var roots = Text.new()
+    var hdr = Text.new()
+    var root = Text.new()
+    var visited: Set<str> = Set.new()
+    var seen: Set<str> = Set.new()
+    var entryDir = pathParentDir(entryPath)
+    always {
+        roots.free()
+        hdr.free()
+        root.free()
+        entryDir.free()
+        visited.free()
+        seen.free()
+    }
+    let _r1 = roots.add(entryDir.asStr())
+    let _r2 = roots.add("\n.\nstd\n")
+    let ms = envString("MULK_STD", "")
+    if strLen(ms) > 0 {
+        let _r3 = roots.add(ms)
+        let _r4 = roots.add("\n")
+        var msParent = pathParentDir(ms)
+        let _r5 = roots.add(msParent.asStr())
+        let _r6 = roots.add("\n")
+        msParent.free()
+    }
+    var i: i64 = 0
+    while i < st.impCHdrSid.len() {
+        let sid = st.impCHdrSid.get(i)
+        if sid >= 0 {
+            hdr.clear()
+            let _h = appendSidSema(st, sid, edit hdr)
+            if isFileCp(hdr.asStr()) {
+                let _c = collectHeaderFileCp(hdr.asStr(), roots.asStr(), 0, edit visited, edit seen, edit out)
+            } else {
+                var r: i64 = 0
+                while nthLineCp(roots.asStr(), r, edit root) {
+                    var cand = joinPathStage2(root.asStr(), hdr.asStr())
+                    let found = isFileCp(cand.asStr())
+                    if found {
+                        let _c2 = collectHeaderFileCp(cand.asStr(), roots.asStr(), 0, edit visited, edit seen, edit out)
+                    }
+                    cand.free()
+                    if found {
+                        break
+                    }
+                    r = r + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}

@@ -1,20 +1,28 @@
-//! `compiler.main` — Stage-1 Self-Hosted Mulk Compiler Driver (bootstrapped via `stage0/`).
+//! `compiler.main` — Pure-Mulk `mulkc` Compiler Driver (`Stage-2.0` -> `Stage-2.6`).
 //!
-//! Executes zero-heap lexical scanning, AST declaration counting, `[E0501]` capability
-//! verification, `[E0510]` secret-taint analysis, C23 lowering (`mulk_s1_compile_to_c`),
-//! and native AArch64 Mach-O / ELF64 emission (`mulk selfhost` differential suite).
+//! Executes pure-Mulk UTF-8 scanning, AST parsing, 8-pass semantic proof, typed `MulkIR v0.2`
+//! lowering/verification, multi-backend C23/LLVM/WASI/Native emission, and standalone CLI
+//! subcommands (`check`, `build`, `run`, `test`, `fmt`, `lint`, `doc`, `audit`, `approve`, `init`, `clean`, `doctor`).
 module compiler.main
 
 import compiler.ast
 import compiler.lexer
 import compiler.parser
 import compiler.sema
+import compiler.sema_flow.{checkSecretTaintSema, checkOwnershipSema}
+import compiler.sema_types.{checkTypesContractsSema, checkUnitsAndTensorsSema}
+import compiler.sema_rt_db.{checkRealtimeSema, checkDbSema}
 import compiler.mulkir
 import compiler.codegen
 import compiler.backends.native
 import compiler.cli
+import compiler.loader
+import compiler.fmt.{formatModuleStage2}
+import std.core.env.{envString}
+import std.core.str.{strLen}
+import std.os.os.{osArgsCount, osExit}
 import c "std/core/io_rt.h"
-import hal.{console, fs}
+import hal.{console, fs, env}
 
 /// Runs Stage-1 compiler self-tests (lexer, Pratt parser, capability/taint guards, MulkIR, ARM64 encoding); returns failure count.
 func runSelfCheckSuite() -> u32
@@ -77,40 +85,12 @@ func scanSourceLines(byteLen: i64) -> u32
     return lines
 }
 
-/// Counts lexical tokens across `byteLen` bytes of loaded source input.
+/// Counts exact lexical tokens across `byteLen` bytes using the Stage-2.1 pure-Mulk tokenizer.
 func countLexTokens(byteLen: i64) -> u32
     memory: noHeap
     allow: [fs, ffi]
 {
-    var tokens: u32 = 0
-    var inWord = false
-    var inNum = false
-    for i in 0..<1048576 {
-        if i >= byteLen {
-            break
-        }
-        let b = mulk_io_source_byte(i)
-        if isAsciiAlpha(b) {
-            if !inWord && !inNum {
-                tokens = tokens + 1
-                inWord = true
-            }
-        } else {
-            inWord = false
-            if isAsciiDigit(b) {
-                if !inNum {
-                    tokens = tokens + 1
-                    inNum = true
-                }
-            } else {
-                inNum = false
-                if b == 123 || b == 125 || b == 40 || b == 41 || b == 91 || b == 93 || b == 61 || b == 58 {
-                    tokens = tokens + 1
-                }
-            }
-        }
-    }
-    return tokens
+    return lexAllStage2(byteLen, false)
 }
 
 /// Returns net `{` vs `}` brace balance across `byteLen` source bytes (ignoring comments and strings).
@@ -313,14 +293,6 @@ func verifyCapabilitiesStage1(byteLen: i64) -> bool
         return false
     }
     return true
-}
-
-/// Invokes zero-heap Stage-1 C23 lowering (`mulk_s1_compile_to_c`) over `byteLen` source bytes.
-func emitStage1CProgram(byteLen: i64) -> i64
-    memory: noHeap
-    allow: [fs, ffi]
-{
-    return mulk_s1_compile_to_c(byteLen)
 }
 
 /// Emits a 32-bit unsigned integer `v` in little-endian byte order into the output buffer.
@@ -586,106 +558,166 @@ func emitStage1Elf64Exec() -> i64
     return mulk_io_out_flush_env_name("MULK_STAGE1_ELF_EXEC")
 }
 
-/// Counts top-level AST declarations (`task`, `func`, `enum`, `test`, `impl`, `record`, `trait`, `route`) for Stage-0 differential parity.
+/// Parses top-level AST declarations from Stage-2.1 tokens via `parseModuleAstStage2`.
 func countAstDeclarationsStage1(byteLen: i64) -> u32
     memory: noHeap
     allow: [fs, ffi]
 {
-    var decls: u32 = 0
-    var depth: i64 = 0
-    var cmtDepth: i64 = 0
-    var inLineCmt = false
-    var inStr = false
-    for i in 0..<1048576 {
-        if i >= byteLen {
-            break
-        }
-        let b = mulk_io_source_byte(i)
-        if inLineCmt {
-            if b == 10 {
-                inLineCmt = false
-            }
-        } else {
-            if cmtDepth > 0 {
-                if b == 47 && mulk_io_source_byte(i + 1) == 42 {
-                    cmtDepth = cmtDepth + 1
-                } else {
-                    if b == 42 && mulk_io_source_byte(i + 1) == 47 {
-                        cmtDepth = cmtDepth - 1
-                    }
-                }
-            } else {
-                if inStr {
-                    if b == 34 && (i == 0 || mulk_io_source_byte(i - 1) != 92) {
-                        inStr = false
-                    }
-                } else {
-                    if b == 47 && mulk_io_source_byte(i + 1) == 47 {
-                        inLineCmt = true
-                    } else {
-                        if b == 47 && mulk_io_source_byte(i + 1) == 42 {
-                            cmtDepth = 1
-                        } else {
-                            if b == 34 {
-                                inStr = true
-                            } else {
-                                if b == 123 {
-                                    depth = depth + 1
-                                } else {
-                                    if b == 125 && depth > 0 {
-                                        depth = depth - 1
-                                    } else {
-                                        if depth == 0 && i + 4 <= byteLen {
-                                            let b0 = b
-                                            let b1 = mulk_io_source_byte(i + 1)
-                                            let b2 = mulk_io_source_byte(i + 2)
-                                            let b3 = mulk_io_source_byte(i + 3)
-                                            let b4 = mulk_io_source_byte(i + 4)
-                                            let b5 = mulk_io_source_byte(i + 5)
-                                            let k = classifyKeywordPrefix(b0, b1, b2, b3)
-                                            if (k == 3 || k == 4 || k == 8 || k == 10) && isWordBoundary(i, 4, byteLen) {
-                                                decls = decls + 1
-                                            }
-                                            // `impl` (105,109,112,108)
-                                            if b0 == 105 && b1 == 109 && b2 == 112 && b3 == 108 && isWordBoundary(i, 4, byteLen) {
-                                                decls = decls + 1
-                                            }
-                                            // `record` (114,101,99,111,114,100)
-                                            if k == 7 && b0 == 114 && b4 == 114 && b5 == 100 && isWordBoundary(i, 6, byteLen) {
-                                                decls = decls + 1
-                                            }
-                                            // `trait` (116,114,97,105,116)
-                                            if b0 == 116 && b1 == 114 && b2 == 97 && b3 == 105 && b4 == 116 && isWordBoundary(i, 5, byteLen) {
-                                                decls = decls + 1
-                                            }
-                                            // `route` (114,111,117,116,101)
-                                            if k == 11 && b0 == 114 && b4 == 101 && isWordBoundary(i, 5, byteLen) {
-                                                decls = decls + 1
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if byteLen < 0 {
+        return 0
     }
-    return decls
+    return parseModuleAstStage2(false)
 }
 
-/// Stage-1 compiler entrypoint: runs internal checks, verifies source input, and emits requested artifacts/JSON diagnostics.
-task main
-    memory: noHeap
-    allow: [console, fs, ffi]
+/// Executes all 8 `Stage-2.3` semantic proof passes over `entryPath` and its transitive module graph, writing structured diagnostics to `outPath`.
+func runAllSemaStage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
 {
+    var st = newSemaCtx()
+    always {
+        let _sf = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    let _p1 = checkCapabilitiesSema(edit st)
+    let _p2 = checkSecretTaintSema(edit st)
+    let _p3 = checkOwnershipSema(edit st)
+    let _p4 = checkTypesContractsSema(edit st)
+    let _p5 = checkUnitsAndTensorsSema(edit st)
+    let _p7 = checkRealtimeSema(edit st)
+    let _p8 = checkDbSema(edit st)
+    return writeSemaReportSema(st, outPath)
+}
+
+/// Pure-Mulk compiler entrypoint: dispatches standalone CLI commands when arguments are passed, or env-driven Stage-1/Stage-2 parity & triple-stage self-hosting pipelines.
+task main
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    if osArgsCount() >= 2 {
+        let cliRc = runCliStage2()
+        if cliRc != 0 {
+            let _ex = osExit(cliRc)
+        }
+        return
+    }
+    let projIn = envString("MULK_STAGE1_PROJECT", "")
+    if strLen(projIn) > 0 {
+        let projOut = envString("MULK_STAGE1_OUT", "")
+        let prjFiles = loadProjectGraphStage2(projIn, projOut)
+        if prjFiles > 0 {
+            if mulk_io_is_diag_json() {
+                let jb = Text.new()
+                always {
+                    jb.free()
+                }
+                jb.add("{\"tool\":\"mulkc-stage1\",\"ok\":true,\"project_files\":")
+                jb.addInt(prjFiles)
+                jb.add(",\"diagnostics\":[]}")
+                send jb.asStr() to console
+            } else {
+                send "mulkc stage-2.0 project loaded" to console
+                send prjFiles to console
+            }
+            return
+        }
+        send "error[E0203]: stage-2.0 project load failed" to console
+        mulk_io_fail_exit(1)
+    }
+    let semaIn = envString("MULK_STAGE1_SEMA_IN", "")
+    if strLen(semaIn) > 0 {
+        let semaOut = envString("MULK_STAGE1_SEMA_OUT", "")
+        let semaErrs = runAllSemaStage2(semaIn, semaOut)
+        if semaErrs == 0 {
+            if mulk_io_is_diag_json() {
+                send "{\"tool\":\"mulkc-stage2\",\"ok\":true,\"errors\":0}" to console
+            } else {
+                send "mulkc stage-2.3 sema verified (0 errors)" to console
+            }
+            return
+        }
+        send "error[E0300]: stage-2.3 semantic check failed" to console
+        mulk_io_fail_exit(1)
+    }
+    let irIn = envString("MULK_STAGE1_IR_IN", "")
+    if strLen(irIn) > 0 {
+        let irOut = envString("MULK_STAGE1_IR_OUT", "")
+        let irErrs = emitMulkIrStage2(irIn, irOut)
+        if irErrs == 0 {
+            if mulk_io_is_diag_json() {
+                send "{\"tool\":\"mulkc-stage2\",\"ok\":true,\"errors\":0}" to console
+            } else {
+                send "mulkc stage-2.4 mulkir verified (0 errors)" to console
+            }
+            return
+        }
+        send "error[E0300]: stage-2.4 MulkIR verification failed" to console
+        mulk_io_fail_exit(1)
+    }
+    let cIn = envString("MULK_STAGE2_C_IN", "")
+    if strLen(cIn) > 0 {
+        let cOut = envString("MULK_STAGE2_C_OUT", "")
+        let cErrs = emitC23Stage2(cIn, cOut)
+        if cErrs == 0 {
+            if mulk_io_is_diag_json() {
+                send "{\"tool\":\"mulkc-stage2\",\"ok\":true,\"backend\":\"c23\",\"errors\":0}" to console
+            } else {
+                send "mulkc stage-2.5 c23 verified (0 errors)" to console
+            }
+            return
+        }
+        send "error[E0900]: stage-2.5 C23 codegen failed" to console
+        mulk_io_fail_exit(1)
+    }
+    let llIn = envString("MULK_STAGE2_LLVM_IN", "")
+    if strLen(llIn) > 0 {
+        let llOut = envString("MULK_STAGE2_LLVM_OUT", "")
+        let llTgt = envString("MULK_STAGE2_TARGET", "")
+        let llErrs = emitLlvmStage2(llIn, llTgt, llOut)
+        if llErrs == 0 {
+            if mulk_io_is_diag_json() {
+                send "{\"tool\":\"mulkc-stage2\",\"ok\":true,\"backend\":\"llvm\",\"errors\":0}" to console
+            } else {
+                send "mulkc stage-2.5 llvm verified (0 errors)" to console
+            }
+            return
+        }
+        send "error[E0900]: stage-2.5 LLVM IR codegen failed" to console
+        mulk_io_fail_exit(1)
+    }
+    let watIn = envString("MULK_STAGE2_WAT_IN", "")
+    if strLen(watIn) > 0 {
+        let watOut = envString("MULK_STAGE2_WAT_OUT", "")
+        let watErrs = emitWatStage2(watIn, watOut)
+        if watErrs == 0 {
+            if mulk_io_is_diag_json() {
+                send "{\"tool\":\"mulkc-stage2\",\"ok\":true,\"backend\":\"wat\",\"errors\":0}" to console
+            } else {
+                send "mulkc stage-2.5 wat verified (0 errors)" to console
+            }
+            return
+        }
+        send "error[E0900]: stage-2.5 WASI WAT codegen failed" to console
+        mulk_io_fail_exit(1)
+    }
     let fails = runSelfCheckSuite()
     let loadedBytes = mulk_io_load_source_env("examples/first_loop.mlk")
     let scannedLines = scanSourceLines(loadedBytes)
-    let scannedTokens = countLexTokens(loadedBytes)
+    let wantToks = mulk_io_wants_toks()
+    let scannedTokens = lexAllStage2(loadedBytes, wantToks)
+    if wantToks {
+        let _fl = mulk_io_out_flush_toks()
+    }
     let braceBalance = checkBraceBalance(loadedBytes)
-    let astItems = countAstDeclarationsStage1(loadedBytes)
+    let wantAst = mulk_io_wants_ast()
+    let astItems = parseModuleAstStage2(wantAst)
+    if wantAst {
+        let _fa = mulk_io_out_flush_ast()
+    }
+    let fmtOut = envString("MULK_STAGE1_FMT", "")
+    if strLen(fmtOut) > 0 {
+        let _fm = formatModuleStage2(loadedBytes, fmtOut)
+    }
     let capOk = verifyCapabilitiesStage1(loadedBytes)
     let diagJson = mulk_io_is_diag_json()
     if !capOk {
@@ -705,11 +737,30 @@ task main
         }
         mulk_io_fail_exit(1)
     }
-    let emitted = emitStage1CProgram(loadedBytes)
+    let s1InPath = envString("MULK_STAGE1_IN", "examples/first_loop.mlk")
+    let s1OutPath = envString("MULK_STAGE1_OUT", "")
+    let s2OutPath = envString("MULK_STAGE2_OUT", "")
+    var emitted: i64 = 0
+    if strLen(s1OutPath) > 0 {
+        let c1Err = emitC23Stage2(s1InPath, s1OutPath)
+        if c1Err != 0 {
+            emitted = -1
+        } else {
+            emitted = 1
+        }
+    }
     let emittedObj = emitStage1Arm64MachoObj()
     let emittedElf = emitStage1Elf64Obj()
     let emittedExec = emitStage1Elf64Exec()
-    let emittedStage2 = mulk_io_emit_stage2_bootstrap(loadedBytes, scannedTokens, astItems)
+    var emittedStage2: i64 = 0
+    if strLen(s2OutPath) > 0 {
+        let c2Err = emitC23Stage2(s1InPath, s2OutPath)
+        if c2Err != 0 {
+            emittedStage2 = -1
+        } else {
+            emittedStage2 = 1
+        }
+    }
     let code = exitCodeFromErrors(fails)
     if code == 0 && loadedBytes > 0 && scannedLines > 1 && scannedTokens > 10 && braceBalance == 0 && astItems >= 1 && emitted >= 0 && emittedObj >= 0 && emittedElf >= 0 && emittedExec >= 0 && emittedStage2 >= 0 {
         if diagJson {

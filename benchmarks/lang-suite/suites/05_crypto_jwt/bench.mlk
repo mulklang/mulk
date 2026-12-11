@@ -11,7 +11,7 @@ task main
 {
     let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
     let pay = "{\"sub\":\"u1\",\"role\":\"admin\",\"exp\":4102444800}"
-    let iters: i64 = 10000
+    let iters: i64 = 400000
     let t0 = monotonicNs()
     var acc: i64 = 0
     var i: i64 = 0

@@ -24,7 +24,9 @@ typedef struct MulkSqliteDb {
     int64_t sq3;
     int64_t st_insert;
     int64_t st_count;
+    int64_t st_count_tbl;
     int64_t st_find;
+    int64_t st_find_tbl;
     int64_t st_sum;
     char last_query_str[512];
 } MulkSqliteDb;
@@ -91,8 +93,11 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_open(const char* path) {
     db->sq3 = sq3;
     db->st_insert = -1;
     db->st_count = -1;
+    db->st_count_tbl = -1;
     db->st_find = -1;
+    db->st_find_tbl = -1;
     db->st_sum = -1;
+    (void)mulk_sq3_exec(sq3, "PRAGMA temp_store=MEMORY;");
     return (int64_t)(slot + 1);
 }
 
@@ -109,14 +114,7 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_insert_kv(
         if (db->st_insert < 0) return -1;
     }
     int64_t st = db->st_insert;
-    mulk_sq3_bind_str_static(st, 1, table ? table : "default");
-    mulk_sq3_bind_str_static(st, 2, key ? key : "");
-    mulk_sq3_bind_str_static(st, 3, val ? val : "");
-    mulk_sq3_bind_i64(st, 4, amount);
-    int64_t rc = mulk_sq3_step(st);
-    (void)mulk_sq3_reset(st);
-    if (rc < 0) return -1;
-    return 1;
+    return mulk_sq3_exec_kv_insert(st, table ? table : "default", key ? key : "", val ? val : "", amount);
 }
 
 MULK_SQ_UNUSED static inline int64_t mulk_sqlite_exec(int64_t handle, const char* sql) {
@@ -280,15 +278,27 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_update_versioned(
 MULK_SQ_UNUSED static inline int64_t mulk_sqlite_count_table(int64_t handle, const char* table) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
     if (!db) return -1;
-    if (db->st_count < 0) {
-        db->st_count = mulk_sq3_prepare_persistent(
-            db->sq3,
-            "SELECT COUNT(*) FROM _mulk_kv WHERE (?1 = '' OR tbl = ?1);"
-        );
-        if (db->st_count < 0) return -1;
+    int64_t st;
+    if (table && table[0]) {
+        if (db->st_count_tbl < 0) {
+            db->st_count_tbl = mulk_sq3_prepare_persistent(
+                db->sq3,
+                "SELECT COUNT(*) FROM _mulk_kv WHERE tbl = ?1;"
+            );
+            if (db->st_count_tbl < 0) return -1;
+        }
+        st = db->st_count_tbl;
+        mulk_sq3_bind_str_static(st, 1, table);
+    } else {
+        if (db->st_count < 0) {
+            db->st_count = mulk_sq3_prepare_persistent(
+                db->sq3,
+                "SELECT COUNT(*) FROM _mulk_kv;"
+            );
+            if (db->st_count < 0) return -1;
+        }
+        st = db->st_count;
     }
-    int64_t st = db->st_count;
-    mulk_sq3_bind_str_static(st, 1, table ? table : "");
     int64_t cnt = (mulk_sq3_step(st) == 1) ? mulk_sq3_col_i64(st, 0) : 0;
     (void)mulk_sq3_reset(st);
     return cnt;
@@ -314,21 +324,29 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_sum_table(int64_t handle, const
 MULK_SQ_UNUSED static inline const char* mulk_sqlite_find_val(int64_t handle, const char* table, const char* key) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
     if (!db || !key) return "";
-    if (db->st_find < 0) {
-        db->st_find = mulk_sq3_prepare_persistent(
-            db->sq3,
-            "SELECT col_val FROM _mulk_kv WHERE (?1 = '' OR tbl = ?1) AND col_key = ?2 ORDER BY rowid DESC LIMIT 1;"
-        );
-        if (db->st_find < 0) return "";
+    int64_t st;
+    const char* tbl_arg = NULL;
+    if (table && table[0]) {
+        if (db->st_find_tbl < 0) {
+            db->st_find_tbl = mulk_sq3_prepare_persistent(
+                db->sq3,
+                "SELECT col_val FROM _mulk_kv WHERE tbl = ?1 AND col_key = ?2 ORDER BY rowid DESC LIMIT 1;"
+            );
+            if (db->st_find_tbl < 0) return "";
+        }
+        st = db->st_find_tbl;
+        tbl_arg = table;
+    } else {
+        if (db->st_find < 0) {
+            db->st_find = mulk_sq3_prepare_persistent(
+                db->sq3,
+                "SELECT col_val FROM _mulk_kv WHERE col_key = ?1 ORDER BY rowid DESC LIMIT 1;"
+            );
+            if (db->st_find < 0) return "";
+        }
+        st = db->st_find;
     }
-    int64_t st = db->st_find;
-    mulk_sq3_bind_str_static(st, 1, table ? table : "");
-    mulk_sq3_bind_str_static(st, 2, key);
-    db->last_query_str[0] = '\0';
-    if (mulk_sq3_step(st) == 1) {
-        mulk_sq3_col_copy_str(st, 0, db->last_query_str, sizeof(db->last_query_str));
-    }
-    (void)mulk_sq3_reset(st);
+    mulk_sq3_exec_kv_find(st, tbl_arg, key, db->last_query_str, sizeof(db->last_query_str));
     return db->last_query_str;
 }
 
@@ -342,7 +360,9 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_close(int64_t handle) {
     if (!db) return 0;
     if (db->st_insert >= 0) { mulk_sq3_finish(db->st_insert); db->st_insert = -1; }
     if (db->st_count >= 0) { mulk_sq3_finish(db->st_count); db->st_count = -1; }
+    if (db->st_count_tbl >= 0) { mulk_sq3_finish(db->st_count_tbl); db->st_count_tbl = -1; }
     if (db->st_find >= 0) { mulk_sq3_finish(db->st_find); db->st_find = -1; }
+    if (db->st_find_tbl >= 0) { mulk_sq3_finish(db->st_find_tbl); db->st_find_tbl = -1; }
     if (db->st_sum >= 0) { mulk_sq3_finish(db->st_sum); db->st_sum = -1; }
     if (db->sq3 >= 0) mulk_sq3_close(db->sq3);
     db->open = false;

@@ -70,12 +70,17 @@ task main
     memory: heap
     allow: [console]
 {
-    let primes = countPrimes(250000)
+    var primes: i64 = 0
     var matAcc: f64 = 0.0
-    var rep: i64 = 0
-    while rep < 12 {
-        matAcc = matAcc + matmulTrace(160)
-        rep = rep + 1
+    var round: i64 = 0
+    while round < 24 {
+        primes = primes + countPrimes(250000 + round)
+        var rep: i64 = 0
+        while rep < 12 {
+            matAcc = matAcc + matmulTrace(160)
+            rep = rep + 1
+        }
+        round = round + 1
     }
     var check = primes
     if matAcc > 1000.0 {

@@ -8,7 +8,7 @@ try { fs.rmSync(p, { force: true }); } catch {}
 
 const t0 = process.hrtime.bigint();
 let acc = 0;
-for (let i = 0; i < 400; i++) {
+for (let i = 0; i < 2800; i++) {
   fs.writeFileSync(p, payload);
   const got = fs.readFileSync(p, "utf8");
   const dig = crypto.createHash("sha256").update(got).digest("hex");
@@ -18,5 +18,5 @@ for (let i = 0; i < 400; i++) {
 }
 const dt = Number(process.hrtime.bigint() - t0);
 try { fs.rmSync(p, { force: true }); } catch {}
-const ops = (400 * 1e9) / Math.max(dt, 1);
+const ops = (2800 * 1e9) / Math.max(dt, 1);
 console.log(`BENCH ns=${dt} val=${ops.toFixed(1)} unit=files/s sum=${acc}`);

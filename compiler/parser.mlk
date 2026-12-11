@@ -1,5 +1,8 @@
-//! `compiler.parser` — Stage-1 Pratt precedence tables, synchronization predicates, and keyword classification.
+//! `compiler.parser` — Self-hosted token-stream AST module parser, Pratt precedence tables, and recovery helpers (`Stage-2.2`).
 module compiler.parser
+
+import c "std/core/io_rt.h"
+import hal.{fs}
 
 /// Binary operator precedence tier classes.
 enum PrecedenceOp {
@@ -23,6 +26,36 @@ record ParseState {
     errorCount: u32
     /// Whether error recovery synchronization mode is active.
     panicMode: bool
+}
+
+/// Parsed declaration signature summary produced by `Stage-2.2c` header parsers.
+record SigAstSummary {
+    /// Token index of opening `{` for the declaration body.
+    bracePos: i64
+    /// Number of declared formal parameters.
+    params: i64
+    /// `1` if a return type annotation (`->`) is present, else `0`.
+    hasRet: i64
+    /// `1` if a typed error annotation (`throws(...)` or `or Err`) is present, else `0`.
+    hasThrows: i64
+}
+
+/// Iterative statement and expression AST summary for a parsed `{ ... }` block.
+record BodyAstSummary {
+    /// Token index immediately following the closing `}` of the block.
+    endPos: i64
+    /// Number of direct statements in the outer block (`Block.stmts.len()`).
+    topStmts: i64
+    /// Recursive count of all `Stmt` nodes across nested control flow, match blocks, and closures.
+    totalStmts: i64
+    /// Count of `match` expressions encountered in the block.
+    matches: i64
+    /// Total number of `match` arms across those `match` expressions.
+    arms: i64
+    /// Count of `fn(...)` and trailing `{ ... }` closure expressions in the block.
+    closures: i64
+    /// Count of syntax diagnostics recovered (`E0200`–`E0210`) inside the block.
+    errors: i64
 }
 
 /// Returns Pratt left binding power (`1..5`) for binary operator `opTag`, or `0` if non-binary.
@@ -125,4 +158,2173 @@ func classifyKeywordPrefix(b0: u8, b1: u8, b2: u8, b3: u8) -> u8
         return 11
     }
     return 0
+}
+
+/// Writes the UTF-8 lexeme of token index `tokIdx` into `mulk_io_out_byte`.
+func emitTokText(tokIdx: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    let off = mulk_io_tok2_off(tokIdx)
+    let len = mulk_io_tok2_text_len(tokIdx)
+    for k in 0..<4096 {
+        if k >= len {
+            break
+        }
+        mulk_io_out_byte(mulk_io_source_byte(off + k))
+    }
+    return len
+}
+
+/// Writes non-negative decimal integer `v` into `mulk_io_out_byte`.
+func emitParseDec(v: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if v == 0 {
+        mulk_io_out_byte(48)
+        return 1
+    }
+    var n = v
+    var pow: i64 = 1
+    var tmp = n / 10
+    for _p in 0..<24 {
+        if tmp <= 0 {
+            break
+        }
+        pow = pow * 10
+        tmp = tmp / 10
+    }
+    for _d in 0..<24 {
+        if pow <= 0 {
+            break
+        }
+        let dig = n / pow
+        mulk_io_out_byte(48 + dig)
+        n = n % pow
+        pow = pow / 10
+    }
+    return 0
+}
+
+/// Emits a one-line AST item summary (`<kind>:<name>\n` or `<kind>\n`) if `emitOut` is active.
+func emitAstLine(kindByte: u8, subByte: u8, nameTok: i64, emitOut: bool) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if !emitOut {
+        return 0
+    }
+    mulk_io_out_byte(kindByte)
+    if subByte > 0 {
+        mulk_io_out_byte(subByte)
+    }
+    if nameTok >= 0 {
+        mulk_io_out_byte(58)
+        let _n = emitTokText(nameTok)
+    }
+    mulk_io_out_byte(10)
+    return 0
+}
+
+/// Advances `pos` past an opening `{` (`tag == 6`) and its matching `}` (`tag == 7`).
+func skipDeclHeaderAndBody(startPos: i64, ntoks: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    var pos = startPos
+    var pDepth: i64 = 0
+    var bDepth: i64 = 0
+    for _hdr in 0..<16384 {
+        if pos >= ntoks {
+            return pos
+        }
+        let t = mulk_io_tok2_tag(pos)
+        if t == 0 {
+            return pos
+        }
+        if t == 8 {
+            pDepth = pDepth + 1
+        } else {
+            if t == 9 {
+                if pDepth > 0 {
+                    pDepth = pDepth - 1
+                }
+            } else {
+                if t == 10 {
+                    bDepth = bDepth + 1
+                } else {
+                    if t == 11 {
+                        if bDepth > 0 {
+                            bDepth = bDepth - 1
+                        }
+                    } else {
+                        if t == 6 && pDepth == 0 && bDepth == 0 {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        pos = pos + 1
+    }
+    if pos >= ntoks || mulk_io_tok2_tag(pos) != 6 {
+        return pos
+    }
+    pos = pos + 1
+    var braceDepth: i64 = 1
+    for _body in 0..<16384 {
+        if pos >= ntoks || braceDepth <= 0 {
+            break
+        }
+        let bt = mulk_io_tok2_tag(pos)
+        if bt == 0 {
+            break
+        }
+        if bt == 6 {
+            braceDepth = braceDepth + 1
+        } else {
+            if bt == 7 {
+                braceDepth = braceDepth - 1
+            }
+        }
+        pos = pos + 1
+    }
+    return pos
+}
+
+/// Skips an `import ...` declaration (`import c "..."` or dot-path with optional `.{...}`) and returns next token index.
+func skipImportDecl(startPos: i64, ntoks: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    var pos = startPos + 1
+    if pos + 1 < ntoks && mulk_io_tok2_eq(pos, "c") && mulk_io_tok2_tag(pos + 1) == 5 {
+        return pos + 2
+    }
+    if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+        pos = pos + 1
+    } else {
+        if pos < ntoks {
+            pos = pos + 1
+        }
+        return pos
+    }
+    for _seg in 0..<64 {
+        if pos >= ntoks || mulk_io_tok2_tag(pos) != 12 {
+            break
+        }
+        pos = pos + 1
+        if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+            pos = pos + 1
+            var bd: i64 = 1
+            for _sym in 0..<256 {
+                if pos >= ntoks || bd <= 0 {
+                    break
+                }
+                let t = mulk_io_tok2_tag(pos)
+                if t == 6 {
+                    bd = bd + 1
+                } else {
+                    if t == 7 {
+                        bd = bd - 1
+                    }
+                }
+                pos = pos + 1
+            }
+            break
+        }
+        if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+            pos = pos + 1
+        }
+    }
+    return pos
+}
+
+/// Advances `pos` to the opening `{` (`tag == 6`) of a top-level declaration at paren/bracket depth 0.
+func findDeclBraceStage2(startPos: i64, ntoks: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    var pos = startPos
+    var pDepth: i64 = 0
+    var bDepth: i64 = 0
+    for _hdr in 0..<16384 {
+        if pos >= ntoks {
+            return pos
+        }
+        let t = mulk_io_tok2_tag(pos)
+        if t == 0 {
+            return pos
+        }
+        if t == 8 {
+            pDepth = pDepth + 1
+        } else {
+            if t == 9 {
+                if pDepth > 0 {
+                    pDepth = pDepth - 1
+                }
+            } else {
+                if t == 10 {
+                    bDepth = bDepth + 1
+                } else {
+                    if t == 11 {
+                        if bDepth > 0 {
+                            bDepth = bDepth - 1
+                        }
+                    } else {
+                        if t == 6 && pDepth == 0 && bDepth == 0 {
+                            return pos
+                        }
+                    }
+                }
+            }
+        }
+        pos = pos + 1
+    }
+    return pos
+}
+
+/// Skips one balanced `@attr(...)` attribute starting at `pos` (`tag == 19`), returning next token index.
+func skipOneAttrStage2(startPos: i64, ntoks: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    var pos = startPos + 1
+    if pos < ntoks && (mulk_io_tok2_tag(pos) == 1 || mulk_io_tok2_tag(pos) == 2) {
+        pos = pos + 1
+    }
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 8 {
+        pos = pos + 1
+        var pd: i64 = 1
+        for _ap in 0..<256 {
+            if pos >= ntoks || pd <= 0 {
+                break
+            }
+            let pt = mulk_io_tok2_tag(pos)
+            if pt == 8 {
+                pd = pd + 1
+            }
+            if pt == 9 {
+                pd = pd - 1
+            }
+            pos = pos + 1
+        }
+    }
+    return pos
+}
+
+/// Parses `record` / `table record` fields and `ensure` clauses inside `{ ... }`, emits item summary line, and returns token index after `}`.
+func parseRecordBodyStage2(bracePos: i64, ntoks: i64, emitOut: bool, nameTok: i64, isTable: bool) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if bracePos >= ntoks || mulk_io_tok2_tag(bracePos) != 6 {
+        return bracePos
+    }
+    var pos = bracePos + 1
+    var fields: i64 = 0
+    var ensureCnt: i64 = 0
+    for _rf in 0..<1024 {
+        for _cm in 0..<16 {
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                pos = pos + 1
+            } else {
+                break
+            }
+        }
+        if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 7 {
+            break
+        }
+        if mulk_io_tok2_tag(pos) == 2 && mulk_io_tok2_eq(pos, "allowUnknownFields") {
+            pos = pos + 1
+        } else {
+            if mulk_io_tok2_tag(pos) == 2 && mulk_io_tok2_eq(pos, "ensure") {
+                ensureCnt = ensureCnt + 1
+                pos = pos + 1
+                var pd: i64 = 0
+                var bd: i64 = 0
+                var brd: i64 = 0
+                for _en in 0..<1024 {
+                    if pos >= ntoks {
+                        break
+                    }
+                    let t = mulk_io_tok2_tag(pos)
+                    if t == 0 {
+                        break
+                    }
+                    if pd == 0 && bd == 0 && brd == 0 {
+                        if t == 7 || t == 16 {
+                            break
+                        }
+                        if t == 19 {
+                            break
+                        }
+                        if t == 2 && (mulk_io_tok2_eq(pos, "allowUnknownFields") || mulk_io_tok2_eq(pos, "ensure")) {
+                            break
+                        }
+                        if t == 2 && mulk_io_tok2_eq(pos, "error") && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 17 {
+                            pos = pos + 2
+                            if pos < ntoks && mulk_io_tok2_tag(pos) == 5 {
+                                pos = pos + 1
+                            }
+                            break
+                        }
+                        if t == 2 && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 17 {
+                            break
+                        }
+                    }
+                    if t == 8 {
+                        pd = pd + 1
+                    } else {
+                        if t == 9 {
+                            if pd > 0 {
+                                pd = pd - 1
+                            }
+                        } else {
+                            if t == 10 {
+                                bd = bd + 1
+                            } else {
+                                if t == 11 {
+                                    if bd > 0 {
+                                        bd = bd - 1
+                                    }
+                                } else {
+                                    if t == 6 {
+                                        brd = brd + 1
+                                    } else {
+                                        if t == 7 {
+                                            if brd > 0 {
+                                                brd = brd - 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos = pos + 1
+                }
+            } else {
+                for _fa in 0..<16 {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 19 {
+                        pos = skipOneAttrStage2(pos, ntoks)
+                    } else {
+                        break
+                    }
+                }
+                if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 7 {
+                    break
+                }
+                if mulk_io_tok2_tag(pos) == 2 && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 17 {
+                    fields = fields + 1
+                    pos = pos + 2
+                    var pd: i64 = 0
+                    var bd: i64 = 0
+                    var brd: i64 = 0
+                    for _ft in 0..<1024 {
+                        if pos >= ntoks {
+                            break
+                        }
+                        let t = mulk_io_tok2_tag(pos)
+                        if t == 0 {
+                            break
+                        }
+                        if pd == 0 && bd == 0 && brd == 0 {
+                            if t == 7 {
+                                break
+                            }
+                            if t == 16 {
+                                pos = pos + 1
+                                break
+                            }
+                            if t == 19 {
+                                break
+                            }
+                            if t == 2 && (mulk_io_tok2_eq(pos, "allowUnknownFields") || mulk_io_tok2_eq(pos, "ensure")) {
+                                break
+                            }
+                            if t == 2 && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 17 {
+                                break
+                            }
+                        }
+                        if t == 8 {
+                            pd = pd + 1
+                        } else {
+                            if t == 9 {
+                                if pd > 0 {
+                                    pd = pd - 1
+                                }
+                            } else {
+                                if t == 10 {
+                                    bd = bd + 1
+                                } else {
+                                    if t == 11 {
+                                        if bd > 0 {
+                                            bd = bd - 1
+                                        }
+                                    } else {
+                                        if t == 6 {
+                                            brd = brd + 1
+                                        } else {
+                                            if t == 7 {
+                                                if brd > 0 {
+                                                    brd = brd - 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pos = pos + 1
+                    }
+                } else {
+                    pos = pos + 1
+                }
+            }
+        }
+    }
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+        pos = pos + 1
+    }
+    if emitOut {
+        if isTable {
+            mulk_io_out_byte(84)
+        }
+        mulk_io_out_byte(82)
+        mulk_io_out_byte(58)
+        let _nm = emitTokText(nameTok)
+        mulk_io_out_byte(58)
+        let _fc = emitParseDec(fields)
+        mulk_io_out_byte(58)
+        let _ec = emitParseDec(ensureCnt)
+        mulk_io_out_byte(10)
+    }
+    return pos
+}
+
+/// Parses `enum` variants inside `{ ... }`, emits `E:<name>:<variants>\n`, and returns index after `}`.
+func parseEnumBodyStage2(bracePos: i64, ntoks: i64, emitOut: bool, nameTok: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if bracePos >= ntoks || mulk_io_tok2_tag(bracePos) != 6 {
+        return bracePos
+    }
+    var pos = bracePos + 1
+    var variants: i64 = 0
+    for _ev in 0..<1024 {
+        for _cm in 0..<16 {
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                pos = pos + 1
+            } else {
+                break
+            }
+        }
+        if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 7 {
+            break
+        }
+        if mulk_io_tok2_tag(pos) == 2 {
+            variants = variants + 1
+            pos = pos + 1
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 8 {
+                pos = pos + 1
+                var pd: i64 = 1
+                for _vp in 0..<256 {
+                    if pos >= ntoks || pd <= 0 {
+                        break
+                    }
+                    let pt = mulk_io_tok2_tag(pos)
+                    if pt == 8 {
+                        pd = pd + 1
+                    }
+                    if pt == 9 {
+                        pd = pd - 1
+                    }
+                    pos = pos + 1
+                }
+            }
+        } else {
+            pos = pos + 1
+        }
+    }
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+        pos = pos + 1
+    }
+    if emitOut {
+        mulk_io_out_byte(69)
+        mulk_io_out_byte(58)
+        let _nm = emitTokText(nameTok)
+        mulk_io_out_byte(58)
+        let _vc = emitParseDec(variants)
+        mulk_io_out_byte(10)
+    }
+    return pos
+}
+
+/// Parses `trait` method signatures inside `{ ... }`, emits `I:<name>:<methods>\n`, and returns index after `}`.
+func parseTraitBodyStage2(bracePos: i64, ntoks: i64, emitOut: bool, nameTok: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if bracePos >= ntoks || mulk_io_tok2_tag(bracePos) != 6 {
+        return bracePos
+    }
+    var pos = bracePos + 1
+    var methods: i64 = 0
+    for _tm in 0..<512 {
+        if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 7 {
+            break
+        }
+        if mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "func") {
+            methods = methods + 1
+            pos = pos + 1
+            var pDepth: i64 = 0
+            var bDepth: i64 = 0
+            for _sig in 0..<512 {
+                if pos >= ntoks {
+                    break
+                }
+                let t = mulk_io_tok2_tag(pos)
+                if t == 0 {
+                    break
+                }
+                if pDepth == 0 && bDepth == 0 {
+                    if t == 7 || t == 18 {
+                        break
+                    }
+                    if t == 1 && mulk_io_tok2_eq(pos, "func") {
+                        break
+                    }
+                }
+                if t == 8 {
+                    pDepth = pDepth + 1
+                } else {
+                    if t == 9 {
+                        if pDepth > 0 {
+                            pDepth = pDepth - 1
+                        }
+                    } else {
+                        if t == 10 {
+                            bDepth = bDepth + 1
+                        } else {
+                            if t == 11 {
+                                if bDepth > 0 {
+                                    bDepth = bDepth - 1
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = pos + 1
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 18 {
+                pos = pos + 1
+            }
+        } else {
+            pos = pos + 1
+        }
+    }
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+        pos = pos + 1
+    }
+    if emitOut {
+        mulk_io_out_byte(73)
+        mulk_io_out_byte(58)
+        let _nm = emitTokText(nameTok)
+        mulk_io_out_byte(58)
+        let _mc = emitParseDec(methods)
+        mulk_io_out_byte(10)
+    }
+    return pos
+}
+
+/// Advances past a matching pair of tokens (`openTag` .. `closeTag`) starting at `openPos`.
+func skipBalancedPairStage2(openPos: i64, ntoks: i64, openTag: u8, closeTag: u8) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if openPos >= ntoks || mulk_io_tok2_tag(openPos) != openTag {
+        return openPos
+    }
+    var pos = openPos + 1
+    var depth: i64 = 1
+    for _bp in 0..<2048 {
+        if pos >= ntoks || depth <= 0 {
+            break
+        }
+        let t = mulk_io_tok2_tag(pos)
+        if t == 0 {
+            break
+        }
+        if t == openTag {
+            depth = depth + 1
+        } else {
+            if t == closeTag {
+                depth = depth - 1
+            }
+        }
+        pos = pos + 1
+    }
+    return pos
+}
+
+/// Iteratively advances past any Mulk `TypeExpr` (named/generic, `[T; N]`, `{...}`, `fn(...) -> R`, optional `?`).
+func skipTypeExprStage2(startPos: i64, ntoks: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    var pos = startPos
+    for _ty in 0..<8 {
+        if pos >= ntoks {
+            break
+        }
+        let t = mulk_io_tok2_tag(pos)
+        if t == 6 {
+            pos = skipBalancedPairStage2(pos, ntoks, 6, 7)
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 20 {
+                pos = pos + 1
+            }
+            break
+        }
+        if t == 10 {
+            pos = skipBalancedPairStage2(pos, ntoks, 10, 11)
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 20 {
+                pos = pos + 1
+            }
+            break
+        }
+        if t == 2 && mulk_io_tok2_eq(pos, "fn") && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 8 {
+            pos = skipBalancedPairStage2(pos + 1, ntoks, 8, 9)
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 23 {
+                pos = pos + 1
+                continue
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 20 {
+                pos = pos + 1
+            }
+            break
+        }
+        if t == 2 || t == 1 {
+            pos = pos + 1
+        }
+        if pos < ntoks && mulk_io_tok2_tag(pos) == 34 {
+            pos = pos + 1
+            var ad: i64 = 1
+            var pd: i64 = 0
+            var bd: i64 = 0
+            var cd: i64 = 0
+            for _ga in 0..<512 {
+                if pos >= ntoks || ad <= 0 {
+                    break
+                }
+                let gt = mulk_io_tok2_tag(pos)
+                if gt == 0 {
+                    break
+                }
+                if gt == 8 {
+                    pd = pd + 1
+                } else {
+                    if gt == 9 {
+                        if pd > 0 {
+                            pd = pd - 1
+                        }
+                    } else {
+                        if gt == 10 {
+                            bd = bd + 1
+                        } else {
+                            if gt == 11 {
+                                if bd > 0 {
+                                    bd = bd - 1
+                                }
+                            } else {
+                                if gt == 6 {
+                                    cd = cd + 1
+                                } else {
+                                    if gt == 7 {
+                                        if cd > 0 {
+                                            cd = cd - 1
+                                        }
+                                    } else {
+                                        if pd == 0 && bd == 0 && cd == 0 {
+                                            if gt == 34 {
+                                                ad = ad + 1
+                                            } else {
+                                                if gt == 36 {
+                                                    ad = ad - 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = pos + 1
+            }
+        }
+        if pos < ntoks && mulk_io_tok2_tag(pos) == 20 {
+            pos = pos + 1
+        }
+        break
+    }
+    return pos
+}
+
+/// Parses a `func` header (`<type_params>`, `(params)`, `-> Ret`, `throws(...)`) and locates its body `{`.
+func parseFuncHeaderStage2(namePos: i64, ntoks: i64) -> SigAstSummary
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    var pos = namePos + 1
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 34 {
+        pos = skipBalancedPairStage2(pos, ntoks, 34, 36)
+    }
+    var params: i64 = 0
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 8 {
+        pos = pos + 1
+        for _fp in 0..<128 {
+            if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 9 {
+                break
+            }
+            if mulk_io_tok2_tag(pos) == 1 && (mulk_io_tok2_eq(pos, "read") || mulk_io_tok2_eq(pos, "edit") || mulk_io_tok2_eq(pos, "take")) {
+                pos = pos + 1
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "secret") {
+                pos = pos + 1
+            }
+            if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+                pos = pos + 1
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 17 {
+                pos = pos + 1
+            }
+            pos = skipTypeExprStage2(pos, ntoks)
+            params = params + 1
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                pos = pos + 1
+            } else {
+                break
+            }
+        }
+        if pos < ntoks && mulk_io_tok2_tag(pos) == 9 {
+            pos = pos + 1
+        }
+    }
+    var hasRet: i64 = 0
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 23 {
+        hasRet = 1
+        pos = skipTypeExprStage2(pos + 1, ntoks)
+    }
+    var hasThrows: i64 = 0
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 2 && mulk_io_tok2_eq(pos, "throws") {
+        hasThrows = 1
+        pos = pos + 1
+        if pos < ntoks && mulk_io_tok2_tag(pos) == 8 {
+            pos = skipBalancedPairStage2(pos, ntoks, 8, 9)
+        }
+    }
+    let bp = findDeclBraceStage2(pos, ntoks)
+    return SigAstSummary { bracePos: bp, params: params, hasRet: hasRet, hasThrows: hasThrows }
+}
+
+/// Parses a `task` header (`every:`, `within:`, `memory:`, `allow:`, `param: Type`, `-> Ret [or Err]`) up to `{`.
+func parseTaskHeaderStage2(namePos: i64, ntoks: i64) -> SigAstSummary
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    var pos = namePos + 1
+    var params: i64 = 0
+    var hasRet: i64 = 0
+    var hasThrows: i64 = 0
+    var pDepth: i64 = 0
+    var bDepth: i64 = 0
+    for _th in 0..<1024 {
+        if pos >= ntoks {
+            break
+        }
+        let t = mulk_io_tok2_tag(pos)
+        if t == 0 {
+            break
+        }
+        if pDepth == 0 && bDepth == 0 {
+            if t == 6 {
+                break
+            }
+            if t == 23 {
+                hasRet = 1
+                pos = skipTypeExprStage2(pos + 1, ntoks)
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "or") {
+                    hasThrows = 1
+                    pos = skipTypeExprStage2(pos + 1, ntoks)
+                }
+                continue
+            }
+            if t == 1 && mulk_io_tok2_eq(pos, "allow") {
+                pos = pos + 1
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 17 {
+                    pos = pos + 1
+                }
+                pos = skipBalancedPairStage2(pos, ntoks, 10, 11)
+                continue
+            }
+            if t == 1 && (mulk_io_tok2_eq(pos, "every") || mulk_io_tok2_eq(pos, "memory") || mulk_io_tok2_eq(pos, "requires") || mulk_io_tok2_eq(pos, "ensures")) {
+                pos = pos + 1
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 17 {
+                    pos = pos + 1
+                }
+                continue
+            }
+            if t == 2 && mulk_io_tok2_eq(pos, "within") {
+                pos = pos + 1
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 17 {
+                    pos = pos + 1
+                }
+                continue
+            }
+            if t == 2 && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 17 {
+                params = params + 1
+                pos = skipTypeExprStage2(pos + 2, ntoks)
+                continue
+            }
+        }
+        if t == 8 {
+            pDepth = pDepth + 1
+        } else {
+            if t == 9 {
+                if pDepth > 0 {
+                    pDepth = pDepth - 1
+                }
+            } else {
+                if t == 10 {
+                    bDepth = bDepth + 1
+                } else {
+                    if t == 11 {
+                        if bDepth > 0 {
+                            bDepth = bDepth - 1
+                        }
+                    }
+                }
+            }
+        }
+        pos = pos + 1
+    }
+    return SigAstSummary { bracePos: pos, params: params, hasRet: hasRet, hasThrows: hasThrows }
+}
+
+/// Checks if a trailing closure at `bracePos` begins with `<params> in`; returns index after `in`, else `0`.
+func peekHasClosureParamsStage2(bracePos: i64, ntoks: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if bracePos >= ntoks || mulk_io_tok2_tag(bracePos) != 6 {
+        return 0
+    }
+    for off in 1..=12 {
+        let p = bracePos + off
+        if p >= ntoks {
+            return 0
+        }
+        let t = mulk_io_tok2_tag(p)
+        if t == 1 && mulk_io_tok2_eq(p, "in") {
+            return p + 1
+        }
+        if t != 2 && t != 16 {
+            return 0
+        }
+    }
+    return 0
+}
+
+/// Returns `true` when `dotPos` begins a newline/comma-less `.Variant[(args)] =>` match arm.
+func isDotMatchArmAheadStage2(dotPos: i64, ntoks: i64) -> bool
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if dotPos + 2 >= ntoks || mulk_io_tok2_tag(dotPos) != 12 {
+        return false
+    }
+    let nt = mulk_io_tok2_tag(dotPos + 1)
+    if nt != 1 && nt != 2 {
+        return false
+    }
+    let afterTag = mulk_io_tok2_tag(dotPos + 2)
+    if afterTag == 24 {
+        return true
+    }
+    if afterTag != 8 {
+        return false
+    }
+    var off: i64 = dotPos + 3
+    var depth: i64 = 1
+    for _ma in 0..<256 {
+        if off >= ntoks {
+            return false
+        }
+        let t = mulk_io_tok2_tag(off)
+        if t == 8 {
+            depth = depth + 1
+        } else {
+            if t == 9 {
+                depth = depth - 1
+                if depth == 0 {
+                    return off + 1 < ntoks && mulk_io_tok2_tag(off + 1) == 24
+                }
+            }
+        }
+        off = off + 1
+    }
+    return false
+}
+
+/// Returns `true` if token `tokPos` is a unary expression prefix (`-`, `!`, `read`, `edit`, `take`, `secret`).
+func isUnaryPrefixTokStage2(tokPos: i64) -> bool
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    let t = mulk_io_tok2_tag(tokPos)
+    if t == 26 || t == 32 {
+        return true
+    }
+    if t == 1 {
+        if mulk_io_tok2_eq(tokPos, "read") || mulk_io_tok2_eq(tokPos, "edit") || mulk_io_tok2_eq(tokPos, "take") || mulk_io_tok2_eq(tokPos, "secret") {
+            return true
+        }
+    }
+    return false
+}
+
+/// Returns non-zero infix operator width (`1` normal/coalesce, `1` `or`, `2` `or fail`) or `0` if non-infix.
+func isBinaryInfixTokStage2(tokPos: i64, ntoks: i64, inLatest: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    let t = mulk_io_tok2_tag(tokPos)
+    if t == 22 || (t >= 25 && t <= 29) || t == 31 || (t >= 33 && t <= 39) {
+        return 1
+    }
+    if inLatest == 0 && t == 1 && mulk_io_tok2_eq(tokPos, "or") {
+        if tokPos + 1 < ntoks && mulk_io_tok2_tag(tokPos + 1) == 2 && mulk_io_tok2_eq(tokPos + 1, "fail") {
+            return 2
+        }
+        return 1
+    }
+    return 0
+}
+
+/// Emits a structured `ERR:E0<code>:<line>:<col>\n` diagnostic record when `emitOut` is enabled.
+func emitSyntaxErrStage2(code: i64, tokIdx: i64, emitOut: bool) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if !emitOut {
+        return 0
+    }
+    mulk_io_out_byte(69)
+    mulk_io_out_byte(82)
+    mulk_io_out_byte(82)
+    mulk_io_out_byte(58)
+    mulk_io_out_byte(69)
+    mulk_io_out_byte(48)
+    let _c = emitParseDec(code)
+    mulk_io_out_byte(58)
+    let _ln = emitParseDec(mulk_io_tok2_line(tokIdx))
+    mulk_io_out_byte(58)
+    let _cl = emitParseDec(mulk_io_tok2_col(tokIdx))
+    mulk_io_out_byte(10)
+    return 0
+}
+
+/// Packs current parser frame state into a single `i64` stack slot.
+func packParserFrameStage2(mode: i64, phase: i64, ifTag: i64, noTrail: i64, inLatest: i64, inMatchArm: i64, exprState: i64, lastAtom: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mode + phase * 16 + ifTag * 256 + noTrail * 512 + inLatest * 1024 + inMatchArm * 2048 + exprState * 4096 + lastAtom * 16384
+}
+
+/// Parses a `{ ... }` block body iteratively (`memory: noHeap`, explicit stack) collecting statements, `match` arms, closures, and syntax diagnostics (`E0200`–`E0210`).
+func parseBodyAstStage2(bracePos: i64, ntoks: i64, emitOut: bool) -> BodyAstSummary
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if bracePos >= ntoks || mulk_io_tok2_tag(bracePos) != 6 {
+        let _err = emitSyntaxErrStage2(201, bracePos, emitOut)
+        return BodyAstSummary { endPos: bracePos, topStmts: 0, totalStmts: 0, matches: 0, arms: 0, closures: 0, errors: 1 }
+    }
+    var stk: [i64; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var sp: i64 = 0
+    var curMode: i64 = 1
+    var curPhase: i64 = 0
+    var blkIfTag: i64 = 0
+    var exprNoTrail: i64 = 0
+    var exprInLatest: i64 = 0
+    var exprInMatchArm: i64 = 0
+    var exprState: i64 = 0
+    var exprLastAtom: i64 = 0
+    var pos: i64 = bracePos + 1
+    var topStmts: i64 = 0
+    var totalStmts: i64 = 0
+    var matches: i64 = 0
+    var arms: i64 = 0
+    var closures: i64 = 0
+    var errors: i64 = 0
+    for _step in 0..<65536 {
+        if pos >= ntoks {
+            break
+        }
+        let t = mulk_io_tok2_tag(pos)
+        if t == 0 {
+            break
+        }
+        // Phase A: Active expression prefix atom
+        if exprState == 1 {
+            if isUnaryPrefixTokStage2(pos) {
+                pos = pos + 1
+                continue
+            }
+            if t == 1 && mulk_io_tok2_eq(pos, "latest") {
+                pos = pos + 1
+                if sp < 63 {
+                    stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 1, 0)
+                    sp = sp + 1
+                }
+                curMode = 8
+                curPhase = 0
+                blkIfTag = 0
+                exprNoTrail = 0
+                exprInLatest = 1
+                exprInMatchArm = 0
+                exprState = 1
+                exprLastAtom = 0
+                continue
+            }
+            if t == 1 && mulk_io_tok2_eq(pos, "match") {
+                matches = matches + 1
+                pos = pos + 1
+                if sp < 63 {
+                    stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 3)
+                    sp = sp + 1
+                }
+                curMode = 7
+                curPhase = 0
+                blkIfTag = 0
+                exprNoTrail = 1
+                exprInLatest = 0
+                exprInMatchArm = 0
+                exprState = 1
+                exprLastAtom = 0
+                continue
+            }
+            if t == 2 && mulk_io_tok2_eq(pos, "fn") && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 8 {
+                closures = closures + 1
+                pos = skipBalancedPairStage2(pos + 1, ntoks, 8, 9)
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 23 {
+                    pos = skipTypeExprStage2(pos + 1, ntoks)
+                }
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 24 {
+                    totalStmts = totalStmts + 1
+                    pos = pos + 1
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                    pos = pos + 1
+                    if sp < 63 {
+                        stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 3)
+                        sp = sp + 1
+                    }
+                    curMode = 1
+                    curPhase = 0
+                    blkIfTag = 0
+                    exprNoTrail = 0
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 0
+                    exprLastAtom = 0
+                    continue
+                }
+                exprState = 2
+                exprLastAtom = 3
+                continue
+            }
+            if t == 2 {
+                let b0 = mulk_io_source_byte(mulk_io_tok2_off(pos))
+                if b0 >= 65 && b0 <= 90 && pos + 2 < ntoks && mulk_io_tok2_tag(pos + 1) == 6 {
+                    let n1 = mulk_io_tok2_tag(pos + 2)
+                    let isRec = n1 == 7 || (n1 == 2 && pos + 3 < ntoks && mulk_io_tok2_tag(pos + 3) == 17)
+                    if isRec {
+                        pos = pos + 2
+                        if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+                            pos = pos + 1
+                            exprState = 2
+                            exprLastAtom = 3
+                            continue
+                        }
+                        if pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 17 {
+                            pos = pos + 2
+                        }
+                        if sp < 63 {
+                            stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 3)
+                            sp = sp + 1
+                        }
+                        curMode = 6
+                        curPhase = 0
+                        blkIfTag = 0
+                        exprNoTrail = 0
+                        exprInLatest = 0
+                        exprInMatchArm = 0
+                        exprState = 1
+                        exprLastAtom = 0
+                        continue
+                    }
+                }
+                pos = pos + 1
+                exprState = 2
+                exprLastAtom = 1
+                continue
+            }
+            if t == 3 || t == 4 || t == 5 || (t == 1 && (mulk_io_tok2_eq(pos, "true") || mulk_io_tok2_eq(pos, "false"))) {
+                pos = pos + 1
+                exprState = 2
+                exprLastAtom = 3
+                continue
+            }
+            if t == 12 {
+                pos = pos + 1
+                if pos < ntoks && (mulk_io_tok2_tag(pos) == 1 || mulk_io_tok2_tag(pos) == 2) {
+                    pos = pos + 1
+                }
+                exprState = 2
+                exprLastAtom = 3
+                continue
+            }
+            if t == 8 {
+                pos = pos + 1
+                if sp < 63 {
+                    stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 3)
+                    sp = sp + 1
+                }
+                curMode = 2
+                curPhase = 0
+                blkIfTag = 0
+                exprNoTrail = 0
+                exprInLatest = 0
+                exprInMatchArm = 0
+                exprState = 1
+                exprLastAtom = 0
+                continue
+            }
+            if t == 10 {
+                pos = pos + 1
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 11 {
+                    pos = pos + 1
+                    exprState = 2
+                    exprLastAtom = 3
+                    continue
+                }
+                if sp < 63 {
+                    stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 3)
+                    sp = sp + 1
+                }
+                curMode = 5
+                curPhase = 0
+                blkIfTag = 0
+                exprNoTrail = 0
+                exprInLatest = 0
+                exprInMatchArm = 0
+                exprState = 1
+                exprLastAtom = 0
+                continue
+            }
+            let _err = emitSyntaxErrStage2(208, pos, emitOut)
+            errors = errors + 1
+            exprState = 2
+            exprLastAtom = 3
+            pos = pos + 1
+            continue
+        }
+        // Phase B: Active expression postfix & binary operators
+        if exprState == 2 {
+            if exprInMatchArm == 1 && isDotMatchArmAheadStage2(pos, ntoks) {
+                exprState = 0
+            } else {
+                if t == 12 || t == 21 {
+                    pos = pos + 1
+                    if pos < ntoks && (mulk_io_tok2_tag(pos) == 1 || mulk_io_tok2_tag(pos) == 2) {
+                        pos = pos + 1
+                    } else {
+                        let _err = emitSyntaxErrStage2(207, pos, emitOut)
+                        errors = errors + 1
+                    }
+                    exprLastAtom = 2
+                    continue
+                }
+                if t == 8 {
+                    pos = pos + 1
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 9 {
+                        pos = pos + 1
+                        exprLastAtom = 2
+                        continue
+                    }
+                    if pos + 1 < ntoks && (mulk_io_tok2_tag(pos) == 1 || mulk_io_tok2_tag(pos) == 2) && mulk_io_tok2_tag(pos + 1) == 17 {
+                        pos = pos + 2
+                    }
+                    if sp < 63 {
+                        stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 2)
+                        sp = sp + 1
+                    }
+                    curMode = 3
+                    curPhase = 0
+                    blkIfTag = 0
+                    exprNoTrail = 0
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                if t == 10 {
+                    pos = pos + 1
+                    if sp < 63 {
+                        stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 3)
+                        sp = sp + 1
+                    }
+                    curMode = 4
+                    curPhase = 0
+                    blkIfTag = 0
+                    exprNoTrail = 0
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                if t == 6 && exprNoTrail == 0 && (exprLastAtom == 1 || exprLastAtom == 2) {
+                    let afterIn = peekHasClosureParamsStage2(pos, ntoks)
+                    if afterIn > 0 || exprLastAtom == 2 {
+                        closures = closures + 1
+                        if afterIn > 0 {
+                            pos = afterIn
+                        } else {
+                            pos = pos + 1
+                        }
+                        if sp < 63 {
+                            stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 2)
+                            sp = sp + 1
+                        }
+                        curMode = 1
+                        curPhase = 0
+                        blkIfTag = 0
+                        exprNoTrail = 0
+                        exprInLatest = 0
+                        exprInMatchArm = 0
+                        exprState = 0
+                        exprLastAtom = 0
+                        continue
+                    }
+                }
+                let infW = isBinaryInfixTokStage2(pos, ntoks, exprInLatest)
+                if infW > 0 {
+                    pos = pos + infW
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                exprState = 0
+            }
+            if exprState != 0 {
+                continue
+            }
+            // Expression just finished: fall through to frame completion!
+            if curMode == 1 {
+                if curPhase == 1 {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 30 {
+                        pos = pos + 1
+                        curPhase = 2
+                        exprState = 1
+                        exprLastAtom = 0
+                        continue
+                    }
+                    curPhase = 0
+                    continue
+                }
+                if curPhase == 2 {
+                    curPhase = 0
+                    continue
+                }
+                if curPhase == 3 {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "to") {
+                        pos = pos + 1
+                    } else {
+                        let _err = emitSyntaxErrStage2(201, pos, emitOut)
+                        errors = errors + 1
+                    }
+                    curPhase = 2
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                if curPhase == 4 {
+                    if pos < ntoks && (mulk_io_tok2_tag(pos) == 14 || mulk_io_tok2_tag(pos) == 15) {
+                        pos = pos + 1
+                        curPhase = 5
+                        exprState = 1
+                        exprNoTrail = 1
+                        exprLastAtom = 0
+                        continue
+                    }
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                        pos = pos + 1
+                    } else {
+                        let _err = emitSyntaxErrStage2(206, pos, emitOut)
+                        errors = errors + 1
+                        for _sy in 0..<64 {
+                            if pos >= ntoks || mulk_io_tok2_tag(pos) == 6 || mulk_io_tok2_tag(pos) == 7 || isStmtSyncBoundary(mulk_io_tok2_tag(pos)) {
+                                break
+                            }
+                            pos = pos + 1
+                        }
+                        if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                            pos = pos + 1
+                        } else {
+                            curPhase = 0
+                            continue
+                        }
+                    }
+                    if sp < 63 {
+                        stk[sp] = packParserFrameStage2(1, 0, blkIfTag, 0, exprInLatest, exprInMatchArm, 0, 0)
+                        sp = sp + 1
+                    }
+                    curMode = 1
+                    curPhase = 0
+                    blkIfTag = 0
+                    exprNoTrail = 0
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 0
+                    exprLastAtom = 0
+                    continue
+                }
+                if curPhase == 5 || curPhase == 6 {
+                    var nextIfTag: i64 = 0
+                    if curPhase == 6 {
+                        nextIfTag = 1
+                    }
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                    if sp < 63 {
+                        stk[sp] = packParserFrameStage2(1, 0, blkIfTag, 0, exprInLatest, exprInMatchArm, 0, 0)
+                        sp = sp + 1
+                    }
+                    curMode = 1
+                    curPhase = 0
+                    blkIfTag = nextIfTag
+                    exprNoTrail = 0
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 0
+                    exprLastAtom = 0
+                    continue
+                }
+            }
+            if curMode == 2 || curMode == 4 {
+                var closeTag: u8 = 11
+                if curMode == 2 {
+                    closeTag = 9
+                }
+                if pos < ntoks && mulk_io_tok2_tag(pos) == closeTag {
+                    pos = pos + 1
+                } else {
+                    errors = errors + 1
+                }
+                if sp > 0 {
+                    sp = sp - 1
+                    let pv = stk[sp]
+                    curMode = pv % 16
+                    curPhase = (pv / 16) % 16
+                    blkIfTag = (pv / 256) % 2
+                    exprNoTrail = (pv / 512) % 2
+                    exprInLatest = (pv / 1024) % 2
+                    exprInMatchArm = (pv / 2048) % 2
+                    exprState = (pv / 4096) % 4
+                    exprLastAtom = (pv / 16384) % 4
+                }
+                continue
+            }
+            if curMode == 3 {
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                    pos = pos + 1
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 9 {
+                        pos = pos + 1
+                    } else {
+                        if pos + 1 < ntoks && (mulk_io_tok2_tag(pos) == 1 || mulk_io_tok2_tag(pos) == 2) && mulk_io_tok2_tag(pos + 1) == 17 {
+                            pos = pos + 2
+                        }
+                        exprState = 1
+                        exprLastAtom = 0
+                        continue
+                    }
+                } else {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 9 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                }
+                if sp > 0 {
+                    sp = sp - 1
+                    let pv = stk[sp]
+                    curMode = pv % 16
+                    curPhase = (pv / 16) % 16
+                    blkIfTag = (pv / 256) % 2
+                    exprNoTrail = (pv / 512) % 2
+                    exprInLatest = (pv / 1024) % 2
+                    exprInMatchArm = (pv / 2048) % 2
+                    exprState = (pv / 4096) % 4
+                    exprLastAtom = (pv / 16384) % 4
+                }
+                continue
+            }
+            if curMode == 5 {
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                    pos = pos + 1
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 11 {
+                        pos = pos + 1
+                    } else {
+                        exprState = 1
+                        exprLastAtom = 0
+                        continue
+                    }
+                } else {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 11 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                }
+                if sp > 0 {
+                    sp = sp - 1
+                    let pv = stk[sp]
+                    curMode = pv % 16
+                    curPhase = (pv / 16) % 16
+                    blkIfTag = (pv / 256) % 2
+                    exprNoTrail = (pv / 512) % 2
+                    exprInLatest = (pv / 1024) % 2
+                    exprInMatchArm = (pv / 2048) % 2
+                    exprState = (pv / 4096) % 4
+                    exprLastAtom = (pv / 16384) % 4
+                }
+                continue
+            }
+            if curMode == 6 {
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                    pos = pos + 1
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+                        pos = pos + 1
+                    } else {
+                        if pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 17 {
+                            pos = pos + 2
+                        }
+                        exprState = 1
+                        exprLastAtom = 0
+                        continue
+                    }
+                } else {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                }
+                if sp > 0 {
+                    sp = sp - 1
+                    let pv = stk[sp]
+                    curMode = pv % 16
+                    curPhase = (pv / 16) % 16
+                    blkIfTag = (pv / 256) % 2
+                    exprNoTrail = (pv / 512) % 2
+                    exprInLatest = (pv / 1024) % 2
+                    exprInMatchArm = (pv / 2048) % 2
+                    exprState = (pv / 4096) % 4
+                    exprLastAtom = (pv / 16384) % 4
+                }
+                continue
+            }
+            if curMode == 7 {
+                if curPhase == 0 {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                    curPhase = 1
+                    exprNoTrail = 0
+                    continue
+                }
+                if curPhase == 2 {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                        pos = pos + 1
+                    }
+                    curPhase = 1
+                    exprInMatchArm = 0
+                    continue
+                }
+            }
+            if curMode == 8 {
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "or") {
+                    pos = pos + 1
+                } else {
+                    errors = errors + 1
+                }
+                if sp > 0 {
+                    sp = sp - 1
+                    let pv = stk[sp]
+                    curMode = pv % 16
+                    curPhase = (pv / 16) % 16
+                    blkIfTag = (pv / 256) % 2
+                    exprNoTrail = (pv / 512) % 2
+                    exprInLatest = (pv / 1024) % 2
+                    exprInMatchArm = (pv / 2048) % 2
+                    exprState = (pv / 4096) % 4
+                    exprLastAtom = (pv / 16384) % 4
+                }
+                continue
+            }
+        }
+        // Phase C: `MODE_MATCH` arm dispatch (`curPhase == 1`)
+        if curMode == 7 {
+            for _mc in 0..<16 {
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                    pos = pos + 1
+                } else {
+                    break
+                }
+            }
+            if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 7 {
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+                    pos = pos + 1
+                }
+                if sp > 0 {
+                    sp = sp - 1
+                    let pv = stk[sp]
+                    curMode = pv % 16
+                    curPhase = (pv / 16) % 16
+                    blkIfTag = (pv / 256) % 2
+                    exprNoTrail = (pv / 512) % 2
+                    exprInLatest = (pv / 1024) % 2
+                    exprInMatchArm = (pv / 2048) % 2
+                    exprState = (pv / 4096) % 4
+                    exprLastAtom = (pv / 16384) % 4
+                } else {
+                    break
+                }
+                continue
+            }
+            if mulk_io_tok2_tag(pos) == 12 {
+                pos = pos + 1
+            }
+            if pos < ntoks && (mulk_io_tok2_tag(pos) == 1 || mulk_io_tok2_tag(pos) == 2) {
+                pos = pos + 1
+            }
+            for _mp in 0..<16 {
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 12 {
+                    pos = pos + 1
+                    if pos < ntoks && (mulk_io_tok2_tag(pos) == 1 || mulk_io_tok2_tag(pos) == 2) {
+                        pos = pos + 1
+                    }
+                } else {
+                    break
+                }
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 8 {
+                pos = skipBalancedPairStage2(pos, ntoks, 8, 9)
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 24 {
+                pos = pos + 1
+                arms = arms + 1
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                    pos = pos + 1
+                    if sp < 63 {
+                        stk[sp] = packParserFrameStage2(7, 1, 0, exprNoTrail, exprInLatest, 0, 0, 0)
+                        sp = sp + 1
+                    }
+                    curMode = 1
+                    curPhase = 0
+                    blkIfTag = 0
+                    exprNoTrail = 0
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 0
+                    exprLastAtom = 0
+                    continue
+                }
+                curPhase = 2
+                exprState = 1
+                exprNoTrail = 0
+                exprInMatchArm = 1
+                exprLastAtom = 0
+                continue
+            }
+            let _err = emitSyntaxErrStage2(209, pos, emitOut)
+            errors = errors + 1
+            for _msy in 0..<64 {
+                if pos >= ntoks {
+                    break
+                }
+                let mt = mulk_io_tok2_tag(pos)
+                if mt == 0 || mt == 7 || mt == 16 || mt == 18 {
+                    break
+                }
+                pos = pos + 1
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 16 {
+                pos = pos + 1
+            }
+            continue
+        }
+        // Phase D: `MODE_BLOCK` statement boundary (`curPhase == 0`)
+        for _sc in 0..<32 {
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 18 {
+                pos = pos + 1
+            } else {
+                break
+            }
+        }
+        if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 7 {
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+                pos = pos + 1
+            }
+            if sp == 0 {
+                break
+            }
+            let finishedIf = blkIfTag
+            sp = sp - 1
+            let pv = stk[sp]
+            curMode = pv % 16
+            curPhase = (pv / 16) % 16
+            blkIfTag = (pv / 256) % 2
+            exprNoTrail = (pv / 512) % 2
+            exprInLatest = (pv / 1024) % 2
+            exprInMatchArm = (pv / 2048) % 2
+            exprState = (pv / 4096) % 4
+            exprLastAtom = (pv / 16384) % 4
+            if curMode == 1 && exprState == 0 && finishedIf == 1 && pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "else") {
+                pos = pos + 1
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "if") {
+                    totalStmts = totalStmts + 1
+                    pos = pos + 1
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "let") {
+                        pos = pos + 1
+                        if pos < ntoks {
+                            pos = pos + 1
+                        }
+                        if pos < ntoks && mulk_io_tok2_tag(pos) == 30 {
+                            pos = pos + 1
+                        }
+                    }
+                    curPhase = 6
+                    exprNoTrail = 1
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                    pos = pos + 1
+                    if sp < 63 {
+                        stk[sp] = packParserFrameStage2(1, 0, blkIfTag, 0, exprInLatest, exprInMatchArm, 0, 0)
+                        sp = sp + 1
+                    }
+                    curMode = 1
+                    curPhase = 0
+                    blkIfTag = 0
+                    exprNoTrail = 0
+                    exprInLatest = 0
+                    exprInMatchArm = 0
+                    exprState = 0
+                    exprLastAtom = 0
+                    continue
+                }
+            }
+            continue
+        }
+        // Start of a new statement inside `MODE_BLOCK`
+        totalStmts = totalStmts + 1
+        if sp == 0 {
+            topStmts = topStmts + 1
+        }
+        let st = mulk_io_tok2_tag(pos)
+        if st == 1 && (mulk_io_tok2_eq(pos, "let") || mulk_io_tok2_eq(pos, "var")) {
+            pos = pos + 1
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "secret") {
+                pos = pos + 1
+            }
+            if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+                pos = pos + 1
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 17 {
+                pos = skipTypeExprStage2(pos + 1, ntoks)
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 30 {
+                pos = pos + 1
+            } else {
+                let _err = emitSyntaxErrStage2(201, pos, emitOut)
+                errors = errors + 1
+                if pos < ntoks && (mulk_io_tok2_tag(pos) == 7 || mulk_io_tok2_tag(pos) == 18) {
+                    continue
+                }
+            }
+            curPhase = 2
+            exprState = 1
+            exprNoTrail = 0
+            exprInLatest = 0
+            exprInMatchArm = 0
+            exprLastAtom = 0
+            continue
+        }
+        if st == 1 && mulk_io_tok2_eq(pos, "send") {
+            pos = pos + 1
+            curPhase = 3
+            exprState = 1
+            exprNoTrail = 0
+            exprInLatest = 0
+            exprInMatchArm = 0
+            exprLastAtom = 0
+            continue
+        }
+        if st == 1 && mulk_io_tok2_eq(pos, "return") {
+            pos = pos + 1
+            if pos < ntoks && (mulk_io_tok2_tag(pos) == 7 || mulk_io_tok2_tag(pos) == 18 || mulk_io_tok2_tag(pos) == 0) {
+                continue
+            }
+            curPhase = 2
+            exprState = 1
+            exprNoTrail = 0
+            exprInLatest = 0
+            exprInMatchArm = 0
+            exprLastAtom = 0
+            continue
+        }
+        if st == 1 && mulk_io_tok2_eq(pos, "for") {
+            pos = pos + 1
+            if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+                pos = pos + 1
+            }
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "in") {
+                pos = pos + 1
+            } else {
+                errors = errors + 1
+            }
+            curPhase = 4
+            exprState = 1
+            exprNoTrail = 1
+            exprInLatest = 0
+            exprInMatchArm = 0
+            exprLastAtom = 0
+            continue
+        }
+        if st == 1 && mulk_io_tok2_eq(pos, "if") {
+            pos = pos + 1
+            if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "let") {
+                pos = pos + 1
+                if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+                    pos = pos + 1
+                }
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 30 {
+                    pos = pos + 1
+                }
+            }
+            curPhase = 6
+            exprState = 1
+            exprNoTrail = 1
+            exprInLatest = 0
+            exprInMatchArm = 0
+            exprLastAtom = 0
+            continue
+        }
+        if st == 6 {
+            pos = pos + 1
+            if sp < 63 {
+                stk[sp] = packParserFrameStage2(1, 0, blkIfTag, 0, exprInLatest, exprInMatchArm, 0, 0)
+                sp = sp + 1
+            }
+            curMode = 1
+            curPhase = 0
+            blkIfTag = 0
+            exprNoTrail = 0
+            exprInLatest = 0
+            exprInMatchArm = 0
+            exprState = 0
+            exprLastAtom = 0
+            continue
+        }
+        if st == 2 && mulk_io_tok2_eq(pos, "while") {
+            pos = pos + 1
+            curPhase = 5
+            exprState = 1
+            exprNoTrail = 1
+            exprInLatest = 0
+            exprInMatchArm = 0
+            exprLastAtom = 0
+            continue
+        }
+        if st == 2 && (mulk_io_tok2_eq(pos, "break") || mulk_io_tok2_eq(pos, "continue")) {
+            var nt: u8 = 0
+            if pos + 1 < ntoks {
+                nt = mulk_io_tok2_tag(pos + 1)
+            }
+            if nt != 30 && nt != 8 && nt != 12 {
+                pos = pos + 1
+                continue
+            }
+        }
+        if st == 2 && pos + 1 < ntoks {
+            let nt = mulk_io_tok2_tag(pos + 1)
+            if nt == 6 && (mulk_io_tok2_eq(pos, "parallel") || mulk_io_tok2_eq(pos, "race") || mulk_io_tok2_eq(pos, "within") || mulk_io_tok2_eq(pos, "supervise") || mulk_io_tok2_eq(pos, "always") || mulk_io_tok2_eq(pos, "onFail")) {
+                pos = pos + 2
+                if sp < 63 {
+                    stk[sp] = packParserFrameStage2(1, 0, blkIfTag, 0, exprInLatest, exprInMatchArm, 0, 0)
+                    sp = sp + 1
+                }
+                curMode = 1
+                curPhase = 0
+                blkIfTag = 0
+                exprNoTrail = 0
+                exprInLatest = 0
+                exprInMatchArm = 0
+                exprState = 0
+                exprLastAtom = 0
+                continue
+            }
+            if nt == 17 && mulk_io_tok2_eq(pos, "within") {
+                pos = pos + 2
+                curPhase = 5
+                exprState = 1
+                exprNoTrail = 1
+                exprInLatest = 0
+                exprInMatchArm = 0
+                exprLastAtom = 0
+                continue
+            }
+        }
+        // Expression or Assignment statement
+        curPhase = 1
+        exprState = 1
+        exprNoTrail = 0
+        exprInLatest = 0
+        exprInMatchArm = 0
+        exprLastAtom = 0
+    }
+    return BodyAstSummary { endPos: pos, topStmts: topStmts, totalStmts: totalStmts, matches: matches, arms: arms, closures: closures, errors: errors }
+}
+
+/// Emits `<kindByte>:<name>:<params>:<hasRet>:<hasThrows>:<topStmts>:<totalStmts>:<matches>:<arms>:<closures>\n`.
+func emitSigAndBodyAst(kindByte: u8, subByte: u8, nameTok: i64, sig: SigAstSummary, body: BodyAstSummary, emitOut: bool) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if !emitOut {
+        return 0
+    }
+    mulk_io_out_byte(kindByte)
+    if subByte > 0 {
+        mulk_io_out_byte(subByte)
+    }
+    mulk_io_out_byte(58)
+    let _nm = emitTokText(nameTok)
+    mulk_io_out_byte(58)
+    let _p = emitParseDec(sig.params)
+    mulk_io_out_byte(58)
+    let _r = emitParseDec(sig.hasRet)
+    mulk_io_out_byte(58)
+    let _th = emitParseDec(sig.hasThrows)
+    mulk_io_out_byte(58)
+    let _ts = emitParseDec(body.topStmts)
+    mulk_io_out_byte(58)
+    let _tot = emitParseDec(body.totalStmts)
+    mulk_io_out_byte(58)
+    let _m = emitParseDec(body.matches)
+    mulk_io_out_byte(58)
+    let _a = emitParseDec(body.arms)
+    mulk_io_out_byte(58)
+    let _c = emitParseDec(body.closures)
+    mulk_io_out_byte(10)
+    return 0
+}
+
+/// Parses `impl` method declarations inside `{ ... }`, emits `M:<methods>\n` and `MF:...` lines, and returns index after `}`.
+func parseImplBodyStage2(bracePos: i64, ntoks: i64, emitOut: bool) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if bracePos >= ntoks || mulk_io_tok2_tag(bracePos) != 6 {
+        return bracePos
+    }
+    var pos = bracePos + 1
+    var methods: i64 = 0
+    for _im in 0..<512 {
+        if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 || mulk_io_tok2_tag(pos) == 7 {
+            break
+        }
+        if mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "func") {
+            methods = methods + 1
+            pos = skipDeclHeaderAndBody(pos + 1, ntoks)
+        } else {
+            pos = pos + 1
+        }
+    }
+    var endPos = pos
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+        endPos = pos + 1
+    }
+    if emitOut {
+        mulk_io_out_byte(77)
+        mulk_io_out_byte(58)
+        let _mc = emitParseDec(methods)
+        mulk_io_out_byte(10)
+        var mpos = bracePos + 1
+        for _im2 in 0..<512 {
+            if mpos >= ntoks || mulk_io_tok2_tag(mpos) == 0 || mulk_io_tok2_tag(mpos) == 7 {
+                break
+            }
+            if mulk_io_tok2_tag(mpos) == 1 && mulk_io_tok2_eq(mpos, "func") {
+                let nmTok = mpos + 1
+                let sig = parseFuncHeaderStage2(nmTok, ntoks)
+                let body = parseBodyAstStage2(sig.bracePos, ntoks, true)
+                let _e = emitSigAndBodyAst(77, 70, nmTok, sig, body, true)
+                mpos = body.endPos
+            } else {
+                mpos = mpos + 1
+            }
+        }
+    }
+    return endPos
+}
+
+/// Parses the Stage-2.1 token buffer (`mulk_io_tok2_*`) into top-level module, imports, and AST items,
+/// returning top-level item count (`task`, `func`, `record`, `enum`, `trait`, `impl`, `test`, `route`).
+/// When `emitOut` is true, writes `MOD:<0|1>`, per-item AST/member records, and `IMP:<count>` into `mulk_io_out_byte`.
+func parseModuleAstStage2(emitOut: bool) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if emitOut {
+        mulk_io_out_reset()
+    }
+    let ntoks = mulk_io_tok2_len()
+    var pos: i64 = 0
+    var hasMod: i64 = 0
+    var imports: i64 = 0
+    var items: i64 = 0
+    // Stage-2.1 places Eof as last token; parse module declaration if present
+    if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "module") {
+        hasMod = 1
+        pos = pos + 1
+        if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+            pos = pos + 1
+        }
+        for _mp in 0..<32 {
+            if pos >= ntoks || mulk_io_tok2_tag(pos) != 12 {
+                break
+            }
+            pos = pos + 1
+            if pos < ntoks && (mulk_io_tok2_tag(pos) == 2 || mulk_io_tok2_tag(pos) == 1) {
+                pos = pos + 1
+            }
+        }
+    }
+    // Initial import section (including `@wcet import ...`)
+    for _pre in 0..<256 {
+        if pos >= ntoks {
+            break
+        }
+        if mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "import") {
+            imports = imports + 1
+            if pos + 1 < ntoks {
+                let it1 = mulk_io_tok2_tag(pos + 1)
+                if it1 != 1 && it1 != 2 {
+                    let _err = emitSyntaxErrStage2(202, pos + 1, emitOut)
+                }
+            }
+            pos = skipImportDecl(pos, ntoks)
+        } else {
+            if mulk_io_tok2_tag(pos) == 19 {
+                let probe = skipOneAttrStage2(pos, ntoks)
+                if probe < ntoks && mulk_io_tok2_tag(probe) == 1 && mulk_io_tok2_eq(probe, "import") {
+                    imports = imports + 1
+                    pos = skipImportDecl(probe, ntoks)
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    if emitOut {
+        mulk_io_out_byte(77)
+        mulk_io_out_byte(79)
+        mulk_io_out_byte(68)
+        mulk_io_out_byte(58)
+        let _hm = emitParseDec(hasMod)
+        mulk_io_out_byte(10)
+    }
+    // Parse all top-level items (skipping attached @attr(...) annotations)
+    for _it in 0..<4096 {
+        if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 {
+            break
+        }
+        for _at in 0..<32 {
+            if pos >= ntoks || mulk_io_tok2_tag(pos) != 19 {
+                break
+            }
+            pos = skipOneAttrStage2(pos, ntoks)
+        }
+        if pos >= ntoks || mulk_io_tok2_tag(pos) == 0 {
+            break
+        }
+        let tg = mulk_io_tok2_tag(pos)
+        if tg == 1 && mulk_io_tok2_eq(pos, "import") {
+            imports = imports + 1
+            if pos + 1 < ntoks {
+                let it1 = mulk_io_tok2_tag(pos + 1)
+                if it1 != 1 && it1 != 2 {
+                    let _err = emitSyntaxErrStage2(202, pos + 1, emitOut)
+                }
+            }
+            pos = skipImportDecl(pos, ntoks)
+        } else {
+            if tg == 1 && mulk_io_tok2_eq(pos, "task") {
+                let nmTok = pos + 1
+                if nmTok < ntoks && mulk_io_tok2_tag(nmTok) != 2 && mulk_io_tok2_tag(nmTok) != 1 {
+                    let _err = emitSyntaxErrStage2(202, nmTok, emitOut)
+                }
+                items = items + 1
+                let sig = parseTaskHeaderStage2(nmTok, ntoks)
+                let body = parseBodyAstStage2(sig.bracePos, ntoks, emitOut)
+                let _e = emitSigAndBodyAst(84, 0, nmTok, sig, body, emitOut)
+                pos = body.endPos
+            } else {
+                if tg == 1 && mulk_io_tok2_eq(pos, "func") {
+                    let nmTok = pos + 1
+                    if nmTok < ntoks && mulk_io_tok2_tag(nmTok) != 2 && mulk_io_tok2_tag(nmTok) != 1 {
+                        let _err = emitSyntaxErrStage2(202, nmTok, emitOut)
+                    }
+                    items = items + 1
+                    let sig = parseFuncHeaderStage2(nmTok, ntoks)
+                    let body = parseBodyAstStage2(sig.bracePos, ntoks, emitOut)
+                    let _e = emitSigAndBodyAst(70, 0, nmTok, sig, body, emitOut)
+                    pos = body.endPos
+                } else {
+                    if tg == 2 && mulk_io_tok2_eq(pos, "table") && pos + 1 < ntoks && mulk_io_tok2_eq(pos + 1, "record") {
+                        let nmTok = pos + 2
+                        items = items + 1
+                        let bp = findDeclBraceStage2(pos + 2, ntoks)
+                        pos = parseRecordBodyStage2(bp, ntoks, emitOut, nmTok, true)
+                    } else {
+                        if tg == 1 && mulk_io_tok2_eq(pos, "record") {
+                            let nmTok = pos + 1
+                            items = items + 1
+                            let bp = findDeclBraceStage2(pos + 1, ntoks)
+                            pos = parseRecordBodyStage2(bp, ntoks, emitOut, nmTok, false)
+                        } else {
+                            if tg == 1 && mulk_io_tok2_eq(pos, "enum") {
+                                let nmTok = pos + 1
+                                items = items + 1
+                                let bp = findDeclBraceStage2(pos + 1, ntoks)
+                                pos = parseEnumBodyStage2(bp, ntoks, emitOut, nmTok)
+                            } else {
+                                if tg == 2 && mulk_io_tok2_eq(pos, "trait") {
+                                    let nmTok = pos + 1
+                                    items = items + 1
+                                    let bp = findDeclBraceStage2(pos + 1, ntoks)
+                                    pos = parseTraitBodyStage2(bp, ntoks, emitOut, nmTok)
+                                } else {
+                                    if tg == 2 && mulk_io_tok2_eq(pos, "impl") {
+                                        items = items + 1
+                                        let bp = findDeclBraceStage2(pos + 1, ntoks)
+                                        pos = parseImplBodyStage2(bp, ntoks, emitOut)
+                                    } else {
+                                        if tg == 2 && mulk_io_tok2_eq(pos, "test") {
+                                            items = items + 1
+                                            let bp = findDeclBraceStage2(pos + 1, ntoks)
+                                            let body = parseBodyAstStage2(bp, ntoks, emitOut)
+                                            if emitOut {
+                                                mulk_io_out_byte(88)
+                                                mulk_io_out_byte(58)
+                                                let _ts = emitParseDec(body.topStmts)
+                                                mulk_io_out_byte(58)
+                                                let _tot = emitParseDec(body.totalStmts)
+                                                mulk_io_out_byte(58)
+                                                let _m = emitParseDec(body.matches)
+                                                mulk_io_out_byte(58)
+                                                let _a = emitParseDec(body.arms)
+                                                mulk_io_out_byte(58)
+                                                let _c = emitParseDec(body.closures)
+                                                mulk_io_out_byte(10)
+                                            }
+                                            pos = body.endPos
+                                        } else {
+                                            if tg == 2 && (mulk_io_tok2_eq(pos, "route") || mulk_io_tok2_eq(pos, "endpoint") || mulk_io_tok2_eq(pos, "durable")) {
+                                                items = items + 1
+                                                var mTok = pos
+                                                if mulk_io_tok2_eq(mTok, "durable") {
+                                                    mTok = mTok + 1
+                                                }
+                                                if mTok < ntoks && (mulk_io_tok2_eq(mTok, "route") || mulk_io_tok2_eq(mTok, "endpoint")) {
+                                                    mTok = mTok + 1
+                                                }
+                                                if mTok + 1 < ntoks && mulk_io_tok2_tag(mTok + 1) != 5 {
+                                                    let _err = emitSyntaxErrStage2(201, mTok + 1, emitOut)
+                                                }
+                                                let bp = findDeclBraceStage2(mTok + 1, ntoks)
+                                                let body = parseBodyAstStage2(bp, ntoks, emitOut)
+                                                if emitOut {
+                                                    mulk_io_out_byte(87)
+                                                    mulk_io_out_byte(58)
+                                                    let _mn = emitTokText(mTok)
+                                                    mulk_io_out_byte(58)
+                                                    let _ts = emitParseDec(body.topStmts)
+                                                    mulk_io_out_byte(58)
+                                                    let _tot = emitParseDec(body.totalStmts)
+                                                    mulk_io_out_byte(58)
+                                                    let _m = emitParseDec(body.matches)
+                                                    mulk_io_out_byte(58)
+                                                    let _a = emitParseDec(body.arms)
+                                                    mulk_io_out_byte(58)
+                                                    let _c = emitParseDec(body.closures)
+                                                    mulk_io_out_byte(10)
+                                                }
+                                                pos = body.endPos
+                                            } else {
+                                                let _err = emitSyntaxErrStage2(200, pos, emitOut)
+                                                pos = pos + 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if emitOut {
+        mulk_io_out_byte(73)
+        mulk_io_out_byte(77)
+        mulk_io_out_byte(80)
+        mulk_io_out_byte(58)
+        let _ic = emitParseDec(imports)
+        mulk_io_out_byte(10)
+    }
+    return items
 }

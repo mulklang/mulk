@@ -1,21 +1,133 @@
-//! `std.crypto.pq` — Prototype post-quantum ChaCha20 + NTT sealing wrapper.
-//!
-//! NOTE: Experimental wrapper combining branchless ChaCha20 with a lightweight NTT
-//! domain-separation helper; full FIPS 203/204 backends are tracked on `ROADMAP.md`.
+//! `std.crypto.pq` — NIST FIPS 202 (SHA3-256 / SHAKE), NIST FIPS 203 ML-KEM-768, NIST FIPS 204 ML-DSA-65, and PQ ChaCha20 helpers.
 module std.crypto.pq
 
 import c "std/crypto/pq_aead_rt.h"
+import c "std/crypto/fips203_rt.h"
+import c "std/crypto/fips204_rt.h"
+
+/// Computes the hex-encoded NIST FIPS 202 SHA3-256 digest of `msg`.
+///
+/// # Parameters
+/// - `msg`: Input UTF-8 string to hash.
+///
+/// # Returns
+/// Lowercase 64-character hexadecimal SHA3-256 digest.
+func sha3Digest256Hex(msg: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_sha3_256_hex(msg)
+}
+
+/// Runs NIST FIPS 202 Known-Answer Tests (`SHA3-256("")`, `SHAKE128("")`, `SHA3-512("abc")`).
+///
+/// # Returns
+/// `true` when every FIPS 202 reference KAT vector matches byte-for-byte.
+func fips202SelfTest() -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_fips202_kat_ok()
+}
+
+/// Runs NIST FIPS 203 ML-KEM-768 roundtrip and implicit-rejection tamper self-tests.
+///
+/// # Returns
+/// `true` when KeyGen -> Encaps -> Decaps match identically and tampered ciphertexts trigger rejection.
+func mlkem768SelfTest() -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_mlkem768_roundtrip_selftest()
+}
+
+/// Derives a 64-bit shared-secret fold via full FIPS 203 ML-KEM-768 encapsulation + decapsulation.
+///
+/// # Parameters
+/// - `keySeed`: Secret 64-bit key seed (`secret` tainted).
+/// - `msgSeed`: Message entropy seed.
+///
+/// # Security
+/// Uses zero-heap, branchless NTT and constant-time FO implicit rejection (`fips203_rt.h`).
+/// Because `keySeed` is `secret`, the returned value stays tainted (`E0510` if sent to a sink).
+///
+/// # Returns
+/// 64-bit fold of the derived ML-KEM-768 shared secret (keeps `secret` taint).
+func mlkem768DeriveShared(secret keySeed: u64, msgSeed: u64) -> u64
+    memory: noHeap
+    allow: []
+{
+    return mulk_mlkem768_derive_shared_u64(keySeed, msgSeed)
+}
 
 /// Seals scalar `msg` using `secret key` and an NTT-mixed `nonce` checksum.
 ///
 /// # Security
-/// Prototype only: this is **not** a FIPS 203/204 implementation and must not protect production data.
-/// The result stays `secret` (this function is not `@declassifies`), so the compiler rejects
-/// sending it to a console, file or network sink (`E0510`).
+/// Scalar demo wrapper over `mulk_aead_chacha_seal`; the result stays `secret` (`E0510` on sinks).
 func sealPostQuantum(secret key: u64, msg: u64, nonce: u64) -> u64
     memory: noHeap
     allow: []
 {
     let ntt = mulk_mlkem_ntt_checksum(nonce)
     return mulk_aead_chacha_seal(msg, key, ntt)
+}
+
+/// Runs NIST FIPS 204 ML-DSA-65 keygen, signing, verification, and tamper-rejection self-tests.
+///
+/// # Returns
+/// `true` when keypair generation, signing, verification, and message/signature/key tamper rejection all succeed.
+///
+/// # Example
+/// ```mulk
+/// module doc.pq_mldsa_example
+/// import std.crypto.pq.{mldsa65SelfTest}
+///
+/// func ok() -> bool
+///     allow: []
+/// {
+///     return mldsa65SelfTest()
+/// }
+/// ```
+func mldsa65SelfTest() -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_mldsa65_selftest()
+}
+
+/// Derives an ML-DSA-65 keypair from `keySeed`, signs `msg`, and verifies the resulting signature.
+///
+/// # Parameters
+/// - `keySeed`: Secret 64-bit signing key seed (`secret` tainted).
+/// - `msg`: Input UTF-8 message string to sign and verify.
+///
+/// # Security
+/// Executes zero-heap, constant-time NIST FIPS 204 NTT arithmetic and constant-time challenge-hash comparison in `fips204_rt.h`.
+/// The `secret` seed stays non-leaking; only boolean verification success (`bool`) is returned.
+///
+/// # Returns
+/// `true` when signing and signature verification succeed.
+func mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_mldsa65_sign_verify_str(keySeed, msg)
+}
+
+/// Signs `msg` with ML-DSA-65 derived from `keySeed` and returns a 64-bit signature digest fold.
+///
+/// # Parameters
+/// - `keySeed`: Secret 64-bit signing key seed (`secret` tainted).
+/// - `msg`: Input UTF-8 message string to sign.
+///
+/// # Security
+/// Returns a 64-bit signature fold that retains `secret` taint (`E0510` if sent to a sink without `declassify`).
+///
+/// # Returns
+/// Verified 64-bit signature fold derived from `keySeed`.
+func mldsa65SignDigest(secret keySeed: u64, msg: str) -> u64
+    memory: noHeap
+    allow: []
+{
+    return mulk_mldsa65_sign_digest_u64(keySeed, msg)
 }

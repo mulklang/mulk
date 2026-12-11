@@ -14,18 +14,19 @@ use mulk_ast::{
     format_diagnostics_human, format_diagnostics_json, format_module,
 };
 use mulk_codegen::{
-    emit_c23_program_with_source, emit_capability_audit, emit_cyclonedx_sbom, emit_llvm_ir,
+    emit_c23_program_with_options, emit_capability_audit, emit_cyclonedx_sbom, emit_llvm_ir,
     emit_mlir, emit_multi_bom_audit, emit_native_object, emit_ptx, emit_spirv,
-    emit_standalone_elf64, emit_wasm_wasip3, emit_wat_wasip3, format_mulk_ir, lower_to_mulk_ir,
-    resolve_target_triple, verify_mulk_ir,
+    emit_standalone_elf64, emit_wasm_wasip3, emit_wat_wasip3, format_mulk_ir,
+    is_baremetal_target, lower_to_mulk_ir, resolve_target_triple, validate_wasm_module,
+    verify_mulk_ir,
 };
 use mulk_lexer::tokenize;
 use mulk_parser::parse_tokens;
 use mulk_sema::imports::{
-    collect_c_header_symbols_and_wcets_for_modules,
+    collect_c_header_info_for_modules, collect_c_header_symbols_and_wcets_for_modules,
     collect_search_roots as sema_collect_search_roots, find_workspace_root,
 };
-use mulk_sema::{analyze_program_for_target_with_wcets};
+use mulk_sema::analyze_program_for_target_with_c_info;
 use mulk_sema::ed25519;
 use mulk_sema::manifest::{
     check_dependency_policy, check_vex_advisory, emit_cyclonedx_vex, parse_manifest,
@@ -122,7 +123,7 @@ COMMANDS:
     web <subcmd> <file.mlk>     Emit static OpenAPI 3.1, MCP tool schemas, and A2A Agent Cards
     ota <file.mlk> [options]    Build signed atomic A/B OTA firmware bundle (`--slot=A|B`, `--canary=`)
     otel <file.mlk> [options]   Emit OpenTelemetry OTLP trace spans & WCET metrics
-    selfhost [--diag=json]      Verify Stage-2 == Stage-3 template bootstrap driver (not full self-hosting)
+    selfhost [--diag=json]      Verify self-hosting: stage2 == stage3 fixed point, plus lex/parse/fmt/run-output parity with stage 0
     bindgen <file.mlk> [-o dir] Export C (.h), Python (.py), and TypeScript (.d.ts) FFI bindings
     audit [file.mlk] [--diag=json] Audit manifest lockfile, capabilities, and Multi-BOM (SBOM/CBOM/ML-BOM/HBOM)
     doc <path...> [options]     Generate Markdown/JSON API docs, verify docstrings or check examples (`-o`, `--json`, `--check`, `--test`)
@@ -162,6 +163,7 @@ CHECK / BUILD / FMT OPTIONS:
     --emit-native-obj           Emit direct ARM64/x86_64/RISC-V Mach-O/ELF `.o` without clang
     --emit-standalone-elf       Emit zero-linker static ET_EXEC ELF64 Linux binary (`.elf`)
     --target=<triple>           Target triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `thumbv8m`, `riscv64`, `wasm32-wasip3`)
+    --profile=<name>            Build profile (`freestanding` omits libc/OS headers and routes HAL via board hooks)
     --linker=<tool>             Cross-compiler driver or linker (`aarch64-linux-gnu-gcc`, `zig`, `ld.lld`, etc.; env `MULK_LINKER`)
     --sysroot=<dir>             Target sysroot directory for cross-linking (env `MULK_SYSROOT`)
     -o <path>                   Output binary path for `mulk build`
@@ -970,16 +972,63 @@ pub(crate) fn analyze_module_with_context(
     let workspace_root = find_workspace_root(entry_path);
     let search_roots = sema_collect_search_roots(&workspace_root);
     let (imported, import_diags) = resolve_module_imports_checked(entry_path, &search_roots, entry_mod);
-    let (c_symbols, c_wcets) =
-        collect_c_header_symbols_and_wcets_for_modules(entry_path, &search_roots, entry_mod, &imported);
-    let (sema, wcet_ns, tname) = analyze_program_for_target_with_wcets(
+    let (c_symbols, c_wcets, c_ret_types) =
+        collect_c_header_info_for_modules(entry_path, &search_roots, entry_mod, &imported);
+    let (sema, wcet_ns, tname) = analyze_program_for_target_with_c_info(
         entry_mod,
         &imported,
         target,
         &c_symbols,
         &c_wcets,
+        &c_ret_types,
     );
     (sema, wcet_ns, tname, imported, import_diags)
+}
+
+pub(crate) struct FullAnalysisContext {
+    pub sema: mulk_sema::SemaResult,
+    pub wcet_ns: Option<u64>,
+    pub target_name: &'static str,
+    pub imported: Vec<Module>,
+    pub import_diags: Vec<Diagnostic>,
+    pub c_ret_types: std::collections::HashMap<String, Option<mulk_ast::CProtoRetType>>,
+}
+
+pub(crate) fn analyze_module_with_full_context(
+    entry_path: &str,
+    module: &Module,
+    target: Option<&str>,
+) -> FullAnalysisContext {
+    let entry_owned: Option<Module>;
+    let entry_mod = if module.source_file.is_some() {
+        module
+    } else {
+        let mut cloned = module.clone();
+        cloned.source_file = Some(entry_path.to_string());
+        entry_owned = Some(cloned);
+        entry_owned.as_ref().unwrap()
+    };
+    let workspace_root = find_workspace_root(entry_path);
+    let search_roots = sema_collect_search_roots(&workspace_root);
+    let (imported, import_diags) = resolve_module_imports_checked(entry_path, &search_roots, entry_mod);
+    let (c_symbols, c_wcets, c_ret_types) =
+        collect_c_header_info_for_modules(entry_path, &search_roots, entry_mod, &imported);
+    let (sema, wcet_ns, target_name) = analyze_program_for_target_with_c_info(
+        entry_mod,
+        &imported,
+        target,
+        &c_symbols,
+        &c_wcets,
+        &c_ret_types,
+    );
+    FullAnalysisContext {
+        sema,
+        wcet_ns,
+        target_name,
+        imported,
+        import_diags,
+        c_ret_types,
+    }
 }
 
 fn cmd_fmt(args: &[String]) -> ExitCode {
@@ -1080,6 +1129,7 @@ pub(crate) fn build_native(
         target,
         None,
         None,
+        false,
     )
 }
 
@@ -1103,6 +1153,7 @@ pub(crate) fn build_native_debug(path: &str, out_path: Option<&str>) -> Result<P
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -1297,6 +1348,74 @@ fn configure_common_c_flags(
     cmd.arg("-I.");
 }
 
+fn resolve_quote_include(
+    hdr: &str,
+    from_dir: Option<&Path>,
+    std_parent: Option<&Path>,
+    search_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = from_dir {
+        candidates.push(dir.join(hdr));
+    }
+    if let Some(sp) = std_parent {
+        candidates.push(sp.join(hdr));
+    }
+    for root in search_roots {
+        candidates.push(root.join(hdr));
+    }
+    candidates.push(PathBuf::from(hdr));
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+}
+
+fn parse_quote_include_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let after_hash = trimmed.strip_prefix('#')?.trim_start();
+    let after_inc = after_hash.strip_prefix("include")?.trim_start();
+    let rest = after_inc.strip_prefix('"')?;
+    rest.split('"').next()
+}
+
+fn collect_transitive_include_hashes(
+    c_src: &str,
+    from_dir: Option<&Path>,
+    std_parent: Option<&Path>,
+    search_roots: &[PathBuf],
+    visited: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<(String, String)>,
+) {
+    if visited.len() >= 512 {
+        return;
+    }
+    for line in c_src.lines() {
+        let Some(hdr) = parse_quote_include_line(line) else {
+            continue;
+        };
+        let Some(canon) = resolve_quote_include(hdr, from_dir, std_parent, search_roots) else {
+            continue;
+        };
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&canon) {
+            let digest = sha256_hex(&bytes);
+            out.push((canon.to_string_lossy().into_owned(), digest));
+            let text = String::from_utf8_lossy(&bytes);
+            collect_transitive_include_hashes(
+                &text,
+                canon.parent(),
+                std_parent,
+                search_roots,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
 fn compute_c_cache_key(
     c_code: &str,
     cc: &str,
@@ -1309,7 +1428,7 @@ fn compute_c_cache_key(
     let std_parent = mulk_sema::imports::find_toolchain_std_root()
         .and_then(|r| r.parent().map(|p| p.to_path_buf()));
     let mut key_buf = format!(
-        "MULK_OBJ_CACHE_V1|{}|{}|{}|{}|{}|{}|{}",
+        "MULK_OBJ_CACHE_V2|{}|{}|{}|{}|{}|{}|{}",
         env!("CARGO_PKG_VERSION"),
         cc,
         opt_flag,
@@ -1318,35 +1437,146 @@ fn compute_c_cache_key(
         effective_sysroot.unwrap_or(""),
         std::env::var_os("MULK_C_NO_WERROR").is_some(),
     );
-    for line in c_code.lines() {
-        if let Some(rest) = line.strip_prefix("#include \"") {
-            if let Some(hdr) = rest.strip_suffix('"') {
-                let mut candidates = Vec::new();
-                if let Some(ref sp) = std_parent {
-                    candidates.push(sp.join(hdr));
-                }
-                for root in search_roots {
-                    candidates.push(root.join(hdr));
-                }
-                candidates.push(PathBuf::from(hdr));
-                for cp in candidates {
-                    if let Ok(meta) = fs::metadata(&cp) {
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        key_buf.push_str(&format!("|{}:{}:{}", hdr, meta.len(), mtime));
-                        break;
-                    }
-                }
-            }
-        }
+    let mut visited = std::collections::HashSet::new();
+    let mut hdr_hashes = Vec::new();
+    collect_transitive_include_hashes(
+        c_code,
+        None,
+        std_parent.as_deref(),
+        search_roots,
+        &mut visited,
+        &mut hdr_hashes,
+    );
+    hdr_hashes.sort();
+    for (hdr_path, digest) in hdr_hashes {
+        key_buf.push_str(&format!("|{}={}", hdr_path, digest));
     }
     key_buf.push('\n');
     key_buf.push_str(c_code);
     sha256_hex(key_buf.as_bytes())
+}
+
+fn parse_makefile_deps(dep_text: &str, exclude_c_file: &Path) -> Vec<PathBuf> {
+    let unfolded = dep_text.replace("\\\r\n", " ").replace("\\\n", " ");
+    let exclude_canon = fs::canonicalize(exclude_c_file).ok();
+    let exclude_norm = exclude_c_file.to_string_lossy().replace('\\', "/");
+    let mut deps = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for rule in unfolded.lines() {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip target up to the Makefile `:` separator (ignoring Windows drive prefixes `C:/` or `C:\`).
+        let mut prereq_start = None;
+        let bytes = trimmed.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b':' {
+                let next_is_sep = bytes
+                    .get(i + 1)
+                    .is_none_or(|b| matches!(b, b' ' | b'\t'));
+                if next_is_sep {
+                    prereq_start = Some(i + 1);
+                    break;
+                }
+            }
+        }
+        let Some(start) = prereq_start else {
+            continue;
+        };
+        let prereqs = &trimmed[start..];
+        let mut chars = prereqs.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_whitespace() {
+                chars.next();
+                continue;
+            }
+            let mut tok = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(&next_c) = chars.peek() {
+                        if matches!(next_c, ' ' | '#' | '$') {
+                            tok.push(next_c);
+                            chars.next();
+                            continue;
+                        }
+                    }
+                    tok.push('\\');
+                } else if c.is_ascii_whitespace() {
+                    break;
+                } else {
+                    tok.push(c);
+                }
+            }
+            if tok.is_empty() {
+                continue;
+            }
+            let tok_norm = tok.replace('\\', "/");
+            if tok_norm == exclude_norm {
+                continue;
+            }
+            let p = PathBuf::from(&tok);
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if let Some(ref ec) = exclude_canon {
+                if &canon == ec {
+                    continue;
+                }
+            }
+            if canon.is_file() && seen.insert(canon.clone()) {
+                deps.push(canon);
+            }
+        }
+    }
+    deps.sort();
+    deps
+}
+
+fn write_cached_deps_manifest(
+    dep_manifest: &Path,
+    cache_key: &str,
+    deps: &[PathBuf],
+) {
+    let mut buf = format!("KEY {}\n", cache_key);
+    for dep in deps {
+        if let Ok(bytes) = fs::read(dep) {
+            let digest = sha256_hex(&bytes);
+            buf.push_str(&format!("DEP {} {}\n", digest, dep.to_string_lossy()));
+        }
+    }
+    let tmp = dep_manifest.with_extension(format!("deps.tmp.{}", std::process::id()));
+    if fs::write(&tmp, buf).is_ok() {
+        let _ = fs::rename(&tmp, dep_manifest);
+    }
+}
+
+fn cached_deps_valid(dep_manifest: &Path, expected_key: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(dep_manifest) else {
+        return false;
+    };
+    let mut lines = raw.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if first.strip_prefix("KEY ") != Some(expected_key) {
+        return false;
+    }
+    for line in lines {
+        let Some(rest) = line.strip_prefix("DEP ") else {
+            return false;
+        };
+        let mut parts = rest.splitn(2, ' ');
+        let (Some(expected_hash), Some(path_str)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        let Ok(bytes) = fs::read(path_str) else {
+            return false;
+        };
+        if sha256_hex(&bytes) != expected_hash {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1412,6 +1642,7 @@ fn build_native_inner(
     target: Option<&str>,
     linker_opt: Option<&str>,
     sysroot_opt: Option<&str>,
+    freestanding_profile: bool,
 ) -> Result<PathBuf, ExitCode> {
     let (source, module, diags) = check_pipeline(path)?;
     let has_errors = diags.iter().any(|d| d.severity == Severity::Error);
@@ -1512,17 +1743,57 @@ fn build_native_inner(
     }
 
     if emit_wasm_flag || target.is_some_and(|t| t.contains("wasm")) {
-        let wasm_path = PathBuf::from(format!("{}.wasm", bin_path.display()));
-        let wat_path = PathBuf::from(format!("{}.wat", bin_path.display()));
+        let wasm_path = if bin_path.extension().and_then(|e| e.to_str()) == Some("wasm") {
+            bin_path.clone()
+        } else {
+            PathBuf::from(format!("{}.wasm", bin_path.display()))
+        };
+        let wat_path = wasm_path.with_extension("wat");
         let wasm_bytes = emit_wasm_wasip3(&module);
+        if let Err(verr) = validate_wasm_module(&wasm_bytes) {
+            eprintln!("error[E9000]: WebAssembly module validation failed: {}", verr);
+            return Err(ExitCode::FAILURE);
+        }
         let wat_text = emit_wat_wasip3(&module);
-        if let Err(e) = fs::write(&wasm_path, wasm_bytes).and_then(|_| fs::write(&wat_path, wat_text))
+        if let Err(e) = fs::write(&wasm_path, &wasm_bytes).and_then(|_| fs::write(&wat_path, &wat_text))
         {
             eprintln!("error: failed to write WASM artifacts: {}", e);
             return Err(ExitCode::FAILURE);
         }
+        if probe_command("wasm-tools", &["--version"]).is_some() {
+            let vst = Command::new("wasm-tools").args(["validate"]).arg(&wasm_path).output();
+            if let Ok(vo) = vst {
+                if !vo.status.success() {
+                    eprintln!(
+                        "error[E9000]: `wasm-tools validate` rejected `{}`:\n{}",
+                        wasm_path.display(),
+                        String::from_utf8_lossy(&vo.stderr)
+                    );
+                    return Err(ExitCode::FAILURE);
+                }
+            }
+        } else if probe_command("node", &["--version"]).is_some() {
+            let nv = Command::new("node")
+                .args([
+                    "--input-type=module",
+                    "-e",
+                    "import fs from 'node:fs'; if (!WebAssembly.validate(fs.readFileSync(process.argv[1]))) process.exit(2);",
+                ])
+                .arg(&wasm_path)
+                .output();
+            if let Ok(vo) = nv {
+                if !vo.status.success() {
+                    eprintln!(
+                        "error[E9000]: WebAssembly.validate rejected `{}`:\n{}",
+                        wasm_path.display(),
+                        String::from_utf8_lossy(&vo.stderr)
+                    );
+                    return Err(ExitCode::FAILURE);
+                }
+            }
+        }
         if target.is_some_and(|t| t.contains("wasm")) && !emit_llvm && !emit_native_obj_flag {
-            return Ok(bin_path);
+            return Ok(wasm_path);
         }
     }
 
@@ -1547,9 +1818,18 @@ fn build_native_inner(
         }
     }
 
+    let (_, _, c_ret_types) =
+        collect_c_header_info_for_modules(path, &search_roots, &module, &imported_modules);
+    let use_freestanding = freestanding_profile || is_baremetal_target(target);
     let c_path = cache_dir.join(format!("{}.c", stem));
     let c_compile_path = cache_dir.join(format!("{}.{}.c", stem, std::process::id()));
-    let c_code = emit_c23_program_with_source(&module, &imported_modules, Some(path));
+    let c_code = emit_c23_program_with_options(
+        &module,
+        &imported_modules,
+        Some(path),
+        &c_ret_types,
+        use_freestanding,
+    );
     if let Err(e) = fs::write(&c_path, &c_code).and_then(|_| fs::write(&c_compile_path, &c_code)) {
         let _ = fs::remove_file(&c_compile_path);
         eprintln!("error: failed to write `{}`: {}", c_path.display(), e);
@@ -1632,22 +1912,39 @@ fn build_native_inner(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e == "o" || e == "obj");
         if wants_obj_only {
-            let ll_path = cache_dir.join(format!("{}.ll", stem));
-            let ll_code = emit_llvm_ir(&module, &imported_modules, target);
-            if let Err(e) = fs::write(&ll_path, ll_code) {
-                eprintln!("error: failed to write `{}`: {}", ll_path.display(), e);
-                return Err(ExitCode::FAILURE);
+            if use_freestanding && !emit_llvm {
+                Command::new(cc)
+                    .arg("-std=c17")
+                    .arg("-fwrapv")
+                    .arg("-Wall")
+                    .arg("-Wextra")
+                    .arg("-Werror")
+                    .arg("-ffreestanding")
+                    .arg(opt_flag)
+                    .arg(format!("--target={}", triple))
+                    .arg("-c")
+                    .arg(&c_compile_path)
+                    .arg("-o")
+                    .arg(&bin_path)
+                    .status()
+            } else {
+                let ll_path = cache_dir.join(format!("{}.ll", stem));
+                let ll_code = emit_llvm_ir(&module, &imported_modules, target);
+                if let Err(e) = fs::write(&ll_path, ll_code) {
+                    eprintln!("error: failed to write `{}`: {}", ll_path.display(), e);
+                    return Err(ExitCode::FAILURE);
+                }
+                Command::new(cc)
+                    .arg("-x")
+                    .arg("ir")
+                    .arg(opt_flag)
+                    .arg("--target=".to_string() + triple)
+                    .arg("-c")
+                    .arg(&ll_path)
+                    .arg("-o")
+                    .arg(&bin_path)
+                    .status()
             }
-            Command::new(cc)
-                .arg("-x")
-                .arg("ir")
-                .arg(opt_flag)
-                .arg("--target=".to_string() + triple)
-                .arg("-c")
-                .arg(&ll_path)
-                .arg("-o")
-                .arg(&bin_path)
-                .status()
         } else if let Some(spec) = resolve_cross_linker(
             triple,
             host_triple,
@@ -1771,12 +2068,14 @@ fn build_native_inner(
         );
         let key16 = &cache_key[..16];
         let cached_obj = obj_dir.join(format!("{}.{}.o", stem, key16));
+        let deps_manifest = obj_dir.join(format!("{}.{}.deps", stem, key16));
         let use_cache = !no_cache && std::env::var_os("MULK_NO_CACHE").is_none();
 
-        let obj_ready = if use_cache && cached_obj.exists() {
+        let obj_ready = if use_cache && cached_obj.exists() && cached_deps_valid(&deps_manifest, &cache_key) {
             Ok(())
         } else {
             let tmp_obj = obj_dir.join(format!("{}.{}.tmp.{}.o", stem, key16, std::process::id()));
+            let tmp_dep = obj_dir.join(format!("{}.{}.tmp.{}.d", stem, key16, std::process::id()));
             let mut c_obj_cmd = Command::new(cc);
             configure_common_c_flags(&mut c_obj_cmd, opt_flag, debug_info, &search_roots);
             if let Some(sr) = effective_sysroot {
@@ -1786,9 +2085,21 @@ fn build_native_inner(
             if std::env::var_os("MULK_C_NO_WERROR").is_none() {
                 c_obj_cmd.arg("-Werror");
             }
-            c_obj_cmd.arg("-c").arg(&c_compile_path).arg("-o").arg(&tmp_obj);
+            c_obj_cmd
+                .arg("-MD")
+                .arg("-MF")
+                .arg(&tmp_dep)
+                .arg("-c")
+                .arg(&c_compile_path)
+                .arg("-o")
+                .arg(&tmp_obj);
             match c_obj_cmd.status() {
                 Ok(st) if st.success() => {
+                    let parsed_deps = fs::read_to_string(&tmp_dep)
+                        .map(|raw| parse_makefile_deps(&raw, &c_compile_path))
+                        .unwrap_or_default();
+                    let _ = fs::remove_file(&tmp_dep);
+                    write_cached_deps_manifest(&deps_manifest, &cache_key, &parsed_deps);
                     let _ = fs::rename(&tmp_obj, &cached_obj);
                     write_cached_module_meta(
                         &mod_dir,
@@ -1804,7 +2115,10 @@ fn build_native_inner(
                     );
                     Ok(())
                 }
-                res => res.map(|_| ()),
+                other => {
+                    let _ = fs::remove_file(&tmp_dep);
+                    other.map(|_| ())
+                }
             }
         };
 
@@ -1929,6 +2243,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     let mut target: Option<String> = None;
     let mut linker: Option<String> = None;
     let mut sysroot: Option<String> = None;
+    let mut freestanding_profile = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1945,6 +2260,15 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             "--emit-wasm" => emit_wasm_flag = true,
             "--emit-native-obj" => emit_native_obj_flag = true,
             "--emit-standalone-elf" => emit_standalone_elf_flag = true,
+            arg if arg.starts_with("--profile=") => {
+                let p = &arg["--profile=".len()..];
+                if p == "freestanding" {
+                    freestanding_profile = true;
+                } else {
+                    eprintln!("error: unknown `--profile={}` (expected `freestanding`)", p);
+                    return ExitCode::FAILURE;
+                }
+            }
             arg if arg.starts_with("--sign-key=") => {
                 sign_key = Some(arg["--sign-key=".len()..].to_string());
             }
@@ -1998,6 +2322,7 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         target.as_deref(),
         linker.as_deref(),
         sysroot.as_deref(),
+        freestanding_profile,
     ) {
         Ok(bin) => {
             let mut extras = Vec::new();
@@ -2023,8 +2348,16 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
                 extras.push(format!("{}.spvasm", bin.display()));
             }
             if emit_wasm_flag || target.as_deref().is_some_and(|t| t.contains("wasm")) {
-                extras.push(format!("{}.wasm", bin.display()));
-                extras.push(format!("{}.wat", bin.display()));
+                let wasm_out = if bin.extension().and_then(|e| e.to_str()) == Some("wasm") {
+                    bin.clone()
+                } else {
+                    PathBuf::from(format!("{}.wasm", bin.display()))
+                };
+                let wat_out = wasm_out.with_extension("wat");
+                if wasm_out != bin {
+                    extras.push(wasm_out.display().to_string());
+                }
+                extras.push(wat_out.display().to_string());
             }
             if emit_native_obj_flag {
                 extras.push(format!("{}.native.o", bin.display()));
@@ -2335,6 +2668,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         None,
         None,
         None,
+        false,
     ) {
         Ok(b) => b,
         Err(code) => return code,
@@ -3762,4 +4096,35 @@ pub(crate) fn resolve_module_imports(
     module: &Module,
 ) -> Vec<Module> {
     resolve_module_imports_checked(entry_path, search_roots, module).0
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn makefile_deps_parser_handles_continuations_and_spaces() {
+        let dir = std::env::temp_dir().join(format!("mulk_dep_parse_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let c_file = dir.join("app.1.c");
+        let h1 = dir.join("top.h");
+        let space_dir = dir.join("with space");
+        let _ = fs::create_dir_all(&space_dir);
+        let h2 = space_dir.join("nested.h");
+        fs::write(&c_file, "int main(void){return 0;}\n").unwrap();
+        fs::write(&h1, "#include \"with space/nested.h\"\n").unwrap();
+        fs::write(&h2, "static inline int f(void){return 7;}\n").unwrap();
+
+        let dep_txt = format!(
+            "obj/app.o: \\\n  {} \\\n  {} \\\n  {}\n",
+            c_file.to_string_lossy().replace(' ', "\\ "),
+            h1.to_string_lossy().replace(' ', "\\ "),
+            h2.to_string_lossy().replace(' ', "\\ "),
+        );
+        let parsed = parse_makefile_deps(&dep_txt, &c_file);
+        assert_eq!(parsed.len(), 2, "parsed={parsed:?}");
+        assert!(parsed.iter().any(|p| p.ends_with("top.h")));
+        assert!(parsed.iter().any(|p| p.ends_with("nested.h")));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

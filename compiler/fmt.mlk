@@ -1,0 +1,4083 @@
+//! `compiler.fmt` — Pure-Mulk recursive AST parser and canonical source formatter (`Stage-2.2d`).
+//!
+//! Parses the `Stage-2.1` token stream (`mulk_io_tok2_*`) into an explicit heap AST arena
+//! (`FmtArena`) matching `stage0/parser`, extracts source comments (`//` and nested `/* ... */`),
+//! and emits canonically formatted `.mlk` output byte-for-byte parity-checked against `mulk fmt`.
+module compiler.fmt
+
+import std.fs.file.{writeFileStr}
+import std.core.str.{strLen}
+import c "std/core/io_rt.h"
+
+/// Mutable AST arena, comment table, parser cursor, and canonical formatter output state.
+record FmtArena {
+    /// Current token index in `mulk_io_tok2_*`.
+    pos: i64
+    /// Total number of tokens in `mulk_io_tok2_*`.
+    ntoks: i64
+    /// Source byte length loaded in `mulk_io_source_byte`.
+    srcLen: i64
+    /// Suppresses trailing closure attachment inside header expressions when `1`.
+    noTrailing: i64
+    /// Suppresses `or` infix parsing inside `latest <primary> or <fallback>` when `1`.
+    inLatest: i64
+    /// Stops expression parsing before `.Variant =>` arm headers inside `match` when `1`.
+    inMatchArm: i64
+    /// Byte offsets of extracted comments.
+    cmtOff: List<i64>
+    /// Start byte index of comment text in source buffer.
+    cmtStart: List<i64>
+    /// End byte index (trimmed) of comment text in source buffer.
+    cmtEnd: List<i64>
+    /// Index of next comment not yet emitted.
+    nextCmt: i64
+    /// AST node discriminant kind array indexed by node ID.
+    ndKind: List<i64>
+    /// Byte start offset of each AST node.
+    ndOff: List<i64>
+    /// Byte end offset (`offset + len`) of each AST node.
+    ndEnd: List<i64>
+    /// General payload slot A per AST node.
+    ndA: List<i64>
+    /// General payload slot B per AST node.
+    ndB: List<i64>
+    /// General payload slot C per AST node.
+    ndC: List<i64>
+    /// General payload slot D per AST node.
+    ndD: List<i64>
+    /// General payload slot E per AST node.
+    ndE: List<i64>
+    /// Intrusive linked-list next node ID (`-1` terminates sibling chain).
+    ndNext: List<i64>
+    /// Interned synthesized strings (attributes, rewritten identifiers, raw slices).
+    strPool: TextBuf
+    /// Formatted `.mlk` output accumulator.
+    out: TextBuf
+    /// First top-level unexpected token index (`-1` when none).
+    synErrTok: i64
+}
+
+/// Allocates and initializes a blank `FmtArena` for `srcLen` source bytes and `ntoks` tokens.
+func newFmtArena(srcLen: i64, ntoks: i64) -> FmtArena
+    memory: heap
+    allow: []
+{
+    return FmtArena { pos: 0, ntoks: ntoks, srcLen: srcLen, noTrailing: 0, inLatest: 0, inMatchArm: 0, cmtOff: List.new(), cmtStart: List.new(), cmtEnd: List.new(), nextCmt: 0, ndKind: List.new(), ndOff: List.new(), ndEnd: List.new(), ndA: List.new(), ndB: List.new(), ndC: List.new(), ndD: List.new(), ndE: List.new(), ndNext: List.new(), strPool: Text.new(), out: Text.new(), synErrTok: -1 }
+}
+
+/// Releases all heap lists and buffers owned by `a`.
+func freeFmtArena(edit a: FmtArena) -> i64
+    memory: heap
+    allow: []
+{
+    var f1 = a.cmtOff
+    let _1 = f1.free()
+    var f2 = a.cmtStart
+    let _2 = f2.free()
+    var f3 = a.cmtEnd
+    let _3 = f3.free()
+    var f4 = a.ndKind
+    let _4 = f4.free()
+    var f5 = a.ndOff
+    let _5 = f5.free()
+    var f6 = a.ndEnd
+    let _6 = f6.free()
+    var f7 = a.ndA
+    let _7 = f7.free()
+    var f8 = a.ndB
+    let _8 = f8.free()
+    var f9 = a.ndC
+    let _9 = f9.free()
+    var f10 = a.ndD
+    let _10 = f10.free()
+    var f11 = a.ndE
+    let _11 = f11.free()
+    var f12 = a.ndNext
+    let _12 = f12.free()
+    var f13 = a.strPool
+    let _13 = f13.free()
+    var f14 = a.out
+    let _14 = f14.free()
+    return 0
+}
+
+/// Allocates a new AST node in `a` returning its node ID.
+func allocFmtNode(edit a: FmtArena, kind: i64, off: i64, endOff: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let id = a.ndKind.len()
+    let _1 = a.ndKind.add(kind)
+    let _2 = a.ndOff.add(off)
+    let _3 = a.ndEnd.add(endOff)
+    let _4 = a.ndA.add(0)
+    let _5 = a.ndB.add(0)
+    let _6 = a.ndC.add(0)
+    let _7 = a.ndD.add(0)
+    let _8 = a.ndE.add(0)
+    let _9 = a.ndNext.add(-1)
+    return id
+}
+
+/// Appends token `tokIdx`'s UTF-8 bytes directly into `a.out`.
+func emitTokFmt(edit a: FmtArena, tokIdx: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if tokIdx < 0 || tokIdx >= a.ntoks {
+        return 0
+    }
+    let off = mulk_io_tok2_off(tokIdx)
+    let len = mulk_io_tok2_text_len(tokIdx)
+    var i: i64 = 0
+    while i < len {
+        let _ = a.out.addByte(mulk_io_source_byte(off + i))
+        i = i + 1
+    }
+    return len
+}
+
+/// Returns current token tag (or `0` at EOF).
+func curTagFmt(read a: FmtArena) -> u8
+    memory: heap
+    allow: [ffi]
+{
+    if a.pos >= a.ntoks {
+        return 0
+    }
+    return mulk_io_tok2_tag(a.pos)
+}
+
+/// Returns byte start offset of current token.
+func curOffFmt(read a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if a.pos >= a.ntoks {
+        return a.srcLen
+    }
+    return mulk_io_tok2_off(a.pos)
+}
+
+/// Returns byte end offset (`off + len`) of token `idx`.
+func tokEndFmt(tokIdx: i64) -> i64
+    memory: noHeap
+    allow: [ffi]
+{
+    return mulk_io_tok2_off(tokIdx) + mulk_io_tok2_text_len(tokIdx)
+}
+
+/// Returns `true` if `tag` at `pos` is a keyword matching `kw`.
+func checkKwFmt(read a: FmtArena, kw: str) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    return curTagFmt(a) == 1 && mulk_io_tok2_eq(a.pos, kw)
+}
+
+/// Returns `true` if `tag` at `pos` is an identifier matching `name`.
+func checkIdentFmt(read a: FmtArena, name: str) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    return curTagFmt(a) == 2 && mulk_io_tok2_eq(a.pos, name)
+}
+
+/// Returns `true` if `tag` at `pos` is `tagId`.
+func checkTagFmt(read a: FmtArena, tagId: u8) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    return curTagFmt(a) == tagId
+}
+
+/// Consumes current token if its tag matches `tagId`, returning `true` on match.
+func eatTagFmt(edit a: FmtArena, tagId: u8) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    if curTagFmt(a) == tagId {
+        a.pos = a.pos + 1
+        return true
+    }
+    return false
+}
+
+/// Consumes current token if it is keyword `kw`, returning `true` on match.
+func eatKwFmt(edit a: FmtArena, kw: str) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    if checkKwFmt(a, kw) {
+        a.pos = a.pos + 1
+        return true
+    }
+    return false
+}
+
+/// Extracts `//` and nested `/* ... */` comments from source bytes into `a`, matching `stage0/ast/src/fmt.rs`.
+func extractCommentsFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var i: i64 = 0
+    var inStr = false
+    while i < a.srcLen {
+        let b = mulk_io_source_byte(i)
+        if inStr {
+            if b == 92 {
+                i = i + 2
+                continue
+            }
+            if b == 34 {
+                inStr = false
+            }
+            i = i + 1
+            continue
+        }
+        if b == 34 {
+            inStr = true
+            i = i + 1
+            continue
+        }
+        if b == 47 && i + 1 < a.srcLen && mulk_io_source_byte(i + 1) == 47 {
+            let start = i
+            i = i + 2
+            while i < a.srcLen && mulk_io_source_byte(i) != 10 {
+                i = i + 1
+            }
+            var trimmed = i
+            while trimmed > start {
+                let c = mulk_io_source_byte(trimmed - 1)
+                if c == 32 || c == 9 || c == 13 {
+                    trimmed = trimmed - 1
+                } else {
+                    break
+                }
+            }
+            let _1 = a.cmtOff.add(start)
+            let _2 = a.cmtStart.add(start)
+            let _3 = a.cmtEnd.add(trimmed)
+            continue
+        }
+        if b == 47 && i + 1 < a.srcLen && mulk_io_source_byte(i + 1) == 42 {
+            let start = i
+            i = i + 2
+            var depth: i64 = 1
+            while i < a.srcLen && depth > 0 {
+                let c0 = mulk_io_source_byte(i)
+                if c0 == 47 && i + 1 < a.srcLen && mulk_io_source_byte(i + 1) == 42 {
+                    depth = depth + 1
+                    i = i + 2
+                } else {
+                    if c0 == 42 && i + 1 < a.srcLen && mulk_io_source_byte(i + 1) == 47 {
+                        depth = depth - 1
+                        i = i + 2
+                    } else {
+                        i = i + 1
+                    }
+                }
+            }
+            let _1 = a.cmtOff.add(start)
+            let _2 = a.cmtStart.add(start)
+            let _3 = a.cmtEnd.add(i)
+            continue
+        }
+        i = i + 1
+    }
+    return a.cmtOff.len()
+}
+
+/// Appends `level * 4` ASCII spaces to `a.out`.
+func pushIndentFmt(edit a: FmtArena, level: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < level {
+        let _ = a.out.add("    ")
+        i = i + 1
+    }
+    return 0
+}
+
+/// Flushes all comments strictly preceding byte offset `offset` at `indentLevel`.
+func flushCommentsBeforeFmt(edit a: FmtArena, offset: i64, indentLevel: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    while a.nextCmt < a.cmtOff.len() && a.cmtOff.get(a.nextCmt) < offset {
+        let _ind = pushIndentFmt(edit a, indentLevel)
+        var k = a.cmtStart.get(a.nextCmt)
+        let e = a.cmtEnd.get(a.nextCmt)
+        while k < e {
+            let _b = a.out.addByte(mulk_io_source_byte(k))
+            k = k + 1
+        }
+        let _nl = a.out.addByte(10)
+        a.nextCmt = a.nextCmt + 1
+    }
+    return 0
+}
+
+/// Interns a slice `[startOff, endOff)` from `a.strPool` or token text helpers and returns `(poolStart << 24) | len`? Better: allocates node `kind == 99` storing `ndA = poolStart, ndB = poolLen`.
+func internPoolTokFmt(edit a: FmtArena, tokIdx: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let st = a.strPool.len()
+    let off = mulk_io_tok2_off(tokIdx)
+    let len = mulk_io_tok2_text_len(tokIdx)
+    var i: i64 = 0
+    while i < len {
+        let _ = a.strPool.addByte(mulk_io_source_byte(off + i))
+        i = i + 1
+    }
+    let nd = allocFmtNode(edit a, 99, off, off + len)
+    let _1 = a.ndA.set(nd, st)
+    let _2 = a.ndB.set(nd, len)
+    return nd
+}
+
+/// Emits an interned `strPool` slice node (`ndA = start, ndB = len`) to `a.out`.
+func emitPoolSliceFmt(edit a: FmtArena, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let st = a.ndA.get(nd)
+    let len = a.ndB.get(nd)
+    var i: i64 = 0
+    while i < len {
+        let _ = a.out.addByte(a.strPool.byteAt(st + i))
+        i = i + 1
+    }
+    return len
+}
+
+/// Appends one escaped string byte matching Rust `String::fmt Debug` (`{:?}`).
+func emitDebugByteFmt(edit a: FmtArena, b: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if b == 10 {
+        let _ = a.out.add("\\n")
+        return 0
+    }
+    if b == 13 {
+        let _ = a.out.add("\\r")
+        return 0
+    }
+    if b == 9 {
+        let _ = a.out.add("\\t")
+        return 0
+    }
+    if b == 0 {
+        let _ = a.out.add("\\0")
+        return 0
+    }
+    if b == 92 {
+        let _ = a.out.add("\\\\")
+        return 0
+    }
+    if b == 34 {
+        let _ = a.out.add("\\\"")
+        return 0
+    }
+    let _ = a.out.addByte(b)
+    return 0
+}
+
+/// Formats a `TokenKind::String` token `tokIdx` cleanly matching Rust `{:?}` debug escaping (for both `"..."` and `"""..."""`).
+func emitDebugStringTokFmt(edit a: FmtArena, tokIdx: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let off = mulk_io_tok2_off(tokIdx)
+    let len = mulk_io_tok2_text_len(tokIdx)
+    let _q0 = a.out.addByte(34)
+    if len >= 6 && mulk_io_source_byte(off) == 34 && mulk_io_source_byte(off + 1) == 34 && mulk_io_source_byte(off + 2) == 34 {
+        var i = off + 3
+        let end = off + len - 3
+        if i < end && mulk_io_source_byte(i) == 13 {
+            i = i + 1
+        }
+        if i < end && mulk_io_source_byte(i) == 10 {
+            i = i + 1
+        }
+        // Compute minimum indent of non-empty lines
+        var minInd: i64 = 1000000
+        var scan = i
+        while scan < end {
+            var ind: i64 = 0
+            while scan < end && (mulk_io_source_byte(scan) == 32 || mulk_io_source_byte(scan) == 9) {
+                ind = ind + 1
+                scan = scan + 1
+            }
+            if scan < end && mulk_io_source_byte(scan) != 10 {
+                if ind < minInd {
+                    minInd = ind
+                }
+            }
+            while scan < end && mulk_io_source_byte(scan) != 10 {
+                scan = scan + 1
+            }
+            if scan < end && mulk_io_source_byte(scan) == 10 {
+                scan = scan + 1
+            }
+        }
+        if minInd == 1000000 {
+            minInd = 0
+        }
+        var cur = i
+        var firstLn = true
+        while cur < end {
+            if !firstLn {
+                let _ = a.out.add("\\n")
+            }
+            firstLn = false
+            var skip: i64 = 0
+            while cur < end && skip < minInd && (mulk_io_source_byte(cur) == 32 || mulk_io_source_byte(cur) == 9) {
+                skip = skip + 1
+                cur = cur + 1
+            }
+            if cur < end && mulk_io_source_byte(cur) != 10 {
+                // If line had fewer indent chars than minInd, trim leading spaces just like stage0 lexer
+                if skip < minInd {
+                    while cur < end && (mulk_io_source_byte(cur) == 32 || mulk_io_source_byte(cur) == 9) {
+                        cur = cur + 1
+                    }
+                }
+            }
+            while cur < end && mulk_io_source_byte(cur) != 10 {
+                if mulk_io_source_byte(cur) != 13 {
+                    let _db = emitDebugByteFmt(edit a, mulk_io_source_byte(cur))
+                }
+                cur = cur + 1
+            }
+            if cur < end && mulk_io_source_byte(cur) == 10 {
+                cur = cur + 1
+            }
+        }
+        let _q1 = a.out.addByte(34)
+        return 0
+    }
+    // Single-line string literal
+    var p = off + 1
+    let stop = off + len - 1
+    while p < stop {
+        let ch = mulk_io_source_byte(p)
+        if ch == 92 && p + 1 < stop {
+            let nx = mulk_io_source_byte(p + 1)
+            if nx == 110 {
+                let _ = emitDebugByteFmt(edit a, 10)
+            } else {
+                if nx == 114 {
+                    let _ = emitDebugByteFmt(edit a, 13)
+                } else {
+                    if nx == 116 {
+                        let _ = emitDebugByteFmt(edit a, 9)
+                    } else {
+                        if nx == 48 {
+                            let _ = emitDebugByteFmt(edit a, 0)
+                        } else {
+                            if nx == 92 {
+                                let _ = emitDebugByteFmt(edit a, 92)
+                            } else {
+                                if nx == 34 {
+                                    let _ = emitDebugByteFmt(edit a, 34)
+                                } else {
+                                    if nx == 40 {
+                                        let _ = emitDebugByteFmt(edit a, 92)
+                                        let _ = a.out.addByte(40)
+                                    } else {
+                                        let _ = a.out.addByte(nx)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p = p + 2
+        } else {
+            let _ = emitDebugByteFmt(edit a, ch)
+            p = p + 1
+        }
+    }
+    let _q2 = a.out.addByte(34)
+    return 0
+}
+
+/// Emits unescaped inner bytes of token `tokIdx` (`"..."` without surrounding quotes) into `a.out`.
+func emitRawStrContentFmt(edit a: FmtArena, tokIdx: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let off = mulk_io_tok2_off(tokIdx) + 1
+    let stop = mulk_io_tok2_off(tokIdx) + mulk_io_tok2_text_len(tokIdx) - 1
+    var p = off
+    while p < stop {
+        let _ = a.out.addByte(mulk_io_source_byte(p))
+        p = p + 1
+    }
+    return 0
+}
+
+/// Parses `@attr(...)` raw attribute text into `a.strPool` matching `stage0::parse_at_attribute_raw`. Returns `NK_TOK` (`ndA=nameTok, ndB=attrStrPoolNode, ndOff..ndEnd`).
+func parseAtAttrFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    let nameTok = a.pos
+    var endOff = tokEndFmt(nameTok)
+    a.pos = a.pos + 1
+    let st = a.strPool.len()
+    let _at = a.strPool.addByte(64)
+    let nmOff = mulk_io_tok2_off(nameTok)
+    let nmLen = mulk_io_tok2_text_len(nameTok)
+    var k: i64 = 0
+    while k < nmLen {
+        let _ = a.strPool.addByte(mulk_io_source_byte(nmOff + k))
+        k = k + 1
+    }
+    if eatTagFmt(edit a, 8) {
+        let _lp = a.strPool.addByte(40)
+        var depth: i64 = 1
+        var first = true
+        while curTagFmt(a) != 0 && depth > 0 {
+            let tk = a.pos
+            let tg = mulk_io_tok2_tag(tk)
+            endOff = tokEndFmt(tk)
+            a.pos = a.pos + 1
+            if tg == 8 {
+                depth = depth + 1
+                let _ = a.strPool.addByte(40)
+            } else {
+                if tg == 9 {
+                    depth = depth - 1
+                    let _ = a.strPool.addByte(41)
+                } else {
+                    if tg == 16 {
+                        let _ = a.strPool.add(", ")
+                        first = true
+                    } else {
+                        if tg == 17 {
+                            let _ = a.strPool.add(": ")
+                        } else {
+                            if tg == 12 {
+                                let _ = a.strPool.addByte(46)
+                            } else {
+                                if !first && a.strPool.len() > 0 {
+                                    let last = a.strPool.byteAt(a.strPool.len() - 1)
+                                    if last != 40 && last != 46 && last != 32 {
+                                        let _ = a.strPool.addByte(32)
+                                    }
+                                }
+                                let lo = mulk_io_tok2_off(tk)
+                                let ll = mulk_io_tok2_text_len(tk)
+                                var j: i64 = 0
+                                while j < ll {
+                                    let _ = a.strPool.addByte(mulk_io_source_byte(lo + j))
+                                    j = j + 1
+                                }
+                                first = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let poolNd = allocFmtNode(edit a, 99, st, endOff)
+    let _1 = a.ndA.set(poolNd, st)
+    let _2 = a.ndB.set(poolNd, a.strPool.len() - st)
+    let _3 = a.ndC.set(poolNd, nameTok)
+    let _4 = a.ndOff.set(poolNd, startOff)
+    return poolNd
+}
+
+/// Parses a `TypeExpr` recursively into `a`, returning node ID (`NK_TY_NAMED=10`, `NK_TY_STRUCT=11`, `NK_TY_ARRAY=12`, `NK_TY_FN=13`).
+func parseTypeExprFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if checkTagFmt(a, 6) {
+        let startOff = curOffFmt(a)
+        a.pos = a.pos + 1
+        var head: i64 = -1
+        var tail: i64 = -1
+        while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+            let fTok = a.pos
+            a.pos = a.pos + 1
+            let _c = eatTagFmt(edit a, 17)
+            let fty = parseTypeExprFmt(edit a)
+            let fld = allocFmtNode(edit a, 16, mulk_io_tok2_off(fTok), a.ndEnd.get(fty))
+            let _1 = a.ndA.set(fld, fTok)
+            let _2 = a.ndB.set(fld, fty)
+            if head < 0 {
+                head = fld
+            } else {
+                let _nx = a.ndNext.set(tail, fld)
+            }
+            tail = fld
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        var endOff = curOffFmt(a)
+        if checkTagFmt(a, 7) {
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        var opt: i64 = 0
+        if checkTagFmt(a, 20) {
+            opt = 1
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        let nd = allocFmtNode(edit a, 11, startOff, endOff)
+        let _1 = a.ndA.set(nd, head)
+        let _2 = a.ndC.set(nd, opt)
+        return nd
+    }
+    if checkTagFmt(a, 10) {
+        let startOff = curOffFmt(a)
+        a.pos = a.pos + 1
+        let elem = parseTypeExprFmt(edit a)
+        let _sc = eatTagFmt(edit a, 18)
+        let dimArg = parseTypeArgFmt(edit a)
+        var endOff = curOffFmt(a)
+        if checkTagFmt(a, 11) {
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        var opt: i64 = 0
+        if checkTagFmt(a, 20) {
+            opt = 1
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        let nd = allocFmtNode(edit a, 12, startOff, endOff)
+        let _1 = a.ndA.set(nd, elem)
+        let _2 = a.ndB.set(nd, dimArg)
+        let _3 = a.ndC.set(nd, opt)
+        return nd
+    }
+    let nameTok = a.pos
+    let startOff = mulk_io_tok2_off(nameTok)
+    var endOff = tokEndFmt(nameTok)
+    let isFn = checkIdentFmt(a, "fn")
+    a.pos = a.pos + 1
+    if isFn && eatTagFmt(edit a, 8) {
+        var pHead: i64 = -1
+        var pTail: i64 = -1
+        while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+            let pt = parseTypeExprFmt(edit a)
+            if pHead < 0 {
+                pHead = pt
+            } else {
+                let _nx = a.ndNext.set(pTail, pt)
+            }
+            pTail = pt
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        if checkTagFmt(a, 9) {
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        var retTy: i64 = -1
+        if eatTagFmt(edit a, 23) {
+            retTy = parseTypeExprFmt(edit a)
+            endOff = a.ndEnd.get(retTy)
+        }
+        var opt: i64 = 0
+        if checkTagFmt(a, 20) {
+            opt = 1
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        let nd = allocFmtNode(edit a, 13, startOff, endOff)
+        let _1 = a.ndA.set(nd, pHead)
+        let _2 = a.ndB.set(nd, retTy)
+        let _3 = a.ndC.set(nd, opt)
+        return nd
+    }
+    var gHead: i64 = -1
+    var gTail: i64 = -1
+    if eatTagFmt(edit a, 34) {
+        while !checkTagFmt(a, 36) && curTagFmt(a) != 0 {
+            let ta = parseTypeArgFmt(edit a)
+            if gHead < 0 {
+                gHead = ta
+            } else {
+                let _nx = a.ndNext.set(gTail, ta)
+            }
+            gTail = ta
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        if checkTagFmt(a, 36) {
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+    }
+    var opt: i64 = 0
+    if checkTagFmt(a, 20) {
+        opt = 1
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let nd = allocFmtNode(edit a, 10, startOff, endOff)
+    let _1 = a.ndA.set(nd, nameTok)
+    let _2 = a.ndB.set(nd, gHead)
+    let _3 = a.ndC.set(nd, opt)
+    return nd
+}
+
+/// Parses a `TypeArg` (`[dims]`, integer dim, or `TypeExpr`, stripping `limit:` prefix).
+func parseTypeArgFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if checkIdentFmt(a, "limit") && a.pos + 1 < a.ntoks && mulk_io_tok2_tag(a.pos + 1) == 17 {
+        a.pos = a.pos + 2
+    }
+    if checkTagFmt(a, 10) {
+        let startOff = curOffFmt(a)
+        a.pos = a.pos + 1
+        var dHead: i64 = -1
+        var dTail: i64 = -1
+        while !checkTagFmt(a, 11) && curTagFmt(a) != 0 {
+            let dt = a.pos
+            let dm = allocFmtNode(edit a, 14, mulk_io_tok2_off(dt), tokEndFmt(dt))
+            let _1 = a.ndA.set(dm, dt)
+            a.pos = a.pos + 1
+            if dHead < 0 {
+                dHead = dm
+            } else {
+                let _nx = a.ndNext.set(dTail, dm)
+            }
+            dTail = dm
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        var endOff = curOffFmt(a)
+        if checkTagFmt(a, 11) {
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        let sh = allocFmtNode(edit a, 15, startOff, endOff)
+        let _1 = a.ndA.set(sh, dHead)
+        return sh
+    }
+    if checkTagFmt(a, 3) {
+        let dt = a.pos
+        a.pos = a.pos + 1
+        let dm = allocFmtNode(edit a, 14, mulk_io_tok2_off(dt), tokEndFmt(dt))
+        let _1 = a.ndA.set(dm, dt)
+        return dm
+    }
+    return parseTypeExprFmt(edit a)
+}
+
+/// Parses a header expression with `noTrailing = 1`.
+func parseHeaderExprFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let prev = a.noTrailing
+    a.noTrailing = 1
+    let e = parseExprFmt(edit a)
+    a.noTrailing = prev
+    return e
+}
+
+/// Parses an expression starting at minimum Pratt binding power `1`.
+func parseExprFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    return parsePrattFmt(edit a, 1)
+}
+
+/// Checks if `a.pos` starts a `.Variant =>` or `.Variant(x) =>` match arm boundary.
+func isDotMatchArmAheadFmt(read a: FmtArena) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    if a.pos + 2 >= a.ntoks || curTagFmt(a) != 12 {
+        return false
+    }
+    let nt = mulk_io_tok2_tag(a.pos + 1)
+    if nt != 1 && nt != 2 {
+        return false
+    }
+    let after = mulk_io_tok2_tag(a.pos + 2)
+    if after == 24 {
+        return true
+    }
+    if after != 8 {
+        return false
+    }
+    var off = a.pos + 3
+    var depth: i64 = 1
+    while off < a.ntoks {
+        let tg = mulk_io_tok2_tag(off)
+        if tg == 8 {
+            depth = depth + 1
+        } else {
+            if tg == 9 {
+                depth = depth - 1
+                if depth == 0 {
+                    return off + 1 < a.ntoks && mulk_io_tok2_tag(off + 1) == 24
+                }
+            }
+        }
+        off = off + 1
+    }
+    return false
+}
+
+/// Returns left binding power (`1..=5`), binary op ID (`1..=13`), packed as `opId * 16 + lbp` (or `0`).
+func infixOpBpFmt(read a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let tg = curTagFmt(a)
+    // Add=1(4), Sub=2(4), Mul=3(5), Div=4(5), Mod=5(5), Eq=6(3), Ne=7(3), Lt=8(3), Le=9(3), Gt=10(3), Ge=11(3), And=12(2), Or=13(1)
+    if tg == 1 && a.inLatest == 0 && mulk_io_tok2_eq(a.pos, "or") {
+        return 13 * 16 + 1
+    }
+    if tg == 39 {
+        return 13 * 16 + 1
+    }
+    if tg == 38 {
+        return 12 * 16 + 2
+    }
+    if tg == 31 {
+        return 6 * 16 + 3
+    }
+    if tg == 33 {
+        return 7 * 16 + 3
+    }
+    if tg == 34 {
+        return 8 * 16 + 3
+    }
+    if tg == 35 {
+        return 9 * 16 + 3
+    }
+    if tg == 36 {
+        return 10 * 16 + 3
+    }
+    if tg == 37 {
+        return 11 * 16 + 3
+    }
+    if tg == 25 {
+        return 1 * 16 + 4
+    }
+    if tg == 26 {
+        return 2 * 16 + 4
+    }
+    if tg == 27 {
+        return 3 * 16 + 5
+    }
+    if tg == 28 {
+        return 4 * 16 + 5
+    }
+    if tg == 29 {
+        return 5 * 16 + 5
+    }
+    return 0
+}
+
+/// Checks if `{` at `a.pos` begins trailing closure `<params> in` header.
+func peekHasClosureParamsFmt(read a: FmtArena) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    if !checkTagFmt(a, 6) {
+        return false
+    }
+    var off: i64 = 1
+    while a.pos + off < a.ntoks && off <= 12 {
+        let tg = mulk_io_tok2_tag(a.pos + off)
+        if tg == 1 && mulk_io_tok2_eq(a.pos + off, "in") {
+            return true
+        }
+        if tg != 2 && tg != 16 {
+            return false
+        }
+        off = off + 1
+    }
+    return false
+}
+
+/// Parses an expression with Pratt precedence & postfix operations.
+func parsePrattFmt(edit a: FmtArena, minBp: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var lhs = parsePrefixFmt(edit a)
+    while curTagFmt(a) != 0 {
+        if a.inMatchArm == 1 && isDotMatchArmAheadFmt(a) {
+            break
+        }
+        if eatTagFmt(edit a, 12) {
+            let mTok = a.pos
+            a.pos = a.pos + 1
+            let nd = allocFmtNode(edit a, 68, a.ndOff.get(lhs), tokEndFmt(mTok))
+            let _1 = a.ndA.set(nd, lhs)
+            let _2 = a.ndB.set(nd, mTok)
+            lhs = nd
+            continue
+        }
+        if eatTagFmt(edit a, 21) {
+            let mTok = a.pos
+            a.pos = a.pos + 1
+            let nd = allocFmtNode(edit a, 69, a.ndOff.get(lhs), tokEndFmt(mTok))
+            let _1 = a.ndA.set(nd, lhs)
+            let _2 = a.ndB.set(nd, mTok)
+            lhs = nd
+            continue
+        }
+        if eatTagFmt(edit a, 8) {
+            var argHead: i64 = -1
+            var argTail: i64 = -1
+            while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+                let argStart = curOffFmt(a)
+                var lblTok: i64 = -1
+                if (curTagFmt(a) == 1 || curTagFmt(a) == 2) && a.pos + 1 < a.ntoks && mulk_io_tok2_tag(a.pos + 1) == 17 {
+                    lblTok = a.pos
+                    a.pos = a.pos + 2
+                }
+                let val = parseExprFmt(edit a)
+                let arg = allocFmtNode(edit a, 720, argStart, a.ndEnd.get(val))
+                let _1 = a.ndA.set(arg, lblTok)
+                let _2 = a.ndB.set(arg, val)
+                if argHead < 0 {
+                    argHead = arg
+                } else {
+                    let _nx = a.ndNext.set(argTail, arg)
+                }
+                argTail = arg
+                if !eatTagFmt(edit a, 16) {
+                    break
+                }
+            }
+            var endOff = curOffFmt(a)
+            if checkTagFmt(a, 9) {
+                endOff = tokEndFmt(a.pos)
+                a.pos = a.pos + 1
+            }
+            let call = allocFmtNode(edit a, 72, a.ndOff.get(lhs), endOff)
+            let _1 = a.ndA.set(call, lhs)
+            let _2 = a.ndB.set(call, argHead)
+            lhs = call
+            continue
+        }
+        let lk = a.ndKind.get(lhs)
+        if checkTagFmt(a, 6) && a.noTrailing == 0 && (lk == 72 || lk == 68 || lk == 60) {
+            let hasP = peekHasClosureParamsFmt(a)
+            if hasP || lk == 72 || lk == 68 {
+                let cl = parseTrailingClosureFmt(edit a)
+                let arg = allocFmtNode(edit a, 720, a.ndOff.get(cl), a.ndEnd.get(cl))
+                let _1 = a.ndA.set(arg, -1)
+                let _2 = a.ndB.set(arg, cl)
+                if lk == 72 {
+                    var tail = a.ndB.get(lhs)
+                    if tail < 0 {
+                        let _s = a.ndB.set(lhs, arg)
+                    } else {
+                        while a.ndNext.get(tail) >= 0 {
+                            tail = a.ndNext.get(tail)
+                        }
+                        let _nx = a.ndNext.set(tail, arg)
+                    }
+                    let _e = a.ndEnd.set(lhs, a.ndEnd.get(cl))
+                } else {
+                    let call = allocFmtNode(edit a, 72, a.ndOff.get(lhs), a.ndEnd.get(cl))
+                    let _c1 = a.ndA.set(call, lhs)
+                    let _c2 = a.ndB.set(call, arg)
+                    lhs = call
+                }
+                continue
+            }
+        }
+        if eatTagFmt(edit a, 10) {
+            let idx = parseExprFmt(edit a)
+            var endOff = curOffFmt(a)
+            if checkTagFmt(a, 11) {
+                endOff = tokEndFmt(a.pos)
+                a.pos = a.pos + 1
+            }
+            let nd = allocFmtNode(edit a, 71, a.ndOff.get(lhs), endOff)
+            let _1 = a.ndA.set(nd, lhs)
+            let _2 = a.ndB.set(nd, idx)
+            lhs = nd
+            continue
+        }
+        if minBp <= 1 && eatTagFmt(edit a, 22) {
+            let rhs = parsePrattFmt(edit a, 1)
+            let nd = allocFmtNode(edit a, 76, a.ndOff.get(lhs), a.ndEnd.get(rhs))
+            let _1 = a.ndA.set(nd, lhs)
+            let _2 = a.ndB.set(nd, rhs)
+            lhs = nd
+            continue
+        }
+        if minBp <= 1 && checkKwFmt(a, "or") && a.inLatest == 0 && a.pos + 1 < a.ntoks && mulk_io_tok2_tag(a.pos + 1) == 2 && mulk_io_tok2_eq(a.pos + 1, "fail") {
+            a.pos = a.pos + 2
+            let err = parsePrattFmt(edit a, 1)
+            let nd = allocFmtNode(edit a, 70, a.ndOff.get(lhs), a.ndEnd.get(err))
+            let _1 = a.ndA.set(nd, lhs)
+            let _2 = a.ndB.set(nd, err)
+            lhs = nd
+            continue
+        }
+        let opInfo = infixOpBpFmt(a)
+        if opInfo == 0 {
+            break
+        }
+        let opId = opInfo / 16
+        let lbp = opInfo % 16
+        if lbp < minBp {
+            break
+        }
+        a.pos = a.pos + 1
+        let rhs = parsePrattFmt(edit a, lbp + 1)
+        let nd = allocFmtNode(edit a, 67, a.ndOff.get(lhs), a.ndEnd.get(rhs))
+        let _1 = a.ndA.set(nd, opId)
+        let _2 = a.ndB.set(nd, lhs)
+        let _3 = a.ndC.set(nd, rhs)
+        lhs = nd
+    }
+    return lhs
+}
+
+/// Parses a prefix expression atom in `a`.
+func parsePrefixFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startTok = a.pos
+    let startOff = curOffFmt(a)
+    if eatTagFmt(edit a, 26) {
+        let inner = parsePrattFmt(edit a, 9)
+        let nd = allocFmtNode(edit a, 66, startOff, a.ndEnd.get(inner))
+        let _1 = a.ndA.set(nd, 0)
+        let _2 = a.ndB.set(nd, inner)
+        return nd
+    }
+    if eatTagFmt(edit a, 32) {
+        let inner = parsePrattFmt(edit a, 9)
+        let nd = allocFmtNode(edit a, 66, startOff, a.ndEnd.get(inner))
+        let _1 = a.ndA.set(nd, 1)
+        let _2 = a.ndB.set(nd, inner)
+        return nd
+    }
+    if eatKwFmt(edit a, "read") {
+        let inner = parsePrattFmt(edit a, 8)
+        let nd = allocFmtNode(edit a, 73, startOff, a.ndEnd.get(inner))
+        let _1 = a.ndA.set(nd, 0)
+        let _2 = a.ndB.set(nd, inner)
+        return nd
+    }
+    if eatKwFmt(edit a, "edit") {
+        let inner = parsePrattFmt(edit a, 8)
+        let nd = allocFmtNode(edit a, 73, startOff, a.ndEnd.get(inner))
+        let _1 = a.ndA.set(nd, 1)
+        let _2 = a.ndB.set(nd, inner)
+        return nd
+    }
+    if eatKwFmt(edit a, "take") {
+        let inner = parsePrattFmt(edit a, 8)
+        let nd = allocFmtNode(edit a, 73, startOff, a.ndEnd.get(inner))
+        let _1 = a.ndA.set(nd, 2)
+        let _2 = a.ndB.set(nd, inner)
+        return nd
+    }
+    if eatKwFmt(edit a, "secret") {
+        let inner = parsePrattFmt(edit a, 8)
+        let nd = allocFmtNode(edit a, 74, startOff, a.ndEnd.get(inner))
+        let _1 = a.ndA.set(nd, inner)
+        return nd
+    }
+    if eatKwFmt(edit a, "latest") {
+        let prev = a.inLatest
+        a.inLatest = 1
+        let prim = parsePrattFmt(edit a, 1)
+        a.inLatest = prev
+        let _o = eatKwFmt(edit a, "or")
+        let fb = parsePrattFmt(edit a, 1)
+        let nd = allocFmtNode(edit a, 75, startOff, a.ndEnd.get(fb))
+        let _1 = a.ndA.set(nd, prim)
+        let _2 = a.ndB.set(nd, fb)
+        return nd
+    }
+    if checkKwFmt(a, "match") {
+        return parseMatchFmt(edit a)
+    }
+    if checkTagFmt(a, 2) {
+        if mulk_io_tok2_eq(startTok, "fn") && a.pos + 1 < a.ntoks && mulk_io_tok2_tag(a.pos + 1) == 8 {
+            return parseFnClosureFmt(edit a)
+        }
+        a.pos = a.pos + 1
+        let b0 = mulk_io_source_byte(mulk_io_tok2_off(startTok))
+        if b0 >= 65 && b0 <= 90 && checkTagFmt(a, 6) {
+            var p1: i64 = 0
+            if a.pos + 1 < a.ntoks {
+                p1 = mulk_io_tok2_tag(a.pos + 1)
+            }
+            var p2: i64 = 0
+            if a.pos + 2 < a.ntoks {
+                p2 = mulk_io_tok2_tag(a.pos + 2)
+            }
+            if p1 == 7 || (p1 == 2 && p2 == 17) {
+                a.pos = a.pos + 1
+                var fHead: i64 = -1
+                var fTail: i64 = -1
+                while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+                    let fnTok = a.pos
+                    a.pos = a.pos + 1
+                    let _c = eatTagFmt(edit a, 17)
+                    let fv = parseExprFmt(edit a)
+                    let rf = allocFmtNode(edit a, 650, mulk_io_tok2_off(fnTok), a.ndEnd.get(fv))
+                    let _1 = a.ndA.set(rf, fnTok)
+                    let _2 = a.ndB.set(rf, fv)
+                    if fHead < 0 {
+                        fHead = rf
+                    } else {
+                        let _nx = a.ndNext.set(fTail, rf)
+                    }
+                    fTail = rf
+                    if !eatTagFmt(edit a, 16) {
+                        break
+                    }
+                }
+                var endOff = curOffFmt(a)
+                if checkTagFmt(a, 7) {
+                    endOff = tokEndFmt(a.pos)
+                    a.pos = a.pos + 1
+                }
+                let nd = allocFmtNode(edit a, 65, startOff, endOff)
+                let _1 = a.ndA.set(nd, startTok)
+                let _2 = a.ndB.set(nd, fHead)
+                return nd
+            }
+        }
+        let nd = allocFmtNode(edit a, 60, startOff, tokEndFmt(startTok))
+        let _1 = a.ndA.set(nd, startTok)
+        return nd
+    }
+    if checkTagFmt(a, 3) || checkTagFmt(a, 4) {
+        a.pos = a.pos + 1
+        let nd = allocFmtNode(edit a, 61, startOff, tokEndFmt(startTok))
+        let _1 = a.ndA.set(nd, startTok)
+        return nd
+    }
+    if checkTagFmt(a, 5) {
+        a.pos = a.pos + 1
+        let nd = allocFmtNode(edit a, 63, startOff, tokEndFmt(startTok))
+        let _1 = a.ndA.set(nd, startTok)
+        return nd
+    }
+    if eatKwFmt(edit a, "true") {
+        let nd = allocFmtNode(edit a, 62, startOff, tokEndFmt(startTok))
+        let _1 = a.ndA.set(nd, 1)
+        return nd
+    }
+    if eatKwFmt(edit a, "false") {
+        let nd = allocFmtNode(edit a, 62, startOff, tokEndFmt(startTok))
+        let _1 = a.ndA.set(nd, 0)
+        return nd
+    }
+    if eatTagFmt(edit a, 8) {
+        let inner = parseExprFmt(edit a)
+        var endOff = curOffFmt(a)
+        if checkTagFmt(a, 9) {
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        let nd = allocFmtNode(edit a, 81, startOff, endOff)
+        let _1 = a.ndA.set(nd, inner)
+        return nd
+    }
+    if eatTagFmt(edit a, 12) {
+        let nTok = a.pos
+        a.pos = a.pos + 1
+        let nd = allocFmtNode(edit a, 78, startOff, tokEndFmt(nTok))
+        let _1 = a.ndA.set(nd, nTok)
+        return nd
+    }
+    if eatTagFmt(edit a, 10) {
+        var iHead: i64 = -1
+        var iTail: i64 = -1
+        while !checkTagFmt(a, 11) && curTagFmt(a) != 0 {
+            let item = parseExprFmt(edit a)
+            if iHead < 0 {
+                iHead = item
+            } else {
+                let _nx = a.ndNext.set(iTail, item)
+            }
+            iTail = item
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        var endOff = curOffFmt(a)
+        if checkTagFmt(a, 11) {
+            endOff = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+        }
+        let nd = allocFmtNode(edit a, 64, startOff, endOff)
+        let _1 = a.ndA.set(nd, iHead)
+        return nd
+    }
+    a.pos = a.pos + 1
+    let fb = allocFmtNode(edit a, 60, startOff, tokEndFmt(startTok))
+    let _1 = a.ndA.set(fb, startTok)
+    return fb
+}
+
+/// Parses trailing closure `{ [params in] stmts... }`.
+func parseTrailingClosureFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    var pHead: i64 = -1
+    var pTail: i64 = -1
+    var hasParams = false
+    var off: i64 = 0
+    while a.pos + off < a.ntoks && off <= 12 {
+        let tg = mulk_io_tok2_tag(a.pos + off)
+        if tg == 1 && mulk_io_tok2_eq(a.pos + off, "in") {
+            hasParams = true
+            break
+        }
+        if tg != 2 && tg != 16 {
+            break
+        }
+        off = off + 1
+    }
+    if hasParams {
+        while !checkKwFmt(a, "in") && curTagFmt(a) != 0 {
+            let pt = a.pos
+            a.pos = a.pos + 1
+            let cp = allocFmtNode(edit a, 790, mulk_io_tok2_off(pt), tokEndFmt(pt))
+            let _1 = a.ndA.set(cp, pt)
+            let _2 = a.ndB.set(cp, -1)
+            if pHead < 0 {
+                pHead = cp
+            } else {
+                let _nx = a.ndNext.set(pTail, cp)
+            }
+            pTail = cp
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        let _in = eatKwFmt(edit a, "in")
+    }
+    var stHead: i64 = -1
+    var stTail: i64 = -1
+    while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+        let before = a.pos
+        let s = parseStmtFmt(edit a)
+        if stHead < 0 {
+            stHead = s
+        } else {
+            let _nx = a.ndNext.set(stTail, s)
+        }
+        stTail = s
+        let _sc = eatTagFmt(edit a, 18)
+        if a.pos == before && !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+            a.pos = a.pos + 1
+        }
+    }
+    var endOff = curOffFmt(a)
+    if checkTagFmt(a, 7) {
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let blk = allocFmtNode(edit a, 40, startOff, endOff)
+    let _b1 = a.ndA.set(blk, stHead)
+    let cl = allocFmtNode(edit a, 79, startOff, endOff)
+    let _1 = a.ndA.set(cl, 0)
+    let _2 = a.ndB.set(cl, pHead)
+    let _3 = a.ndC.set(cl, -1)
+    let _4 = a.ndD.set(cl, blk)
+    return cl
+}
+
+/// Parses `fn(params) [-> Ret] (=> expr | { block })` closure.
+func parseFnClosureFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    let _lp = eatTagFmt(edit a, 8)
+    var pHead: i64 = -1
+    var pTail: i64 = -1
+    while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+        if eatKwFmt(edit a, "edit") || eatKwFmt(edit a, "read") || eatKwFmt(edit a, "take") {
+            let _ = 0
+        }
+        let pTok = a.pos
+        a.pos = a.pos + 1
+        var pty: i64 = -1
+        if eatTagFmt(edit a, 17) {
+            pty = parseTypeExprFmt(edit a)
+        }
+        let cp = allocFmtNode(edit a, 790, mulk_io_tok2_off(pTok), tokEndFmt(pTok))
+        let _1 = a.ndA.set(cp, pTok)
+        let _2 = a.ndB.set(cp, pty)
+        if pHead < 0 {
+            pHead = cp
+        } else {
+            let _nx = a.ndNext.set(pTail, cp)
+        }
+        pTail = cp
+        if !eatTagFmt(edit a, 16) {
+            break
+        }
+    }
+    let _rp = eatTagFmt(edit a, 9)
+    var retTy: i64 = -1
+    if eatTagFmt(edit a, 23) {
+        retTy = parseTypeExprFmt(edit a)
+    }
+    var blk: i64 = -1
+    var endOff = curOffFmt(a)
+    if eatTagFmt(edit a, 24) {
+        let ex = parseExprFmt(edit a)
+        endOff = a.ndEnd.get(ex)
+        let st = allocFmtNode(edit a, 54, a.ndOff.get(ex), endOff)
+        let _s1 = a.ndA.set(st, ex)
+        blk = allocFmtNode(edit a, 40, a.ndOff.get(ex), endOff)
+        let _b1 = a.ndA.set(blk, st)
+    } else {
+        blk = parseBlockFmt(edit a)
+        endOff = a.ndEnd.get(blk)
+    }
+    let cl = allocFmtNode(edit a, 79, startOff, endOff)
+    let _1 = a.ndA.set(cl, 1)
+    let _2 = a.ndB.set(cl, pHead)
+    let _3 = a.ndC.set(cl, retTy)
+    let _4 = a.ndD.set(cl, blk)
+    return cl
+}
+
+/// Parses `match subject { arm => body ... }`.
+func parseMatchFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    let subj = parseHeaderExprFmt(edit a)
+    let _lb = eatTagFmt(edit a, 6)
+    var armHead: i64 = -1
+    var armTail: i64 = -1
+    while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+        let _ld = eatTagFmt(edit a, 12)
+        let pStartOff = curOffFmt(a)
+        let patTok = a.pos
+        a.pos = a.pos + 1
+        var segHead = allocFmtNode(edit a, 3, mulk_io_tok2_off(patTok), tokEndFmt(patTok))
+        let _s1 = a.ndA.set(segHead, patTok)
+        var segTail = segHead
+        while eatTagFmt(edit a, 12) {
+            let segTok = a.pos
+            a.pos = a.pos + 1
+            let seg = allocFmtNode(edit a, 3, mulk_io_tok2_off(segTok), tokEndFmt(segTok))
+            let _1 = a.ndA.set(seg, segTok)
+            let _nx = a.ndNext.set(segTail, seg)
+            segTail = seg
+        }
+        var bHead: i64 = -1
+        var bTail: i64 = -1
+        if eatTagFmt(edit a, 8) {
+            while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+                let bt = a.pos
+                a.pos = a.pos + 1
+                let bnd = allocFmtNode(edit a, 3, mulk_io_tok2_off(bt), tokEndFmt(bt))
+                let _1 = a.ndA.set(bnd, bt)
+                if bHead < 0 {
+                    bHead = bnd
+                } else {
+                    let _nx = a.ndNext.set(bTail, bnd)
+                }
+                bTail = bnd
+                if !eatTagFmt(edit a, 16) {
+                    break
+                }
+            }
+            let _rp = eatTagFmt(edit a, 9)
+        }
+        let _fa = eatTagFmt(edit a, 24)
+        var bodyExpr: i64 = -1
+        var isBlk: i64 = 0
+        if checkTagFmt(a, 6) {
+            isBlk = 1
+            let blk = parseBlockFmt(edit a)
+            bodyExpr = allocFmtNode(edit a, 80, a.ndOff.get(blk), a.ndEnd.get(blk))
+            let _1 = a.ndA.set(bodyExpr, blk)
+        } else {
+            let prev = a.inMatchArm
+            a.inMatchArm = 1
+            bodyExpr = parseExprFmt(edit a)
+            a.inMatchArm = prev
+        }
+        let arm = allocFmtNode(edit a, 770, pStartOff, a.ndEnd.get(bodyExpr))
+        let _a1 = a.ndA.set(arm, segHead)
+        let _a2 = a.ndB.set(arm, bHead)
+        let _a3 = a.ndC.set(arm, bodyExpr)
+        let _a4 = a.ndD.set(arm, isBlk)
+        if armHead < 0 {
+            armHead = arm
+        } else {
+            let _nx = a.ndNext.set(armTail, arm)
+        }
+        armTail = arm
+        let _cm = eatTagFmt(edit a, 16)
+    }
+    var endOff = curOffFmt(a)
+    if checkTagFmt(a, 7) {
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let nd = allocFmtNode(edit a, 77, startOff, endOff)
+    let _1 = a.ndA.set(nd, subj)
+    let _2 = a.ndB.set(nd, armHead)
+    return nd
+}
+
+/// Parses `{ stmt* }` into an `NK_BLOCK` node.
+func parseBlockFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    let _lb = eatTagFmt(edit a, 6)
+    var head: i64 = -1
+    var tail: i64 = -1
+    while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+        let before = a.pos
+        let s = parseStmtFmt(edit a)
+        if head < 0 {
+            head = s
+        } else {
+            let _nx = a.ndNext.set(tail, s)
+        }
+        tail = s
+        let _sc = eatTagFmt(edit a, 18)
+        if a.pos == before && !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+            a.pos = a.pos + 1
+        }
+    }
+    var endOff = curOffFmt(a)
+    if checkTagFmt(a, 7) {
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let blk = allocFmtNode(edit a, 40, startOff, endOff)
+    let _1 = a.ndA.set(blk, head)
+    return blk
+}
+
+/// Parses an `if` / `if let` statement (recursing on `else if` wrapped as 1-stmt else `Block`).
+func parseIfStmtFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    if eatKwFmt(edit a, "let") {
+        let nmTok = a.pos
+        a.pos = a.pos + 1
+        let _eq = eatTagFmt(edit a, 30)
+        let ex = parseHeaderExprFmt(edit a)
+        let th = parseBlockFmt(edit a)
+        var endOff = a.ndEnd.get(th)
+        var eb: i64 = -1
+        if eatKwFmt(edit a, "else") {
+            if checkKwFmt(a, "if") {
+                let nested = parseIfStmtFmt(edit a)
+                endOff = a.ndEnd.get(nested)
+                eb = allocFmtNode(edit a, 40, a.ndOff.get(nested), endOff)
+                let _b1 = a.ndA.set(eb, nested)
+            } else {
+                eb = parseBlockFmt(edit a)
+                endOff = a.ndEnd.get(eb)
+            }
+        }
+        let st = allocFmtNode(edit a, 51, startOff, endOff)
+        let _1 = a.ndA.set(st, nmTok)
+        let _2 = a.ndB.set(st, ex)
+        let _3 = a.ndC.set(st, th)
+        let _4 = a.ndD.set(st, eb)
+        return st
+    }
+    let cond = parseHeaderExprFmt(edit a)
+    let th = parseBlockFmt(edit a)
+    var endOff = a.ndEnd.get(th)
+    var eb: i64 = -1
+    if eatKwFmt(edit a, "else") {
+        if checkKwFmt(a, "if") {
+            let nested = parseIfStmtFmt(edit a)
+            endOff = a.ndEnd.get(nested)
+            eb = allocFmtNode(edit a, 40, a.ndOff.get(nested), endOff)
+            let _b1 = a.ndA.set(eb, nested)
+        } else {
+            eb = parseBlockFmt(edit a)
+            endOff = a.ndEnd.get(eb)
+        }
+    }
+    let st = allocFmtNode(edit a, 50, startOff, endOff)
+    let _1 = a.ndA.set(st, cond)
+    let _2 = a.ndB.set(st, th)
+    let _3 = a.ndC.set(st, eb)
+    return st
+}
+
+/// Parses one statement inside a `Block`.
+func parseStmtFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    if checkKwFmt(a, "let") || checkKwFmt(a, "var") {
+        var mut: i64 = 0
+        if eatKwFmt(edit a, "var") {
+            mut = 1
+        } else {
+            let _l = eatKwFmt(edit a, "let")
+        }
+        var isSec: i64 = 0
+        if eatKwFmt(edit a, "secret") {
+            isSec = 1
+        }
+        let nmTok = a.pos
+        a.pos = a.pos + 1
+        var ty: i64 = -1
+        if eatTagFmt(edit a, 17) {
+            ty = parseTypeExprFmt(edit a)
+        }
+        let _eq = eatTagFmt(edit a, 30)
+        let val = parseExprFmt(edit a)
+        let st = allocFmtNode(edit a, 41, startOff, a.ndEnd.get(val))
+        let _1 = a.ndA.set(st, nmTok)
+        let _2 = a.ndB.set(st, mut + isSec * 2)
+        let _3 = a.ndC.set(st, ty)
+        let _4 = a.ndD.set(st, val)
+        return st
+    }
+    if eatKwFmt(edit a, "send") {
+        let val = parseExprFmt(edit a)
+        let _t = eatKwFmt(edit a, "to")
+        let tgt = parseExprFmt(edit a)
+        let st = allocFmtNode(edit a, 43, startOff, a.ndEnd.get(tgt))
+        let _1 = a.ndA.set(st, val)
+        let _2 = a.ndB.set(st, tgt)
+        return st
+    }
+    if eatKwFmt(edit a, "return") {
+        if checkTagFmt(a, 7) || checkTagFmt(a, 18) || curTagFmt(a) == 0 {
+            let st = allocFmtNode(edit a, 44, startOff, startOff + 6)
+            let _1 = a.ndA.set(st, -1)
+            return st
+        }
+        let val = parseExprFmt(edit a)
+        let st = allocFmtNode(edit a, 44, startOff, a.ndEnd.get(val))
+        let _1 = a.ndA.set(st, val)
+        return st
+    }
+    if eatKwFmt(edit a, "for") {
+        let vTok = a.pos
+        a.pos = a.pos + 1
+        let _in = eatKwFmt(edit a, "in")
+        let rStart = parseHeaderExprFmt(edit a)
+        if checkTagFmt(a, 6) {
+            let blk = parseBlockFmt(edit a)
+            let st = allocFmtNode(edit a, 46, startOff, a.ndEnd.get(blk))
+            let _1 = a.ndA.set(st, vTok)
+            let _2 = a.ndB.set(st, rStart)
+            let _3 = a.ndC.set(st, blk)
+            return st
+        }
+        var inc: i64 = 0
+        if eatTagFmt(edit a, 15) {
+            inc = 1
+        } else {
+            let _lt = eatTagFmt(edit a, 14)
+        }
+        let rEnd = parseHeaderExprFmt(edit a)
+        let blk = parseBlockFmt(edit a)
+        let st = allocFmtNode(edit a, 45, startOff, a.ndEnd.get(blk))
+        let _1 = a.ndA.set(st, vTok)
+        let _2 = a.ndB.set(st, inc)
+        let _3 = a.ndC.set(st, rStart)
+        let _4 = a.ndD.set(st, rEnd)
+        let _5 = a.ndE.set(st, blk)
+        return st
+    }
+    if checkKwFmt(a, "if") {
+        return parseIfStmtFmt(edit a)
+    }
+    if checkTagFmt(a, 6) {
+        return parseBlockFmt(edit a)
+    }
+    if checkTagFmt(a, 2) {
+        if checkIdentFmt(a, "while") {
+            a.pos = a.pos + 1
+            let cond = parseHeaderExprFmt(edit a)
+            let blk = parseBlockFmt(edit a)
+            let st = allocFmtNode(edit a, 47, startOff, a.ndEnd.get(blk))
+            let _1 = a.ndA.set(st, cond)
+            let _2 = a.ndB.set(st, blk)
+            return st
+        }
+        var nt: i64 = 0
+        if a.pos + 1 < a.ntoks {
+            nt = mulk_io_tok2_tag(a.pos + 1)
+        }
+        if (checkIdentFmt(a, "break") || checkIdentFmt(a, "continue")) && nt != 30 && nt != 8 && nt != 12 {
+            var brkKind: i64 = 48
+            if checkIdentFmt(a, "continue") {
+                brkKind = 49
+            }
+            let endO = tokEndFmt(a.pos)
+            a.pos = a.pos + 1
+            return allocFmtNode(edit a, brkKind, startOff, endO)
+        }
+        var ck: i64 = -1
+        if checkIdentFmt(a, "parallel") {
+            ck = 0
+        } else {
+            if checkIdentFmt(a, "race") {
+                ck = 1
+            } else {
+                if checkIdentFmt(a, "within") {
+                    ck = 2
+                } else {
+                    if checkIdentFmt(a, "supervise") {
+                        ck = 3
+                    }
+                }
+            }
+        }
+        if ck >= 0 && (nt == 6 || (ck == 2 && nt == 17)) {
+            a.pos = a.pos + 1
+            var dl: i64 = -1
+            if ck == 2 && eatTagFmt(edit a, 17) {
+                dl = parseHeaderExprFmt(edit a)
+            }
+            let blk = parseBlockFmt(edit a)
+            let st = allocFmtNode(edit a, 52, startOff, a.ndEnd.get(blk))
+            let _1 = a.ndA.set(st, ck)
+            let _2 = a.ndB.set(st, dl)
+            let _3 = a.ndC.set(st, blk)
+            return st
+        }
+        if nt == 6 && (checkIdentFmt(a, "always") || checkIdentFmt(a, "onFail")) {
+            var isOnFail: i64 = 0
+            if checkIdentFmt(a, "onFail") {
+                isOnFail = 1
+            }
+            a.pos = a.pos + 1
+            let blk = parseBlockFmt(edit a)
+            let st = allocFmtNode(edit a, 53, startOff, a.ndEnd.get(blk))
+            let _1 = a.ndA.set(st, isOnFail)
+            let _2 = a.ndB.set(st, blk)
+            return st
+        }
+    }
+    let ex = parseExprFmt(edit a)
+    if eatTagFmt(edit a, 30) {
+        let val = parseExprFmt(edit a)
+        let st = allocFmtNode(edit a, 42, a.ndOff.get(ex), a.ndEnd.get(val))
+        let _1 = a.ndA.set(st, ex)
+        let _2 = a.ndB.set(st, val)
+        return st
+    }
+    let st = allocFmtNode(edit a, 54, a.ndOff.get(ex), a.ndEnd.get(ex))
+    let _1 = a.ndA.set(st, ex)
+    return st
+}
+
+/// Parses `<T, U>` type parameter list, returning linked `NK_TOK` head or `-1`.
+func parseTypeParamsFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var head: i64 = -1
+    var tail: i64 = -1
+    if eatTagFmt(edit a, 34) {
+        while !checkTagFmt(a, 36) && curTagFmt(a) != 0 {
+            let tk = a.pos
+            a.pos = a.pos + 1
+            let nd = allocFmtNode(edit a, 3, mulk_io_tok2_off(tk), tokEndFmt(tk))
+            let _1 = a.ndA.set(nd, tk)
+            if head < 0 {
+                head = nd
+            } else {
+                let _nx = a.ndNext.set(tail, nd)
+            }
+            tail = nd
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        let _gt = eatTagFmt(edit a, 36)
+    }
+    return head
+}
+
+/// Parses `[cap1, cap2]` allow list, returning linked `NK_TOK` head or `-1`.
+func parseAllowListFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let _lb = eatTagFmt(edit a, 10)
+    var head: i64 = -1
+    var tail: i64 = -1
+    while !checkTagFmt(a, 11) && curTagFmt(a) != 0 {
+        let startTok = a.pos
+        let startOff = mulk_io_tok2_off(startTok)
+        a.pos = a.pos + 1
+        while eatTagFmt(edit a, 12) {
+            if curTagFmt(a) != 0 && curTagFmt(a) != 11 && curTagFmt(a) != 16 {
+                a.pos = a.pos + 1
+            }
+        }
+        if eatTagFmt(edit a, 8) {
+            var depth: i64 = 1
+            while depth > 0 && curTagFmt(a) != 0 {
+                let ct = curTagFmt(a)
+                a.pos = a.pos + 1
+                if ct == 8 {
+                    depth = depth + 1
+                } else {
+                    if ct == 9 {
+                        depth = depth - 1
+                    }
+                }
+            }
+        }
+        let endTok = a.pos
+        let nd = allocFmtNode(edit a, 300, startOff, tokEndFmt(endTok - 1))
+        let _1 = a.ndA.set(nd, startTok)
+        let _2 = a.ndB.set(nd, endTok)
+        if head < 0 {
+            head = nd
+        } else {
+            let _nx = a.ndNext.set(tail, nd)
+        }
+        tail = nd
+        if !eatTagFmt(edit a, 16) {
+            break
+        }
+    }
+    let _rb = eatTagFmt(edit a, 11)
+    return head
+}
+
+/// Appends node `item` to linked list whose sentinel `listBox` stores `(ndA = head, ndB = tail)`.
+func pushListBoxFmt(edit a: FmtArena, boxNd: i64, item: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let h = a.ndA.get(boxNd)
+    let t = a.ndB.get(boxNd)
+    if h < 0 {
+        let _1 = a.ndA.set(boxNd, item)
+    } else {
+        let _2 = a.ndNext.set(t, item)
+    }
+    let _3 = a.ndB.set(boxNd, item)
+    return 0
+}
+
+/// Creates a fresh empty list box `(ndA = -1, ndB = -1)`.
+func newListBoxFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: []
+{
+    let b = allocFmtNode(edit a, 98, 0, 0)
+    let _1 = a.ndA.set(b, -1)
+    let _2 = a.ndB.set(b, -1)
+    return b
+}
+
+/// Parses a `func` declaration after the `func` keyword (`startOff` includes leading `@attr`s).
+func parseFuncAfterKwFmt(edit a: FmtArena, startOff: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let nmTok = a.pos
+    a.pos = a.pos + 1
+    let tpHead = parseTypeParamsFmt(edit a)
+    let _lp = eatTagFmt(edit a, 8)
+    let pBox = newListBoxFmt(edit a)
+    while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+        let pOff = curOffFmt(a)
+        var mode: i64 = 0
+        if eatKwFmt(edit a, "read") {
+            mode = 1
+        } else {
+            if eatKwFmt(edit a, "edit") {
+                mode = 2
+            } else {
+                if eatKwFmt(edit a, "take") {
+                    mode = 3
+                }
+            }
+        }
+        var isSec: i64 = 0
+        if eatKwFmt(edit a, "secret") {
+            isSec = 1
+        }
+        let pnTok = a.pos
+        a.pos = a.pos + 1
+        let _c = eatTagFmt(edit a, 17)
+        let pty = parseTypeExprFmt(edit a)
+        let pm = allocFmtNode(edit a, 210, pOff, a.ndEnd.get(pty))
+        let _1 = a.ndA.set(pm, pnTok)
+        let _2 = a.ndB.set(pm, mode + isSec * 4)
+        let _3 = a.ndC.set(pm, pty)
+        let _pb = pushListBoxFmt(edit a, pBox, pm)
+        if !eatTagFmt(edit a, 16) {
+            break
+        }
+    }
+    let _rp = eatTagFmt(edit a, 9)
+    var retTy: i64 = -1
+    if eatTagFmt(edit a, 23) {
+        retTy = parseTypeExprFmt(edit a)
+    }
+    var thrTy: i64 = -1
+    if checkIdentFmt(a, "throws") {
+        a.pos = a.pos + 1
+        let _tlp = eatTagFmt(edit a, 8)
+        thrTy = parseTypeExprFmt(edit a)
+        let _trp = eatTagFmt(edit a, 9)
+    }
+    let bndBox = newListBoxFmt(edit a)
+    var memTok: i64 = -1
+    var hasAllow: i64 = 0
+    let allowBox = newListBoxFmt(edit a)
+    let reqBox = newListBoxFmt(edit a)
+    let ensBox = newListBoxFmt(edit a)
+    while !checkTagFmt(a, 6) && curTagFmt(a) != 0 {
+        if checkIdentFmt(a, "where") {
+            a.pos = a.pos + 1
+            while !checkTagFmt(a, 6) && curTagFmt(a) != 0 {
+                let tp = a.pos
+                a.pos = a.pos + 1
+                let _c = eatTagFmt(edit a, 17)
+                let tr = a.pos
+                a.pos = a.pos + 1
+                let bnd = allocFmtNode(edit a, 211, mulk_io_tok2_off(tp), tokEndFmt(tr))
+                let _1 = a.ndA.set(bnd, tp)
+                let _2 = a.ndB.set(bnd, tr)
+                let _bb = pushListBoxFmt(edit a, bndBox, bnd)
+                if !eatTagFmt(edit a, 16) {
+                    break
+                }
+            }
+        } else {
+            if eatKwFmt(edit a, "allow") {
+                let _c = eatTagFmt(edit a, 17)
+                let ah = parseAllowListFmt(edit a)
+                hasAllow = 1
+                let _a1 = a.ndA.set(allowBox, ah)
+            } else {
+                if eatKwFmt(edit a, "memory") {
+                    let _c = eatTagFmt(edit a, 17)
+                    memTok = a.pos
+                    a.pos = a.pos + 1
+                } else {
+                    if eatKwFmt(edit a, "requires") {
+                        let _c = eatTagFmt(edit a, 17)
+                        let rq = parseExprFmt(edit a)
+                        let _rb = pushListBoxFmt(edit a, reqBox, rq)
+                    } else {
+                        if eatKwFmt(edit a, "ensures") {
+                            let _c = eatTagFmt(edit a, 17)
+                            let en = parseExprFmt(edit a)
+                            let _eb = pushListBoxFmt(edit a, ensBox, en)
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let body = parseBlockFmt(edit a)
+    let hdr = allocFmtNode(edit a, 212, startOff, a.ndEnd.get(body))
+    let _h1 = a.ndA.set(hdr, tpHead)
+    let _h2 = a.ndB.set(hdr, a.ndA.get(pBox))
+    let _h3 = a.ndC.set(hdr, retTy)
+    let _h4 = a.ndD.set(hdr, thrTy)
+    let _h5 = a.ndE.set(hdr, a.ndA.get(bndBox))
+    let h2 = allocFmtNode(edit a, 213, startOff, a.ndEnd.get(body))
+    let _x1 = a.ndA.set(h2, memTok)
+    let _x2 = a.ndB.set(h2, hasAllow)
+    let _x3 = a.ndC.set(h2, a.ndA.get(allowBox))
+    let _x4 = a.ndD.set(h2, a.ndA.get(reqBox))
+    let _x5 = a.ndE.set(h2, a.ndA.get(ensBox))
+    let fn = allocFmtNode(edit a, 21, startOff, a.ndEnd.get(body))
+    let _f1 = a.ndA.set(fn, nmTok)
+    let _f2 = a.ndB.set(fn, 0)
+    let _f3 = a.ndC.set(fn, hdr)
+    let _f4 = a.ndD.set(fn, body)
+    let _f5 = a.ndE.set(fn, h2)
+    return fn
+}
+
+/// Parses a `task` declaration.
+func parseTaskFmt(edit a: FmtArena, startOff: i64, sysAdmin: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    a.pos = a.pos + 1
+    let nmTok = a.pos
+    a.pos = a.pos + 1
+    var everyEx: i64 = -1
+    var withinEx: i64 = -1
+    var memTok: i64 = -1
+    var hasAllow: i64 = 0
+    var allowHead: i64 = -1
+    let pBox = newListBoxFmt(edit a)
+    var retTy: i64 = -1
+    var thrTy: i64 = -1
+    let reqBox = newListBoxFmt(edit a)
+    let ensBox = newListBoxFmt(edit a)
+    while !checkTagFmt(a, 6) && curTagFmt(a) != 0 {
+        if eatKwFmt(edit a, "every") {
+            let _c = eatTagFmt(edit a, 17)
+            everyEx = parseHeaderExprFmt(edit a)
+        } else {
+            if checkIdentFmt(a, "within") {
+                a.pos = a.pos + 1
+                let _c = eatTagFmt(edit a, 17)
+                withinEx = parseHeaderExprFmt(edit a)
+            } else {
+                if eatKwFmt(edit a, "memory") {
+                    let _c = eatTagFmt(edit a, 17)
+                    memTok = a.pos
+                    a.pos = a.pos + 1
+                } else {
+                    if eatKwFmt(edit a, "allow") {
+                        let _c = eatTagFmt(edit a, 17)
+                        hasAllow = 1
+                        allowHead = parseAllowListFmt(edit a)
+                    } else {
+                        if eatKwFmt(edit a, "requires") {
+                            let _c = eatTagFmt(edit a, 17)
+                            let rq = parseHeaderExprFmt(edit a)
+                            let _ = pushListBoxFmt(edit a, reqBox, rq)
+                        } else {
+                            if eatKwFmt(edit a, "ensures") {
+                                let _c = eatTagFmt(edit a, 17)
+                                let en = parseHeaderExprFmt(edit a)
+                                let _ = pushListBoxFmt(edit a, ensBox, en)
+                            } else {
+                                if eatTagFmt(edit a, 23) {
+                                    retTy = parseTypeExprFmt(edit a)
+                                    if eatKwFmt(edit a, "or") {
+                                        thrTy = parseTypeExprFmt(edit a)
+                                    }
+                                } else {
+                                    if checkTagFmt(a, 2) && a.pos + 1 < a.ntoks && mulk_io_tok2_tag(a.pos + 1) == 17 {
+                                        let pnTok = a.pos
+                                        a.pos = a.pos + 2
+                                        let pty = parseTypeExprFmt(edit a)
+                                        let pm = allocFmtNode(edit a, 210, mulk_io_tok2_off(pnTok), a.ndEnd.get(pty))
+                                        let _1 = a.ndA.set(pm, pnTok)
+                                        let _2 = a.ndB.set(pm, 0)
+                                        let _3 = a.ndC.set(pm, pty)
+                                        let _ = pushListBoxFmt(edit a, pBox, pm)
+                                    } else {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let body = parseBlockFmt(edit a)
+    let h1 = allocFmtNode(edit a, 201, startOff, a.ndEnd.get(body))
+    let _1 = a.ndA.set(h1, everyEx)
+    let _2 = a.ndB.set(h1, withinEx)
+    let _3 = a.ndC.set(h1, memTok)
+    let _4 = a.ndD.set(h1, hasAllow)
+    let _5 = a.ndE.set(h1, allowHead)
+    let h2 = allocFmtNode(edit a, 202, startOff, a.ndEnd.get(body))
+    let _6 = a.ndA.set(h2, a.ndA.get(pBox))
+    let _7 = a.ndB.set(h2, retTy)
+    let _8 = a.ndC.set(h2, thrTy)
+    let _9 = a.ndD.set(h2, a.ndA.get(reqBox))
+    let _10 = a.ndE.set(h2, a.ndA.get(ensBox))
+    let t = allocFmtNode(edit a, 20, startOff, a.ndEnd.get(body))
+    let _t1 = a.ndA.set(t, nmTok)
+    let _t2 = a.ndB.set(t, sysAdmin)
+    let _t3 = a.ndC.set(t, h1)
+    let _t4 = a.ndD.set(t, h2)
+    let _t5 = a.ndE.set(t, body)
+    return t
+}
+
+/// Parses a `record` or `table record` declaration (`startOff` captures leading attributes).
+func parseRecordFmt(edit a: FmtArena, startOff: i64, isTable: i64, attrHead: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    a.pos = a.pos + 1
+    let nmTok = a.pos
+    a.pos = a.pos + 1
+    let tpHead = parseTypeParamsFmt(edit a)
+    let _lb = eatTagFmt(edit a, 6)
+    let fBox = newListBoxFmt(edit a)
+    let eBox = newListBoxFmt(edit a)
+    var allowUnk: i64 = 0
+    while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+        if checkIdentFmt(a, "allowUnknownFields") {
+            a.pos = a.pos + 1
+            allowUnk = 1
+            let _cm = eatTagFmt(edit a, 16)
+            continue
+        }
+        if checkIdentFmt(a, "ensure") {
+            let eOff = curOffFmt(a)
+            a.pos = a.pos + 1
+            let cond = parseExprFmt(edit a)
+            var msgTok: i64 = -1
+            if checkIdentFmt(a, "error") {
+                a.pos = a.pos + 1
+                let _c = eatTagFmt(edit a, 17)
+                if checkTagFmt(a, 5) {
+                    msgTok = a.pos
+                    a.pos = a.pos + 1
+                }
+            }
+            let ens = allocFmtNode(edit a, 222, eOff, a.ndEnd.get(cond))
+            let _1 = a.ndA.set(ens, cond)
+            let _2 = a.ndB.set(ens, msgTok)
+            let _ = pushListBoxFmt(edit a, eBox, ens)
+            let _cm = eatTagFmt(edit a, 16)
+            continue
+        }
+        let annBox = newListBoxFmt(edit a)
+        while checkTagFmt(a, 19) {
+            let an = parseAtAttrFmt(edit a)
+            let _ = pushListBoxFmt(edit a, annBox, an)
+        }
+        let fnTok = a.pos
+        let fOff = mulk_io_tok2_off(fnTok)
+        a.pos = a.pos + 1
+        let _c = eatTagFmt(edit a, 17)
+        var isSec: i64 = 0
+        if eatKwFmt(edit a, "secret") {
+            isSec = 1
+        }
+        let fty = parseTypeExprFmt(edit a)
+        let fLine = mulk_io_tok2_line(a.pos - 1)
+        while checkTagFmt(a, 19) && mulk_io_tok2_line(a.pos) == fLine {
+            let an = parseAtAttrFmt(edit a)
+            let _ = pushListBoxFmt(edit a, annBox, an)
+        }
+        var loEx: i64 = -1
+        var hiEx: i64 = -1
+        if checkIdentFmt(a, "limit") {
+            a.pos = a.pos + 1
+            let hadP = eatTagFmt(edit a, 8)
+            loEx = parsePrattFmt(edit a, 2)
+            let _dd = eatTagFmt(edit a, 13) || eatTagFmt(edit a, 15)
+            hiEx = parseExprFmt(edit a)
+            if hadP {
+                let _rp = eatTagFmt(edit a, 9)
+            }
+        }
+        var defEx: i64 = -1
+        if eatTagFmt(edit a, 30) {
+            defEx = parseExprFmt(edit a)
+        }
+        let fld = allocFmtNode(edit a, 220, fOff, a.ndEnd.get(fty))
+        let _1 = a.ndA.set(fld, fnTok)
+        let _2 = a.ndB.set(fld, isSec)
+        let _3 = a.ndC.set(fld, fty)
+        let _4 = a.ndD.set(fld, a.ndA.get(annBox))
+        let fAux = allocFmtNode(edit a, 221, fOff, a.ndEnd.get(fty))
+        let _x1 = a.ndA.set(fAux, loEx)
+        let _x2 = a.ndB.set(fAux, hiEx)
+        let _x3 = a.ndC.set(fAux, defEx)
+        let _5 = a.ndE.set(fld, fAux)
+        let _ = pushListBoxFmt(edit a, fBox, fld)
+        let _cm = eatTagFmt(edit a, 16)
+    }
+    var endOff = curOffFmt(a)
+    if checkTagFmt(a, 7) {
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let aux = allocFmtNode(edit a, 223, startOff, endOff)
+    let _ax1 = a.ndA.set(aux, a.ndA.get(fBox))
+    let _ax2 = a.ndB.set(aux, a.ndA.get(eBox))
+    let rec = allocFmtNode(edit a, 22, startOff, endOff)
+    let _r1 = a.ndA.set(rec, nmTok)
+    let _r2 = a.ndB.set(rec, isTable + allowUnk * 2)
+    let _r3 = a.ndC.set(rec, attrHead)
+    let _r4 = a.ndD.set(rec, tpHead)
+    let _r5 = a.ndE.set(rec, aux)
+    return rec
+}
+
+/// Parses `enum` declaration.
+func parseEnumFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    let nmTok = a.pos
+    a.pos = a.pos + 1
+    let tpHead = parseTypeParamsFmt(edit a)
+    let _lb = eatTagFmt(edit a, 6)
+    let vBox = newListBoxFmt(edit a)
+    while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+        let vt = a.pos
+        let vOff = mulk_io_tok2_off(vt)
+        a.pos = a.pos + 1
+        let vfBox = newListBoxFmt(edit a)
+        if eatTagFmt(edit a, 8) {
+            while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+                var fnameTok: i64 = -1
+                if checkTagFmt(a, 2) && a.pos + 1 < a.ntoks && mulk_io_tok2_tag(a.pos + 1) == 17 {
+                    fnameTok = a.pos
+                    a.pos = a.pos + 2
+                }
+                let fty = parseTypeExprFmt(edit a)
+                let vf = allocFmtNode(edit a, 231, a.ndOff.get(fty), a.ndEnd.get(fty))
+                let _1 = a.ndA.set(vf, fnameTok)
+                let _2 = a.ndB.set(vf, fty)
+                let _ = pushListBoxFmt(edit a, vfBox, vf)
+                if !eatTagFmt(edit a, 16) {
+                    break
+                }
+            }
+            let _rp = eatTagFmt(edit a, 9)
+        }
+        let vr = allocFmtNode(edit a, 230, vOff, tokEndFmt(a.pos - 1))
+        let _1 = a.ndA.set(vr, vt)
+        let _2 = a.ndB.set(vr, a.ndA.get(vfBox))
+        let _ = pushListBoxFmt(edit a, vBox, vr)
+        let _cm = eatTagFmt(edit a, 16)
+    }
+    var endOff = curOffFmt(a)
+    if checkTagFmt(a, 7) {
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let en = allocFmtNode(edit a, 23, startOff, endOff)
+    let _1 = a.ndA.set(en, nmTok)
+    let _2 = a.ndB.set(en, tpHead)
+    let _3 = a.ndC.set(en, a.ndA.get(vBox))
+    return en
+}
+
+/// Parses `trait` declaration.
+func parseTraitFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    let nmTok = a.pos
+    a.pos = a.pos + 1
+    let tpHead = parseTypeParamsFmt(edit a)
+    let _lb = eatTagFmt(edit a, 6)
+    let mBox = newListBoxFmt(edit a)
+    while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+        let _fn = eatKwFmt(edit a, "func")
+        let mnTok = a.pos
+        let mOff = mulk_io_tok2_off(mnTok)
+        a.pos = a.pos + 1
+        let mtp = parseTypeParamsFmt(edit a)
+        let _lp = eatTagFmt(edit a, 8)
+        let pBox = newListBoxFmt(edit a)
+        while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+            var mode: i64 = 0
+            if eatKwFmt(edit a, "read") {
+                mode = 1
+            } else {
+                if eatKwFmt(edit a, "edit") {
+                    mode = 2
+                } else {
+                    if eatKwFmt(edit a, "take") {
+                        mode = 3
+                    }
+                }
+            }
+            var isSec: i64 = 0
+            if eatKwFmt(edit a, "secret") {
+                isSec = 1
+            }
+            let pn = a.pos
+            a.pos = a.pos + 1
+            let _c = eatTagFmt(edit a, 17)
+            let pty = parseTypeExprFmt(edit a)
+            let pm = allocFmtNode(edit a, 210, mulk_io_tok2_off(pn), a.ndEnd.get(pty))
+            let _1 = a.ndA.set(pm, pn)
+            let _2 = a.ndB.set(pm, mode + isSec * 4)
+            let _3 = a.ndC.set(pm, pty)
+            let _ = pushListBoxFmt(edit a, pBox, pm)
+            if !eatTagFmt(edit a, 16) {
+                break
+            }
+        }
+        let _rp = eatTagFmt(edit a, 9)
+        var retTy: i64 = -1
+        if eatTagFmt(edit a, 23) {
+            retTy = parseTypeExprFmt(edit a)
+        }
+        var thrTy: i64 = -1
+        if checkIdentFmt(a, "throws") {
+            a.pos = a.pos + 1
+            let _tlp = eatTagFmt(edit a, 8)
+            thrTy = parseTypeExprFmt(edit a)
+            let _trp = eatTagFmt(edit a, 9)
+        }
+        let _sc = eatTagFmt(edit a, 18)
+        let ms = allocFmtNode(edit a, 240, mOff, tokEndFmt(a.pos - 1))
+        let _m1 = a.ndA.set(ms, mnTok)
+        let _m2 = a.ndB.set(ms, mtp)
+        let _m3 = a.ndC.set(ms, a.ndA.get(pBox))
+        let _m4 = a.ndD.set(ms, retTy)
+        let _m5 = a.ndE.set(ms, thrTy)
+        let _ = pushListBoxFmt(edit a, mBox, ms)
+    }
+    var endOff = curOffFmt(a)
+    if checkTagFmt(a, 7) {
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let tr = allocFmtNode(edit a, 24, startOff, endOff)
+    let _1 = a.ndA.set(tr, nmTok)
+    let _2 = a.ndB.set(tr, tpHead)
+    let _3 = a.ndC.set(tr, a.ndA.get(mBox))
+    return tr
+}
+
+/// Parses `impl` block.
+func parseImplFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    let tpHead = parseTypeParamsFmt(edit a)
+    var firstTy = parseTypeExprFmt(edit a)
+    var trTok: i64 = -1
+    var tgtTy = firstTy
+    if eatKwFmt(edit a, "for") {
+        trTok = a.ndA.get(firstTy)
+        tgtTy = parseTypeExprFmt(edit a)
+    }
+    let _lb = eatTagFmt(edit a, 6)
+    let mBox = newListBoxFmt(edit a)
+    while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+        let fOff = curOffFmt(a)
+        var abiS: i64 = 0
+        var sysA: i64 = 0
+        var decF: i64 = 0
+        while checkTagFmt(a, 19) {
+            let ap = parseAtAttrFmt(edit a)
+            let nmTk = a.ndC.get(ap)
+            if mulk_io_tok2_eq(nmTk, "abi") {
+                abiS = 1
+            } else {
+                if mulk_io_tok2_eq(nmTk, "systemAdmin") {
+                    sysA = 1
+                } else {
+                    if mulk_io_tok2_eq(nmTk, "declassifies") {
+                        decF = 1
+                    }
+                }
+            }
+        }
+        let _fn = eatKwFmt(edit a, "func")
+        let mn = parseFuncAfterKwFmt(edit a, fOff)
+        let _fl = a.ndB.set(mn, abiS + sysA * 2 + decF * 4)
+        let _ = pushListBoxFmt(edit a, mBox, mn)
+    }
+    var endOff = curOffFmt(a)
+    if checkTagFmt(a, 7) {
+        endOff = tokEndFmt(a.pos)
+        a.pos = a.pos + 1
+    }
+    let im = allocFmtNode(edit a, 25, startOff, endOff)
+    let _1 = a.ndA.set(im, trTok)
+    let _2 = a.ndB.set(im, tpHead)
+    let _3 = a.ndC.set(im, tgtTy)
+    let _4 = a.ndD.set(im, a.ndA.get(mBox))
+    return im
+}
+
+/// Parses `test` declaration.
+func parseTestFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let startOff = curOffFmt(a)
+    a.pos = a.pos + 1
+    let nmTok = a.pos
+    a.pos = a.pos + 1
+    var hasAllow: i64 = 0
+    var allowHead: i64 = -1
+    if eatKwFmt(edit a, "allow") {
+        let _c = eatTagFmt(edit a, 17)
+        hasAllow = 1
+        allowHead = parseAllowListFmt(edit a)
+    }
+    let body = parseBlockFmt(edit a)
+    let te = allocFmtNode(edit a, 26, startOff, a.ndEnd.get(body))
+    let _1 = a.ndA.set(te, nmTok)
+    let _2 = a.ndB.set(te, hasAllow)
+    let _3 = a.ndC.set(te, allowHead)
+    let _4 = a.ndD.set(te, body)
+    return te
+}
+
+/// Parses `route` or `durable endpoint` declaration.
+func parseRouteFmt(edit a: FmtArena, startOff: i64, idempotent: i64, receiptNd: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var durable: i64 = 0
+    if checkIdentFmt(a, "durable") {
+        a.pos = a.pos + 1
+        durable = 1
+    }
+    if checkIdentFmt(a, "route") || checkIdentFmt(a, "endpoint") {
+        a.pos = a.pos + 1
+    }
+    let mTok = a.pos
+    a.pos = a.pos + 1
+    let pTok = a.pos
+    a.pos = a.pos + 1
+    let expBox = newListBoxFmt(edit a)
+    var crNd: i64 = -1
+    var hasAllow: i64 = 0
+    var allowHead: i64 = -1
+    var withinEx: i64 = -1
+    var bodyTy: i64 = -1
+    var retTy: i64 = -1
+    while !checkTagFmt(a, 6) && curTagFmt(a) != 0 {
+        if eatTagFmt(edit a, 23) {
+            retTy = parseTypeExprFmt(edit a)
+            if eatKwFmt(edit a, "or") {
+                let _th = parseTypeExprFmt(edit a)
+            }
+            continue
+        }
+        if eatKwFmt(edit a, "allow") {
+            let _c = eatTagFmt(edit a, 17)
+            hasAllow = 1
+            allowHead = parseAllowListFmt(edit a)
+            continue
+        }
+        if curTagFmt(a) == 2 || curTagFmt(a) == 1 {
+            let hk = a.pos
+            a.pos = a.pos + 1
+            if mulk_io_tok2_eq(hk, "expose") {
+                let _c = eatTagFmt(edit a, 17)
+                let _lb = eatTagFmt(edit a, 10)
+                while !checkTagFmt(a, 11) && curTagFmt(a) != 0 {
+                    let e = parseExprFmt(edit a)
+                    if a.ndKind.get(e) == 78 {
+                        let st = a.strPool.len()
+                        let _d = a.strPool.addByte(46)
+                        let tk = a.ndA.get(e)
+                        let lo = mulk_io_tok2_off(tk)
+                        let ll = mulk_io_tok2_text_len(tk)
+                        var j: i64 = 0
+                        while j < ll {
+                            let _b = a.strPool.addByte(mulk_io_source_byte(lo + j))
+                            j = j + 1
+                        }
+                        let nd = allocFmtNode(edit a, 99, st, a.ndEnd.get(e))
+                        let _1 = a.ndA.set(nd, st)
+                        let _2 = a.ndB.set(nd, a.strPool.len() - st)
+                        let _ = pushListBoxFmt(edit a, expBox, nd)
+                    } else {
+                        if a.ndKind.get(e) == 60 {
+                            let nd = internPoolTokFmt(edit a, a.ndA.get(e))
+                            let _ = pushListBoxFmt(edit a, expBox, nd)
+                        }
+                    }
+                    if !eatTagFmt(edit a, 16) {
+                        break
+                    }
+                }
+                let _rb = eatTagFmt(edit a, 11)
+            } else {
+                if mulk_io_tok2_eq(hk, "crypto") {
+                    let _c = eatTagFmt(edit a, 17)
+                    let e = parseHeaderExprFmt(edit a)
+                    if a.ndKind.get(e) == 78 {
+                        let st = a.strPool.len()
+                        let _d = a.strPool.addByte(46)
+                        let tk = a.ndA.get(e)
+                        let lo = mulk_io_tok2_off(tk)
+                        let ll = mulk_io_tok2_text_len(tk)
+                        var j: i64 = 0
+                        while j < ll {
+                            let _b = a.strPool.addByte(mulk_io_source_byte(lo + j))
+                            j = j + 1
+                        }
+                        crNd = allocFmtNode(edit a, 99, st, a.ndEnd.get(e))
+                        let _1 = a.ndA.set(crNd, st)
+                        let _2 = a.ndB.set(crNd, a.strPool.len() - st)
+                    } else {
+                        if a.ndKind.get(e) == 60 {
+                            crNd = internPoolTokFmt(edit a, a.ndA.get(e))
+                        }
+                    }
+                } else {
+                    if mulk_io_tok2_eq(hk, "within") {
+                        let _c = eatTagFmt(edit a, 17)
+                        withinEx = parseHeaderExprFmt(edit a)
+                    } else {
+                        if mulk_io_tok2_eq(hk, "body") {
+                            let _c = eatTagFmt(edit a, 17)
+                            bodyTy = parseTypeExprFmt(edit a)
+                            if eatTagFmt(edit a, 8) {
+                                while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+                                    a.pos = a.pos + 1
+                                    if eatTagFmt(edit a, 17) {
+                                        let _v = parseHeaderExprFmt(edit a)
+                                    }
+                                    if !eatTagFmt(edit a, 16) {
+                                        break
+                                    }
+                                }
+                                let _rp = eatTagFmt(edit a, 9)
+                            }
+                        } else {
+                            if eatTagFmt(edit a, 17) {
+                                let _v = parseHeaderExprFmt(edit a)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    let body = parseBlockFmt(edit a)
+    let h1 = allocFmtNode(edit a, 271, startOff, a.ndEnd.get(body))
+    let _1 = a.ndA.set(h1, durable + idempotent * 2)
+    let _2 = a.ndB.set(h1, receiptNd)
+    let _3 = a.ndC.set(h1, a.ndA.get(expBox))
+    let _4 = a.ndD.set(h1, crNd)
+    let _5 = a.ndE.set(h1, hasAllow)
+    let h2 = allocFmtNode(edit a, 272, startOff, a.ndEnd.get(body))
+    let _6 = a.ndA.set(h2, allowHead)
+    let _7 = a.ndB.set(h2, withinEx)
+    let _8 = a.ndC.set(h2, bodyTy)
+    let _9 = a.ndD.set(h2, retTy)
+    let rt = allocFmtNode(edit a, 27, startOff, a.ndEnd.get(body))
+    let _r1 = a.ndA.set(rt, mTok)
+    let _r2 = a.ndB.set(rt, pTok)
+    let _r3 = a.ndC.set(rt, h1)
+    let _r4 = a.ndD.set(rt, h2)
+    let _r5 = a.ndE.set(rt, body)
+    return rt
+}
+
+/// Checks if leading `@attr` before top-level `import` exists.
+func peekAttrBeforeImportFmt(read a: FmtArena) -> bool
+    memory: heap
+    allow: [ffi]
+{
+    if !checkTagFmt(a, 19) {
+        return false
+    }
+    var off: i64 = 1
+    if a.pos + off < a.ntoks {
+        let nt = mulk_io_tok2_tag(a.pos + off)
+        if nt == 1 || nt == 2 {
+            off = off + 1
+        } else {
+            return false
+        }
+    }
+    if a.pos + off < a.ntoks && mulk_io_tok2_tag(a.pos + off) == 8 {
+        off = off + 1
+        var depth: i64 = 1
+        while a.pos + off < a.ntoks && depth > 0 {
+            let tg = mulk_io_tok2_tag(a.pos + off)
+            if tg == 8 {
+                depth = depth + 1
+            } else {
+                if tg == 9 {
+                    depth = depth - 1
+                }
+            }
+            off = off + 1
+        }
+    }
+    return a.pos + off < a.ntoks && mulk_io_tok2_tag(a.pos + off) == 1 && mulk_io_tok2_eq(a.pos + off, "import")
+}
+
+/// Parses `@wcet(ns: N)` on an import declaration, returning `nsTok` or `-1`.
+func parseImportWcetFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    a.pos = a.pos + 1
+    let nmTok = a.pos
+    a.pos = a.pos + 1
+    var nsTok: i64 = -1
+    if eatTagFmt(edit a, 8) {
+        while !checkTagFmt(a, 9) && curTagFmt(a) != 0 {
+            if checkTagFmt(a, 3) {
+                nsTok = a.pos
+            }
+            a.pos = a.pos + 1
+        }
+        let _rp = eatTagFmt(edit a, 9)
+    }
+    if !mulk_io_tok2_eq(nmTok, "wcet") {
+        return -1
+    }
+    return nsTok
+}
+
+/// Parses one `import` declaration (`startOff` captures optional `@wcet(...)`).
+func parseImportDeclFmt(edit a: FmtArena, startOff: i64, wcetTok: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    a.pos = a.pos + 1
+    if checkIdentFmt(a, "c") && a.pos + 1 < a.ntoks && mulk_io_tok2_tag(a.pos + 1) == 5 {
+        a.pos = a.pos + 1
+        let hTok = a.pos
+        a.pos = a.pos + 1
+        let im = allocFmtNode(edit a, 2, startOff, tokEndFmt(hTok))
+        let _1 = a.ndA.set(im, hTok)
+        let _2 = a.ndB.set(im, wcetTok)
+        return im
+    }
+    let pBox = newListBoxFmt(edit a)
+    let firstTok = a.pos
+    var endOff = tokEndFmt(firstTok)
+    a.pos = a.pos + 1
+    let fn = allocFmtNode(edit a, 3, mulk_io_tok2_off(firstTok), endOff)
+    let _f1 = a.ndA.set(fn, firstTok)
+    let _pb = pushListBoxFmt(edit a, pBox, fn)
+    let sBox = newListBoxFmt(edit a)
+    while eatTagFmt(edit a, 12) {
+        if eatTagFmt(edit a, 6) {
+            while !checkTagFmt(a, 7) && curTagFmt(a) != 0 {
+                let syTok = a.pos
+                endOff = tokEndFmt(syTok)
+                a.pos = a.pos + 1
+                let sn = allocFmtNode(edit a, 3, mulk_io_tok2_off(syTok), endOff)
+                let _1 = a.ndA.set(sn, syTok)
+                let _sb = pushListBoxFmt(edit a, sBox, sn)
+                if !eatTagFmt(edit a, 16) {
+                    break
+                }
+            }
+            if checkTagFmt(a, 7) {
+                endOff = tokEndFmt(a.pos)
+                a.pos = a.pos + 1
+            }
+            break
+        }
+        let segTok = a.pos
+        endOff = tokEndFmt(segTok)
+        a.pos = a.pos + 1
+        let sn = allocFmtNode(edit a, 3, mulk_io_tok2_off(segTok), endOff)
+        let _1 = a.ndA.set(sn, segTok)
+        let _pb2 = pushListBoxFmt(edit a, pBox, sn)
+    }
+    let im = allocFmtNode(edit a, 2, startOff, endOff)
+    let _1 = a.ndA.set(im, -1)
+    let _2 = a.ndB.set(im, wcetTok)
+    let _3 = a.ndC.set(im, a.ndA.get(pBox))
+    let _4 = a.ndD.set(im, a.ndA.get(sBox))
+    return im
+}
+
+/// Parses an entire `.mlk` token stream into `NK_MODULE`.
+func parseModuleFmt(edit a: FmtArena) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var modNode: i64 = -1
+    if checkKwFmt(a, "module") {
+        let mOff = curOffFmt(a)
+        a.pos = a.pos + 1
+        let pBox = newListBoxFmt(edit a)
+        let ft = a.pos
+        var mEnd = tokEndFmt(ft)
+        a.pos = a.pos + 1
+        let fnd = allocFmtNode(edit a, 3, mulk_io_tok2_off(ft), mEnd)
+        let _1 = a.ndA.set(fnd, ft)
+        let _ = pushListBoxFmt(edit a, pBox, fnd)
+        while eatTagFmt(edit a, 12) {
+            let st = a.pos
+            mEnd = tokEndFmt(st)
+            a.pos = a.pos + 1
+            let snd = allocFmtNode(edit a, 3, mulk_io_tok2_off(st), mEnd)
+            let _2 = a.ndA.set(snd, st)
+            let _p = pushListBoxFmt(edit a, pBox, snd)
+        }
+        modNode = allocFmtNode(edit a, 100, mOff, mEnd)
+        let _ma = a.ndA.set(modNode, a.ndA.get(pBox))
+    }
+    let impBox = newListBoxFmt(edit a)
+    while checkKwFmt(a, "import") || (checkTagFmt(a, 19) && peekAttrBeforeImportFmt(a)) {
+        let iOff = curOffFmt(a)
+        var wTok: i64 = -1
+        if checkTagFmt(a, 19) {
+            wTok = parseImportWcetFmt(edit a)
+        }
+        let im = parseImportDeclFmt(edit a, iOff, wTok)
+        let _ = pushListBoxFmt(edit a, impBox, im)
+    }
+    let itemBox = newListBoxFmt(edit a)
+    while curTagFmt(a) != 0 {
+        let before = a.pos
+        if checkKwFmt(a, "task") {
+            let t = parseTaskFmt(edit a, curOffFmt(a), 0)
+            let _ = pushListBoxFmt(edit a, itemBox, t)
+        } else {
+            if checkKwFmt(a, "func") {
+                let st = curOffFmt(a)
+                a.pos = a.pos + 1
+                let f = parseFuncAfterKwFmt(edit a, st)
+                let _ = pushListBoxFmt(edit a, itemBox, f)
+            } else {
+                if checkTagFmt(a, 19) {
+                    let firstOff = curOffFmt(a)
+                    var abiS: i64 = 0
+                    var sysA: i64 = 0
+                    var decF: i64 = 0
+                    var idemF: i64 = 0
+                    var recptNd: i64 = -1
+                    let attrBox = newListBoxFmt(edit a)
+                    while checkTagFmt(a, 19) {
+                        let ap = parseAtAttrFmt(edit a)
+                        let nmTk = a.ndC.get(ap)
+                        if mulk_io_tok2_eq(nmTk, "abi") {
+                            abiS = 1
+                        } else {
+                            if mulk_io_tok2_eq(nmTk, "systemAdmin") {
+                                sysA = 1
+                            } else {
+                                if mulk_io_tok2_eq(nmTk, "declassifies") {
+                                    decF = 1
+                                } else {
+                                    if mulk_io_tok2_eq(nmTk, "idempotent") {
+                                        idemF = 1
+                                    } else {
+                                        if mulk_io_tok2_eq(nmTk, "receipt") {
+                                            // Extract inside of @receipt(...)
+                                            let pst = a.ndA.get(ap)
+                                            let plen = a.ndB.get(ap)
+                                            let rst = a.strPool.len()
+                                            var ri: i64 = 8
+                                            var rEnd = plen
+                                            if ri < plen && a.strPool.byteAt(pst + ri) == 40 {
+                                                ri = ri + 1
+                                                rEnd = plen - 1
+                                            }
+                                            while ri < rEnd {
+                                                let _b = a.strPool.addByte(a.strPool.byteAt(pst + ri))
+                                                ri = ri + 1
+                                            }
+                                            if a.strPool.len() == rst {
+                                                let _sc = a.strPool.add(".scitt")
+                                            }
+                                            recptNd = allocFmtNode(edit a, 99, rst, a.ndEnd.get(ap))
+                                            let _r1 = a.ndA.set(recptNd, rst)
+                                            let _r2 = a.ndB.set(recptNd, a.strPool.len() - rst)
+                                        } else {
+                                            let _pb = pushListBoxFmt(edit a, attrBox, ap)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if eatKwFmt(edit a, "func") {
+                        let f = parseFuncAfterKwFmt(edit a, firstOff)
+                        let _fl = a.ndB.set(f, abiS + sysA * 2 + decF * 4)
+                        let _ = pushListBoxFmt(edit a, itemBox, f)
+                    } else {
+                        if checkKwFmt(a, "task") {
+                            let t = parseTaskFmt(edit a, firstOff, sysA)
+                            let _ = pushListBoxFmt(edit a, itemBox, t)
+                        } else {
+                            if checkIdentFmt(a, "table") {
+                                a.pos = a.pos + 1
+                                let r = parseRecordFmt(edit a, firstOff, 1, a.ndA.get(attrBox))
+                                let _ = pushListBoxFmt(edit a, itemBox, r)
+                            } else {
+                                if checkKwFmt(a, "record") {
+                                    let r = parseRecordFmt(edit a, firstOff, 0, a.ndA.get(attrBox))
+                                    let _ = pushListBoxFmt(edit a, itemBox, r)
+                                } else {
+                                    let rt = parseRouteFmt(edit a, firstOff, idemF, recptNd)
+                                    let _ = pushListBoxFmt(edit a, itemBox, rt)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if checkIdentFmt(a, "table") {
+                        let stOff = curOffFmt(a)
+                        a.pos = a.pos + 1
+                        let r = parseRecordFmt(edit a, stOff, 1, -1)
+                        let _ = pushListBoxFmt(edit a, itemBox, r)
+                    } else {
+                        if checkKwFmt(a, "record") {
+                            let r = parseRecordFmt(edit a, curOffFmt(a), 0, -1)
+                            let _ = pushListBoxFmt(edit a, itemBox, r)
+                        } else {
+                            if checkKwFmt(a, "enum") {
+                                let e = parseEnumFmt(edit a)
+                                let _ = pushListBoxFmt(edit a, itemBox, e)
+                            } else {
+                                if checkIdentFmt(a, "trait") {
+                                    let tr = parseTraitFmt(edit a)
+                                    let _ = pushListBoxFmt(edit a, itemBox, tr)
+                                } else {
+                                    if checkIdentFmt(a, "impl") {
+                                        let im = parseImplFmt(edit a)
+                                        let _ = pushListBoxFmt(edit a, itemBox, im)
+                                    } else {
+                                        if checkIdentFmt(a, "test") {
+                                            let te = parseTestFmt(edit a)
+                                            let _ = pushListBoxFmt(edit a, itemBox, te)
+                                        } else {
+                                            if checkIdentFmt(a, "route") || checkIdentFmt(a, "endpoint") || checkIdentFmt(a, "durable") {
+                                                let rt = parseRouteFmt(edit a, curOffFmt(a), 0, -1)
+                                                let _ = pushListBoxFmt(edit a, itemBox, rt)
+                                            } else {
+                                                if checkKwFmt(a, "import") || (checkTagFmt(a, 19) && peekAttrBeforeImportFmt(a)) {
+                                                    let iOff = curOffFmt(a)
+                                                    var wTok: i64 = -1
+                                                    if checkTagFmt(a, 19) {
+                                                        wTok = parseImportWcetFmt(edit a)
+                                                    }
+                                                    let im = parseImportDeclFmt(edit a, iOff, wTok)
+                                                    let _ = pushListBoxFmt(edit a, impBox, im)
+                                                } else {
+                                                    if a.synErrTok < 0 && curTagFmt(a) != 98 && curTagFmt(a) != 99 {
+                                                        a.synErrTok = a.pos
+                                                    }
+                                                    a.pos = a.pos + 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if a.pos == before && curTagFmt(a) != 0 {
+            a.pos = a.pos + 1
+        }
+    }
+    let md = allocFmtNode(edit a, 1, 0, a.srcLen)
+    let _1 = a.ndA.set(md, modNode)
+    let _2 = a.ndB.set(md, a.ndA.get(impBox))
+    let _3 = a.ndC.set(md, a.ndA.get(itemBox))
+    return md
+}
+
+/// Recursively emits a `TypeExpr` or `DimArg` / `Shape` AST node into `a.out`.
+func emitTypeExprFmt(edit a: FmtArena, nd: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let k = a.ndKind.get(nd)
+    if k == 14 {
+        let _ = emitTokFmt(edit a, a.ndA.get(nd))
+        return 0
+    }
+    if k == 15 {
+        let _ = a.out.addByte(91)
+        var dm = a.ndA.get(nd)
+        var first = true
+        while dm >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let _ = emitTokFmt(edit a, a.ndA.get(dm))
+            dm = a.ndNext.get(dm)
+        }
+        let _ = a.out.addByte(93)
+        return 0
+    }
+    if k == 11 {
+        let _ = a.out.add("{ ")
+        var fld = a.ndA.get(nd)
+        var first = true
+        while fld >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let _ = emitTokFmt(edit a, a.ndA.get(fld))
+            let _ = a.out.add(": ")
+            let _ = emitTypeExprFmt(edit a, a.ndB.get(fld))
+            fld = a.ndNext.get(fld)
+        }
+        let _ = a.out.add(" }")
+        if a.ndC.get(nd) != 0 {
+            let _ = a.out.addByte(63)
+        }
+        return 0
+    }
+    if k == 12 {
+        let _ = a.out.addByte(91)
+        let _ = emitTypeExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.add("; ")
+        let _ = emitTypeExprFmt(edit a, a.ndB.get(nd))
+        let _ = a.out.addByte(93)
+        if a.ndC.get(nd) != 0 {
+            let _ = a.out.addByte(63)
+        }
+        return 0
+    }
+    if k == 13 {
+        let _ = a.out.add("fn(")
+        var pt = a.ndA.get(nd)
+        var first = true
+        while pt >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let _ = emitTypeExprFmt(edit a, pt)
+            pt = a.ndNext.get(pt)
+        }
+        let _ = a.out.addByte(41)
+        let r = a.ndB.get(nd)
+        if r >= 0 {
+            let _ = a.out.add(" -> ")
+            let _ = emitTypeExprFmt(edit a, r)
+        }
+        if a.ndC.get(nd) != 0 {
+            let _ = a.out.addByte(63)
+        }
+        return 0
+    }
+    let _ = emitTokFmt(edit a, a.ndA.get(nd))
+    var g = a.ndB.get(nd)
+    if g >= 0 {
+        let _ = a.out.addByte(60)
+        var first = true
+        while g >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let _ = emitTypeExprFmt(edit a, g)
+            g = a.ndNext.get(g)
+        }
+        let _ = a.out.addByte(62)
+    }
+    if a.ndC.get(nd) != 0 {
+        let _ = a.out.addByte(63)
+    }
+    return 0
+}
+
+/// Emits comma-separated `Param` linked list `head` into `a.out`.
+func emitParamsFmt(edit a: FmtArena, head: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var p = head
+    var first = true
+    while p >= 0 {
+        if !first {
+            let _ = a.out.add(", ")
+        }
+        first = false
+        let flags = a.ndB.get(p)
+        let md = flags % 4
+        let isSec = flags / 4
+        if md == 1 {
+            let _ = a.out.add("read ")
+        } else {
+            if md == 2 {
+                let _ = a.out.add("edit ")
+            } else {
+                if md == 3 {
+                    let _ = a.out.add("take ")
+                }
+            }
+        }
+        if isSec != 0 {
+            let _ = a.out.add("secret ")
+        }
+        let _ = emitTokFmt(edit a, a.ndA.get(p))
+        let _ = a.out.add(": ")
+        let _ = emitTypeExprFmt(edit a, a.ndC.get(p))
+        p = a.ndNext.get(p)
+    }
+    return 0
+}
+
+/// Recursively emits an `Expr` AST node into `a.out`, matching `stage0/ast/src/fmt.rs`.
+func emitExprFmt(edit a: FmtArena, nd: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let k = a.ndKind.get(nd)
+    if k == 60 || k == 61 {
+        let _ = emitTokFmt(edit a, a.ndA.get(nd))
+        return 0
+    }
+    if k == 62 {
+        if a.ndA.get(nd) != 0 {
+            let _ = a.out.add("true")
+        } else {
+            let _ = a.out.add("false")
+        }
+        return 0
+    }
+    if k == 63 {
+        return emitDebugStringTokFmt(edit a, a.ndA.get(nd))
+    }
+    if k == 64 {
+        let _ = a.out.addByte(91)
+        var it = a.ndA.get(nd)
+        var first = true
+        while it >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let _ = emitExprFmt(edit a, it)
+            it = a.ndNext.get(it)
+        }
+        let _ = a.out.addByte(93)
+        return 0
+    }
+    if k == 65 {
+        let _ = emitTokFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.add(" { ")
+        var rf = a.ndB.get(nd)
+        var first = true
+        while rf >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let _ = emitTokFmt(edit a, a.ndA.get(rf))
+            let _ = a.out.add(": ")
+            let _ = emitExprFmt(edit a, a.ndB.get(rf))
+            rf = a.ndNext.get(rf)
+        }
+        let _ = a.out.add(" }")
+        return 0
+    }
+    if k == 66 {
+        if a.ndA.get(nd) == 0 {
+            let _ = a.out.addByte(45)
+        } else {
+            let _ = a.out.addByte(33)
+        }
+        return emitExprFmt(edit a, a.ndB.get(nd))
+    }
+    if k == 67 {
+        let _ = emitExprFmt(edit a, a.ndB.get(nd))
+        let op = a.ndA.get(nd)
+        if op == 1 {
+            let _ = a.out.add(" + ")
+        } else {
+            if op == 2 {
+                let _ = a.out.add(" - ")
+            } else {
+                if op == 3 {
+                    let _ = a.out.add(" * ")
+                } else {
+                    if op == 4 {
+                        let _ = a.out.add(" / ")
+                    } else {
+                        if op == 5 {
+                            let _ = a.out.add(" % ")
+                        } else {
+                            if op == 6 {
+                                let _ = a.out.add(" == ")
+                            } else {
+                                if op == 7 {
+                                    let _ = a.out.add(" != ")
+                                } else {
+                                    if op == 8 {
+                                        let _ = a.out.add(" < ")
+                                    } else {
+                                        if op == 9 {
+                                            let _ = a.out.add(" <= ")
+                                        } else {
+                                            if op == 10 {
+                                                let _ = a.out.add(" > ")
+                                            } else {
+                                                if op == 11 {
+                                                    let _ = a.out.add(" >= ")
+                                                } else {
+                                                    if op == 12 {
+                                                        let _ = a.out.add(" && ")
+                                                    } else {
+                                                        let _ = a.out.add(" || ")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return emitExprFmt(edit a, a.ndC.get(nd))
+    }
+    if k == 68 {
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.addByte(46)
+        let _ = emitTokFmt(edit a, a.ndB.get(nd))
+        return 0
+    }
+    if k == 69 {
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.add("?.")
+        let _ = emitTokFmt(edit a, a.ndB.get(nd))
+        return 0
+    }
+    if k == 70 {
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.add(" or fail ")
+        return emitExprFmt(edit a, a.ndB.get(nd))
+    }
+    if k == 71 {
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.addByte(91)
+        let _ = emitExprFmt(edit a, a.ndB.get(nd))
+        let _ = a.out.addByte(93)
+        return 0
+    }
+    if k == 72 {
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.addByte(40)
+        var arg = a.ndB.get(nd)
+        var first = true
+        while arg >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let lbl = a.ndA.get(arg)
+            if lbl >= 0 {
+                let _ = emitTokFmt(edit a, lbl)
+                let _ = a.out.add(": ")
+            }
+            let _ = emitExprFmt(edit a, a.ndB.get(arg))
+            arg = a.ndNext.get(arg)
+        }
+        let _ = a.out.addByte(41)
+        return 0
+    }
+    if k == 73 {
+        let md = a.ndA.get(nd)
+        if md == 0 {
+            let _ = a.out.add("read ")
+        } else {
+            if md == 1 {
+                let _ = a.out.add("edit ")
+            } else {
+                let _ = a.out.add("take ")
+            }
+        }
+        return emitExprFmt(edit a, a.ndB.get(nd))
+    }
+    if k == 74 {
+        let _ = a.out.add("secret ")
+        return emitExprFmt(edit a, a.ndA.get(nd))
+    }
+    if k == 75 {
+        let _ = a.out.add("latest ")
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.add(" or ")
+        return emitExprFmt(edit a, a.ndB.get(nd))
+    }
+    if k == 76 {
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.add(" ?? ")
+        return emitExprFmt(edit a, a.ndB.get(nd))
+    }
+    if k == 77 {
+        let _ = a.out.add("match ")
+        let _ = emitExprFmt(edit a, a.ndA.get(nd))
+        let _ = a.out.add(" { ")
+        var arm = a.ndB.get(nd)
+        var prevBlk: i64 = 0
+        var idx: i64 = 0
+        while arm >= 0 {
+            if idx > 0 && prevBlk == 0 {
+                let _ = a.out.add(", ")
+            } else {
+                if idx > 0 {
+                    let _ = a.out.addByte(32)
+                }
+            }
+            idx = idx + 1
+            var seg = a.ndA.get(arm)
+            var sFirst = true
+            while seg >= 0 {
+                if !sFirst {
+                    let _ = a.out.addByte(46)
+                }
+                sFirst = false
+                let _ = emitTokFmt(edit a, a.ndA.get(seg))
+                seg = a.ndNext.get(seg)
+            }
+            var bnd = a.ndB.get(arm)
+            if bnd >= 0 {
+                let _ = a.out.addByte(40)
+                var bFirst = true
+                while bnd >= 0 {
+                    if !bFirst {
+                        let _ = a.out.add(", ")
+                    }
+                    bFirst = false
+                    let _ = emitTokFmt(edit a, a.ndA.get(bnd))
+                    bnd = a.ndNext.get(bnd)
+                }
+                let _ = a.out.addByte(41)
+            }
+            let _ = a.out.add(" => ")
+            let _ = emitExprFmt(edit a, a.ndC.get(arm))
+            prevBlk = a.ndD.get(arm)
+            arm = a.ndNext.get(arm)
+        }
+        let _ = a.out.add(" }")
+        return 0
+    }
+    if k == 78 {
+        let _ = a.out.addByte(46)
+        let _ = emitTokFmt(edit a, a.ndA.get(nd))
+        return 0
+    }
+    if k == 79 {
+        let isFn = a.ndA.get(nd)
+        let body = a.ndD.get(nd)
+        let stHead = a.ndA.get(body)
+        let isSingleExpr = stHead >= 0 && a.ndNext.get(stHead) < 0 && a.ndKind.get(stHead) == 54
+        if isFn != 0 {
+            let _ = a.out.add("fn(")
+            var cp = a.ndB.get(nd)
+            var first = true
+            while cp >= 0 {
+                if !first {
+                    let _ = a.out.add(", ")
+                }
+                first = false
+                let _ = emitTokFmt(edit a, a.ndA.get(cp))
+                let cty = a.ndB.get(cp)
+                if cty >= 0 {
+                    let _ = a.out.add(": ")
+                    let _ = emitTypeExprFmt(edit a, cty)
+                }
+                cp = a.ndNext.get(cp)
+            }
+            let _ = a.out.addByte(41)
+            let rty = a.ndC.get(nd)
+            if rty >= 0 {
+                let _ = a.out.add(" -> ")
+                let _ = emitTypeExprFmt(edit a, rty)
+            }
+            if isSingleExpr {
+                let _ = a.out.add(" => ")
+                return emitExprFmt(edit a, a.ndA.get(stHead))
+            }
+            let _ = a.out.addByte(32)
+            return emitBraceBlockInlineFmt(edit a, body, 1)
+        }
+        let _ = a.out.addByte(123)
+        var cp = a.ndB.get(nd)
+        if cp >= 0 {
+            let _ = a.out.addByte(32)
+            var first = true
+            while cp >= 0 {
+                if !first {
+                    let _ = a.out.add(", ")
+                }
+                first = false
+                let _ = emitTokFmt(edit a, a.ndA.get(cp))
+                cp = a.ndNext.get(cp)
+            }
+            let _ = a.out.add(" in")
+        }
+        if isSingleExpr {
+            let _ = a.out.addByte(32)
+            let _ = emitExprFmt(edit a, a.ndA.get(stHead))
+            let _ = a.out.add(" }")
+            return 0
+        }
+        let _ = a.out.addByte(10)
+        var st = stHead
+        while st >= 0 {
+            let _ = emitStmtFmt(edit a, st, 2)
+            st = a.ndNext.get(st)
+        }
+        let _ = a.out.add("    }")
+        return 0
+    }
+    if k == 80 {
+        let body = a.ndA.get(nd)
+        let _ = a.out.add("{\n")
+        var st = a.ndA.get(body)
+        while st >= 0 {
+            let _ = emitStmtFmt(edit a, st, 2)
+            st = a.ndNext.get(st)
+        }
+        let _ = a.out.add("    }")
+        return 0
+    }
+    let _ = a.out.addByte(40)
+    let _ = emitExprFmt(edit a, a.ndA.get(nd))
+    let _ = a.out.addByte(41)
+    return 0
+}
+
+/// Emits `{ ... }` block WITHOUT trailing newline (used by `if`, `if let`, and `fn(...)` bodies).
+func emitBraceBlockInlineFmt(edit a: FmtArena, blk: i64, level: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let _ = a.out.add("{\n")
+    var st = a.ndA.get(blk)
+    while st >= 0 {
+        let _ = emitStmtFmt(edit a, st, level + 1)
+        st = a.ndNext.get(st)
+    }
+    let _ = flushCommentsBeforeFmt(edit a, a.ndEnd.get(blk), level + 1)
+    let _ = pushIndentFmt(edit a, level)
+    let _ = a.out.addByte(125)
+    return 0
+}
+
+/// Emits `{ ... }\n` block with optional `leadingBraceOnNewLine` indentation.
+func emitBlockFmt(edit a: FmtArena, blk: i64, level: i64, leadingNewline: bool) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    if leadingNewline {
+        let _ = pushIndentFmt(edit a, level)
+    }
+    let _ = a.out.add("{\n")
+    var st = a.ndA.get(blk)
+    while st >= 0 {
+        let _ = emitStmtFmt(edit a, st, level + 1)
+        st = a.ndNext.get(st)
+    }
+    let _ = flushCommentsBeforeFmt(edit a, a.ndEnd.get(blk), level + 1)
+    let _ = pushIndentFmt(edit a, level)
+    let _ = a.out.add("}\n")
+    return 0
+}
+
+/// Emits a `Stmt` AST node at `level` indentation.
+func emitStmtFmt(edit a: FmtArena, st: i64, level: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(st), level)
+    let _ind = pushIndentFmt(edit a, level)
+    let k = a.ndKind.get(st)
+    if k == 41 {
+        let flags = a.ndB.get(st)
+        let mut = flags % 2
+        let sec = flags / 2
+        if mut != 0 {
+            let _ = a.out.add("var ")
+        } else {
+            let _ = a.out.add("let ")
+        }
+        if sec != 0 {
+            let _ = a.out.add("secret ")
+        }
+        let _ = emitTokFmt(edit a, a.ndA.get(st))
+        let ty = a.ndC.get(st)
+        if ty >= 0 {
+            let _ = a.out.add(": ")
+            let _ = emitTypeExprFmt(edit a, ty)
+        }
+        let _ = a.out.add(" = ")
+        let _ = emitExprFmt(edit a, a.ndD.get(st))
+        let _ = a.out.addByte(10)
+        return 0
+    }
+    if k == 42 {
+        let _ = emitExprFmt(edit a, a.ndA.get(st))
+        let _ = a.out.add(" = ")
+        let _ = emitExprFmt(edit a, a.ndB.get(st))
+        let _ = a.out.addByte(10)
+        return 0
+    }
+    if k == 43 {
+        let _ = a.out.add("send ")
+        let _ = emitExprFmt(edit a, a.ndA.get(st))
+        let _ = a.out.add(" to ")
+        let _ = emitExprFmt(edit a, a.ndB.get(st))
+        let _ = a.out.addByte(10)
+        return 0
+    }
+    if k == 44 {
+        let _ = a.out.add("return")
+        let v = a.ndA.get(st)
+        if v >= 0 {
+            let _ = a.out.addByte(32)
+            let _ = emitExprFmt(edit a, v)
+        }
+        let _ = a.out.addByte(10)
+        return 0
+    }
+    if k == 45 {
+        let _ = a.out.add("for ")
+        let _ = emitTokFmt(edit a, a.ndA.get(st))
+        let _ = a.out.add(" in ")
+        let _ = emitExprFmt(edit a, a.ndC.get(st))
+        if a.ndB.get(st) != 0 {
+            let _ = a.out.add("..=")
+        } else {
+            let _ = a.out.add("..<")
+        }
+        let _ = emitExprFmt(edit a, a.ndD.get(st))
+        let _ = a.out.addByte(32)
+        return emitBlockFmt(edit a, a.ndE.get(st), level, false)
+    }
+    if k == 46 {
+        let _ = a.out.add("for ")
+        let _ = emitTokFmt(edit a, a.ndA.get(st))
+        let _ = a.out.add(" in ")
+        let _ = emitExprFmt(edit a, a.ndB.get(st))
+        let _ = a.out.addByte(32)
+        return emitBlockFmt(edit a, a.ndC.get(st), level, false)
+    }
+    if k == 47 {
+        let _ = a.out.add("while ")
+        let _ = emitExprFmt(edit a, a.ndA.get(st))
+        let _ = a.out.addByte(32)
+        return emitBlockFmt(edit a, a.ndB.get(st), level, false)
+    }
+    if k == 48 {
+        let _ = a.out.add("break\n")
+        return 0
+    }
+    if k == 49 {
+        let _ = a.out.add("continue\n")
+        return 0
+    }
+    if k == 50 {
+        let _ = a.out.add("if ")
+        let _ = emitExprFmt(edit a, a.ndA.get(st))
+        let _ = a.out.addByte(32)
+        let _ = emitBraceBlockInlineFmt(edit a, a.ndB.get(st), level)
+        let eb = a.ndC.get(st)
+        if eb >= 0 {
+            let _ = a.out.add(" else ")
+            return emitBlockFmt(edit a, eb, level, false)
+        }
+        let _ = a.out.addByte(10)
+        return 0
+    }
+    if k == 51 {
+        let _ = a.out.add("if let ")
+        let _ = emitTokFmt(edit a, a.ndA.get(st))
+        let _ = a.out.add(" = ")
+        let _ = emitExprFmt(edit a, a.ndB.get(st))
+        let _ = a.out.addByte(32)
+        let _ = emitBraceBlockInlineFmt(edit a, a.ndC.get(st), level)
+        let eb = a.ndD.get(st)
+        if eb >= 0 {
+            let _ = a.out.add(" else ")
+            return emitBlockFmt(edit a, eb, level, false)
+        }
+        let _ = a.out.addByte(10)
+        return 0
+    }
+    if k == 52 {
+        let ck = a.ndA.get(st)
+        if ck == 0 {
+            let _ = a.out.add("parallel")
+        } else {
+            if ck == 1 {
+                let _ = a.out.add("race")
+            } else {
+                if ck == 2 {
+                    let _ = a.out.add("within")
+                } else {
+                    let _ = a.out.add("supervise")
+                }
+            }
+        }
+        let dl = a.ndB.get(st)
+        if dl >= 0 {
+            let _ = a.out.add(": ")
+            let _ = emitExprFmt(edit a, dl)
+        }
+        let _ = a.out.addByte(32)
+        return emitBlockFmt(edit a, a.ndC.get(st), level, false)
+    }
+    if k == 53 {
+        if a.ndA.get(st) == 0 {
+            let _ = a.out.add("always ")
+        } else {
+            let _ = a.out.add("onFail ")
+        }
+        return emitBlockFmt(edit a, a.ndB.get(st), level, false)
+    }
+    if k == 40 {
+        return emitBlockFmt(edit a, st, level, false)
+    }
+    let _ = emitExprFmt(edit a, a.ndA.get(st))
+    let _ = a.out.addByte(10)
+    return 0
+}
+
+/// Emits comma-separated `NK_TOK` linked list `head` into `a.out`.
+func emitTokListFmt(edit a: FmtArena, head: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    var cur = head
+    var first = true
+    while cur >= 0 {
+        if !first {
+            let _ = a.out.add(", ")
+        }
+        first = false
+        if a.ndKind.get(cur) == 300 {
+            var ti = a.ndA.get(cur)
+            let te = a.ndB.get(cur)
+            while ti < te {
+                let _ = emitTokFmt(edit a, ti)
+                ti = ti + 1
+            }
+        } else {
+            let _ = emitTokFmt(edit a, a.ndA.get(cur))
+        }
+        cur = a.ndNext.get(cur)
+    }
+    return 0
+}
+
+/// Emits a `FuncDecl` at `baseLevel` indentation.
+func emitFuncDeclFmt(edit a: FmtArena, fn: i64, baseLevel: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(fn), baseLevel)
+    let flags = a.ndB.get(fn)
+    if (flags % 2) != 0 {
+        let _ = pushIndentFmt(edit a, baseLevel)
+        let _ = a.out.add("@abi(stable)\n")
+    }
+    if ((flags / 2) % 2) != 0 {
+        let _ = pushIndentFmt(edit a, baseLevel)
+        let _ = a.out.add("@systemAdmin\n")
+    }
+    if ((flags / 4) % 2) != 0 {
+        let _ = pushIndentFmt(edit a, baseLevel)
+        let _ = a.out.add("@declassifies\n")
+    }
+    let _ind = pushIndentFmt(edit a, baseLevel)
+    let _ = a.out.add("func ")
+    let _ = emitTokFmt(edit a, a.ndA.get(fn))
+    let h1 = a.ndC.get(fn)
+    let tpHead = a.ndA.get(h1)
+    if tpHead >= 0 {
+        let _ = a.out.addByte(60)
+        let _ = emitTokListFmt(edit a, tpHead)
+        let _ = a.out.addByte(62)
+    }
+    let _ = a.out.addByte(40)
+    let _ = emitParamsFmt(edit a, a.ndB.get(h1))
+    let _ = a.out.addByte(41)
+    let retTy = a.ndC.get(h1)
+    if retTy >= 0 {
+        let _ = a.out.add(" -> ")
+        let _ = emitTypeExprFmt(edit a, retTy)
+    }
+    let thrTy = a.ndD.get(h1)
+    if thrTy >= 0 {
+        let _ = a.out.add(" throws(")
+        let _ = emitTypeExprFmt(edit a, thrTy)
+        let _ = a.out.addByte(41)
+    }
+    var bnd = a.ndE.get(h1)
+    if bnd >= 0 {
+        let _ = a.out.add(" where ")
+        var first = true
+        while bnd >= 0 {
+            if !first {
+                let _ = a.out.add(", ")
+            }
+            first = false
+            let _ = emitTokFmt(edit a, a.ndA.get(bnd))
+            let _ = a.out.add(": ")
+            let _ = emitTokFmt(edit a, a.ndB.get(bnd))
+            bnd = a.ndNext.get(bnd)
+        }
+    }
+    let h2 = a.ndE.get(fn)
+    let memTok = a.ndA.get(h2)
+    let hasAllow = a.ndB.get(h2)
+    let allowHead = a.ndC.get(h2)
+    let reqHead = a.ndD.get(h2)
+    let ensHead = a.ndE.get(h2)
+    let hasHeaders = memTok >= 0 || hasAllow != 0 || reqHead >= 0 || ensHead >= 0
+    if hasHeaders {
+        let _ = a.out.addByte(10)
+        if memTok >= 0 {
+            let _ = pushIndentFmt(edit a, baseLevel + 1)
+            let _ = a.out.add("memory: ")
+            let _ = emitTokFmt(edit a, memTok)
+            let _ = a.out.addByte(10)
+        }
+        if hasAllow != 0 {
+            let _ = pushIndentFmt(edit a, baseLevel + 1)
+            let _ = a.out.add("allow: [")
+            let _ = emitTokListFmt(edit a, allowHead)
+            let _ = a.out.add("]\n")
+        }
+        var rq = reqHead
+        while rq >= 0 {
+            let _ = pushIndentFmt(edit a, baseLevel + 1)
+            let _ = a.out.add("requires: ")
+            let _ = emitExprFmt(edit a, rq)
+            let _ = a.out.addByte(10)
+            rq = a.ndNext.get(rq)
+        }
+        var en = ensHead
+        while en >= 0 {
+            let _ = pushIndentFmt(edit a, baseLevel + 1)
+            let _ = a.out.add("ensures: ")
+            let _ = emitExprFmt(edit a, en)
+            let _ = a.out.addByte(10)
+            en = a.ndNext.get(en)
+        }
+        return emitBlockFmt(edit a, a.ndD.get(fn), baseLevel, true)
+    }
+    let _ = a.out.addByte(32)
+    return emitBlockFmt(edit a, a.ndD.get(fn), baseLevel, false)
+}
+
+/// Emits one top-level `Item` AST node into `a.out`.
+func emitItemFmt(edit a: FmtArena, it: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let k = a.ndKind.get(it)
+    if k == 20 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(it), 0)
+        if a.ndB.get(it) != 0 {
+            let _ = a.out.add("@systemAdmin\n")
+        }
+        let _ = a.out.add("task ")
+        let _ = emitTokFmt(edit a, a.ndA.get(it))
+        let _ = a.out.addByte(10)
+        let h1 = a.ndC.get(it)
+        let h2 = a.ndD.get(it)
+        let ev = a.ndA.get(h1)
+        if ev >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("every: ")
+            let _ = emitExprFmt(edit a, ev)
+            let _ = a.out.addByte(10)
+        }
+        let wi = a.ndB.get(h1)
+        if wi >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("within: ")
+            let _ = emitExprFmt(edit a, wi)
+            let _ = a.out.addByte(10)
+        }
+        let mt = a.ndC.get(h1)
+        if mt >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("memory: ")
+            let _ = emitTokFmt(edit a, mt)
+            let _ = a.out.addByte(10)
+        }
+        if a.ndD.get(h1) != 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("allow: [")
+            let _ = emitTokListFmt(edit a, a.ndE.get(h1))
+            let _ = a.out.add("]\n")
+        }
+        var pm = a.ndA.get(h2)
+        while pm >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = emitTokFmt(edit a, a.ndA.get(pm))
+            let _ = a.out.add(": ")
+            let _ = emitTypeExprFmt(edit a, a.ndC.get(pm))
+            let _ = a.out.addByte(10)
+            pm = a.ndNext.get(pm)
+        }
+        let rt = a.ndB.get(h2)
+        if rt >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("-> ")
+            let _ = emitTypeExprFmt(edit a, rt)
+            let tt = a.ndC.get(h2)
+            if tt >= 0 {
+                let _ = a.out.add(" or ")
+                let _ = emitTypeExprFmt(edit a, tt)
+            }
+            let _ = a.out.addByte(10)
+        }
+        var rq = a.ndD.get(h2)
+        while rq >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("requires: ")
+            let _ = emitExprFmt(edit a, rq)
+            let _ = a.out.addByte(10)
+            rq = a.ndNext.get(rq)
+        }
+        var en = a.ndE.get(h2)
+        while en >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("ensures: ")
+            let _ = emitExprFmt(edit a, en)
+            let _ = a.out.addByte(10)
+            en = a.ndNext.get(en)
+        }
+        return emitBlockFmt(edit a, a.ndE.get(it), 0, true)
+    }
+    if k == 21 {
+        return emitFuncDeclFmt(edit a, it, 0)
+    }
+    if k == 22 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(it), 0)
+        var at = a.ndC.get(it)
+        while at >= 0 {
+            let _ = emitPoolSliceFmt(edit a, at)
+            let _ = a.out.addByte(10)
+            at = a.ndNext.get(at)
+        }
+        let flags = a.ndB.get(it)
+        if (flags % 2) != 0 {
+            let _ = a.out.add("table ")
+        }
+        let _ = a.out.add("record ")
+        let _ = emitTokFmt(edit a, a.ndA.get(it))
+        let tp = a.ndD.get(it)
+        if tp >= 0 {
+            let _ = a.out.addByte(60)
+            let _ = emitTokListFmt(edit a, tp)
+            let _ = a.out.addByte(62)
+        }
+        let _ = a.out.add(" {\n")
+        if (flags / 2) != 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("allowUnknownFields\n")
+        }
+        let aux = a.ndE.get(it)
+        var fld = a.ndA.get(aux)
+        while fld >= 0 {
+            let _flf = flushCommentsBeforeFmt(edit a, a.ndOff.get(fld), 1)
+            let _ind = pushIndentFmt(edit a, 1)
+            var ann = a.ndD.get(fld)
+            while ann >= 0 {
+                let _ = emitPoolSliceFmt(edit a, ann)
+                let _ = a.out.addByte(32)
+                ann = a.ndNext.get(ann)
+            }
+            let _ = emitTokFmt(edit a, a.ndA.get(fld))
+            let _ = a.out.add(": ")
+            if a.ndB.get(fld) != 0 {
+                let _ = a.out.add("secret ")
+            }
+            let _ = emitTypeExprFmt(edit a, a.ndC.get(fld))
+            let fAux = a.ndE.get(fld)
+            let lo = a.ndA.get(fAux)
+            if lo >= 0 {
+                let _ = a.out.add(" limit ")
+                let _ = emitExprFmt(edit a, lo)
+                let _ = a.out.add("..")
+                let _ = emitExprFmt(edit a, a.ndB.get(fAux))
+            }
+            let dv = a.ndC.get(fAux)
+            if dv >= 0 {
+                let _ = a.out.add(" = ")
+                let _ = emitExprFmt(edit a, dv)
+            }
+            let _ = a.out.addByte(10)
+            fld = a.ndNext.get(fld)
+        }
+        var en = a.ndB.get(aux)
+        while en >= 0 {
+            let _fle = flushCommentsBeforeFmt(edit a, a.ndOff.get(en), 1)
+            let _ind = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("ensure ")
+            let _ = emitExprFmt(edit a, a.ndA.get(en))
+            let msgTok = a.ndB.get(en)
+            if msgTok >= 0 {
+                let _ = a.out.add("\n        error: ")
+                let _ = emitDebugStringTokFmt(edit a, msgTok)
+            }
+            let _ = a.out.addByte(10)
+            en = a.ndNext.get(en)
+        }
+        let _ = a.out.add("}\n")
+        return 0
+    }
+    if k == 23 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(it), 0)
+        let _ = a.out.add("enum ")
+        let _ = emitTokFmt(edit a, a.ndA.get(it))
+        let tp = a.ndB.get(it)
+        if tp >= 0 {
+            let _ = a.out.addByte(60)
+            let _ = emitTokListFmt(edit a, tp)
+            let _ = a.out.addByte(62)
+        }
+        let _ = a.out.add(" {\n")
+        var vr = a.ndC.get(it)
+        while vr >= 0 {
+            let _flv = flushCommentsBeforeFmt(edit a, a.ndOff.get(vr), 1)
+            let _ind = pushIndentFmt(edit a, 1)
+            let _ = emitTokFmt(edit a, a.ndA.get(vr))
+            var vf = a.ndB.get(vr)
+            if vf >= 0 {
+                let _ = a.out.addByte(40)
+                var first = true
+                while vf >= 0 {
+                    if !first {
+                        let _ = a.out.add(", ")
+                    }
+                    first = false
+                    let fnTok = a.ndA.get(vf)
+                    if fnTok >= 0 {
+                        let _ = emitTokFmt(edit a, fnTok)
+                        let _ = a.out.add(": ")
+                    }
+                    let _ = emitTypeExprFmt(edit a, a.ndB.get(vf))
+                    vf = a.ndNext.get(vf)
+                }
+                let _ = a.out.addByte(41)
+            }
+            let _ = a.out.addByte(10)
+            vr = a.ndNext.get(vr)
+        }
+        let _ = a.out.add("}\n")
+        return 0
+    }
+    if k == 24 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(it), 0)
+        let _ = a.out.add("trait ")
+        let _ = emitTokFmt(edit a, a.ndA.get(it))
+        let tp = a.ndB.get(it)
+        if tp >= 0 {
+            let _ = a.out.addByte(60)
+            let _ = emitTokListFmt(edit a, tp)
+            let _ = a.out.addByte(62)
+        }
+        let _ = a.out.add(" {\n")
+        var m = a.ndC.get(it)
+        while m >= 0 {
+            let _ind = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("func ")
+            let _ = emitTokFmt(edit a, a.ndA.get(m))
+            let mtp = a.ndB.get(m)
+            if mtp >= 0 {
+                let _ = a.out.addByte(60)
+                let _ = emitTokListFmt(edit a, mtp)
+                let _ = a.out.addByte(62)
+            }
+            let _ = a.out.addByte(40)
+            let _ = emitParamsFmt(edit a, a.ndC.get(m))
+            let _ = a.out.addByte(41)
+            let rt = a.ndD.get(m)
+            if rt >= 0 {
+                let _ = a.out.add(" -> ")
+                let _ = emitTypeExprFmt(edit a, rt)
+            }
+            let tt = a.ndE.get(m)
+            if tt >= 0 {
+                let _ = a.out.add(" throws(")
+                let _ = emitTypeExprFmt(edit a, tt)
+                let _ = a.out.addByte(41)
+            }
+            let _ = a.out.addByte(10)
+            m = a.ndNext.get(m)
+        }
+        let _ = a.out.add("}\n")
+        return 0
+    }
+    if k == 25 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(it), 0)
+        let _ = a.out.add("impl")
+        let tp = a.ndB.get(it)
+        if tp >= 0 {
+            let _ = a.out.addByte(60)
+            let _ = emitTokListFmt(edit a, tp)
+            let _ = a.out.addByte(62)
+        }
+        let _ = a.out.addByte(32)
+        let trTok = a.ndA.get(it)
+        if trTok >= 0 {
+            let _ = emitTokFmt(edit a, trTok)
+            let _ = a.out.add(" for ")
+        }
+        let _ = emitTypeExprFmt(edit a, a.ndC.get(it))
+        let _ = a.out.add(" {\n")
+        var m = a.ndD.get(it)
+        var idx: i64 = 0
+        while m >= 0 {
+            if idx > 0 {
+                let _ = a.out.addByte(10)
+            }
+            idx = idx + 1
+            let _ = emitFuncDeclFmt(edit a, m, 1)
+            m = a.ndNext.get(m)
+        }
+        let _ = a.out.add("}\n")
+        return 0
+    }
+    if k == 26 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(it), 0)
+        let _ = a.out.add("test ")
+        let _ = emitDebugStringTokFmt(edit a, a.ndA.get(it))
+        let _ = a.out.addByte(10)
+        if a.ndB.get(it) != 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("allow: [")
+            let _ = emitTokListFmt(edit a, a.ndC.get(it))
+            let _ = a.out.add("]\n")
+        }
+        let _ = a.out.add("{\n")
+        var st = a.ndA.get(a.ndD.get(it))
+        while st >= 0 {
+            let _ = emitStmtFmt(edit a, st, 1)
+            st = a.ndNext.get(st)
+        }
+        let _ = a.out.add("}\n")
+        return 0
+    }
+    if k == 27 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(it), 0)
+        let h1 = a.ndC.get(it)
+        let h2 = a.ndD.get(it)
+        let flags = a.ndA.get(h1)
+        if (flags / 2) != 0 {
+            let _ = a.out.add("@idempotent\n")
+        }
+        let recpt = a.ndB.get(h1)
+        if recpt >= 0 {
+            let _ = a.out.add("@receipt(")
+            let _ = emitPoolSliceFmt(edit a, recpt)
+            let _ = a.out.add(")\n")
+        }
+        if (flags % 2) != 0 {
+            let _ = a.out.add("durable endpoint ")
+        } else {
+            let _ = a.out.add("route ")
+        }
+        let _ = emitTokFmt(edit a, a.ndA.get(it))
+        let _ = a.out.addByte(32)
+        let _ = emitDebugStringTokFmt(edit a, a.ndB.get(it))
+        let _ = a.out.addByte(10)
+        var ex = a.ndC.get(h1)
+        if ex >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("expose: [")
+            var first = true
+            while ex >= 0 {
+                if !first {
+                    let _ = a.out.add(", ")
+                }
+                first = false
+                let _ = emitPoolSliceFmt(edit a, ex)
+                ex = a.ndNext.get(ex)
+            }
+            let _ = a.out.add("]\n")
+        }
+        let cr = a.ndD.get(h1)
+        if cr >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("crypto: ")
+            let _ = emitPoolSliceFmt(edit a, cr)
+            let _ = a.out.addByte(10)
+        }
+        if a.ndE.get(h1) != 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("allow: [")
+            let _ = emitTokListFmt(edit a, a.ndA.get(h2))
+            let _ = a.out.add("]\n")
+        }
+        let wi = a.ndB.get(h2)
+        if wi >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("within: ")
+            let _ = emitExprFmt(edit a, wi)
+            let _ = a.out.addByte(10)
+        }
+        let bty = a.ndC.get(h2)
+        if bty >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("body: ")
+            let _ = emitTypeExprFmt(edit a, bty)
+            let _ = a.out.addByte(10)
+        }
+        let rt = a.ndD.get(h2)
+        if rt >= 0 {
+            let _ = pushIndentFmt(edit a, 1)
+            let _ = a.out.add("-> ")
+            let _ = emitTypeExprFmt(edit a, rt)
+            let _ = a.out.addByte(10)
+        }
+        let _ = a.out.add("{\n")
+        var st = a.ndA.get(a.ndE.get(it))
+        while st >= 0 {
+            let _ = emitStmtFmt(edit a, st, 1)
+            st = a.ndNext.get(st)
+        }
+        let _ = a.out.add("}\n")
+        return 0
+    }
+    return 0
+}
+
+/// Emits formatted `NK_MODULE` `md` + remaining comments into `a.out`.
+func emitModuleFmt(edit a: FmtArena, md: i64) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let modNode = a.ndA.get(md)
+    if modNode >= 0 {
+        let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(modNode), 0)
+        let _ = a.out.add("module ")
+        var p = a.ndA.get(modNode)
+        var first = true
+        while p >= 0 {
+            if !first {
+                let _ = a.out.addByte(46)
+            }
+            first = false
+            let _ = emitTokFmt(edit a, a.ndA.get(p))
+            p = a.ndNext.get(p)
+        }
+        let _ = a.out.addByte(10)
+    }
+    var im = a.ndB.get(md)
+    if im >= 0 {
+        if modNode >= 0 {
+            let _ = a.out.addByte(10)
+        }
+        while im >= 0 {
+            let _fl = flushCommentsBeforeFmt(edit a, a.ndOff.get(im), 0)
+            let hTok = a.ndA.get(im)
+            let wTok = a.ndB.get(im)
+            if hTok >= 0 {
+                if wTok >= 0 {
+                    let _ = a.out.add("@wcet(ns: ")
+                    let _ = emitTokFmt(edit a, wTok)
+                    let _ = a.out.add(") ")
+                }
+                let _ = a.out.add("import c \"")
+                let _ = emitRawStrContentFmt(edit a, hTok)
+                let _ = a.out.add("\"\n")
+            } else {
+                let _ = a.out.add("import ")
+                var p = a.ndC.get(im)
+                var first = true
+                while p >= 0 {
+                    if !first {
+                        let _ = a.out.addByte(46)
+                    }
+                    first = false
+                    let _ = emitTokFmt(edit a, a.ndA.get(p))
+                    p = a.ndNext.get(p)
+                }
+                let syms = a.ndD.get(im)
+                if syms >= 0 {
+                    let _ = a.out.add(".{")
+                    let _ = emitTokListFmt(edit a, syms)
+                    let _ = a.out.addByte(125)
+                }
+                let _ = a.out.addByte(10)
+            }
+            im = a.ndNext.get(im)
+        }
+    }
+    var it = a.ndC.get(md)
+    while it >= 0 {
+        if a.out.len() > 0 {
+            let _ = a.out.addByte(10)
+        }
+        let _ = emitItemFmt(edit a, it)
+        it = a.ndNext.get(it)
+    }
+    while a.nextCmt < a.cmtOff.len() {
+        var k = a.cmtStart.get(a.nextCmt)
+        let e = a.cmtEnd.get(a.nextCmt)
+        while k < e {
+            let _b = a.out.addByte(mulk_io_source_byte(k))
+            k = k + 1
+        }
+        let _nl = a.out.addByte(10)
+        a.nextCmt = a.nextCmt + 1
+    }
+    if a.out.len() == 0 || a.out.byteAt(a.out.len() - 1) != 10 {
+        let _ = a.out.addByte(10)
+    }
+    return a.out.len()
+}
+
+/// Formats the currently loaded `Stage-2.1` module (`srcLen` bytes, `mulk_io_tok2_*` tokens) and writes canonical `.mlk` output to `outPath`.
+func formatModuleStage2(srcLen: i64, outPath: str) -> i64
+    memory: heap
+    allow: [fs, ffi]
+{
+    let ntoks = mulk_io_tok2_len()
+    var arena = newFmtArena(srcLen, ntoks)
+    let _cmts = extractCommentsFmt(edit arena)
+    let md = parseModuleFmt(edit arena)
+    let outLen = emitModuleFmt(edit arena, md)
+    if strLen(outPath) > 0 {
+        let _wr = writeFileStr(outPath, arena.out.asStr())
+    }
+    let _fr = freeFmtArena(edit arena)
+    return outLen
+}

@@ -9,7 +9,7 @@ task main
     allow: [clock, console]
 {
     let payload = "{\"user\":{\"id\":42,\"role\":\"admin\",\"active\":true,\"tier\":\"enterprise\"},\"meta\":{\"region\":\"us-east-1\",\"retries\":3},\"tags\":[\"prod\",\"mlk\"]}"
-    let iters: i64 = 25000
+    let iters: i64 = 2500000
     let t0 = monotonicNs()
     var acc: i64 = 0
     var i: i64 = 0

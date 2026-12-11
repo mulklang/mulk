@@ -138,6 +138,49 @@ for ext in mulkir ll mlir ptx spvasm wasm wat native.o; do
   test -s "$WORK/multi_emit.$ext"
 done
 
+# P1-35: emitted SPIR-V must assemble and validate for SPIR-V 1.5 and Vulkan 1.2/1.3. CI sets
+# MULK_REQUIRE_SPIRV_VAL=1 where spirv-tools is installed, so a missing validator cannot pass silently.
+if command -v spirv-val >/dev/null 2>&1 && command -v spirv-as >/dev/null 2>&1; then
+  cat > "$WORK/spv_kernels.mlk" <<'MLK'
+module ci.spv_kernels
+
+func biasLayer(read w: Tensor<[37, 50], f32>, read x: Tensor<[50, 23], f32>, read b: Tensor<[37, 23], f32>) -> Tensor<[37, 23], f32>
+    memory: noHeap
+    allow: []
+{
+    let h = matmul(w, x)
+    return h + b
+}
+
+func plain(read w: Tensor<[8, 3], f32>, read x: Tensor<[3, 1], f32>) -> Tensor<[8, 1], f32>
+    memory: noHeap
+    allow: []
+{
+    return matmul(w, x)
+}
+
+func diff(read a: Tensor<[100, 3], f32>, read b: Tensor<[100, 3], f32>) -> Tensor<[100, 3], f32>
+    memory: noHeap
+    allow: []
+{
+    return a - b
+}
+MLK
+  (cd "$WORK" && "$MULK_BIN" kernel spv_kernels.mlk >/dev/null)
+  for spv in "$WORK/multi_emit.spvasm" "$WORK/.mulk-cache/spv_kernels.spvasm"; do
+    for env in spv1.5 vulkan1.2 vulkan1.3; do
+      spirv-as --target-env "$env" "$spv" -o "$WORK/k.spv"
+      spirv-val --target-env "$env" "$WORK/k.spv"
+    done
+  done
+  echo "SPIR-V spirv-val (spv1.5, vulkan1.2, vulkan1.3): PASS"
+elif [ "${MULK_REQUIRE_SPIRV_VAL:-0}" = "1" ]; then
+  echo "error: MULK_REQUIRE_SPIRV_VAL=1 but spirv-as/spirv-val are not installed" >&2
+  exit 1
+else
+  echo "SPIR-V validation skipped (install spirv-tools to enable)"
+fi
+
 for triple in x86_64-linux aarch64-linux riscv64; do
   "$MULK_BIN" build examples/hello.mlk "--target=${triple}" --emit-standalone-elf -o "$WORK/hello_${triple}.elf" >/dev/null
   test -s "$WORK/hello_${triple}.elf.elf"
@@ -163,6 +206,54 @@ for bfile in benchmarks/lang-suite/suites/*/bench.mlk benchmarks/lang-suite/suit
   "$WORK/bench_${btag}" >/dev/null
 done
 "$MULK_BIN" build --release benchmarks/lang-suite/suites/07_http_server/server.mlk -o "$WORK/bench_http_srv" >/dev/null
+
+if [ "${MULK_NET_TESTS:-0}" = "1" ]; then
+  section "8b/9 Network-Gated TLS 1.3 Policy & badssl.com Parity"
+  cat << 'EOF' > "$WORK/badssl_probe.mlk"
+module ci.badssl_probe
+import std.net.http.{httpGet, httpLastStatus}
+import hal.{net, console}
+task main allow: [net, console] {
+    let args0 = osArgCount()
+    let _ = args0
+    let body = httpGet("https://badssl.com/")
+    let _ = body
+    send httpLastStatus() to console
+}
+EOF
+  "$MULK_BIN" build --release "$WORK/badssl_probe.mlk" -o "$WORK/badssl_probe_bin" >/dev/null
+  # Default TLS 1.3 must reject TLS 1.2-only badssl.com
+  if "$WORK/badssl_probe_bin" | grep -q "^\[console\] 200$"; then
+    echo "FAIL: default TLS 1.3 unexpectedly succeeded against TLS 1.2 badssl.com" >&2
+    exit 1
+  fi
+  if [ "$(uname -s)" = "Darwin" ]; then
+    if MULK_TLS_BACKEND=securetransport "$WORK/badssl_probe_bin" | grep -q "^\[console\] 200$"; then
+      echo "FAIL: securetransport under default TLS 1.3 must fail closed against badssl.com" >&2
+      exit 1
+    fi
+  fi
+  # Explicit opt-in TLS 1.2 allows badssl.com while wrong.host/expired/self-signed stay rejected
+  MULK_TLS_MIN_VERSION=1.2 "$WORK/badssl_probe_bin" | grep -q "^\[console\] 200$"
+  for bad_host in "https://wrong.host.badssl.com/" "https://expired.badssl.com/" "https://self-signed.badssl.com/"; do
+    cat << EOF > "$WORK/bad_neg.mlk"
+module ci.bad_neg
+import std.net.http.{httpGet, httpLastStatus}
+import hal.{net, console}
+task main allow: [net, console] {
+    let _b = httpGet("$bad_host")
+    send httpLastStatus() to console
+}
+EOF
+    "$MULK_BIN" build --release "$WORK/bad_neg.mlk" -o "$WORK/bad_neg_bin" >/dev/null
+    if MULK_TLS_MIN_VERSION=1.2 "$WORK/bad_neg_bin" | grep -q "^\[console\] 200$"; then
+      echo "FAIL: invalid cert host $bad_host was accepted" >&2
+      exit 1
+    fi
+  done
+else
+  echo "[info] skipping network-gated badssl.com suite (set MULK_NET_TESTS=1 to enable)"
+fi
 
 if [ "$RUN_PACKAGING" -eq 1 ]; then
   section "9/9 Install / Uninstall & Release Packaging Smoke"

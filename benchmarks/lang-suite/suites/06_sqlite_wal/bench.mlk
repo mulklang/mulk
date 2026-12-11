@@ -30,7 +30,7 @@ task main
     assert(sqliteExec(db, "CREATE INDEX IF NOT EXISTS idx_kv_key ON _mulk_kv(tbl, col_key);") >= 0)
     assert(sqliteExec(db, "BEGIN;") >= 0)
     var i: i64 = 0
-    while i < 5000 {
+    while i < 100000 {
         let k = keys.get(i % 20)
         let _ins = sqliteInsert(db, "items", k, "payload_val", i)
         i = i + 1
@@ -39,7 +39,7 @@ task main
     let cnt = sqliteCount(db, "items")
     var hits: i64 = 0
     var q: i64 = 0
-    while q < 2500 {
+    while q < 50000 {
         let v = sqliteFindVal(db, "items", keys.get(q % 20))
         if strEq(v, "payload_val") {
             hits = hits + 1

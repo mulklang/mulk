@@ -1,0 +1,2592 @@
+//! `compiler.sema_types` — Type, generic/`where`, contract, SI dimensional, spatial frame, and tensor verifier (`Stage-2.3c`).
+//!
+//! Implements Pass 4 (`[E0305]`–`[E0309]`, `[E0314]`–`[E0320]`: primitive/record/enum/closure/generic types,
+//! `where` trait bounds, argument labels, fixed arrays, `limit` clauses, static contracts, `match` arity/exhaustiveness,
+//! `or fail`, `break`/`continue`), Pass 5 (`[E0310]`–`[E0311]`, `[E0313]`: SI dimensions, affine temperature, frames),
+//! and Pass 6 (`[E0312]`: tensor `matmul`/elementwise shapes) over `SemaCtx`.
+module compiler.sema_types
+
+import compiler.sema.{SemaCtx, appendSidSema, internSema, sidEqStrSema, sidListHasSema, pushSidNodeSema, pushErrorSema, resolveCalleeIdsSema, isBuiltinIntrinsicSema}
+import compiler.sema_flow.{i64ListHasFlow, i64ListAddUniqueFlow}
+import std.core.str.{strLen, strEq, strStartsWith, strContains}
+
+/// Type tags used during `Stage-2.3c` inference and compatibility checks.
+/// Kinds: `0=Ext, 1=Int, 2=Float, 3=Bool, 4=Str, 5=Void, 6=Record, 7=Enum, 8=List, 9=Fn, 10=Array`.
+record TypeVal {
+    kind: i64
+    extraSid: i64
+    arrLen: i64
+    fnNode: i64
+}
+
+/// Lexical environment tracking variable types, array lengths, and static constants.
+record TypeEnv {
+    vSid: List<i64>
+    vKind: List<i64>
+    vExtra: List<i64>
+    vArrLen: List<i64>
+    vFnNode: List<i64>
+    vTypeNameSid: List<i64>
+    vFixedLen: List<i64>
+    vConstInt: List<i64>
+    vHasConstInt: List<i64>
+    vConstBool: List<i64>
+    vHasConstBool: List<i64>
+}
+
+/// Whole-program index of records, enums, traits, impls, and generic `Order` usage.
+record TypeProg {
+    recSids: List<i64>
+    recNodeIdx: List<i64>
+    enumSids: List<i64>
+    enumNodeIdx: List<i64>
+    traitSids: List<i64>
+    /// Parallel `(traitSid, targetSid)` impl registry.
+    implTraitSids: List<i64>
+    implTargetSids: List<i64>
+    /// Functions whose bodies compare type parameter `tpSid` using `<`/`<=`/`>`/`>=` (`n78`).
+    ordFnIds: List<i64>
+    ordTpSids: List<i64>
+    inThrows: i64
+    loopDepth: i64
+    curRetKind: i64
+    curRetExtra: i64
+    curRetNameSid: i64
+    curEnsHead: i64
+    suppressUndef: i64
+}
+
+/// Creates a blank `TypeEnv`.
+func newTypeEnv() -> TypeEnv
+    memory: heap
+    allow: []
+{
+    return TypeEnv { vSid: List.new(), vKind: List.new(), vExtra: List.new(), vArrLen: List.new(), vFnNode: List.new(), vTypeNameSid: List.new(), vFixedLen: List.new(), vConstInt: List.new(), vHasConstInt: List.new(), vConstBool: List.new(), vHasConstBool: List.new() }
+}
+
+/// Clones `TypeEnv` for nested blocks/loops/branches.
+func cloneTypeEnv(read src: TypeEnv) -> TypeEnv
+    memory: heap
+    allow: []
+{
+    var dst = newTypeEnv()
+    var i: i64 = 0
+    while i < src.vSid.len() {
+        let _1 = dst.vSid.add(src.vSid.get(i))
+        let _2 = dst.vKind.add(src.vKind.get(i))
+        let _3 = dst.vExtra.add(src.vExtra.get(i))
+        let _4 = dst.vArrLen.add(src.vArrLen.get(i))
+        let _5 = dst.vFnNode.add(src.vFnNode.get(i))
+        let _6 = dst.vTypeNameSid.add(src.vTypeNameSid.get(i))
+        let _7 = dst.vFixedLen.add(src.vFixedLen.get(i))
+        let _8 = dst.vConstInt.add(src.vConstInt.get(i))
+        let _9 = dst.vHasConstInt.add(src.vHasConstInt.get(i))
+        let _10 = dst.vConstBool.add(src.vConstBool.get(i))
+        let _11 = dst.vHasConstBool.add(src.vHasConstBool.get(i))
+        i = i + 1
+    }
+    return dst
+}
+
+/// Releases heap lists inside `TypeEnv`.
+func freeTypeEnv(edit te: TypeEnv) -> i64
+    memory: heap
+    allow: []
+{
+    var a1 = te.vSid
+    let _1 = a1.free()
+    var a2 = te.vKind
+    let _2 = a2.free()
+    var a3 = te.vExtra
+    let _3 = a3.free()
+    var a4 = te.vArrLen
+    let _4 = a4.free()
+    var a5 = te.vFnNode
+    let _5 = a5.free()
+    var a6 = te.vTypeNameSid
+    let _6 = a6.free()
+    var a7 = te.vFixedLen
+    let _7 = a7.free()
+    var a8 = te.vConstInt
+    let _8 = a8.free()
+    var a9 = te.vHasConstInt
+    let _9 = a9.free()
+    var a10 = te.vConstBool
+    let _10 = a10.free()
+    var a11 = te.vHasConstBool
+    let _11 = a11.free()
+    return 0
+}
+
+/// Finds index of `nameSid` in `te.vSid` or `-1`.
+func findVarTypeEnv(read te: TypeEnv, nameSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < te.vSid.len() {
+        if te.vSid.get(i) == nameSid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Inserts or updates variable entry in `te`.
+func setVarTypeEnv(edit te: TypeEnv, nameSid: i64, tv: TypeVal, tnameSid: i64, fixLen: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let idx = findVarTypeEnv(te, nameSid)
+    if idx >= 0 {
+        let _1 = te.vKind.set(idx, tv.kind)
+        let _2 = te.vExtra.set(idx, tv.extraSid)
+        let _3 = te.vArrLen.set(idx, tv.arrLen)
+        let _4 = te.vFnNode.set(idx, tv.fnNode)
+        let _5 = te.vTypeNameSid.set(idx, tnameSid)
+        let _6 = te.vFixedLen.set(idx, fixLen)
+        return idx
+    }
+    let _0 = te.vSid.add(nameSid)
+    let _1 = te.vKind.add(tv.kind)
+    let _2 = te.vExtra.add(tv.extraSid)
+    let _3 = te.vArrLen.add(tv.arrLen)
+    let _4 = te.vFnNode.add(tv.fnNode)
+    let _5 = te.vTypeNameSid.add(tnameSid)
+    let _6 = te.vFixedLen.add(fixLen)
+    let _7 = te.vConstInt.add(0)
+    let _8 = te.vHasConstInt.add(0)
+    let _9 = te.vConstBool.add(0)
+    let _10 = te.vHasConstBool.add(0)
+    return te.vSid.len() - 1
+}
+
+/// Resolves a record AST node ID for `nameSid` or `-1`.
+func findRecNodeTypes(read tp: TypeProg, nameSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < tp.recSids.len() {
+        if tp.recSids.get(i) == nameSid {
+            return tp.recNodeIdx.get(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Resolves an enum AST node ID for `nameSid` or `-1`.
+func findEnumNodeTypes(read tp: TypeProg, nameSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < tp.enumSids.len() {
+        if tp.enumSids.get(i) == nameSid {
+            return tp.enumNodeIdx.get(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Checks whether `(traitSid, targetSid)` impl exists.
+func hasTraitImplTypes(read tp: TypeProg, traitSid: i64, targetSid: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < tp.implTraitSids.len() {
+        if tp.implTraitSids.get(i) == traitSid && tp.implTargetSids.get(i) == targetSid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Parses signed ASCII decimal integer literal (`Expr` `61` / unary `-` `66`), setting `outValid = 1` on success.
+func parseIntExprStatic(read st: SemaCtx, nd: i64, edit outVal: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return false
+    }
+    let k = st.snKind.get(nd)
+    if k == 81 {
+        return parseIntExprStatic(st, st.snA.get(nd), edit outVal)
+    }
+    if k == 66 && st.snA.get(nd) == 0 {
+        var sub: i64 = 0
+        if parseIntExprStatic(st, st.snB.get(nd), edit sub) {
+            outVal = 0 - sub
+            return true
+        }
+        return false
+    }
+    if k == 61 {
+        var tb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit tb)
+        let s = tb.asStr()
+        let bs = Bytes.new()
+        bs.addStr(s)
+        tb.free()
+        var okNum = bs.len() > 0
+        var acc: i64 = 0
+        var i: i64 = 0
+        var any = false
+        while i < bs.len() && okNum {
+            let b = bs.get(i)
+            if b == 95 {
+                i = i + 1
+                continue
+            }
+            if b == 46 || b < 48 || b > 57 {
+                okNum = false
+                break
+            }
+            any = true
+            if acc > 900000000000000000 {
+                okNum = false
+                break
+            }
+            acc = acc * 10 + (b - 48)
+            i = i + 1
+        }
+        bs.free()
+        if okNum && any {
+            outVal = acc
+            return true
+        }
+    }
+    return false
+}
+
+/// Checks if integer/float literal token string has a `.` decimal/unit suffix (`Float`).
+func isFloatOrUnitTokStr(s: str) -> bool
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    var found = false
+    var i: i64 = 0
+    while i < bs.len() {
+        if bs.get(i) == 46 {
+            found = true
+            break
+        }
+        i = i + 1
+    }
+    bs.free()
+    return found
+}
+
+/// Resolves AST `TypeExpr` node `tyNd` into normalized `TypeVal`.
+func resolveTypeNodeTypes(read st: SemaCtx, read tp: TypeProg, tyNd: i64) -> TypeVal
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 {
+        return TypeVal { kind: 5, extraSid: -1, arrLen: -1, fnNode: -1 }
+    }
+    let tk = st.snKind.get(tyNd)
+    if tk == 12 {
+        var dVal: i64 = -1
+        let dNd = st.snB.get(tyNd)
+        if dNd >= 0 && st.snKind.get(dNd) == 14 {
+            var dtb = Text.new()
+            let _1 = appendSidSema(st, st.snA.get(dNd), edit dtb)
+            let dbs = Bytes.new()
+            dbs.addStr(dtb.asStr())
+            dtb.free()
+            var acc: i64 = 0
+            var okD = dbs.len() > 0
+            var i: i64 = 0
+            while i < dbs.len() {
+                let c = dbs.get(i)
+                if c < 48 || c > 57 {
+                    okD = false
+                    break
+                }
+                acc = acc * 10 + (c - 48)
+                i = i + 1
+            }
+            dbs.free()
+            if okD {
+                dVal = acc
+            }
+        }
+        return TypeVal { kind: 10, extraSid: -1, arrLen: dVal, fnNode: tyNd }
+    }
+    if tk == 13 {
+        return TypeVal { kind: 9, extraSid: -1, arrLen: -1, fnNode: tyNd }
+    }
+    if tk == 10 {
+        let nmSid = st.snA.get(tyNd)
+        var ntb = Text.new()
+        let _1 = appendSidSema(st, nmSid, edit ntb)
+        let ns = ntb.asStr()
+        var k: i64 = 0
+        var ex: i64 = -1
+        if strEq(ns, "i8") || strEq(ns, "i16") || strEq(ns, "i32") || strEq(ns, "i64") || strEq(ns, "u8") || strEq(ns, "u16") || strEq(ns, "u32") || strEq(ns, "u64") || strEq(ns, "Int") || strEq(ns, "UInt") || strEq(ns, "Port") {
+            k = 1
+        } else {
+            let isSiName = strEq(ns, "Meters") || strEq(ns, "Radians") || strEq(ns, "NewtonMeters") || strEq(ns, "NmPerRad") || strEq(ns, "Seconds") || strEq(ns, "Milliseconds") || strEq(ns, "Microseconds") || strEq(ns, "Nanoseconds") || strEq(ns, "Hertz") || strEq(ns, "MetersPerSec") || strEq(ns, "RadiansPerSec") || strEq(ns, "RadPerSec2") || strEq(ns, "Watts") || strEq(ns, "Joules") || strEq(ns, "Volts") || strEq(ns, "Amperes") || strEq(ns, "Ohms") || strEq(ns, "Kelvin") || strEq(ns, "TempC") || strEq(ns, "TempF") || strEq(ns, "DeltaC") || strEq(ns, "Percent") || strEq(ns, "Degrees")
+            if strEq(ns, "f16") || strEq(ns, "f32") || strEq(ns, "f64") || strEq(ns, "bf16") || strEq(ns, "Float") || isSiName {
+                k = 2
+            } else {
+                if strEq(ns, "bool") || strEq(ns, "Bool") {
+                    k = 3
+                } else {
+                    if strEq(ns, "str") || strEq(ns, "Str") || strEq(ns, "Text") || strEq(ns, "String") || strEq(ns, "Email") || strEq(ns, "Uuid") || strEq(ns, "Url") {
+                        k = 4
+                    } else {
+                        if strEq(ns, "void") {
+                            k = 5
+                        } else {
+                            if strEq(ns, "List") {
+                                k = 8
+                            } else {
+                                if findRecNodeTypes(tp, nmSid) >= 0 {
+                                    k = 6
+                                    ex = nmSid
+                                } else {
+                                    if findEnumNodeTypes(tp, nmSid) >= 0 {
+                                        k = 7
+                                        ex = nmSid
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ntb.free()
+        return TypeVal { kind: k, extraSid: ex, arrLen: -1, fnNode: tyNd }
+    }
+    return TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: tyNd }
+}
+
+/// Checks if two normalized `TypeVal`s are compatible (permitting `External(0)` or `Void` wildcards where Stage-0 does).
+func isTypeCompatibleTypes(a: TypeVal, b: TypeVal) -> bool
+    memory: heap
+    allow: []
+{
+    if a.kind == 0 || b.kind == 0 {
+        return true
+    }
+    if (a.kind == 8 && b.kind == 10) || (a.kind == 10 && b.kind == 8) {
+        if a.arrLen >= 0 && b.arrLen >= 0 {
+            return a.arrLen == b.arrLen
+        }
+        return true
+    }
+    if a.kind != b.kind {
+        return false
+    }
+    if (a.kind == 6 || a.kind == 7) && a.extraSid >= 0 && b.extraSid >= 0 {
+        return a.extraSid == b.extraSid
+    }
+    if a.kind == 10 && a.arrLen >= 0 && b.arrLen >= 0 {
+        return a.arrLen == b.arrLen
+    }
+    return true
+}
+
+/// Extracts min/max bounds for narrow integer types (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`), returning `true` when bounded.
+func intTypeRangeBounds(name: str, edit minOut: i64, edit maxOut: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if strEq(name, "i8") {
+        minOut = -128
+        maxOut = 127
+        return true
+    }
+    if strEq(name, "u8") {
+        minOut = 0
+        maxOut = 255
+        return true
+    }
+    if strEq(name, "i16") {
+        minOut = -32768
+        maxOut = 32767
+        return true
+    }
+    if strEq(name, "u16") {
+        minOut = 0
+        maxOut = 65535
+        return true
+    }
+    if strEq(name, "i32") {
+        minOut = -2147483648
+        maxOut = 2147483647
+        return true
+    }
+    if strEq(name, "u32") {
+        minOut = 0
+        maxOut = 4294967295
+        return true
+    }
+    return false
+}
+
+/// Checks integer literal range bounds against target type name `tyName` (`E0308`).
+func checkIntLiteralRangeTypes(edit st: SemaCtx, modIdx: i64, tyName: str, exprNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var mn: i64 = 0
+    var mx: i64 = 0
+    if !intTypeRangeBounds(tyName, edit mn, edit mx) {
+        return 0
+    }
+    var val: i64 = 0
+    if parseIntExprStatic(st, exprNd, edit val) {
+        if val < mn || val > mx {
+            let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(exprNd), st.snCol.get(exprNd), "integer literal out of range for target integer width")
+        }
+    }
+    return 0
+}
+
+/// Evaluates static boolean constant expression under `te` (`0=false, 1=true, -1=unknown`).
+func evalStaticBoolTypes(read st: SemaCtx, nd: i64, read te: TypeEnv) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return -1
+    }
+    let k = st.snKind.get(nd)
+    if k == 62 {
+        return st.snA.get(nd)
+    }
+    if k == 81 {
+        return evalStaticBoolTypes(st, st.snA.get(nd), te)
+    }
+    if k == 60 {
+        let vi = findVarTypeEnv(te, st.snA.get(nd))
+        if vi >= 0 && te.vHasConstBool.get(vi) != 0 {
+            return te.vConstBool.get(vi)
+        }
+        return -1
+    }
+    if k == 66 && st.snA.get(nd) == 1 {
+        let inner = evalStaticBoolTypes(st, st.snB.get(nd), te)
+        if inner == 0 {
+            return 1
+        }
+        if inner == 1 {
+            return 0
+        }
+        return -1
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        var lv: i64 = 0
+        var rv: i64 = 0
+        if op >= 6 && op <= 11 {
+            var lOk = parseIntExprStatic(st, st.snB.get(nd), edit lv)
+            if !lOk && st.snKind.get(st.snB.get(nd)) == 60 {
+                let lvi = findVarTypeEnv(te, st.snA.get(st.snB.get(nd)))
+                if lvi >= 0 && te.vHasConstInt.get(lvi) != 0 {
+                    lv = te.vConstInt.get(lvi)
+                    lOk = true
+                }
+            }
+            var rOk = parseIntExprStatic(st, st.snC.get(nd), edit rv)
+            if !rOk && st.snKind.get(st.snC.get(nd)) == 60 {
+                let rvi = findVarTypeEnv(te, st.snA.get(st.snC.get(nd)))
+                if rvi >= 0 && te.vHasConstInt.get(rvi) != 0 {
+                    rv = te.vConstInt.get(rvi)
+                    rOk = true
+                }
+            }
+            if lOk && rOk {
+                if op == 6 && lv == rv {
+                    return 1
+                }
+                if op == 6 {
+                    return 0
+                }
+                if op == 7 && lv != rv {
+                    return 1
+                }
+                if op == 7 {
+                    return 0
+                }
+                if op == 8 && lv < rv {
+                    return 1
+                }
+                if op == 8 {
+                    return 0
+                }
+                if op == 9 && lv <= rv {
+                    return 1
+                }
+                if op == 9 {
+                    return 0
+                }
+                if op == 10 && lv > rv {
+                    return 1
+                }
+                if op == 10 {
+                    return 0
+                }
+                if op == 11 && lv >= rv {
+                    return 1
+                }
+                if op == 11 {
+                    return 0
+                }
+            }
+        }
+        if op == 12 {
+            let lb = evalStaticBoolTypes(st, st.snB.get(nd), te)
+            let rb = evalStaticBoolTypes(st, st.snC.get(nd), te)
+            if lb == 0 || rb == 0 {
+                return 0
+            }
+            if lb == 1 && rb == 1 {
+                return 1
+            }
+        }
+        if op == 13 {
+            let lb = evalStaticBoolTypes(st, st.snB.get(nd), te)
+            let rb = evalStaticBoolTypes(st, st.snC.get(nd), te)
+            if lb == 1 || rb == 1 {
+                return 1
+            }
+            if lb == 0 && rb == 0 {
+                return 0
+            }
+        }
+    }
+    return -1
+}
+
+/// Checks `field: ... limit lo..hi` clause on static integer/string literal (`E0317`).
+func checkFieldLimitTypes(edit st: SemaCtx, modIdx: i64, fldNd: i64, valNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let limNd = st.snD.get(fldNd)
+    if limNd < 0 {
+        return 0
+    }
+    var lo: i64 = 0
+    var hi: i64 = 0
+    if !parseIntExprStatic(st, st.snA.get(limNd), edit lo) || !parseIntExprStatic(st, st.snB.get(limNd), edit hi) {
+        return 0
+    }
+    if lo > hi {
+        return 0
+    }
+    let ftyNd = st.snB.get(fldNd)
+    var isStrTy = false
+    if ftyNd >= 0 && st.snKind.get(ftyNd) == 10 {
+        let tSid = st.snA.get(ftyNd)
+        if sidEqStrSema(st, tSid, "str") || sidEqStrSema(st, tSid, "Text") || sidEqStrSema(st, tSid, "Email") || sidEqStrSema(st, tSid, "Url") || sidEqStrSema(st, tSid, "Uuid") || sidEqStrSema(st, tSid, "Muid") {
+            isStrTy = true
+        }
+    }
+    if isStrTy && valNd >= 0 && st.snKind.get(valNd) == 63 {
+        var stb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(valNd), edit stb)
+        var sl = strLen(stb.asStr()) - 2
+        if sl < 0 {
+            sl = 0
+        }
+        stb.free()
+        if sl < lo || sl > hi {
+            let _pe = pushErrorSema(edit st, "E0317", modIdx, st.snLine.get(valNd), st.snCol.get(valNd), "string field length violates `limit` range")
+        }
+        return 0
+    }
+    var v: i64 = 0
+    if parseIntExprStatic(st, valNd, edit v) {
+        if v < lo || v > hi {
+            let _pe = pushErrorSema(edit st, "E0317", modIdx, st.snLine.get(valNd), st.snCol.get(valNd), "field value violates `limit` range")
+        }
+    }
+    return 0
+}
+
+/// Infers `TypeVal` of expression `nd` inside `modIdx` under `te`.
+func inferExprTypeTypes(edit st: SemaCtx, read tp: TypeProg, modIdx: i64, nd: i64, read te: TypeEnv) -> TypeVal
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }
+    }
+    let k = st.snKind.get(nd)
+    if k == 61 {
+        var ntb = Text.new()
+        let _1 = appendSidSema(st, st.snA.get(nd), edit ntb)
+        let isFl = isFloatOrUnitTokStr(ntb.asStr())
+        ntb.free()
+        if isFl {
+            return TypeVal { kind: 2, extraSid: -1, arrLen: -1, fnNode: -1 }
+        }
+        return TypeVal { kind: 1, extraSid: -1, arrLen: -1, fnNode: -1 }
+    }
+    if k == 62 {
+        return TypeVal { kind: 3, extraSid: -1, arrLen: -1, fnNode: -1 }
+    }
+    if k == 63 {
+        return TypeVal { kind: 4, extraSid: -1, arrLen: -1, fnNode: -1 }
+    }
+    if k == 64 {
+        var cnt: i64 = 0
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            cnt = cnt + 1
+            it = st.snNext.get(it)
+        }
+        return TypeVal { kind: 8, extraSid: -1, arrLen: cnt, fnNode: -1 }
+    }
+    if k == 65 {
+        return TypeVal { kind: 6, extraSid: st.snA.get(nd), arrLen: -1, fnNode: -1 }
+    }
+    if k == 79 {
+        return TypeVal { kind: 9, extraSid: -1, arrLen: -1, fnNode: nd }
+    }
+    if k == 60 {
+        let vi = findVarTypeEnv(te, st.snA.get(nd))
+        if vi >= 0 {
+            return TypeVal { kind: te.vKind.get(vi), extraSid: te.vExtra.get(vi), arrLen: te.vArrLen.get(vi), fnNode: te.vFnNode.get(vi) }
+        }
+        return TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }
+    }
+    if k == 66 {
+        if st.snA.get(nd) == 1 {
+            return TypeVal { kind: 3, extraSid: -1, arrLen: -1, fnNode: -1 }
+        }
+        return inferExprTypeTypes(edit st, tp, modIdx, st.snB.get(nd), te)
+    }
+    if k == 73 {
+        return inferExprTypeTypes(edit st, tp, modIdx, st.snB.get(nd), te)
+    }
+    if k == 74 || k == 81 || k == 75 || k == 76 || k == 70 {
+        return inferExprTypeTypes(edit st, tp, modIdx, st.snA.get(nd), te)
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        if op >= 6 && op <= 13 {
+            return TypeVal { kind: 3, extraSid: -1, arrLen: -1, fnNode: -1 }
+        }
+        let lt = inferExprTypeTypes(edit st, tp, modIdx, st.snB.get(nd), te)
+        let rt = inferExprTypeTypes(edit st, tp, modIdx, st.snC.get(nd), te)
+        if lt.kind == 2 || rt.kind == 2 {
+            return TypeVal { kind: 2, extraSid: -1, arrLen: -1, fnNode: -1 }
+        }
+        if lt.kind != 0 {
+            return lt
+        }
+        return rt
+    }
+    if k == 68 {
+        let tgt = st.snA.get(nd)
+        let memSid = st.snB.get(nd)
+        let recTv = inferExprTypeTypes(edit st, tp, modIdx, tgt, te)
+        if recTv.kind == 6 && recTv.extraSid >= 0 {
+            let rNd = findRecNodeTypes(tp, recTv.extraSid)
+            if rNd >= 0 {
+                var fl = st.snC.get(rNd)
+                while fl >= 0 {
+                    if st.snA.get(fl) == memSid {
+                        return resolveTypeNodeTypes(st, tp, st.snB.get(fl))
+                    }
+                    fl = st.snNext.get(fl)
+                }
+            }
+        }
+        if tgt >= 0 && st.snKind.get(tgt) == 60 {
+            let eSid = st.snA.get(tgt)
+            if findEnumNodeTypes(tp, eSid) >= 0 {
+                return TypeVal { kind: 7, extraSid: eSid, arrLen: -1, fnNode: -1 }
+            }
+        }
+        return TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        if callee >= 0 && st.snKind.get(callee) == 68 {
+            let ct = st.snA.get(callee)
+            if ct >= 0 && st.snKind.get(ct) == 60 {
+                let cSid = st.snA.get(ct)
+                if findEnumNodeTypes(tp, cSid) >= 0 {
+                    return TypeVal { kind: 7, extraSid: cSid, arrLen: -1, fnNode: -1 }
+                }
+            }
+        }
+        if callee >= 0 && st.snKind.get(callee) == 60 && findRecNodeTypes(tp, st.snA.get(callee)) >= 0 {
+            return TypeVal { kind: 6, extraSid: st.snA.get(callee), arrLen: -1, fnNode: -1 }
+        }
+        let ids = resolveCalleeIdsSema(edit st, modIdx, callee)
+        if ids >= 0 {
+            let cid = st.snA.get(ids)
+            let meta = st.fnMetaNd.get(cid)
+            if meta >= 0 {
+                let rt = st.snB.get(meta)
+                if rt >= 0 {
+                    return resolveTypeNodeTypes(st, tp, rt)
+                }
+            }
+        }
+    }
+    return TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }
+}
+
+/// Checks expression `nd` for Pass 4 diagnostics (`E0305`–`E0320`).
+func checkExprTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, nd: i64, read te: TypeEnv) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    let ln = st.snLine.get(nd)
+    let cl = st.snCol.get(nd)
+    if k == 60 {
+        let nmSid = st.snA.get(nd)
+        if tp.suppressUndef == 0 && findVarTypeEnv(te, nmSid) < 0 && findRecNodeTypes(tp, nmSid) < 0 && findEnumNodeTypes(tp, nmSid) < 0 && !isBuiltinIntrinsicSema(st, nmSid) {
+            var isFn = false
+            var fi: i64 = 0
+            while fi < st.fnKind.len() {
+                if st.fnNameSid.get(fi) == nmSid {
+                    isFn = true
+                    break
+                }
+                fi = fi + 1
+            }
+            if !isFn && !sidListHasSema(st, st.modCapsHead.get(modIdx), nmSid) {
+                var ntb = Text.new()
+                let _1 = appendSidSema(st, nmSid, edit ntb)
+                let isMulkh = strStartsWith(ntb.asStr(), "mulk_")
+                let isStaticMod = strEq(ntb.asStr(), "Own") || strEq(ntb.asStr(), "List") || strEq(ntb.asStr(), "Map") || strEq(ntb.asStr(), "Set") || strEq(ntb.asStr(), "Text") || strEq(ntb.asStr(), "Bytes") || strEq(ntb.asStr(), "Lock") || strEq(ntb.asStr(), "ReadWrite") || strEq(ntb.asStr(), "Atomic") || strEq(ntb.asStr(), "StaticArena") || strEq(ntb.asStr(), "db") || strEq(ntb.asStr(), "req") || strEq(ntb.asStr(), "self")
+                ntb.free()
+                if !isStaticMod && !(st.modHasC.get(modIdx) != 0 && isMulkh) {
+                    let _pe = pushErrorSema(edit st, "E0305", modIdx, ln, cl, "undefined identifier")
+                }
+            }
+        }
+        return 0
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        let lhs = st.snB.get(nd)
+        let rhs = st.snC.get(nd)
+        let _1 = checkExprTypes(edit st, edit tp, modIdx, lhs, te)
+        let _2 = checkExprTypes(edit st, edit tp, modIdx, rhs, te)
+        let lt = inferExprTypeTypes(edit st, tp, modIdx, lhs, te)
+        let rt = inferExprTypeTypes(edit st, tp, modIdx, rhs, te)
+        if op == 12 || op == 13 {
+            if lt.kind != 0 && lt.kind != 3 {
+                let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(lhs), st.snCol.get(lhs), "logical operator operand must be `bool`")
+            }
+            if rt.kind != 0 && rt.kind != 3 {
+                let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(rhs), st.snCol.get(rhs), "logical operator operand must be `bool`")
+            }
+        } else {
+            if op >= 1 && op <= 5 {
+                if (lt.kind == 4 || rt.kind == 4) && !isTypeCompatibleTypes(lt, rt) {
+                    let _pe = pushErrorSema(edit st, "E0308", modIdx, ln, cl, "cannot apply arithmetic operator to incompatible string and numeric types")
+                } else {
+                    if (lt.kind == 3 || rt.kind == 3) && (lt.kind != 0 && rt.kind != 0) {
+                        let _pe = pushErrorSema(edit st, "E0308", modIdx, ln, cl, "cannot apply arithmetic operator to `bool`")
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    if k == 66 {
+        let inner = st.snB.get(nd)
+        let _1 = checkExprTypes(edit st, edit tp, modIdx, inner, te)
+        let it = inferExprTypeTypes(edit st, tp, modIdx, inner, te)
+        if st.snA.get(nd) == 1 && it.kind != 0 && it.kind != 3 {
+            let _pe = pushErrorSema(edit st, "E0308", modIdx, ln, cl, "unary `!` requires `bool`")
+        }
+        if st.snA.get(nd) == 0 && (it.kind == 4 || it.kind == 3 || it.kind == 6 || it.kind == 7) {
+            let _pe = pushErrorSema(edit st, "E0308", modIdx, ln, cl, "cannot apply unary `-` to non-numeric type")
+        }
+        return 0
+    }
+    if k == 70 {
+        if tp.inThrows == 0 {
+            let _pe = pushErrorSema(edit st, "E0319", modIdx, ln, cl, "`or fail` error propagation used outside a `throws(...)` function")
+        }
+        let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snA.get(nd), te)
+        return checkExprTypes(edit st, edit tp, modIdx, st.snB.get(nd), te)
+    }
+    if k == 73 || k == 74 || k == 81 || k == 68 || k == 69 {
+        if k == 73 {
+            return checkExprTypes(edit st, edit tp, modIdx, st.snB.get(nd), te)
+        }
+        return checkExprTypes(edit st, edit tp, modIdx, st.snA.get(nd), te)
+    }
+    if k == 75 || k == 76 {
+        var handledPredict = false
+        if k == 75 {
+            let lhs = st.snA.get(nd)
+            if lhs >= 0 && st.snKind.get(lhs) == 72 {
+                let cal = st.snA.get(lhs)
+                if cal >= 0 && st.snKind.get(cal) == 68 && sidEqStrSema(st, st.snB.get(cal), "predict") {
+                    handledPredict = true
+                    var pa = st.snB.get(lhs)
+                    while pa >= 0 {
+                        let _ca = checkExprTypes(edit st, edit tp, modIdx, st.snB.get(pa), te)
+                        pa = st.snNext.get(pa)
+                    }
+                }
+            }
+        }
+        if !handledPredict {
+            let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snA.get(nd), te)
+        }
+        return checkExprTypes(edit st, edit tp, modIdx, st.snB.get(nd), te)
+    }
+    if k == 64 {
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            let _c = checkExprTypes(edit st, edit tp, modIdx, it, te)
+            it = st.snNext.get(it)
+        }
+        return 0
+    }
+    if k == 71 {
+        let tgt = st.snA.get(nd)
+        let idx = st.snB.get(nd)
+        let _1 = checkExprTypes(edit st, edit tp, modIdx, tgt, te)
+        let _2 = checkExprTypes(edit st, edit tp, modIdx, idx, te)
+        var fixLen: i64 = -1
+        if tgt >= 0 && st.snKind.get(tgt) == 60 {
+            let vi = findVarTypeEnv(te, st.snA.get(tgt))
+            if vi >= 0 {
+                fixLen = te.vFixedLen.get(vi)
+            }
+        }
+        var statIdx: i64 = 0
+        if fixLen >= 0 && parseIntExprStatic(st, idx, edit statIdx) {
+            if statIdx < 0 || statIdx >= fixLen {
+                let _pe = pushErrorSema(edit st, "E0316", modIdx, st.snLine.get(idx), st.snCol.get(idx), "index out of bounds for fixed container")
+            }
+        }
+        return 0
+    }
+    if k == 65 {
+        var rf = st.snB.get(nd)
+        while rf >= 0 {
+            let _c = checkExprTypes(edit st, edit tp, modIdx, st.snB.get(rf), te)
+            rf = st.snNext.get(rf)
+        }
+        let rNd = findRecNodeTypes(tp, st.snA.get(nd))
+        if rNd < 0 {
+            let _pe = pushErrorSema(edit st, "E0309", modIdx, ln, cl, "unknown record type in record literal")
+            return 0
+        }
+        var seenFlds: List<i64> = List.new()
+        rf = st.snB.get(nd)
+        while rf >= 0 {
+            let fSid = st.snA.get(rf)
+            let fVal = st.snB.get(rf)
+            if i64ListHasFlow(seenFlds, fSid) {
+                let _pe = pushErrorSema(edit st, "E0309", modIdx, st.snLine.get(fVal), st.snCol.get(fVal), "duplicate field in record literal")
+            }
+            let _af = i64ListAddUniqueFlow(edit seenFlds, fSid)
+            var matchedF: i64 = -1
+            var declF = st.snC.get(rNd)
+            while declF >= 0 {
+                if st.snA.get(declF) == fSid {
+                    matchedF = declF
+                    break
+                }
+                declF = st.snNext.get(declF)
+            }
+            if matchedF < 0 {
+                let _pe = pushErrorSema(edit st, "E0309", modIdx, st.snLine.get(fVal), st.snCol.get(fVal), "record has no field with this name")
+            } else {
+                let ftyNd = st.snB.get(matchedF)
+                let exp = resolveTypeNodeTypes(st, tp, ftyNd)
+                let act = inferExprTypeTypes(edit st, tp, modIdx, fVal, te)
+                if !isTypeCompatibleTypes(exp, act) {
+                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(fVal), st.snCol.get(fVal), "record field type mismatch")
+                }
+                if ftyNd >= 0 && st.snKind.get(ftyNd) == 10 {
+                    var ftb = Text.new()
+                    let _1 = appendSidSema(st, st.snA.get(ftyNd), edit ftb)
+                    let _cr = checkIntLiteralRangeTypes(edit st, modIdx, ftb.asStr(), fVal)
+                    ftb.free()
+                }
+                if (st.snB.get(rNd) % 2) == 0 {
+                    let _lim = checkFieldLimitTypes(edit st, modIdx, matchedF, fVal)
+                }
+            }
+            rf = st.snNext.get(rf)
+        }
+        var declF2 = st.snC.get(rNd)
+        while declF2 >= 0 {
+            let ftyNd = st.snB.get(declF2)
+            var isOpt = 0
+            if ftyNd >= 0 {
+                isOpt = st.snC.get(ftyNd)
+            }
+            if isOpt == 0 && !i64ListHasFlow(seenFlds, st.snA.get(declF2)) {
+                let _pe = pushErrorSema(edit st, "E0309", modIdx, ln, cl, "missing required field in record literal")
+            }
+            declF2 = st.snNext.get(declF2)
+        }
+        let _f = seenFlds.free()
+        return 0
+    }
+    if k == 79 {
+        var cTe = cloneTypeEnv(te)
+        var cp = st.snB.get(nd)
+        while cp >= 0 {
+            let pSid = st.snA.get(cp)
+            let pTyNd = st.snB.get(cp)
+            let pTv = resolveTypeNodeTypes(st, tp, pTyNd)
+            var ptSid: i64 = -1
+            if pTyNd >= 0 && st.snKind.get(pTyNd) == 10 {
+                ptSid = st.snA.get(pTyNd)
+            }
+            let _sv = setVarTypeEnv(edit cTe, pSid, pTv, ptSid, -1)
+            cp = st.snNext.get(cp)
+        }
+        let _cb = checkBlockTypes(edit st, edit tp, modIdx, st.snC.get(nd), edit cTe)
+        let _fc = freeTypeEnv(edit cTe)
+        return 0
+    }
+    if k == 80 {
+        var bTe = cloneTypeEnv(te)
+        let _cb = checkBlockTypes(edit st, edit tp, modIdx, st.snA.get(nd), edit bTe)
+        let _fb = freeTypeEnv(edit bTe)
+        return 0
+    }
+    if k == 77 {
+        let subj = st.snA.get(nd)
+        let _cs = checkExprTypes(edit st, edit tp, modIdx, subj, te)
+        var targetEnum: i64 = -1
+        let sTv = inferExprTypeTypes(edit st, tp, modIdx, subj, te)
+        if sTv.kind == 7 && sTv.extraSid >= 0 {
+            targetEnum = sTv.extraSid
+        }
+        let eNd = findEnumNodeTypes(tp, targetEnum)
+        var hasWild = false
+        var seenVars: List<i64> = List.new()
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            let patSid = st.snA.get(arm)
+            var patTb = Text.new()
+            let _p = appendSidSema(st, patSid, edit patTb)
+            let pStr = patTb.asStr()
+            let pBs = Bytes.new()
+            pBs.addStr(pStr)
+            var dotIdx: i64 = -1
+            var pi: i64 = 0
+            while pi < pBs.len() {
+                if pBs.get(pi) == 46 {
+                    dotIdx = pi
+                }
+                pi = pi + 1
+            }
+            var vpTb = Text.new()
+            var j = dotIdx + 1
+            while j < pBs.len() {
+                let _b = vpTb.addByte(pBs.get(j))
+                j = j + 1
+            }
+            let isWild = strEq(vpTb.asStr(), "_")
+            if isWild {
+                hasWild = true
+            }
+            let vpSid = internSema(edit st, vpTb.asStr())
+            let _as = i64ListAddUniqueFlow(edit seenVars, vpSid)
+            vpTb.free()
+            pBs.free()
+            patTb.free()
+            var bindCnt: i64 = 0
+            var bd = st.snB.get(arm)
+            var armTe = cloneTypeEnv(te)
+            var varFields: i64 = -1
+            if !isWild && eNd >= 0 {
+                var ev = st.snC.get(eNd)
+                while ev >= 0 {
+                    if st.snA.get(ev) == vpSid {
+                        varFields = st.snB.get(ev)
+                        break
+                    }
+                    ev = st.snNext.get(ev)
+                }
+            }
+            var curVf = varFields
+            while bd >= 0 {
+                bindCnt = bindCnt + 1
+                var bTv = TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }
+                var btSid: i64 = -1
+                if curVf >= 0 {
+                    let fty = st.snB.get(curVf)
+                    bTv = resolveTypeNodeTypes(st, tp, fty)
+                    if fty >= 0 && st.snKind.get(fty) == 10 {
+                        btSid = st.snA.get(fty)
+                    }
+                    curVf = st.snNext.get(curVf)
+                }
+                let _sv = setVarTypeEnv(edit armTe, st.snA.get(bd), bTv, btSid, -1)
+                bd = st.snNext.get(bd)
+            }
+            if !isWild && varFields >= 0 {
+                var expCnt: i64 = 0
+                var vfIt = varFields
+                while vfIt >= 0 {
+                    expCnt = expCnt + 1
+                    vfIt = st.snNext.get(vfIt)
+                }
+                if bindCnt != expCnt {
+                    let _pe = pushErrorSema(edit st, "E0314", modIdx, st.snLine.get(st.snC.get(arm)), st.snCol.get(st.snC.get(arm)), "match pattern binding count mismatches enum variant payload arity")
+                }
+            } else {
+                if !isWild && eNd >= 0 && bindCnt > 0 {
+                    // Check unit variant given bindings
+                    var ev2 = st.snC.get(eNd)
+                    while ev2 >= 0 {
+                        if st.snA.get(ev2) == vpSid && st.snB.get(ev2) < 0 {
+                            let _pe = pushErrorSema(edit st, "E0314", modIdx, st.snLine.get(st.snC.get(arm)), st.snCol.get(st.snC.get(arm)), "match pattern binds fields on unit enum variant")
+                        }
+                        ev2 = st.snNext.get(ev2)
+                    }
+                }
+            }
+            let _ab = checkExprTypes(edit st, edit tp, modIdx, st.snC.get(arm), armTe)
+            let _fa = freeTypeEnv(edit armTe)
+            arm = st.snNext.get(arm)
+        }
+        if !hasWild && eNd >= 0 {
+            var ev = st.snC.get(eNd)
+            while ev >= 0 {
+                if !i64ListHasFlow(seenVars, st.snA.get(ev)) {
+                    let _pe = pushErrorSema(edit st, "E0314", modIdx, ln, cl, "non-exhaustive `match` missing enum variant arm (or wildcard `_`)")
+                    break
+                }
+                ev = st.snNext.get(ev)
+            }
+        }
+        let _fsv = seenVars.free()
+        return 0
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        var arg = st.snB.get(nd)
+        var argCnt: i64 = 0
+        while arg >= 0 {
+            let _ca = checkExprTypes(edit st, edit tp, modIdx, st.snB.get(arg), te)
+            argCnt = argCnt + 1
+            arg = st.snNext.get(arg)
+        }
+        // Check `Bytes.addByte` static bounds (`n76`)
+        if callee >= 0 && st.snKind.get(callee) == 68 && sidEqStrSema(st, st.snB.get(callee), "addByte") {
+            let a0 = st.snB.get(nd)
+            if a0 >= 0 {
+                var bv: i64 = 0
+                if parseIntExprStatic(st, st.snB.get(a0), edit bv) && (bv < 0 || bv > 255) {
+                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(st.snB.get(a0)), st.snCol.get(st.snB.get(a0)), "byte literal out of range 0..=255")
+                }
+            }
+        }
+        let resolvedIds = resolveCalleeIdsSema(edit st, modIdx, callee)
+        if resolvedIds >= 0 {
+            let cid = st.snA.get(resolvedIds)
+            let meta = st.fnMetaNd.get(cid)
+            if meta >= 0 {
+                var pHead = st.snA.get(meta)
+                if st.fnKind.get(cid) == 2 && pHead >= 0 && sidEqStrSema(st, st.snC.get(pHead), "self") {
+                    pHead = st.snNext.get(pHead)
+                }
+                var pCnt: i64 = 0
+                var pm = pHead
+                while pm >= 0 {
+                    pCnt = pCnt + 1
+                    pm = st.snNext.get(pm)
+                }
+                // Check argument labels (`n56`, `n57`)
+                var sawLabel = false
+                var seenLbls: List<i64> = List.new()
+                arg = st.snB.get(nd)
+                while arg >= 0 {
+                    let lSid = st.snA.get(arg)
+                    if lSid >= 0 {
+                        sawLabel = true
+                        var foundP = false
+                        pm = pHead
+                        while pm >= 0 {
+                            if st.snC.get(pm) == lSid {
+                                foundP = true
+                                break
+                            }
+                            pm = st.snNext.get(pm)
+                        }
+                        if !foundP {
+                            let _pe = pushErrorSema(edit st, "E0318", modIdx, st.snLine.get(arg), st.snCol.get(arg), "unknown argument label in function call")
+                        } else {
+                            if i64ListHasFlow(seenLbls, lSid) {
+                                let _pe = pushErrorSema(edit st, "E0318", modIdx, st.snLine.get(arg), st.snCol.get(arg), "duplicate argument label in call")
+                            }
+                        }
+                        let _al = i64ListAddUniqueFlow(edit seenLbls, lSid)
+                    } else {
+                        if sawLabel {
+                            let _pe = pushErrorSema(edit st, "E0318", modIdx, st.snLine.get(arg), st.snCol.get(arg), "positional argument cannot follow labelled argument")
+                        }
+                    }
+                    arg = st.snNext.get(arg)
+                }
+                let _fsl = seenLbls.free()
+                if argCnt != pCnt {
+                    let _pe = pushErrorSema(edit st, "E0307", modIdx, ln, cl, "wrong number of arguments in call")
+                } else {
+                    let aux1 = st.snD.get(meta)
+                    let tpHead = st.snA.get(aux1)
+                    let whHead = st.snB.get(aux1)
+                    // Parameter-by-parameter checking (type, fixed array len, integer literal bounds, closure arity/types)
+                    var pi: i64 = 0
+                    pm = pHead
+                    while pm >= 0 {
+                        let pNameSid = st.snC.get(pm)
+                        let pTyNd = st.snD.get(pm)
+                        var matchedArg: i64 = -1
+                        if sawLabel {
+                            var aIt = st.snB.get(nd)
+                            var ai: i64 = 0
+                            while aIt >= 0 {
+                                let al = st.snA.get(aIt)
+                                if (al >= 0 && al == pNameSid) || (al < 0 && ai == pi) {
+                                    matchedArg = aIt
+                                    break
+                                }
+                                ai = ai + 1
+                                aIt = st.snNext.get(aIt)
+                            }
+                        } else {
+                            var aIt = st.snB.get(nd)
+                            var ai: i64 = 0
+                            while aIt >= 0 {
+                                if ai == pi {
+                                    matchedArg = aIt
+                                    break
+                                }
+                                ai = ai + 1
+                                aIt = st.snNext.get(aIt)
+                            }
+                        }
+                        if matchedArg >= 0 {
+                            let aVal = st.snB.get(matchedArg)
+                            let expTv = resolveTypeNodeTypes(st, tp, pTyNd)
+                            let actTv = inferExprTypeTypes(edit st, tp, modIdx, aVal, te)
+                            if expTv.kind == 9 && actTv.kind == 9 && pTyNd >= 0 && aVal >= 0 && st.snKind.get(aVal) == 79 {
+                                // Check closure arity and parameter types (`n81`, `n82`)
+                                var epCnt: i64 = 0
+                                var ep = st.snA.get(pTyNd)
+                                while ep >= 0 {
+                                    epCnt = epCnt + 1
+                                    ep = st.snNext.get(ep)
+                                }
+                                var cpCnt: i64 = 0
+                                var cp = st.snB.get(aVal)
+                                while cp >= 0 {
+                                    cpCnt = cpCnt + 1
+                                    cp = st.snNext.get(cp)
+                                }
+                                if epCnt != cpCnt {
+                                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "closure has wrong parameter arity")
+                                } else {
+                                    ep = st.snA.get(pTyNd)
+                                    cp = st.snB.get(aVal)
+                                    while ep >= 0 && cp >= 0 {
+                                        let cPty = st.snB.get(cp)
+                                        if cPty >= 0 {
+                                            let eptv = resolveTypeNodeTypes(st, tp, ep)
+                                            let cptv = resolveTypeNodeTypes(st, tp, cPty)
+                                            if !isTypeCompatibleTypes(eptv, cptv) {
+                                                let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "closure parameter type mismatch")
+                                            }
+                                        }
+                                        ep = st.snNext.get(ep)
+                                        cp = st.snNext.get(cp)
+                                    }
+                                }
+                            } else {
+                                if !isTypeCompatibleTypes(expTv, actTv) {
+                                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "call argument type mismatch")
+                                }
+                            }
+                            if expTv.kind == 10 && expTv.arrLen >= 0 {
+                                var gotLen: i64 = -1
+                                if actTv.kind == 8 && actTv.arrLen >= 0 {
+                                    gotLen = actTv.arrLen
+                                } else {
+                                    if aVal >= 0 && st.snKind.get(aVal) == 60 {
+                                        let avi = findVarTypeEnv(te, st.snA.get(aVal))
+                                        if avi >= 0 {
+                                            gotLen = te.vFixedLen.get(avi)
+                                        }
+                                    }
+                                }
+                                if gotLen >= 0 && gotLen != expTv.arrLen {
+                                    let _pe = pushErrorSema(edit st, "E0316", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "fixed array parameter length mismatch")
+                                }
+                            }
+                            if pTyNd >= 0 && st.snKind.get(pTyNd) == 10 {
+                                var ptb = Text.new()
+                                let _1 = appendSidSema(st, st.snA.get(pTyNd), edit ptb)
+                                let _cr = checkIntLiteralRangeTypes(edit st, modIdx, ptb.asStr(), aVal)
+                                ptb.free()
+                            }
+                        }
+                        pi = pi + 1
+                        pm = st.snNext.get(pm)
+                    }
+                    // Check generic type parameter unification (`n79`) + `Order` / `where` bounds (`n78`, `n94`)
+                    var tpn = tpHead
+                    while tpn >= 0 {
+                        let tpSid = st.snA.get(tpn)
+                        var boundKind: i64 = 0
+                        var boundExtra: i64 = -1
+                        var argIdx2: i64 = 0
+                        var pIt = pHead
+                        var aIt = st.snB.get(nd)
+                        while pIt >= 0 && aIt >= 0 {
+                            let pTyNd = st.snD.get(pIt)
+                            if pTyNd >= 0 && st.snKind.get(pTyNd) == 10 && st.snA.get(pTyNd) == tpSid {
+                                let av = st.snB.get(aIt)
+                                let atv = inferExprTypeTypes(edit st, tp, modIdx, av, te)
+                                if atv.kind != 0 {
+                                    if boundKind == 0 {
+                                        boundKind = atv.kind
+                                        boundExtra = atv.extraSid
+                                    } else {
+                                        if boundKind != atv.kind || (boundExtra >= 0 && atv.extraSid >= 0 && boundExtra != atv.extraSid) {
+                                            let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(av), st.snCol.get(av), "inconsistent types inferred for generic type parameter")
+                                        }
+                                    }
+                                }
+                            }
+                            argIdx2 = argIdx2 + 1
+                            pIt = st.snNext.get(pIt)
+                            aIt = st.snNext.get(aIt)
+                        }
+                        tpn = st.snNext.get(tpn)
+                    }
+                    // Unbounded `Order` check on comparison ops inside generic callee (`n78`)
+                    var oi: i64 = 0
+                    while oi < tp.ordFnIds.len() {
+                        if tp.ordFnIds.get(oi) == cid {
+                            let otSid = tp.ordTpSids.get(oi)
+                            var hasOrdBound = false
+                            var wIt = whHead
+                            while wIt >= 0 {
+                                if st.snA.get(wIt) == otSid && (sidEqStrSema(st, st.snB.get(wIt), "Order") || sidEqStrSema(st, st.snB.get(wIt), "Compare")) {
+                                    hasOrdBound = true
+                                    break
+                                }
+                                wIt = st.snNext.get(wIt)
+                            }
+                            if !hasOrdBound {
+                                var pIt2 = pHead
+                                var aIt2 = st.snB.get(nd)
+                                while pIt2 >= 0 && aIt2 >= 0 {
+                                    let pTyNd = st.snD.get(pIt2)
+                                    if pTyNd >= 0 && st.snKind.get(pTyNd) == 10 && st.snA.get(pTyNd) == otSid {
+                                        let av = st.snB.get(aIt2)
+                                        let atv = inferExprTypeTypes(edit st, tp, modIdx, av, te)
+                                        if (atv.kind == 6 || atv.kind == 7) && atv.extraSid >= 0 {
+                                            if !hasTraitImplTypes(tp, internSema(edit st, "Order"), atv.extraSid) && !hasTraitImplTypes(tp, internSema(edit st, "Compare"), atv.extraSid) {
+                                                let _pe = pushErrorSema(edit st, "E0318", modIdx, st.snLine.get(av), st.snCol.get(av), "type does not implement `Order` required by generic comparison")
+                                                break
+                                            }
+                                        }
+                                    }
+                                    pIt2 = st.snNext.get(pIt2)
+                                    aIt2 = st.snNext.get(aIt2)
+                                }
+                            }
+                        }
+                        oi = oi + 1
+                    }
+                    // `where T: Trait` bound enforcement (`n94`)
+                    var wIt = whHead
+                    while wIt >= 0 {
+                        let bTp = st.snA.get(wIt)
+                        let trSid = st.snB.get(wIt)
+                        let isBuiltinTr = sidEqStrSema(st, trSid, "Order") || sidEqStrSema(st, trSid, "Compare") || sidEqStrSema(st, trSid, "Equal") || sidEqStrSema(st, trSid, "Hash") || sidEqStrSema(st, trSid, "Show")
+                        if !isBuiltinTr && !i64ListHasFlow(tp.traitSids, trSid) {
+                            let _pe = pushErrorSema(edit st, "E0318", modIdx, ln, cl, "unknown trait in `where` bound")
+                        } else {
+                            var pIt3 = pHead
+                            var aIt3 = st.snB.get(nd)
+                            while pIt3 >= 0 && aIt3 >= 0 {
+                                let pTyNd = st.snD.get(pIt3)
+                                if pTyNd >= 0 && st.snKind.get(pTyNd) == 10 && st.snA.get(pTyNd) == bTp {
+                                    let av = st.snB.get(aIt3)
+                                    let atv = inferExprTypeTypes(edit st, tp, modIdx, av, te)
+                                    if atv.kind != 0 {
+                                        let primOk = isBuiltinTr && (atv.kind == 1 || atv.kind == 2 || atv.kind == 3 || atv.kind == 4)
+                                        let implOk = atv.extraSid >= 0 && hasTraitImplTypes(tp, trSid, atv.extraSid)
+                                        if !primOk && !implOk {
+                                            let _pe = pushErrorSema(edit st, "E0318", modIdx, st.snLine.get(av), st.snCol.get(av), "type does not implement trait required by `where` bound")
+                                        }
+                                    }
+                                }
+                                pIt3 = st.snNext.get(pIt3)
+                                aIt3 = st.snNext.get(aIt3)
+                            }
+                        }
+                        wIt = st.snNext.get(wIt)
+                    }
+                    // Static `requires:` contract check (`E0315`)
+                    let aux2 = st.snD.get(aux1)
+                    var req = st.snC.get(aux2)
+                    if req >= 0 && argCnt == pCnt {
+                        var cEnv = newTypeEnv()
+                        var pIt4 = pHead
+                        var aIt4 = st.snB.get(nd)
+                        while pIt4 >= 0 && aIt4 >= 0 {
+                            let ps = st.snC.get(pIt4)
+                            let av = st.snB.get(aIt4)
+                            var iv: i64 = 0
+                            if parseIntExprStatic(st, av, edit iv) {
+                                let _sv = setVarTypeEnv(edit cEnv, ps, TypeVal { kind: 1, extraSid: -1, arrLen: -1, fnNode: -1 }, -1, -1)
+                                let vi = findVarTypeEnv(cEnv, ps)
+                                let _1 = cEnv.vConstInt.set(vi, iv)
+                                let _2 = cEnv.vHasConstInt.set(vi, 1)
+                            } else {
+                                let _sv = setVarTypeEnv(edit cEnv, ps, TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }, -1, -1)
+                            }
+                            let bv = evalStaticBoolTypes(st, av, te)
+                            if bv >= 0 {
+                                let vi2 = findVarTypeEnv(cEnv, ps)
+                                if vi2 >= 0 {
+                                    let _3 = cEnv.vConstBool.set(vi2, bv)
+                                    let _4 = cEnv.vHasConstBool.set(vi2, 1)
+                                }
+                            }
+                            pIt4 = st.snNext.get(pIt4)
+                            aIt4 = st.snNext.get(aIt4)
+                        }
+                        while req >= 0 {
+                            if evalStaticBoolTypes(st, req, cEnv) == 0 {
+                                let _pe = pushErrorSema(edit st, "E0315", modIdx, ln, cl, "call violates `requires` precondition")
+                            }
+                            req = st.snNext.get(req)
+                        }
+                        let _fc = freeTypeEnv(edit cEnv)
+                    }
+                }
+            }
+        } else {
+            if callee >= 0 && st.snKind.get(callee) == 68 {
+                let tgt = st.snA.get(callee)
+                let memSid = st.snB.get(callee)
+                let _ct = checkExprTypes(edit st, edit tp, modIdx, tgt, te)
+                if tgt >= 0 && st.snKind.get(tgt) == 60 {
+                    let eNd = findEnumNodeTypes(tp, st.snA.get(tgt))
+                    if eNd >= 0 {
+                        var ev = st.snC.get(eNd)
+                        var matchedV: i64 = -1
+                        while ev >= 0 {
+                            if st.snA.get(ev) == memSid {
+                                matchedV = ev
+                                break
+                            }
+                            ev = st.snNext.get(ev)
+                        }
+                        if matchedV < 0 {
+                            let _pe = pushErrorSema(edit st, "E0306", modIdx, st.snLine.get(callee), st.snCol.get(callee), "no variant on enum")
+                        } else {
+                            var vfCnt: i64 = 0
+                            var vf = st.snB.get(matchedV)
+                            while vf >= 0 {
+                                vfCnt = vfCnt + 1
+                                vf = st.snNext.get(vf)
+                            }
+                            if argCnt != vfCnt {
+                                let _pe = pushErrorSema(edit st, "E0307", modIdx, ln, cl, "wrong enum variant argument count")
+                            } else {
+                                vf = st.snB.get(matchedV)
+                                var aIt = st.snB.get(nd)
+                                while vf >= 0 && aIt >= 0 {
+                                    let fty = st.snB.get(vf)
+                                    let exp = resolveTypeNodeTypes(st, tp, fty)
+                                    let av = st.snB.get(aIt)
+                                    let act = inferExprTypeTypes(edit st, tp, modIdx, av, te)
+                                    if !isTypeCompatibleTypes(exp, act) {
+                                        let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(av), st.snCol.get(av), "enum variant payload type mismatch")
+                                    }
+                                    vf = st.snNext.get(vf)
+                                    aIt = st.snNext.get(aIt)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if callee >= 0 && st.snKind.get(callee) == 60 {
+                    let cSid = st.snA.get(callee)
+                    if findRecNodeTypes(tp, cSid) < 0 && !isBuiltinIntrinsicSema(st, cSid) && findVarTypeEnv(te, cSid) < 0 && !(st.modHasC.get(modIdx) != 0) {
+                        var ctb = Text.new()
+                        let _1 = appendSidSema(st, cSid, edit ctb)
+                        let cs = ctb.asStr()
+                        let knownC = strEq(cs, "log") || strEq(cs, "print") || strEq(cs, "println") || strStartsWith(cs, "pg") || strStartsWith(cs, "sqlite") || strStartsWith(cs, "redis")
+                        ctb.free()
+                        if !knownC {
+                            let _pe = pushErrorSema(edit st, "E0306", modIdx, st.snLine.get(callee), st.snCol.get(callee), "undefined function")
+                        }
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+/// Checks statements inside block `blkNd` for Pass 4 diagnostics (`E0305`–`E0320`).
+func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i64, edit te: TypeEnv) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let sk = st.snKind.get(s)
+        let sln = st.snLine.get(s)
+        let scl = st.snCol.get(s)
+        if sk == 41 {
+            let nmSid = st.snA.get(s)
+            let tyNd = st.snC.get(s)
+            let val = st.snD.get(s)
+            let _cv = checkExprTypes(edit st, edit tp, modIdx, val, te)
+            var inferred = inferExprTypeTypes(edit st, tp, modIdx, val, te)
+            var tnameSid: i64 = -1
+            var fixLen: i64 = -1
+            if tyNd >= 0 {
+                let exp = resolveTypeNodeTypes(st, tp, tyNd)
+                if !isTypeCompatibleTypes(exp, inferred) {
+                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(val), st.snCol.get(val), "type mismatch in binding initializer")
+                }
+                inferred = exp
+                if st.snKind.get(tyNd) == 10 {
+                    tnameSid = st.snA.get(tyNd)
+                    var ntb = Text.new()
+                    let _1 = appendSidSema(st, tnameSid, edit ntb)
+                    let _cr = checkIntLiteralRangeTypes(edit st, modIdx, ntb.asStr(), val)
+                    ntb.free()
+                }
+                if exp.kind == 10 && exp.arrLen >= 0 {
+                    fixLen = exp.arrLen
+                }
+                // Generic enum constructor payload check (`n80`)
+                if st.snKind.get(tyNd) == 10 && findEnumNodeTypes(tp, st.snA.get(tyNd)) >= 0 && val >= 0 && st.snKind.get(val) == 72 {
+                    let eNd = findEnumNodeTypes(tp, st.snA.get(tyNd))
+                    let eCallee = st.snA.get(val)
+                    if eCallee >= 0 && st.snKind.get(eCallee) == 68 {
+                        let memSid = st.snB.get(eCallee)
+                        var ev = st.snC.get(eNd)
+                        while ev >= 0 {
+                            if st.snA.get(ev) == memSid {
+                                var vft = st.snB.get(ev)
+                                var av = st.snB.get(val)
+                                while vft >= 0 && av >= 0 {
+                                    let vfTy = st.snB.get(vft)
+                                    var concTy = vfTy
+                                    if vfTy >= 0 && st.snKind.get(vfTy) == 10 {
+                                        var tpIt = st.snB.get(eNd)
+                                        var gIt = st.snB.get(tyNd)
+                                        while tpIt >= 0 && gIt >= 0 {
+                                            if st.snA.get(tpIt) == st.snA.get(vfTy) {
+                                                concTy = gIt
+                                                break
+                                            }
+                                            tpIt = st.snNext.get(tpIt)
+                                            gIt = st.snNext.get(gIt)
+                                        }
+                                    }
+                                    let expF = resolveTypeNodeTypes(st, tp, concTy)
+                                    let actF = inferExprTypeTypes(edit st, tp, modIdx, st.snB.get(av), te)
+                                    if !isTypeCompatibleTypes(expF, actF) {
+                                        let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(st.snB.get(av)), st.snCol.get(st.snB.get(av)), "enum generic variant argument type mismatch")
+                                    }
+                                    vft = st.snNext.get(vft)
+                                    av = st.snNext.get(av)
+                                }
+                                break
+                            }
+                            ev = st.snNext.get(ev)
+                        }
+                    }
+                }
+            }
+            if val >= 0 && st.snKind.get(val) == 64 && fixLen < 0 {
+                var lc: i64 = 0
+                var li = st.snA.get(val)
+                while li >= 0 {
+                    lc = lc + 1
+                    li = st.snNext.get(li)
+                }
+                fixLen = lc
+            }
+            let vi = setVarTypeEnv(edit te, nmSid, inferred, tnameSid, fixLen)
+            var cv: i64 = 0
+            if parseIntExprStatic(st, val, edit cv) {
+                let _1 = te.vConstInt.set(vi, cv)
+                let _2 = te.vHasConstInt.set(vi, 1)
+            }
+            let bv = evalStaticBoolTypes(st, val, te)
+            if bv >= 0 {
+                let _3 = te.vConstBool.set(vi, bv)
+                let _4 = te.vHasConstBool.set(vi, 1)
+            }
+        } else {
+            if sk == 42 {
+                let tgt = st.snA.get(s)
+                let val = st.snB.get(s)
+                let _1 = checkExprTypes(edit st, edit tp, modIdx, tgt, te)
+                let _2 = checkExprTypes(edit st, edit tp, modIdx, val, te)
+                let tt = inferExprTypeTypes(edit st, tp, modIdx, tgt, te)
+                let vt = inferExprTypeTypes(edit st, tp, modIdx, val, te)
+                if !isTypeCompatibleTypes(tt, vt) {
+                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(val), st.snCol.get(val), "assignment type mismatch")
+                }
+                if tgt >= 0 && st.snKind.get(tgt) == 68 {
+                    let recTv = inferExprTypeTypes(edit st, tp, modIdx, st.snA.get(tgt), te)
+                    if recTv.kind == 6 && recTv.extraSid >= 0 {
+                        let rNd = findRecNodeTypes(tp, recTv.extraSid)
+                        if rNd >= 0 && (st.snB.get(rNd) % 2) == 0 {
+                            var fl = st.snC.get(rNd)
+                            while fl >= 0 {
+                                if st.snA.get(fl) == st.snB.get(tgt) {
+                                    let _lim = checkFieldLimitTypes(edit st, modIdx, fl, val)
+                                    break
+                                }
+                                fl = st.snNext.get(fl)
+                            }
+                        }
+                    }
+                }
+            } else {
+                if sk == 43 {
+                    let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snA.get(s), te)
+                    let _2 = checkExprTypes(edit st, edit tp, modIdx, st.snB.get(s), te)
+                } else {
+                    if sk == 44 {
+                        let v = st.snA.get(s)
+                        if v >= 0 {
+                            let _1 = checkExprTypes(edit st, edit tp, modIdx, v, te)
+                            if tp.curRetKind > 0 {
+                                let act = inferExprTypeTypes(edit st, tp, modIdx, v, te)
+                                let exp = TypeVal { kind: tp.curRetKind, extraSid: tp.curRetExtra, arrLen: -1, fnNode: -1 }
+                                if !isTypeCompatibleTypes(exp, act) {
+                                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(v), st.snCol.get(v), "return type mismatch")
+                                }
+                            }
+                            if tp.curRetNameSid >= 0 {
+                                var rtb = Text.new()
+                                let _a = appendSidSema(st, tp.curRetNameSid, edit rtb)
+                                let _cr = checkIntLiteralRangeTypes(edit st, modIdx, rtb.asStr(), v)
+                                rtb.free()
+                            }
+                        }
+                    } else {
+                        if sk == 45 || sk == 46 {
+                            let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snB.get(s), te)
+                            var bNd = st.snC.get(s)
+                            if sk == 45 {
+                                let _2 = checkExprTypes(edit st, edit tp, modIdx, st.snC.get(s), te)
+                                bNd = st.snD.get(s)
+                            }
+                            var lEnv = cloneTypeEnv(te)
+                            let _sv = setVarTypeEnv(edit lEnv, st.snA.get(s), TypeVal { kind: 1, extraSid: -1, arrLen: -1, fnNode: -1 }, -1, -1)
+                            tp.loopDepth = tp.loopDepth + 1
+                            let _cb = checkBlockTypes(edit st, edit tp, modIdx, bNd, edit lEnv)
+                            tp.loopDepth = tp.loopDepth - 1
+                            let _fl = freeTypeEnv(edit lEnv)
+                        } else {
+                            if sk == 47 {
+                                let c = st.snA.get(s)
+                                let _1 = checkExprTypes(edit st, edit tp, modIdx, c, te)
+                                let ctv = inferExprTypeTypes(edit st, tp, modIdx, c, te)
+                                if ctv.kind != 0 && ctv.kind != 3 {
+                                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(c), st.snCol.get(c), "`while` condition must be `bool`")
+                                }
+                                var lEnv = cloneTypeEnv(te)
+                                tp.loopDepth = tp.loopDepth + 1
+                                let _cb = checkBlockTypes(edit st, edit tp, modIdx, st.snB.get(s), edit lEnv)
+                                tp.loopDepth = tp.loopDepth - 1
+                                let _fl = freeTypeEnv(edit lEnv)
+                            } else {
+                                if sk == 48 || sk == 49 {
+                                    if tp.loopDepth == 0 {
+                                        let _pe = pushErrorSema(edit st, "E0320", modIdx, sln, scl, "`break`/`continue` used outside of a loop")
+                                    }
+                                } else {
+                                    if sk == 50 || sk == 51 {
+                                        var cond = st.snA.get(s)
+                                        var tb = st.snB.get(s)
+                                        var eb = st.snC.get(s)
+                                        if sk == 51 {
+                                            cond = st.snB.get(s)
+                                            tb = st.snC.get(s)
+                                            eb = st.snD.get(s)
+                                            let _1 = checkExprTypes(edit st, edit tp, modIdx, cond, te)
+                                        } else {
+                                            let _1 = checkExprTypes(edit st, edit tp, modIdx, cond, te)
+                                            let ctv = inferExprTypeTypes(edit st, tp, modIdx, cond, te)
+                                            if ctv.kind != 0 && ctv.kind != 3 {
+                                                let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(cond), st.snCol.get(cond), "`if` condition must be `bool`")
+                                            }
+                                        }
+                                        var tEnv = cloneTypeEnv(te)
+                                        if sk == 51 {
+                                            let _sv = setVarTypeEnv(edit tEnv, st.snA.get(s), TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }, -1, -1)
+                                        }
+                                        let _tb = checkBlockTypes(edit st, edit tp, modIdx, tb, edit tEnv)
+                                        let _ft = freeTypeEnv(edit tEnv)
+                                        var eEnv = cloneTypeEnv(te)
+                                        let _eb = checkBlockTypes(edit st, edit tp, modIdx, eb, edit eEnv)
+                                        let _fe = freeTypeEnv(edit eEnv)
+                                    } else {
+                                        if sk == 52 {
+                                            let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snB.get(s), te)
+                                            var cEnv = cloneTypeEnv(te)
+                                            let _2 = checkBlockTypes(edit st, edit tp, modIdx, st.snC.get(s), edit cEnv)
+                                            let _fc = freeTypeEnv(edit cEnv)
+                                        } else {
+                                            if sk == 53 || sk == 40 {
+                                                var targetBlk = st.snB.get(s)
+                                                if sk == 40 {
+                                                    targetBlk = s
+                                                }
+                                                var cEnv = cloneTypeEnv(te)
+                                                let _2 = checkBlockTypes(edit st, edit tp, modIdx, targetBlk, edit cEnv)
+                                                let _fc = freeTypeEnv(edit cEnv)
+                                            } else {
+                                                if sk == 54 {
+                                                    let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snA.get(s), te)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Scans `blkNd` to discover which type parameters `tpHead` are compared via `<`/`<=`/`>`/`>=`.
+func scanOrderCompareTpTypes(read st: SemaCtx, nd: i64, tpHead: i64, read pMapVar: List<i64>, read pMapTp: List<i64>, edit outTps: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 67 {
+        let op = st.snA.get(nd)
+        let l = st.snB.get(nd)
+        let r = st.snC.get(nd)
+        if op >= 8 && op <= 11 {
+            if l >= 0 && st.snKind.get(l) == 60 {
+                var i: i64 = 0
+                while i < pMapVar.len() {
+                    if pMapVar.get(i) == st.snA.get(l) {
+                        let _a = i64ListAddUniqueFlow(edit outTps, pMapTp.get(i))
+                    }
+                    i = i + 1
+                }
+            }
+            if r >= 0 && st.snKind.get(r) == 60 {
+                var i: i64 = 0
+                while i < pMapVar.len() {
+                    if pMapVar.get(i) == st.snA.get(r) {
+                        let _a = i64ListAddUniqueFlow(edit outTps, pMapTp.get(i))
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        let _1 = scanOrderCompareTpTypes(st, l, tpHead, pMapVar, pMapTp, edit outTps)
+        return scanOrderCompareTpTypes(st, r, tpHead, pMapVar, pMapTp, edit outTps)
+    }
+    if k == 40 {
+        var s = st.snA.get(nd)
+        while s >= 0 {
+            let _1 = scanOrderCompareTpTypes(st, s, tpHead, pMapVar, pMapTp, edit outTps)
+            s = st.snNext.get(s)
+        }
+        return 0
+    }
+    if k == 44 || k == 54 || k == 81 {
+        return scanOrderCompareTpTypes(st, st.snA.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
+    }
+    if k == 41 {
+        return scanOrderCompareTpTypes(st, st.snD.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
+    }
+    if k == 47 {
+        let _1 = scanOrderCompareTpTypes(st, st.snA.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
+        return scanOrderCompareTpTypes(st, st.snB.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
+    }
+    if k == 50 {
+        let _1 = scanOrderCompareTpTypes(st, st.snA.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
+        let _2 = scanOrderCompareTpTypes(st, st.snB.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
+        return scanOrderCompareTpTypes(st, st.snC.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
+    }
+    return 0
+}
+
+/// Runs Pass 4 (`[E0305]`–`[E0309]`, `[E0314]`–`[E0320]`) type, generic/`where`, label, limit, match, and contract checks.
+func checkTypesContractsSema(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: []
+{
+    var tp = TypeProg { recSids: List.new(), recNodeIdx: List.new(), enumSids: List.new(), enumNodeIdx: List.new(), traitSids: List.new(), implTraitSids: List.new(), implTargetSids: List.new(), ordFnIds: List.new(), ordTpSids: List.new(), inThrows: 0, loopDepth: 0, curRetKind: 0, curRetExtra: -1, curRetNameSid: -1, curEnsHead: -1, suppressUndef: 0 }
+    always {
+        var r1 = tp.recSids
+        let _1 = r1.free()
+        var r2 = tp.recNodeIdx
+        let _2 = r2.free()
+        var r3 = tp.enumSids
+        let _3 = r3.free()
+        var r4 = tp.enumNodeIdx
+        let _4 = r4.free()
+        var r5 = tp.traitSids
+        let _5 = r5.free()
+        var r6 = tp.implTraitSids
+        let _6 = r6.free()
+        var r7 = tp.implTargetSids
+        let _7 = r7.free()
+        var r8 = tp.ordFnIds
+        let _8 = r8.free()
+        var r9 = tp.ordTpSids
+        let _9 = r9.free()
+    }
+    var di: i64 = 0
+    while di < st.declNodes.len() {
+        let dNd = st.declNodes.get(di)
+        let dk = st.snKind.get(dNd)
+        if dk == 22 {
+            let _1 = tp.recSids.add(st.snA.get(dNd))
+            let _2 = tp.recNodeIdx.add(dNd)
+        } else {
+            if dk == 23 {
+                let _1 = tp.enumSids.add(st.snA.get(dNd))
+                let _2 = tp.enumNodeIdx.add(dNd)
+            } else {
+                if dk == 24 {
+                    let _1 = i64ListAddUniqueFlow(edit tp.traitSids, st.snA.get(dNd))
+                } else {
+                    if dk == 25 && st.snA.get(dNd) >= 0 {
+                        let _1 = tp.implTraitSids.add(st.snA.get(dNd))
+                        let _2 = tp.implTargetSids.add(st.snB.get(dNd))
+                    }
+                }
+            }
+        }
+        di = di + 1
+    }
+    // Index generic comparison requirements (`n78`)
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        let meta = st.fnMetaNd.get(fi)
+        if meta >= 0 && (st.fnKind.get(fi) == 1 || st.fnKind.get(fi) == 2) {
+            let aux1 = st.snD.get(meta)
+            let tpH = st.snA.get(aux1)
+            if tpH >= 0 {
+                var pmV: List<i64> = List.new()
+                var pmT: List<i64> = List.new()
+                var outO: List<i64> = List.new()
+                var pm = st.snA.get(meta)
+                while pm >= 0 {
+                    let pt = st.snD.get(pm)
+                    if pt >= 0 && st.snKind.get(pt) == 10 && sidListHasSema(st, tpH, st.snA.get(pt)) {
+                        let _a = pmV.add(st.snC.get(pm))
+                        let _b = pmT.add(st.snA.get(pt))
+                    }
+                    pm = st.snNext.get(pm)
+                }
+                let _sc = scanOrderCompareTpTypes(st, st.fnBodyNd.get(fi), tpH, pmV, pmT, edit outO)
+                var k: i64 = 0
+                while k < outO.len() {
+                    let _1 = tp.ordFnIds.add(fi)
+                    let _2 = tp.ordTpSids.add(outO.get(k))
+                    k = k + 1
+                }
+                let _f1 = pmV.free()
+                let _f2 = pmT.free()
+                let _f3 = outO.free()
+            }
+        }
+        fi = fi + 1
+    }
+    // Check every callable body
+    fi = 0
+    while fi < st.fnKind.len() {
+        let midx = st.fnMod.get(fi)
+        let meta = st.fnMetaNd.get(fi)
+        var te = newTypeEnv()
+        tp.inThrows = 0
+        tp.loopDepth = 0
+        tp.curRetKind = 0
+        tp.curRetExtra = -1
+        tp.curRetNameSid = -1
+        tp.curEnsHead = -1
+        if meta >= 0 {
+            var pm = st.snA.get(meta)
+            while pm >= 0 {
+                let pTy = st.snD.get(pm)
+                let pTv = resolveTypeNodeTypes(st, tp, pTy)
+                var ptSid: i64 = -1
+                if pTy >= 0 && st.snKind.get(pTy) == 10 {
+                    ptSid = st.snA.get(pTy)
+                }
+                let _sv = setVarTypeEnv(edit te, st.snC.get(pm), pTv, ptSid, pTv.arrLen)
+                pm = st.snNext.get(pm)
+            }
+            let rt = st.snB.get(meta)
+            if rt >= 0 {
+                let rtv = resolveTypeNodeTypes(st, tp, rt)
+                tp.curRetKind = rtv.kind
+                tp.curRetExtra = rtv.extraSid
+                if st.snKind.get(rt) == 10 {
+                    tp.curRetNameSid = st.snA.get(rt)
+                }
+            }
+            if st.snC.get(meta) >= 0 {
+                tp.inThrows = 1
+            }
+            let aux1 = st.snD.get(meta)
+            let aux2 = st.snD.get(aux1)
+            tp.curEnsHead = st.snD.get(aux2)
+        }
+        let _cb = checkBlockTypes(edit st, edit tp, midx, st.fnBodyNd.get(fi), edit te)
+        let _fe = freeTypeEnv(edit te)
+        fi = fi + 1
+    }
+    return st.errCount
+}
+
+/// Encodes SI dimension `[L, M, T, I, Theta, A]` + affine flag (`isKnown: 0=unknown, 1=known, 2=affine`, plus frameSid).
+record UnitVal {
+    known: i64
+    l: i64
+    m: i64
+    t: i64
+    cur: i64
+    th: i64
+    ang: i64
+    frameSid: i64
+}
+
+/// Looks up SI unit spec (`known=1/2`, 6 exponents) by unit suffix or type name.
+func lookupUnitSpecSema(u: str) -> UnitVal
+    memory: heap
+    allow: []
+{
+    if strEq(u, "m") || strEq(u, "Meters") || strEq(u, "km") || strEq(u, "Kilometers") || strEq(u, "cm") || strEq(u, "mm") || strEq(u, "Millimeters") {
+        return UnitVal { known: 1, l: 1, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "kg") || strEq(u, "Kilograms") || strEq(u, "g") {
+        return UnitVal { known: 1, l: 0, m: 1, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "s") || strEq(u, "Seconds") || strEq(u, "ms") || strEq(u, "Milliseconds") || strEq(u, "us") || strEq(u, "Microseconds") || strEq(u, "ns") || strEq(u, "Nanoseconds") {
+        return UnitVal { known: 1, l: 0, m: 0, t: 1, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "Hz") || strEq(u, "Hertz") || strEq(u, "kHz") || strEq(u, "MHz") {
+        return UnitVal { known: 1, l: 0, m: 0, t: -1, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "A") || strEq(u, "Amperes") || strEq(u, "mA") {
+        return UnitVal { known: 1, l: 0, m: 0, t: 0, cur: 1, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "K") || strEq(u, "Kelvin") || strEq(u, "DeltaC") || strEq(u, "DeltaCelsius") {
+        return UnitVal { known: 1, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "degC") || strEq(u, "TempC") || strEq(u, "degF") || strEq(u, "TempF") {
+        return UnitVal { known: 2, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "rad") || strEq(u, "Radians") || strEq(u, "deg") || strEq(u, "Degrees") {
+        return UnitVal { known: 1, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 1, frameSid: -1 }
+    }
+    if strEq(u, "mPerS") {
+        return UnitVal { known: 1, l: 1, m: 0, t: -1, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "mPerS2") {
+        return UnitVal { known: 1, l: 1, m: 0, t: -2, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "radPerS") {
+        return UnitVal { known: 1, l: 0, m: 0, t: -1, cur: 0, th: 0, ang: 1, frameSid: -1 }
+    }
+    if strEq(u, "N") || strEq(u, "Newtons") {
+        return UnitVal { known: 1, l: 1, m: 1, t: -2, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "Nm") || strEq(u, "NewtonMeters") || strEq(u, "J") || strEq(u, "Joules") {
+        return UnitVal { known: 1, l: 2, m: 1, t: -2, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "NmPerRad") {
+        return UnitVal { known: 1, l: 2, m: 1, t: -2, cur: 0, th: 0, ang: -1, frameSid: -1 }
+    }
+    if strEq(u, "W") || strEq(u, "Watts") {
+        return UnitVal { known: 1, l: 2, m: 1, t: -3, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if strEq(u, "V") || strEq(u, "Volts") {
+        return UnitVal { known: 1, l: 2, m: 1, t: -3, cur: -1, th: 0, ang: 0, frameSid: -1 }
+    }
+    return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+}
+
+/// Checks if two SI units have equal dimensional exponents.
+func dimsEqualUnit(a: UnitVal, b: UnitVal) -> bool
+    memory: heap
+    allow: []
+{
+    return a.l == b.l && a.m == b.m && a.t == b.t && a.cur == b.cur && a.th == b.th && a.ang == b.ang
+}
+
+/// Resolves unit + spatial frame from AST `TypeExpr` node.
+func resolveTypeUnit(edit st: SemaCtx, tyNd: i64) -> UnitVal
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 || st.snKind.get(tyNd) != 10 {
+        return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    let nmSid = st.snA.get(tyNd)
+    var tb = Text.new()
+    let _1 = appendSidSema(st, nmSid, edit tb)
+    let ns = tb.asStr()
+    var uv = lookupUnitSpecSema(ns)
+    if strEq(ns, "Pose") || strEq(ns, "Vec3") || strEq(ns, "Point3") || strEq(ns, "Transform") || strContains(ns, "Frame") {
+        let g0 = st.snB.get(tyNd)
+        if g0 >= 0 && st.snKind.get(g0) == 10 {
+            uv.frameSid = st.snA.get(g0)
+        } else {
+            if strContains(ns, "Frame") {
+                uv.frameSid = nmSid
+            }
+        }
+    }
+    tb.free()
+    return uv
+}
+
+/// Extracts trailing unit suffix from a numeric literal token string (`10.0.km` -> `km`).
+func extractNumLitUnit(tokStr: str) -> UnitVal
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(tokStr)
+    var lastDot: i64 = -1
+    var i: i64 = 0
+    while i < bs.len() {
+        if bs.get(i) == 46 {
+            lastDot = i
+        }
+        i = i + 1
+    }
+    var uv = UnitVal { known: 1, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    if lastDot >= 0 && lastDot + 1 < bs.len() {
+        let b1 = bs.get(lastDot + 1)
+        if (b1 >= 65 && b1 <= 90) || (b1 >= 97 && b1 <= 122) {
+            var suf = Text.new()
+            var j = lastDot + 1
+            while j < bs.len() {
+                let _a = suf.addByte(bs.get(j))
+                j = j + 1
+            }
+            uv = lookupUnitSpecSema(suf.asStr())
+            suf.free()
+        }
+    }
+    bs.free()
+    return uv
+}
+
+/// Per-scope unit + frame + tensor-shape environment.
+record UnitEnv {
+    vSid: List<i64>
+    uKnown: List<i64>
+    uL: List<i64>
+    uM: List<i64>
+    uT: List<i64>
+    uCur: List<i64>
+    uTh: List<i64>
+    uAng: List<i64>
+    uFrame: List<i64>
+    /// Tensor dimensions `[d0, d1]` (`-1` if not tensor).
+    tD0: List<i64>
+    tD1: List<i64>
+}
+
+/// Creates a blank `UnitEnv`.
+func newUnitEnv() -> UnitEnv
+    memory: heap
+    allow: []
+{
+    return UnitEnv { vSid: List.new(), uKnown: List.new(), uL: List.new(), uM: List.new(), uT: List.new(), uCur: List.new(), uTh: List.new(), uAng: List.new(), uFrame: List.new(), tD0: List.new(), tD1: List.new() }
+}
+
+/// Clones `UnitEnv`.
+func cloneUnitEnv(read src: UnitEnv) -> UnitEnv
+    memory: heap
+    allow: []
+{
+    var dst = newUnitEnv()
+    var i: i64 = 0
+    while i < src.vSid.len() {
+        let _0 = dst.vSid.add(src.vSid.get(i))
+        let _1 = dst.uKnown.add(src.uKnown.get(i))
+        let _2 = dst.uL.add(src.uL.get(i))
+        let _3 = dst.uM.add(src.uM.get(i))
+        let _4 = dst.uT.add(src.uT.get(i))
+        let _5 = dst.uCur.add(src.uCur.get(i))
+        let _6 = dst.uTh.add(src.uTh.get(i))
+        let _7 = dst.uAng.add(src.uAng.get(i))
+        let _8 = dst.uFrame.add(src.uFrame.get(i))
+        let _9 = dst.tD0.add(src.tD0.get(i))
+        let _10 = dst.tD1.add(src.tD1.get(i))
+        i = i + 1
+    }
+    return dst
+}
+
+/// Frees `UnitEnv` lists.
+func freeUnitEnv(edit ue: UnitEnv) -> i64
+    memory: heap
+    allow: []
+{
+    var a0 = ue.vSid
+    let _0 = a0.free()
+    var a1 = ue.uKnown
+    let _1 = a1.free()
+    var a2 = ue.uL
+    let _2 = a2.free()
+    var a3 = ue.uM
+    let _3 = a3.free()
+    var a4 = ue.uT
+    let _4 = a4.free()
+    var a5 = ue.uCur
+    let _5 = a5.free()
+    var a6 = ue.uTh
+    let _6 = a6.free()
+    var a7 = ue.uAng
+    let _7 = a7.free()
+    var a8 = ue.uFrame
+    let _8 = a8.free()
+    var a9 = ue.tD0
+    let _9 = a9.free()
+    var a10 = ue.tD1
+    let _10 = a10.free()
+    return 0
+}
+
+/// Looks up variable index in `ue` or `-1`.
+func findUnitVar(read ue: UnitEnv, sid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < ue.vSid.len() {
+        if ue.vSid.get(i) == sid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Sets unit + tensor shape for `sid` in `ue`.
+func setUnitVar(edit ue: UnitEnv, sid: i64, uv: UnitVal, d0: i64, d1: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let idx = findUnitVar(ue, sid)
+    if idx >= 0 {
+        let _1 = ue.uKnown.set(idx, uv.known)
+        let _2 = ue.uL.set(idx, uv.l)
+        let _3 = ue.uM.set(idx, uv.m)
+        let _4 = ue.uT.set(idx, uv.t)
+        let _5 = ue.uCur.set(idx, uv.cur)
+        let _6 = ue.uTh.set(idx, uv.th)
+        let _7 = ue.uAng.set(idx, uv.ang)
+        let _8 = ue.uFrame.set(idx, uv.frameSid)
+        let _9 = ue.tD0.set(idx, d0)
+        let _10 = ue.tD1.set(idx, d1)
+        return idx
+    }
+    let _0 = ue.vSid.add(sid)
+    let _1 = ue.uKnown.add(uv.known)
+    let _2 = ue.uL.add(uv.l)
+    let _3 = ue.uM.add(uv.m)
+    let _4 = ue.uT.add(uv.t)
+    let _5 = ue.uCur.add(uv.cur)
+    let _6 = ue.uTh.add(uv.th)
+    let _7 = ue.uAng.add(uv.ang)
+    let _8 = ue.uFrame.add(uv.frameSid)
+    let _9 = ue.tD0.add(d0)
+    let _10 = ue.tD1.add(d1)
+    return ue.vSid.len() - 1
+}
+
+/// Checks compatibility between expected unit `exp` and actual `act` at calls/assignments/returns (`E0310`/`E0311`/`E0313`).
+func checkUnitCompat(edit st: SemaCtx, modIdx: i64, ln: i64, cl: i64, exp: UnitVal, act: UnitVal) -> i64
+    memory: heap
+    allow: []
+{
+    if exp.frameSid >= 0 && act.frameSid >= 0 && exp.frameSid != act.frameSid {
+        let _pe = pushErrorSema(edit st, "E0313", modIdx, ln, cl, "spatial reference frame mismatch")
+    }
+    if exp.known == 0 || act.known == 0 {
+        return 0
+    }
+    if exp.known != act.known {
+        let _pe = pushErrorSema(edit st, "E0311", modIdx, ln, cl, "cannot mix affine temperature point (`degC`/`TempC`) with linear `Kelvin`/`DeltaC`")
+        return 0
+    }
+    if !dimsEqualUnit(exp, act) {
+        let _pe = pushErrorSema(edit st, "E0310", modIdx, ln, cl, "physical SI unit dimension mismatch")
+    }
+    return 0
+}
+
+/// Extracts `[d0, d1]` shape from `Tensor<Dtype, [d0, d1]>` AST node.
+func extractTensorShapeSema(read st: SemaCtx, tyNd: i64, edit d0Out: i64, edit d1Out: i64) -> i64
+    memory: heap
+    allow: []
+{
+    d0Out = -1
+    d1Out = -1
+    if tyNd < 0 || st.snKind.get(tyNd) != 10 || !sidEqStrSema(st, st.snA.get(tyNd), "Tensor") {
+        return 0
+    }
+    var ga = st.snB.get(tyNd)
+    while ga >= 0 {
+        if st.snKind.get(ga) == 15 {
+            var dm = st.snA.get(ga)
+            if dm >= 0 {
+                let d0Sid = st.snA.get(dm)
+                var dtb = Text.new()
+                let _a = appendSidSema(st, d0Sid, edit dtb)
+                let _bs = Bytes.new()
+                _bs.addStr(dtb.asStr())
+                dtb.free()
+                var v0: i64 = 0
+                var ok = _bs.len() > 0
+                var k: i64 = 0
+                while k < _bs.len() {
+                    if _bs.get(k) < 48 || _bs.get(k) > 57 {
+                        ok = false
+                    } else {
+                        v0 = v0 * 10 + (_bs.get(k) - 48)
+                    }
+                    k = k + 1
+                }
+                _bs.free()
+                if ok {
+                    d0Out = v0
+                }
+                let dm1 = st.snNext.get(dm)
+                if dm1 >= 0 {
+                    var dtb1 = Text.new()
+                    let _b = appendSidSema(st, st.snA.get(dm1), edit dtb1)
+                    let bs1 = Bytes.new()
+                    bs1.addStr(dtb1.asStr())
+                    dtb1.free()
+                    var v1: i64 = 0
+                    var ok1 = bs1.len() > 0
+                    var k1: i64 = 0
+                    while k1 < bs1.len() {
+                        if bs1.get(k1) < 48 || bs1.get(k1) > 57 {
+                            ok1 = false
+                        } else {
+                            v1 = v1 * 10 + (bs1.get(k1) - 48)
+                        }
+                        k1 = k1 + 1
+                    }
+                    bs1.free()
+                    if ok1 {
+                        d1Out = v1
+                    }
+                }
+            }
+            return 1
+        }
+        ga = st.snNext.get(ga)
+    }
+    return 0
+}
+
+/// Evaluates SI unit/frame dimension AND checks call-site units/tensors (`[E0310]`–`[E0313]`) on expression `nd`.
+func evalExprUnitTensor(edit st: SemaCtx, modIdx: i64, nd: i64, edit ue: UnitEnv, edit td0: i64, edit td1: i64) -> UnitVal
+    memory: heap
+    allow: []
+{
+    td0 = -1
+    td1 = -1
+    if nd < 0 {
+        return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    let k = st.snKind.get(nd)
+    let ln = st.snLine.get(nd)
+    let cl = st.snCol.get(nd)
+    if k == 61 {
+        var ntb = Text.new()
+        let _1 = appendSidSema(st, st.snA.get(nd), edit ntb)
+        let uv = extractNumLitUnit(ntb.asStr())
+        ntb.free()
+        return uv
+    }
+    if k == 62 || k == 63 {
+        return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if k == 60 {
+        let vi = findUnitVar(ue, st.snA.get(nd))
+        if vi >= 0 {
+            td0 = ue.tD0.get(vi)
+            td1 = ue.tD1.get(vi)
+            return UnitVal { known: ue.uKnown.get(vi), l: ue.uL.get(vi), m: ue.uM.get(vi), t: ue.uT.get(vi), cur: ue.uCur.get(vi), th: ue.uTh.get(vi), ang: ue.uAng.get(vi), frameSid: ue.uFrame.get(vi) }
+        }
+        return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+    }
+    if k == 66 || k == 73 || k == 74 || k == 81 {
+        var inNd = st.snA.get(nd)
+        if k == 66 || k == 73 {
+            inNd = st.snB.get(nd)
+        }
+        let u = evalExprUnitTensor(edit st, modIdx, inNd, edit ue, edit td0, edit td1)
+        if k == 66 && st.snA.get(nd) == 0 && u.known == 2 {
+            let _pe = pushErrorSema(edit st, "E0311", modIdx, ln, cl, "cannot negate an affine temperature point")
+        }
+        return u
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        var ld0: i64 = -1
+        var ld1: i64 = -1
+        var rd0: i64 = -1
+        var rd1: i64 = -1
+        let lu = evalExprUnitTensor(edit st, modIdx, st.snB.get(nd), edit ue, edit ld0, edit ld1)
+        let ru = evalExprUnitTensor(edit st, modIdx, st.snC.get(nd), edit ue, edit rd0, edit rd1)
+        if lu.frameSid >= 0 && ru.frameSid >= 0 && lu.frameSid != ru.frameSid {
+            let _pe = pushErrorSema(edit st, "E0313", modIdx, ln, cl, "spatial reference frame mismatch in binary expression")
+        }
+        if op == 1 || op == 2 {
+            if lu.known == 2 || ru.known == 2 {
+                if op == 1 && lu.known == 2 && ru.known == 2 {
+                    let _pe = pushErrorSema(edit st, "E0311", modIdx, ln, cl, "cannot add two affine temperature points (`TempC + TempC`)")
+                    return lu
+                }
+                if op == 2 && lu.known == 2 && ru.known == 2 {
+                    return UnitVal { known: 1, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
+                }
+                if lu.known != 0 && ru.known != 0 && dimsEqualUnit(lu, ru) {
+                    return UnitVal { known: 2, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
+                }
+            }
+            if lu.known != 0 && ru.known != 0 && !dimsEqualUnit(lu, ru) {
+                let _pe = pushErrorSema(edit st, "E0310", modIdx, ln, cl, "cannot add/subtract incompatible physical SI units")
+            }
+            if lu.known != 0 {
+                return lu
+            }
+            return ru
+        }
+        if op == 3 || op == 4 {
+            if lu.known == 2 || ru.known == 2 {
+                let _pe = pushErrorSema(edit st, "E0311", modIdx, ln, cl, "cannot multiply or divide affine temperature point (`degC`/`TempC`)")
+            }
+            if lu.known != 0 && ru.known != 0 {
+                if op == 3 {
+                    return UnitVal { known: 1, l: lu.l + ru.l, m: lu.m + ru.m, t: lu.t + ru.t, cur: lu.cur + ru.cur, th: lu.th + ru.th, ang: lu.ang + ru.ang, frameSid: lu.frameSid }
+                }
+                return UnitVal { known: 1, l: lu.l - ru.l, m: lu.m - ru.m, t: lu.t - ru.t, cur: lu.cur - ru.cur, th: lu.th - ru.th, ang: lu.ang - ru.ang, frameSid: lu.frameSid }
+            }
+            return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+        }
+        if op >= 6 && op <= 11 {
+            if lu.known != 0 && ru.known != 0 {
+                let _ck = checkUnitCompat(edit st, modIdx, ln, cl, lu, ru)
+            }
+            return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+        }
+        return lu
+    }
+    if k == 70 || k == 75 || k == 76 {
+        var rd0: i64 = -1
+        var rd1: i64 = -1
+        let lu = evalExprUnitTensor(edit st, modIdx, st.snA.get(nd), edit ue, edit td0, edit td1)
+        let _ru = evalExprUnitTensor(edit st, modIdx, st.snB.get(nd), edit ue, edit rd0, edit rd1)
+        return lu
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        if callee >= 0 && st.snKind.get(callee) == 60 && sidEqStrSema(st, st.snA.get(callee), "matmul") {
+            let a0 = st.snB.get(nd)
+            var a1: i64 = -1
+            if a0 >= 0 {
+                a1 = st.snNext.get(a0)
+            }
+            if a0 >= 0 && a1 >= 0 {
+                var l0: i64 = -1
+                var l1: i64 = -1
+                var r0: i64 = -1
+                var r1: i64 = -1
+                let _u0 = evalExprUnitTensor(edit st, modIdx, st.snB.get(a0), edit ue, edit l0, edit l1)
+                let _u1 = evalExprUnitTensor(edit st, modIdx, st.snB.get(a1), edit ue, edit r0, edit r1)
+                if l1 >= 0 && r0 >= 0 && l1 != r0 {
+                    let _pe = pushErrorSema(edit st, "E0312", modIdx, ln, cl, "tensor `matmul` inner dimensions must match")
+                }
+                td0 = l0
+                td1 = r1
+                return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+            }
+        }
+        if callee >= 0 && st.snKind.get(callee) == 60 && (sidEqStrSema(st, st.snA.get(callee), "toKelvin") || sidEqStrSema(st, st.snA.get(callee), "toCelsius")) {
+            let a0 = st.snB.get(nd)
+            if a0 >= 0 {
+                var d0x: i64 = -1
+                var d1x: i64 = -1
+                let _u0 = evalExprUnitTensor(edit st, modIdx, st.snB.get(a0), edit ue, edit d0x, edit d1x)
+            }
+            if sidEqStrSema(st, st.snA.get(callee), "toCelsius") {
+                return UnitVal { known: 2, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
+            }
+            return UnitVal { known: 1, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
+        }
+        let resolvedIds = resolveCalleeIdsSema(edit st, modIdx, callee)
+        var retU = UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+        var pHead: i64 = -1
+        if resolvedIds >= 0 {
+            let cid = st.snA.get(resolvedIds)
+            let meta = st.fnMetaNd.get(cid)
+            if meta >= 0 {
+                pHead = st.snA.get(meta)
+                if st.fnKind.get(cid) == 2 && pHead >= 0 && sidEqStrSema(st, st.snC.get(pHead), "self") {
+                    pHead = st.snNext.get(pHead)
+                }
+                let rt = st.snB.get(meta)
+                retU = resolveTypeUnit(edit st, rt)
+                let _ts = extractTensorShapeSema(st, rt, edit td0, edit td1)
+            }
+        }
+        var arg = st.snB.get(nd)
+        var pm = pHead
+        while arg >= 0 {
+            var ad0: i64 = -1
+            var ad1: i64 = -1
+            let av = st.snB.get(arg)
+            let au = evalExprUnitTensor(edit st, modIdx, av, edit ue, edit ad0, edit ad1)
+            if pm >= 0 {
+                let pTy = st.snD.get(pm)
+                let pu = resolveTypeUnit(edit st, pTy)
+                let _ck = checkUnitCompat(edit st, modIdx, st.snLine.get(av), st.snCol.get(av), pu, au)
+                var pd0: i64 = -1
+                var pd1: i64 = -1
+                if extractTensorShapeSema(st, pTy, edit pd0, edit pd1) != 0 && pd0 >= 0 && ad0 >= 0 {
+                    if pd0 != ad0 || (pd1 >= 0 && ad1 >= 0 && pd1 != ad1) {
+                        let _pe = pushErrorSema(edit st, "E0312", modIdx, st.snLine.get(av), st.snCol.get(av), "tensor shape mismatch at function call")
+                    }
+                }
+                pm = st.snNext.get(pm)
+            }
+            arg = st.snNext.get(arg)
+        }
+        return retU
+    }
+    if k == 68 {
+        var d0x: i64 = -1
+        var d1x: i64 = -1
+        return evalExprUnitTensor(edit st, modIdx, st.snA.get(nd), edit ue, edit d0x, edit d1x)
+    }
+    return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+}
+
+/// Checks SI units, frames, and tensor shapes inside block `blkNd`.
+func checkBlockUnitTensor(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit ue: UnitEnv, retUnit: UnitVal, retD0: i64, retD1: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let sk = st.snKind.get(s)
+        if sk == 41 {
+            let nmSid = st.snA.get(s)
+            let tyNd = st.snC.get(s)
+            let val = st.snD.get(s)
+            var vd0: i64 = -1
+            var vd1: i64 = -1
+            let vu = evalExprUnitTensor(edit st, modIdx, val, edit ue, edit vd0, edit vd1)
+            var finU = vu
+            var finD0 = vd0
+            var finD1 = vd1
+            if tyNd >= 0 {
+                let tu = resolveTypeUnit(edit st, tyNd)
+                let _ck = checkUnitCompat(edit st, modIdx, st.snLine.get(val), st.snCol.get(val), tu, vu)
+                if tu.known != 0 || tu.frameSid >= 0 {
+                    finU = tu
+                }
+                var ed0: i64 = -1
+                var ed1: i64 = -1
+                if extractTensorShapeSema(st, tyNd, edit ed0, edit ed1) != 0 {
+                    if ed0 >= 0 && vd0 >= 0 && (ed0 != vd0 || (ed1 >= 0 && vd1 >= 0 && ed1 != vd1)) {
+                        let _pe = pushErrorSema(edit st, "E0312", modIdx, st.snLine.get(val), st.snCol.get(val), "tensor shape mismatch in `let` binding")
+                    }
+                    finD0 = ed0
+                    finD1 = ed1
+                }
+            }
+            let _sv = setUnitVar(edit ue, nmSid, finU, finD0, finD1)
+        } else {
+            if sk == 42 || sk == 43 {
+                var d0: i64 = -1
+                var d1: i64 = -1
+                var d0b: i64 = -1
+                var d1b: i64 = -1
+                let lu = evalExprUnitTensor(edit st, modIdx, st.snA.get(s), edit ue, edit d0, edit d1)
+                let ru = evalExprUnitTensor(edit st, modIdx, st.snB.get(s), edit ue, edit d0b, edit d1b)
+                if sk == 42 {
+                    let _ck = checkUnitCompat(edit st, modIdx, st.snLine.get(s), st.snCol.get(s), lu, ru)
+                }
+            } else {
+                if sk == 44 {
+                    let v = st.snA.get(s)
+                    if v >= 0 {
+                        var vd0: i64 = -1
+                        var vd1: i64 = -1
+                        let vu = evalExprUnitTensor(edit st, modIdx, v, edit ue, edit vd0, edit vd1)
+                        let _ck = checkUnitCompat(edit st, modIdx, st.snLine.get(v), st.snCol.get(v), retUnit, vu)
+                        if retD0 >= 0 && vd0 >= 0 && (retD0 != vd0 || (retD1 >= 0 && vd1 >= 0 && retD1 != vd1)) {
+                            let _pe = pushErrorSema(edit st, "E0312", modIdx, st.snLine.get(v), st.snCol.get(v), "returned tensor shape mismatches function signature")
+                        }
+                    }
+                } else {
+                    if sk == 45 || sk == 46 || sk == 47 {
+                        var sub = cloneUnitEnv(ue)
+                        var blk = st.snB.get(s)
+                        if sk == 45 {
+                            blk = st.snD.get(s)
+                        } else {
+                            if sk == 46 {
+                                blk = st.snC.get(s)
+                            }
+                        }
+                        let _cb = checkBlockUnitTensor(edit st, modIdx, blk, edit sub, retUnit, retD0, retD1)
+                        let _fs = freeUnitEnv(edit sub)
+                    } else {
+                        if sk == 50 || sk == 51 {
+                            var tb = st.snB.get(s)
+                            var eb = st.snC.get(s)
+                            if sk == 51 {
+                                tb = st.snC.get(s)
+                                eb = st.snD.get(s)
+                            }
+                            var subT = cloneUnitEnv(ue)
+                            let _ct = checkBlockUnitTensor(edit st, modIdx, tb, edit subT, retUnit, retD0, retD1)
+                            let _ft = freeUnitEnv(edit subT)
+                            var subE = cloneUnitEnv(ue)
+                            let _ce = checkBlockUnitTensor(edit st, modIdx, eb, edit subE, retUnit, retD0, retD1)
+                            let _fe = freeUnitEnv(edit subE)
+                        } else {
+                            if sk == 52 || sk == 53 || sk == 40 {
+                                var blk = st.snB.get(s)
+                                if sk == 52 {
+                                    blk = st.snC.get(s)
+                                } else {
+                                    if sk == 40 {
+                                        blk = s
+                                    }
+                                }
+                                var sub = cloneUnitEnv(ue)
+                                let _cb = checkBlockUnitTensor(edit st, modIdx, blk, edit sub, retUnit, retD0, retD1)
+                                let _fs = freeUnitEnv(edit sub)
+                            } else {
+                                if sk == 54 {
+                                    var d0: i64 = -1
+                                    var d1: i64 = -1
+                                    let _e = evalExprUnitTensor(edit st, modIdx, st.snA.get(s), edit ue, edit d0, edit d1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Runs Pass 5 & 6 (`[E0310]`–`[E0313]` SI units, affine temperatures, frames, and tensor shapes) across `st`.
+func checkUnitsAndTensorsSema(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: []
+{
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        let midx = st.fnMod.get(fi)
+        let meta = st.fnMetaNd.get(fi)
+        var ue = newUnitEnv()
+        var retU = UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
+        var retD0: i64 = -1
+        var retD1: i64 = -1
+        if meta >= 0 {
+            var pm = st.snA.get(meta)
+            while pm >= 0 {
+                let pTy = st.snD.get(pm)
+                let pu = resolveTypeUnit(edit st, pTy)
+                var pd0: i64 = -1
+                var pd1: i64 = -1
+                let _ts = extractTensorShapeSema(st, pTy, edit pd0, edit pd1)
+                let _sv = setUnitVar(edit ue, st.snC.get(pm), pu, pd0, pd1)
+                pm = st.snNext.get(pm)
+            }
+            let rt = st.snB.get(meta)
+            retU = resolveTypeUnit(edit st, rt)
+            let _rts = extractTensorShapeSema(st, rt, edit retD0, edit retD1)
+            let aux1 = st.snD.get(meta)
+            let aux2 = st.snD.get(aux1)
+            let evNd = st.snB.get(aux2)
+            if evNd >= 0 && st.fnKind.get(fi) == 0 {
+                var d0: i64 = -1
+                var d1: i64 = -1
+                let evU = evalExprUnitTensor(edit st, midx, evNd, edit ue, edit d0, edit d1)
+                let timeExp = UnitVal { known: 1, l: 0, m: 0, t: 1, cur: 0, th: 0, ang: 0, frameSid: -1 }
+                if evU.known == 1 && !dimsEqualUnit(evU, timeExp) {
+                    let _pe = pushErrorSema(edit st, "E0310", midx, st.snLine.get(evNd), st.snCol.get(evNd), "`every:` deadline must have Time dimension")
+                }
+            }
+        }
+        let _cb = checkBlockUnitTensor(edit st, midx, st.fnBodyNd.get(fi), edit ue, retU, retD0, retD1)
+        let _fu = freeUnitEnv(edit ue)
+        fi = fi + 1
+    }
+    return st.errCount
+}

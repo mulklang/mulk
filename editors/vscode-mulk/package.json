@@ -1,11 +1,20 @@
 {
   "name": "mulk-lang",
   "displayName": "Mulk Programming Language",
-  "description": "Official super-intelligent Mulk (.mlk) IDE support: mulk-lsp (context-aware completions, signatureHelp, inlay hints, codeLens, hover, references, rename, quick fixes, folding, semantic tokens, workspace symbols), Own<T>/containers/temps, TLS 1.3 mulk serve, LLVM IR, Docker & MulkDbg DAP",
-  "version": "0.4.0",
+  "description": "Official super-intelligent Mulk (.mlk) IDE support: mulk-lsp (context-aware completions, signatureHelp, inlay hints, codeLens, hover, references, rename, quick fixes, folding, semantic tokens, workspace symbols), Real-Time WCET & @mmio, Own<T>/containers/temps, PQ TLS 1.3 mulk serve, LLVM/WASI-P3/Freestanding builds, Docker & MulkDbg DAP",
+  "version": "0.5.0",
   "publisher": "mulklang",
   "license": "Apache-2.0 OR MIT",
   "icon": "icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mulklang/mulk.git"
+  },
+  "homepage": "https://github.com/mulklang/mulk/tree/master/editors/vscode-mulk",
+  "bugs": {
+    "url": "https://github.com/mulklang/mulk/issues"
+  },
+  "qna": "marketplace",
   "galleryBanner": {
     "color": "#0B1020",
     "theme": "dark"
@@ -36,7 +45,12 @@
     "io_uring",
     "ownership",
     "containers",
-    "llvm"
+    "llvm",
+    "wasi",
+    "riscv",
+    "freestanding",
+    "sbom",
+    "tree-sitter"
   ],
   "engines": {
     "vscode": "^1.85.0"
@@ -63,12 +77,19 @@
     "onCommand:mulk.webServe",
     "onCommand:mulk.webServeTls",
     "onCommand:mulk.buildLlvm",
+    "onCommand:mulk.buildRelease",
+    "onCommand:mulk.buildFreestanding",
+    "onCommand:mulk.buildWasi",
+    "onCommand:mulk.profileFile",
+    "onCommand:mulk.docPreview",
+    "onCommand:mulk.docCheck",
     "onCommand:mulk.dockerGen",
     "onCommand:mulk.fmtCheckFile",
     "onCommand:mulk.auditFile",
     "onCommand:mulk.doctor",
     "onCommand:mulk.ciExamples",
-    "onCommand:mulk.restartLsp"
+    "onCommand:mulk.restartLsp",
+    "onCommand:mulk.installGuide"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -150,6 +171,31 @@
         "title": "Mulk: Build & Emit LLVM IR (--emit-llvm)"
       },
       {
+        "command": "mulk.buildRelease",
+        "title": "Mulk: Build Release + Multi-BOM (mulk build --release)"
+      },
+      {
+        "command": "mulk.buildFreestanding",
+        "title": "Mulk: Build Freestanding HAL Image (--profile=freestanding)"
+      },
+      {
+        "command": "mulk.buildWasi",
+        "title": "Mulk: Build WASI Preview 3 Module (--emit-wasm --target=wasm32-wasip3)"
+      },
+      {
+        "command": "mulk.profileFile",
+        "title": "Mulk: Profile WCET & Latency (mulk profile)",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "mulk.docPreview",
+        "title": "Mulk: Generate API Docs (mulk doc)"
+      },
+      {
+        "command": "mulk.docCheck",
+        "title": "Mulk: Verify Docstrings & Examples (mulk doc --check)"
+      },
+      {
         "command": "mulk.dockerGen",
         "title": "Mulk: Generate Dockerfile & Compose (mulk docker)"
       },
@@ -172,6 +218,10 @@
       {
         "command": "mulk.restartLsp",
         "title": "Mulk: Restart Language Server (mulk-lsp)"
+      },
+      {
+        "command": "mulk.installGuide",
+        "title": "Mulk: Toolchain Installation Guide"
       }
     ],
     "breakpoints": [

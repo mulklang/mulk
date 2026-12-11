@@ -47,11 +47,36 @@ pub fn analyze_program_for_target_with_wcets(
     c_symbols: &[String],
     c_wcets: &HashMap<String, u64>,
 ) -> (SemaResult, Option<u64>, &'static str) {
+    let empty_protos = HashMap::new();
+    analyze_program_for_target_with_c_info(
+        module,
+        imported,
+        target,
+        c_symbols,
+        c_wcets,
+        &empty_protos,
+    )
+}
+
+pub fn analyze_program_for_target_with_c_info(
+    module: &Module,
+    imported: &[Module],
+    target: Option<&str>,
+    c_symbols: &[String],
+    c_wcets: &HashMap<String, u64>,
+    c_ret_types: &HashMap<String, Option<CProtoRetType>>,
+) -> (SemaResult, Option<u64>, &'static str) {
     let mut diagnostics = Vec::new();
     check_capabilities_program(module, imported, c_symbols, &mut diagnostics);
     let trusted_declassifiers = check_secret_taint_program(module, imported, &mut diagnostics);
     ownership::check_ownership_program(module, imported, &mut diagnostics);
-    checks::check_program_contracts_and_safety(module, imported, c_symbols, &mut diagnostics);
+    checks::check_program_contracts_and_safety_with_c_protos(
+        module,
+        imported,
+        c_symbols,
+        c_ret_types,
+        &mut diagnostics,
+    );
     units::check_units_program(module, imported, &mut diagnostics);
     tensor::check_tensors(module, &mut diagnostics);
     let wcet_ns = realtime::check_realtime_program_with_ffi_for_target(

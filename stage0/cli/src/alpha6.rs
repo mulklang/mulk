@@ -817,6 +817,7 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
     let s2_c = tmp_dir.join("stage2.c");
     let s3_c = tmp_dir.join("stage3.c");
     let s2_bin = tmp_dir.join("mulkc_stage2");
+    let s3_bin = tmp_dir.join("mulkc_stage3");
 
     let r1 = Command::new(&s1_bin)
         .env("MULK_STAGE1_IN", &compiler_entry)
@@ -824,16 +825,21 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
         .output();
     let Ok(out1) = r1 else { return ExitCode::FAILURE };
     if !out1.status.success() {
-        eprintln!("error: stage1 failed on compiler/main.mlk: {}", String::from_utf8_lossy(&out1.stdout));
+        eprintln!(
+            "error: stage1 failed on compiler/main.mlk: stdout={} stderr={}",
+            String::from_utf8_lossy(&out1.stdout),
+            String::from_utf8_lossy(&out1.stderr)
+        );
         return ExitCode::FAILURE;
     }
 
     let cc = if Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
     let compile_s2 = Command::new(cc)
-        .args(["-std=c17", "-O2", "-I.", "-Wall", "-Wextra", "-lpthread"])
+        .args(["-std=c17", "-fwrapv", "-O2", "-I.", "-Istd", "-Wall", "-Wextra", "-Werror"])
         .arg(&s2_c)
         .arg("-o")
         .arg(&s2_bin)
+        .args(["-lm", "-lpthread"])
         .status();
     if !compile_s2.is_ok_and(|s| s.success()) {
         eprintln!("error: failed compiling stage2.c");
@@ -850,6 +856,18 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
         eprintln!("error: stage2 failed on compiler/main.mlk");
         return ExitCode::FAILURE;
     }
+    let compile_s3 = Command::new(cc)
+        .args(["-std=c17", "-fwrapv", "-O2", "-I.", "-Istd", "-Wall", "-Wextra", "-Werror"])
+        .arg(&s3_c)
+        .arg("-o")
+        .arg(&s3_bin)
+        .args(["-lm", "-lpthread"])
+        .status();
+    let s3_ok = compile_s3.is_ok_and(|s| s.success())
+        && Command::new(&s3_bin)
+            .arg("--version")
+            .status()
+            .is_ok_and(|s| s.success());
 
     // Differential test Stage-1 Mulk lexer/parser against stage0 across canonical files
     let diff_files = [
@@ -861,18 +879,84 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
     ];
     let mut diff_total = 0usize;
     let mut diff_passed = 0usize;
-    for df in &diff_files {
-        if !Path::new(df).is_file() {
-            continue;
+    let toks_tmp = tmp_dir.join("s1_toks.txt");
+    let stage0_tok_tag_id = |k: &mulk_lexer::TokenKind| -> u8 {
+        use mulk_lexer::TokenKind as TK;
+        match k {
+            TK::Eof => 0,
+            TK::Keyword(_) => 1,
+            TK::Ident(_) => 2,
+            TK::Int { .. } => 3,
+            TK::Float { .. } => 4,
+            TK::String(_) => 5,
+            TK::LBrace => 6,
+            TK::RBrace => 7,
+            TK::LParen => 8,
+            TK::RParen => 9,
+            TK::LBracket => 10,
+            TK::RBracket => 11,
+            TK::Dot => 12,
+            TK::DotDot => 13,
+            TK::DotDotLt => 14,
+            TK::DotDotEq => 15,
+            TK::Comma => 16,
+            TK::Colon => 17,
+            TK::Semicolon => 18,
+            TK::At => 19,
+            TK::Question => 20,
+            TK::QuestionDot => 21,
+            TK::QuestionQuestion => 22,
+            TK::Arrow => 23,
+            TK::FatArrow => 24,
+            TK::Plus => 25,
+            TK::Minus => 26,
+            TK::Star => 27,
+            TK::Slash => 28,
+            TK::Percent => 29,
+            TK::Eq => 30,
+            TK::EqEq => 31,
+            TK::Bang => 32,
+            TK::BangEq => 33,
+            TK::Lt => 34,
+            TK::LtEq => 35,
+            TK::Gt => 36,
+            TK::GtEq => 37,
+            TK::AmpAmp => 38,
+            TK::PipePipe => 39,
         }
-        diff_total += 1;
-        let Ok(src) = fs::read_to_string(df) else { continue };
-        let sfile = mulk_ast::SourceFile::new(0, *df, src);
+    };
+    let verify_file_lex_parity = |path_str: &str| -> (bool, usize, usize) {
+        let Ok(src) = fs::read_to_string(path_str) else {
+            return (false, 0, 0);
+        };
+        let sfile = mulk_ast::SourceFile::new(0, path_str, src);
         let stage0_lex = mulk_lexer::tokenize(&sfile);
+        if !stage0_lex.diagnostics.is_empty() {
+            return (true, 0, 0);
+        }
+        let s0_non_eof = stage0_lex.tokens.len().saturating_sub(1);
         let stage0_parsed = mulk_parser::parse_tokens(&stage0_lex.tokens);
         let s0_decls = stage0_parsed.module.items.len();
 
-        if let Ok(d_out) = Command::new(&s1_bin).env("MULK_STAGE1_IN", df).output() {
+        let mut expected_toks = String::with_capacity(stage0_lex.tokens.len() * 18);
+        for tok in &stage0_lex.tokens {
+            use std::fmt::Write;
+            let _ = writeln!(
+                expected_toks,
+                "{}:{}:{}:{}:{}",
+                stage0_tok_tag_id(&tok.kind),
+                tok.span.offset,
+                tok.span.line,
+                tok.span.col,
+                tok.span.len
+            );
+        }
+
+        if let Ok(d_out) = Command::new(&s1_bin)
+            .env("MULK_STAGE1_IN", path_str)
+            .env("MULK_STAGE1_TOKS", &toks_tmp)
+            .output()
+        {
             if d_out.status.success() {
                 let txt = String::from_utf8_lossy(&d_out.stdout);
                 let nums: Vec<usize> = txt
@@ -880,49 +964,584 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
                     .filter_map(|l| l.strip_prefix("[console] "))
                     .filter_map(|v| v.trim().parse::<usize>().ok())
                     .collect();
-                if nums.len() >= 3 && nums[1] > 0 && nums[2] == s0_decls {
-                    diff_passed += 1;
+                let got_toks = fs::read_to_string(&toks_tmp).unwrap_or_default();
+                let matched = nums.len() >= 3
+                    && nums[1] == s0_non_eof
+                    && nums[2] == s0_decls
+                    && got_toks == expected_toks;
+                return (matched, s0_non_eof, s0_decls);
+            }
+        }
+        (false, s0_non_eof, s0_decls)
+    };
+    for df in &diff_files {
+        if !Path::new(df).is_file() {
+            continue;
+        }
+        diff_total += 1;
+        let (ok, _, _) = verify_file_lex_parity(df);
+        if ok {
+            diff_passed += 1;
+        }
+    }
+    let mut corpus_files: Vec<PathBuf> = Vec::new();
+    for root_dir in ["std", "compiler", "tests", "examples"] {
+        let p = Path::new(root_dir);
+        if p.is_dir() {
+            crate::collect_mlk_recursive(p, &mut corpus_files);
+        }
+    }
+    corpus_files.sort();
+    let ast_tmp = tmp_dir.join("s1_ast.txt");
+    let fmt_tmp = tmp_dir.join("s1_fmt.mlk");
+    let mut lex_corpus_total = 0usize;
+    let mut lex_corpus_passed = 0usize;
+    let mut parse_corpus_total = 0usize;
+    let mut parse_corpus_passed = 0usize;
+    let mut fmt_corpus_total = 0usize;
+    let mut fmt_corpus_passed = 0usize;
+    for cf in &corpus_files {
+        let pstr = cf.to_string_lossy();
+        let Ok(src) = fs::read_to_string(cf) else { continue };
+        let sfile = mulk_ast::SourceFile::new(0, pstr.as_ref(), src);
+        let stage0_lex = mulk_lexer::tokenize(&sfile);
+        if !stage0_lex.diagnostics.is_empty() {
+            continue;
+        }
+        let mut expected_toks = String::with_capacity(stage0_lex.tokens.len() * 18);
+        for tok in &stage0_lex.tokens {
+            use std::fmt::Write;
+            let _ = writeln!(
+                expected_toks,
+                "{}:{}:{}:{}:{}",
+                stage0_tok_tag_id(&tok.kind),
+                tok.span.offset,
+                tok.span.line,
+                tok.span.col,
+                tok.span.len
+            );
+        }
+        let stage0_parsed = mulk_parser::parse_tokens(&stage0_lex.tokens);
+        let check_ast = stage0_parsed.diagnostics.is_empty();
+        let mut expected_ast = String::new();
+        if check_ast {
+            use std::fmt::Write;
+            fn count_expr_metrics(
+                e: &mulk_ast::Expr,
+                total_stmts: &mut usize,
+                matches_cnt: &mut usize,
+                arms_cnt: &mut usize,
+                closures_cnt: &mut usize,
+            ) {
+                use mulk_ast::ExprKind as EK;
+                match &e.kind {
+                    EK::List(items) => {
+                        for it in items {
+                            count_expr_metrics(it, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                    }
+                    EK::RecordLit { fields, .. } => {
+                        for (_, v) in fields {
+                            count_expr_metrics(v, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                    }
+                    EK::Unary { expr, .. }
+                    | EK::Member { target: expr, .. }
+                    | EK::OptionalChain { target: expr, .. }
+                    | EK::Ownership { expr, .. }
+                    | EK::Secret(expr)
+                    | EK::Paren(expr) => {
+                        count_expr_metrics(expr, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                    }
+                    EK::Binary { left, right, .. }
+                    | EK::OrFail { expr: left, err: right }
+                    | EK::Index { target: left, index: right }
+                    | EK::Latest { expr: left, fallback: right }
+                    | EK::Coalesce { opt: left, fallback: right } => {
+                        count_expr_metrics(left, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        count_expr_metrics(right, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                    }
+                    EK::Call { callee, args } => {
+                        count_expr_metrics(callee, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        for a in args {
+                            count_expr_metrics(&a.value, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                    }
+                    EK::Match { subject, arms } => {
+                        *matches_cnt += 1;
+                        *arms_cnt += arms.len();
+                        count_expr_metrics(subject, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        for arm in arms {
+                            count_expr_metrics(&arm.body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                    }
+                    EK::Closure { body, .. } => {
+                        *closures_cnt += 1;
+                        count_block_metrics(body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                    }
+                    EK::Block(b) => {
+                        count_block_metrics(b, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                    }
+                    EK::Ident(_)
+                    | EK::Int { .. }
+                    | EK::Float { .. }
+                    | EK::Bool(_)
+                    | EK::String(_)
+                    | EK::LeadingDot(_) => {}
+                }
+            }
+            fn count_block_metrics(
+                b: &mulk_ast::Block,
+                total_stmts: &mut usize,
+                matches_cnt: &mut usize,
+                arms_cnt: &mut usize,
+                closures_cnt: &mut usize,
+            ) {
+                for s in &b.stmts {
+                    *total_stmts += 1;
+                    match s {
+                        mulk_ast::Stmt::Let { value, .. } => {
+                            count_expr_metrics(value, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                        mulk_ast::Stmt::Assign { target, value, .. }
+                        | mulk_ast::Stmt::Send { value: target, target: value, .. } => {
+                            count_expr_metrics(target, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            count_expr_metrics(value, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                        mulk_ast::Stmt::Return { value: Some(v), .. }
+                        | mulk_ast::Stmt::Expr { expr: v, .. } => {
+                            count_expr_metrics(v, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                        mulk_ast::Stmt::Return { value: None, .. }
+                        | mulk_ast::Stmt::Break { .. }
+                        | mulk_ast::Stmt::Continue { .. } => {}
+                        mulk_ast::Stmt::For { start, end, body, .. } => {
+                            count_expr_metrics(start, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            count_expr_metrics(end, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            count_block_metrics(body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                        mulk_ast::Stmt::ForEach { iter, body, .. } => {
+                            count_expr_metrics(iter, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            count_block_metrics(body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                        mulk_ast::Stmt::While { cond, body, .. } => {
+                            count_expr_metrics(cond, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            count_block_metrics(body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                        mulk_ast::Stmt::If { cond, then_block, else_block, .. }
+                        | mulk_ast::Stmt::IfLet { expr: cond, then_block, else_block, .. } => {
+                            count_expr_metrics(cond, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            count_block_metrics(then_block, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            if let Some(eb) = else_block {
+                                count_block_metrics(eb, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            }
+                        }
+                        mulk_ast::Stmt::Structured { deadline, body, .. } => {
+                            if let Some(dl) = deadline {
+                                count_expr_metrics(dl, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                            }
+                            count_block_metrics(body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                        mulk_ast::Stmt::Cleanup { body, .. } | mulk_ast::Stmt::Block(body) => {
+                            count_block_metrics(body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        }
+                    }
+                }
+            }
+            let fmt_body = |b: &mulk_ast::Block| -> (usize, usize, usize, usize, usize) {
+                let mut tot = 0usize;
+                let mut m = 0usize;
+                let mut a = 0usize;
+                let mut c = 0usize;
+                count_block_metrics(b, &mut tot, &mut m, &mut a, &mut c);
+                (b.stmts.len(), tot, m, a, c)
+            };
+            let has_mod = if stage0_parsed.module.path.is_some() { 1 } else { 0 };
+            let _ = writeln!(expected_ast, "MOD:{}", has_mod);
+            for it in &stage0_parsed.module.items {
+                match it {
+                    mulk_ast::Item::Task(t) => {
+                        let (top, tot, m, a, c) = fmt_body(&t.body);
+                        let ret = usize::from(t.return_type.is_some());
+                        let thr = usize::from(t.throws.is_some());
+                        let _ = writeln!(expected_ast, "T:{}:{}:{}:{}:{}:{}:{}:{}:{}", t.name, t.params.len(), ret, thr, top, tot, m, a, c);
+                    }
+                    mulk_ast::Item::Func(f) => {
+                        let (top, tot, m, a, c) = fmt_body(&f.body);
+                        let ret = usize::from(f.return_type.is_some());
+                        let thr = usize::from(f.throws.is_some());
+                        let _ = writeln!(expected_ast, "F:{}:{}:{}:{}:{}:{}:{}:{}:{}", f.name, f.params.len(), ret, thr, top, tot, m, a, c);
+                    }
+                    mulk_ast::Item::Record(r) => {
+                        if r.is_table {
+                            let _ = writeln!(expected_ast, "TR:{}:{}:{}", r.name, r.fields.len(), r.ensures.len());
+                        } else {
+                            let _ = writeln!(expected_ast, "R:{}:{}:{}", r.name, r.fields.len(), r.ensures.len());
+                        }
+                    }
+                    mulk_ast::Item::Enum(e) => { let _ = writeln!(expected_ast, "E:{}:{}", e.name, e.variants.len()); }
+                    mulk_ast::Item::Trait(tr) => { let _ = writeln!(expected_ast, "I:{}:{}", tr.name, tr.methods.len()); }
+                    mulk_ast::Item::Impl(im) => {
+                        let _ = writeln!(expected_ast, "M:{}", im.methods.len());
+                        for mf in &im.methods {
+                            let (top, tot, m, a, c) = fmt_body(&mf.body);
+                            let ret = usize::from(mf.return_type.is_some());
+                            let thr = usize::from(mf.throws.is_some());
+                            let _ = writeln!(expected_ast, "MF:{}:{}:{}:{}:{}:{}:{}:{}:{}", mf.name, mf.params.len(), ret, thr, top, tot, m, a, c);
+                        }
+                    }
+                    mulk_ast::Item::Test(te) => {
+                        let (top, tot, m, a, c) = fmt_body(&te.body);
+                        let _ = writeln!(expected_ast, "X:{}:{}:{}:{}:{}", top, tot, m, a, c);
+                    }
+                    mulk_ast::Item::Route(rt) => {
+                        let (top, tot, m, a, c) = fmt_body(&rt.body);
+                        let _ = writeln!(expected_ast, "W:{}:{}:{}:{}:{}:{}", rt.method, top, tot, m, a, c);
+                    }
+                }
+            }
+            let _ = writeln!(expected_ast, "IMP:{}", stage0_parsed.module.imports.len());
+        }
+
+        lex_corpus_total += 1;
+        let expected_fmt = if check_ast {
+            parse_corpus_total += 1;
+            fmt_corpus_total += 1;
+            Some(mulk_ast::format_module(&sfile, &stage0_parsed.module))
+        } else {
+            None
+        };
+        let _ = fs::remove_file(&toks_tmp);
+        let _ = fs::remove_file(&ast_tmp);
+        let _ = fs::remove_file(&fmt_tmp);
+        let mut cmd = Command::new(&s1_bin);
+        cmd.env("MULK_STAGE1_IN", cf).env("MULK_STAGE1_TOKS", &toks_tmp);
+        if check_ast {
+            cmd.env("MULK_STAGE1_AST", &ast_tmp);
+            cmd.env("MULK_STAGE1_FMT", &fmt_tmp);
+        }
+        if cmd.output().is_ok() {
+            let got_toks = fs::read_to_string(&toks_tmp).unwrap_or_default();
+            if !got_toks.is_empty() && got_toks == expected_toks {
+                lex_corpus_passed += 1;
+            }
+            if check_ast {
+                let got_ast = fs::read_to_string(&ast_tmp).unwrap_or_default();
+                if !got_ast.is_empty() && got_ast == expected_ast {
+                    parse_corpus_passed += 1;
+                } else {
+                    eprintln!("parse_parity mismatch in {}: expected:\n{}got:\n{}", pstr, expected_ast, got_ast);
+                }
+                if let Some(exp_fmt) = expected_fmt.as_deref() {
+                    let got_fmt = fs::read_to_string(&fmt_tmp).unwrap_or_default();
+                    if !got_fmt.is_empty() && got_fmt == exp_fmt {
+                        fmt_corpus_passed += 1;
+                    } else {
+                        let exp_lines: Vec<&str> = exp_fmt.lines().collect();
+                        let got_lines: Vec<&str> = got_fmt.lines().collect();
+                        let mut first_diff = String::new();
+                        for (li, (el, gl)) in exp_lines.iter().zip(got_lines.iter()).enumerate() {
+                            if el != gl {
+                                first_diff = format!("L{}: exp={:?} got={:?}", li + 1, el, gl);
+                                break;
+                            }
+                        }
+                        if first_diff.is_empty() {
+                            first_diff = format!("len exp={} got={}", exp_fmt.len(), got_fmt.len());
+                        }
+                        eprintln!("fmt_parity mismatch in {}: {}", pstr, first_diff);
+                    }
                 }
             }
         }
     }
     let diff_all_match = diff_total > 0 && diff_passed == diff_total;
+    let lex_all_match = lex_corpus_total > 0 && lex_corpus_passed == lex_corpus_total;
+    let parse_all_match = parse_corpus_total > 0 && parse_corpus_passed == parse_corpus_total;
+    let fmt_all_match = fmt_corpus_total > 0 && fmt_corpus_passed == fmt_corpus_total;
+
+    // Negative / error-path differential parity (BOM E0100, single-& E0105, top-level E0200, capability E0501)
+    let neg_cases: [(&str, &[u8], &str); 4] = [
+        ("neg_bom.mlk", b"\xEF\xBB\xBFmodule neg.bom\ntask main allow: [] {}\n", "E0100"),
+        ("neg_amp.mlk", b"module neg.amp\ntask main allow: [] { let a = 1 & 2 }\n", "E0105"),
+        ("neg_syn.mlk", b"module neg.syn\nfoo_bar 123\n", "E0200"),
+        ("neg_cap.mlk", b"module neg.cap\nimport hal.{console}\ntask main allow: [] { send 1 to console }\n", "E0501"),
+    ];
+    let mut neg_total = 0usize;
+    let mut neg_passed = 0usize;
+    for (fname, bytes, want_code) in &neg_cases {
+        neg_total += 1;
+        let p = tmp_dir.join(fname);
+        let _ = fs::write(&p, bytes);
+        let s0_has = match crate::check_pipeline(p.to_str().unwrap_or("")) {
+            Ok((_, _, diags)) => diags.iter().any(|d| d.code == *want_code),
+            Err(_) => false,
+        };
+        let s2_out = Command::new(&s2_bin).args(["check", p.to_str().unwrap_or("")]).output();
+        let s2_has = s2_out.is_ok_and(|o| {
+            let txt = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            !o.status.success() && txt.contains(want_code)
+        });
+        if s0_has && s2_has {
+            neg_passed += 1;
+        }
+    }
+    let neg_all_match = neg_total > 0 && neg_passed == neg_total;
+
+    // Run-output differential (P1-41): every example/test program built by stage 0 and by the
+    // self-hosted stage-2 compiler must print the same thing. Lines that also change between two
+    // stage-0 runs (nonces, MUIDs, random packets) are not compared.
+    let (run_total, run_passed, run_skipped, run_failures) = selfhost_run_parity(&s2_bin, &tmp_dir);
+    let run_all_match = run_total > 0 && run_passed == run_total;
+    for f in &run_failures {
+        eprintln!("selfhost run parity: {f}");
+    }
 
     let b2 = fs::read(&s2_c).unwrap_or_default();
     let b3 = fs::read(&s3_c).unwrap_or_default();
-    let s2_eq_s3 = !b2.is_empty() && b2 == b3;
-    let identical = s2_eq_s3 && diff_all_match;
+    let s2_eq_s3 = !b2.is_empty() && b2 == b3 && s3_ok;
+    let identical = s2_eq_s3 && diff_all_match && lex_all_match && parse_all_match && fmt_all_match && neg_all_match && run_all_match;
     let hash = sha256_hex(&b2);
     let _ = fs::remove_dir_all(&tmp_dir);
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":true,\"note\":\"template bootstrap + real Mulk lexer/parser differential parity\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\",\"diff_tested\":{{\"files\":{},\"passed\":{},\"all_match\":{}}}}}",
+            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":false,\"note\":\"triple-stage pure-Mulk self-hosting convergence (stage0 -> stage1 -> stage2 == stage3) + Stage-2.1..2.6 parity\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\",\"diff_tested\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"lex_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"parse_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"fmt_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"neg_parity\":{{\"cases\":{},\"passed\":{},\"all_match\":{}}},\"run_parity\":{{\"programs\":{},\"passed\":{},\"skipped_nondeterministic\":{},\"all_match\":{}}}}}",
             identical,
             b2.len(),
             s2_eq_s3,
             hash,
             diff_total,
             diff_passed,
-            diff_all_match
+            diff_all_match,
+            lex_corpus_total,
+            lex_corpus_passed,
+            lex_all_match,
+            parse_corpus_total,
+            parse_corpus_passed,
+            parse_all_match,
+            fmt_corpus_total,
+            fmt_corpus_passed,
+            fmt_all_match,
+            neg_total,
+            neg_passed,
+            neg_all_match,
+            run_total,
+            run_passed,
+            run_skipped,
+            run_all_match
         );
     } else if identical {
         println!(
-            "template bootstrap + differential parity: Stage-2 == Stage-3 ({} bytes, sha256={}), diff_tested={}/{}",
+            "triple-stage pure-Mulk convergence (template_bootstrap=false): Stage-2 == Stage-3 ({} bytes, sha256={}), diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}",
             b2.len(),
             &hash[..16],
             diff_passed,
-            diff_total
+            diff_total,
+            lex_corpus_passed,
+            lex_corpus_total,
+            parse_corpus_passed,
+            parse_corpus_total,
+            fmt_corpus_passed,
+            fmt_corpus_total,
+            neg_passed,
+            neg_total,
+            run_passed,
+            run_total
         );
     } else {
         eprintln!(
-            "error: selfhost failed (stage2==stage3={}, diff_tested={}/{})",
-            s2_eq_s3, diff_passed, diff_total
+            "error: selfhost failed (stage2==stage3={}, diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{})",
+            s2_eq_s3, diff_passed, diff_total, lex_corpus_passed, lex_corpus_total, parse_corpus_passed, parse_corpus_total, fmt_corpus_passed, fmt_corpus_total, neg_passed, neg_total, run_passed, run_total
         );
         return ExitCode::FAILURE;
     }
 
     if identical { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Output of one capped child run: exit code (`None` if killed by a signal or the time limit), stdout, stderr.
+type CappedRun = (Option<i32>, String, String);
+
+/// Runs `cmd` with stdin closed and a wall-clock `limit`, killing it on timeout. `None` if it cannot start.
+fn run_capped(mut cmd: Command, limit: std::time::Duration) -> Option<CappedRun> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut out_pipe = child.stdout.take()?;
+    let mut err_pipe = child.stderr.take()?;
+    let out_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out_pipe.read_to_end(&mut b);
+        b
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err_pipe.read_to_end(&mut b);
+        b
+    });
+    let deadline = Instant::now() + limit;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = out_t.join().unwrap_or_default();
+    let err = err_t.join().unwrap_or_default();
+    Some((
+        code,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    ))
+}
+
+/// Marker returned by [`masked_run_match`] when stage 0 itself varies between runs (line count or exit code).
+const NONDET: &str = "nondeterministic";
+
+/// Compares a stage-2 run with stage-0 runs: exit codes must match, and stdout/stderr must match line by line,
+/// except at line positions whose text varies between the stage-0 runs.
+fn masked_run_match(runs0: &[CappedRun], r2: &CappedRun) -> Result<(), String> {
+    let r0 = &runs0[0];
+    // Stage 0 itself exits differently between runs (e.g. a test racing on a shared file): not comparable.
+    if runs0.iter().any(|r| r.0 != r0.0) {
+        return Err(NONDET.to_string());
+    }
+    if r0.0 != r2.0 {
+        return Err(format!("exit {:?} vs {:?}", r0.0, r2.0));
+    }
+    for stream in 0..2 {
+        let pick = |r: &CappedRun| -> Vec<String> {
+            let t = if stream == 0 { &r.1 } else { &r.2 };
+            t.lines().map(str::to_string).collect()
+        };
+        let base = pick(r0);
+        let others: Vec<Vec<String>> = runs0[1..].iter().map(pick).collect();
+        if others.iter().any(|o| o.len() != base.len()) {
+            return Err(NONDET.to_string());
+        }
+        let got = pick(r2);
+        if got.len() != base.len() {
+            return Err(format!("{} lines vs {} lines", base.len(), got.len()));
+        }
+        for i in 0..base.len() {
+            let varies = others.iter().any(|o| o[i] != base[i]);
+            if !varies && got[i] != base[i] {
+                return Err(format!("line {}: `{}` vs `{}`", i + 1, base[i], got[i]));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds every `examples/` + `tests/` program with stage 0 and with `s2_bin`, runs both, and compares output.
+///
+/// Returns `(programs compared, matched, skipped as nondeterministic, failure descriptions)`. Programs both
+/// compilers reject are not counted. Each run gets a fresh working directory and `MULK_TICKS=3`. A line is
+/// only compared if it is identical across all stage-0 runs (nonces, IDs and `parallel` ordering vary);
+/// programs whose stage-0 line count varies between runs are skipped.
+fn selfhost_run_parity(s2_bin: &Path, tmp_dir: &Path) -> (usize, usize, usize, Vec<String>) {
+    let limit_build = std::time::Duration::from_secs(120);
+    let limit_run = std::time::Duration::from_secs(30);
+    let Ok(stage0) = env::current_exe() else {
+        return (0, 0, 0, vec!["cannot locate the stage-0 `mulk` executable".to_string()]);
+    };
+    let mut programs: Vec<PathBuf> = Vec::new();
+    for root_dir in ["examples", "tests"] {
+        let p = Path::new(root_dir);
+        if p.is_dir() {
+            crate::collect_mlk_recursive(p, &mut programs);
+        }
+    }
+    // `guarantee_rover` is its own project with its own runner (`verify.sh`).
+    programs.retain(|p| !p.components().any(|c| c.as_os_str() == "guarantee_rover"));
+    programs.sort();
+    let bin_dir = tmp_dir.join("run_parity");
+    let _ = fs::create_dir_all(&bin_dir);
+    let (mut total, mut passed, mut skipped) = (0usize, 0usize, 0usize);
+    let mut failures = Vec::new();
+    for (idx, prog) in programs.iter().enumerate() {
+        let src = prog.to_string_lossy().into_owned();
+        let b0 = bin_dir.join(format!("p{idx}_s0"));
+        let b2 = bin_dir.join(format!("p{idx}_s2"));
+        let build = |compiler: &Path, out: &Path| -> bool {
+            let mut c = Command::new(compiler);
+            c.args(["build", &src, "-o"]).arg(out);
+            matches!(run_capped(c, limit_build), Some((Some(0), _, _))) && out.is_file()
+        };
+        let ok0 = build(&stage0, &b0);
+        let ok2 = build(s2_bin, &b2);
+        if !ok0 && !ok2 {
+            continue;
+        }
+        total += 1;
+        if ok0 != ok2 {
+            failures.push(format!(
+                "{src}: stage 0 build {}, stage 2 build {}",
+                if ok0 { "ok" } else { "failed" },
+                if ok2 { "ok" } else { "failed" }
+            ));
+            continue;
+        }
+        let run = |bin: &Path, tag: &str| -> Option<CappedRun> {
+            let cwd = bin_dir.join(format!("p{idx}_{tag}_cwd"));
+            let _ = fs::create_dir_all(&cwd);
+            let mut c = Command::new(bin);
+            c.current_dir(&cwd).env("MULK_TICKS", "3");
+            run_capped(c, limit_run)
+        };
+        // Up to 6 runs of each binary: stop at the first stage-2 run that matches. Retries absorb
+        // legitimately unordered output (`parallel` blocks) that two stage-0 runs happen to agree on.
+        let mut runs0: Vec<CappedRun> = Vec::new();
+        let mut runs2: Vec<CappedRun> = Vec::new();
+        let mut verdict: Result<(), String> = Err("no runs".to_string());
+        for round in 0..6 {
+            let extra0 = if round == 0 { 2 } else { 1 };
+            for k in 0..extra0 {
+                if let Some(r) = run(&b0, &format!("s0r{round}k{k}")) {
+                    runs0.push(r);
+                }
+            }
+            if let Some(r) = run(&b2, &format!("s2r{round}")) {
+                runs2.push(r);
+            }
+            if runs0.len() < 2 || runs2.is_empty() {
+                verdict = Err("could not run the built program".to_string());
+                break;
+            }
+            verdict = runs2
+                .iter()
+                .map(|r2| masked_run_match(&runs0, r2))
+                .find(|v| v.is_ok() || matches!(v, Err(e) if e == NONDET))
+                .unwrap_or_else(|| masked_run_match(&runs0, &runs2[0]));
+            if verdict.is_ok() || matches!(&verdict, Err(e) if e == NONDET) {
+                break;
+            }
+        }
+        match verdict {
+            Ok(()) => passed += 1,
+            Err(e) if e == NONDET => {
+                skipped += 1;
+                total -= 1;
+            }
+            Err(d) => failures.push(format!("{src}: stage 0 vs stage 2 output differs ({d})")),
+        }
+    }
+    (total, passed, skipped, failures)
 }
 
 /// `mulk kernel <file.mlk> [--diag=json]`
@@ -952,6 +1571,8 @@ pub fn cmd_kernel(args: &[String]) -> ExitCode {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("kernel");
+    let ir = mulk_codegen::verify_backend_ir(&module, &[], None);
+    let plans = mulk_codegen::collect_tensor_kernel_plans(&ir);
     let mlir = mulk_codegen::emit_mlir(&module, &[]);
     let ptx = mulk_codegen::emit_ptx(&module, &[]);
     let spv = mulk_codegen::emit_spirv(&module, &[]);
@@ -962,12 +1583,37 @@ pub fn cmd_kernel(args: &[String]) -> ExitCode {
     let _ = fs::write(&ptx_p, &ptx);
     let _ = fs::write(&spv_p, &spv);
     if diag_json {
+        let kernels_json: Vec<String> = plans
+            .iter()
+            .map(|(f, op, sh)| {
+                let op_str = match op {
+                    mulk_codegen::IrTensorOpKind::Add => "add",
+                    mulk_codegen::IrTensorOpKind::Sub => "sub",
+                    mulk_codegen::IrTensorOpKind::Mul => "mul",
+                    mulk_codegen::IrTensorOpKind::Matmul => "matmul",
+                    mulk_codegen::IrTensorOpKind::MatmulAdd => "matmul_add",
+                };
+                format!(
+                    "{{\"name\":\"{}\",\"op\":\"{}\",\"m\":{},\"n\":{},\"k\":{},\"elem\":\"{}\"}}",
+                    f.name, op_str, sh.m, sh.n, sh.k, sh.elem
+                )
+            })
+            .collect();
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"kernel\",\"ok\":true,\"mlir\":\"{}\",\"ptx\":\"{}\",\"spirv\":\"{}\"}}",
-            mlir_p, ptx_p, spv_p
+            "{{\"tool\":\"mulk\",\"command\":\"kernel\",\"ok\":true,\"schedule\":\"gpu_shared_16x16\",\"kernels\":[{}],\"mlir\":\"{}\",\"ptx\":\"{}\",\"spirv\":\"{}\"}}",
+            kernels_json.join(","),
+            mlir_p,
+            ptx_p,
+            spv_p
         );
     } else {
-        println!("kernels emitted -> {}, {}, {}", mlir_p, ptx_p, spv_p);
+        println!(
+            "kernels emitted ({} plan(s), gpu_shared_16x16) -> {}, {}, {}",
+            plans.len(),
+            mlir_p,
+            ptx_p,
+            spv_p
+        );
     }
     ExitCode::SUCCESS
 }

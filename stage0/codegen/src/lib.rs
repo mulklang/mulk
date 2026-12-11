@@ -1,3 +1,4 @@
+pub mod baremetal;
 pub mod ir;
 pub mod llvm;
 pub mod mlir;
@@ -10,13 +11,19 @@ use std::collections::{HashMap, HashSet};
 
 use mulk_ast::*;
 
-pub use ir::{format_mulk_ir, lower_to_mulk_ir, verify_mulk_ir, IrModule};
+pub use baremetal::{
+    emit_baremetal_elf32, emit_mcu_linker_script, emit_mcu_startup_c, is_baremetal_target,
+};
+pub use ir::{
+    collect_tensor_kernel_plans, format_mulk_ir, lower_to_mulk_ir, verify_backend_ir,
+    verify_mulk_ir, IrModule, IrTensorOpKind, IrTensorShape,
+};
 pub use llvm::{emit_llvm_ir, resolve_target_triple};
 pub use mlir::emit_mlir;
 pub use native_obj::{emit_native_object, emit_standalone_elf64};
 pub use ptx::emit_ptx;
 pub use spirv::emit_spirv;
-pub use wasm::{emit_wasm_wasip3, emit_wat_wasip3};
+pub use wasm::{emit_wasm_wasip3, emit_wat_wasip3, validate_wasm_module};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CType {
@@ -181,11 +188,148 @@ pub fn emit_c23_program_with_source(
     imported_modules: &[Module],
     source_path: Option<&str>,
 ) -> String {
+    let empty_protos = HashMap::new();
+    emit_c23_program_with_c_protos(main_module, imported_modules, source_path, &empty_protos)
+}
+
+fn map_c_proto_ret(rty: CProtoRetType) -> CType {
+    match rty {
+        CProtoRetType::I8 => CType::I8,
+        CProtoRetType::I16 => CType::I16,
+        CProtoRetType::I32 => CType::I32,
+        CProtoRetType::I64 => CType::I64,
+        CProtoRetType::U8 => CType::U8,
+        CProtoRetType::U16 => CType::U16,
+        CProtoRetType::U32 => CType::U32,
+        CProtoRetType::U64 => CType::U64,
+        CProtoRetType::F32 => CType::F32,
+        CProtoRetType::F64 => CType::F64,
+        CProtoRetType::Bool => CType::Bool,
+        CProtoRetType::Str => CType::Str,
+        CProtoRetType::Void => CType::Void,
+        CProtoRetType::Sealed => CType::Sealed(Box::new(CType::F64)),
+    }
+}
+
+fn scan_fallback_c_protos(
+    main_module: &Module,
+    imported_modules: &[Module],
+    source_path: Option<&str>,
+) -> HashMap<String, CType> {
+    let mut out = HashMap::new();
+    let src_dir = source_path
+        .and_then(|p| std::path::Path::new(p).parent())
+        .map(std::path::Path::to_path_buf);
+    let mut visited = HashSet::new();
+    let mut roots = Vec::new();
+    if let Some(d) = &src_dir {
+        roots.push(d.clone());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.clone());
+        roots.push(cwd.join("std"));
+    }
+    if let Ok(ms) = std::env::var("MULK_STD") {
+        let p = std::path::PathBuf::from(ms);
+        roots.push(p.clone());
+        if let Some(par) = p.parent() {
+            roots.push(par.to_path_buf());
+        }
+    }
+    fn scan_file(
+        p: &std::path::Path,
+        roots: &[std::path::PathBuf],
+        depth: usize,
+        visited: &mut HashSet<std::path::PathBuf>,
+        out: &mut HashMap<String, CType>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if !visited.insert(canon) {
+            return;
+        }
+        let Ok(src) = std::fs::read_to_string(p) else {
+            return;
+        };
+        if let Some(parent) = p.parent() {
+            for inc in extract_local_c_includes(&src) {
+                let c1 = parent.join(&inc);
+                if c1.is_file() {
+                    scan_file(&c1, roots, depth + 1, visited, out);
+                } else {
+                    for r in roots {
+                        let c2 = r.join(&inc);
+                        if c2.is_file() {
+                            scan_file(&c2, roots, depth + 1, visited, out);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (name, rty_opt) in extract_c_header_prototypes(&src) {
+            if let Some(rty) = rty_opt {
+                out.entry(name).or_insert_with(|| map_c_proto_ret(rty));
+            }
+        }
+    }
+    for m in imported_modules.iter().chain(std::iter::once(main_module)) {
+        for imp in &m.imports {
+            let Some(hdr) = &imp.c_header else {
+                continue;
+            };
+            let p = std::path::Path::new(hdr);
+            if p.is_file() {
+                scan_file(p, &roots, 0, &mut visited, &mut out);
+                continue;
+            }
+            for r in &roots {
+                let cand = r.join(hdr);
+                if cand.is_file() {
+                    scan_file(&cand, &roots, 0, &mut visited, &mut out);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lowers a verified `Module` and imported modules to C23 using parsed C FFI prototype return types.
+pub fn emit_c23_program_with_c_protos(
+    main_module: &Module,
+    imported_modules: &[Module],
+    source_path: Option<&str>,
+    c_ret_types: &HashMap<String, Option<CProtoRetType>>,
+) -> String {
+    emit_c23_program_with_options(main_module, imported_modules, source_path, c_ret_types, false)
+}
+
+/// Lowers a verified `Module` and imported modules to C23 with optional `--profile=freestanding`
+/// (zero hosted libc/POSIX/Windows headers, board HAL `mulk_board_putc` routing, on-demand shims).
+pub fn emit_c23_program_with_options(
+    main_module: &Module,
+    imported_modules: &[Module],
+    source_path: Option<&str>,
+    c_ret_types: &HashMap<String, Option<CProtoRetType>>,
+    freestanding: bool,
+) -> String {
+    let _ = ir::verify_backend_ir(main_module, imported_modules, None);
+    let mut initial_func_ret_types = if c_ret_types.is_empty() {
+        scan_fallback_c_protos(main_module, imported_modules, source_path)
+    } else {
+        c_ret_types
+            .iter()
+            .filter_map(|(k, v)| v.map(|r| (k.clone(), map_c_proto_ret(r))))
+            .collect()
+    };
     let mut g = CGen {
         out: String::new(),
         var_types: HashMap::new(),
         var_unit_names: HashMap::new(),
-        func_ret_types: HashMap::new(),
+        func_ret_types: std::mem::take(&mut initial_func_ret_types),
         func_ret_unit_names: HashMap::new(),
         c_fn_names: HashMap::new(),
         func_throws: HashMap::new(),
@@ -213,13 +357,20 @@ pub fn emit_c23_program_with_source(
         emitted_opt_owns: HashSet::new(),
         emitted_fn_typedefs: HashSet::new(),
         emitted_f2_defs: HashSet::new(),
+        pre_rec_typedef_buf: String::new(),
         fn_typedef_buf: String::new(),
         fn_thunks_buf: String::new(),
         source_path: source_path.map(str::to_string),
         last_emitted_line: 0,
         emit_lines_for_current: false,
+        needs_parallel_pool: false,
+        freestanding,
     };
     g.emit_program(main_module, imported_modules);
+    let pre_rec_defs = std::mem::take(&mut g.pre_rec_typedef_buf);
+    if g.out.contains("/* __MULK_PRE_REC_TYPEDEFS__ */\n") {
+        g.out = g.out.replacen("/* __MULK_PRE_REC_TYPEDEFS__ */\n", &pre_rec_defs, 1);
+    }
     let f1_defs = std::mem::take(&mut g.fn_typedef_buf);
     if g.out.contains("/* __MULK_F1_TYPEDEFS__ */\n") {
         g.out = g.out.replacen("/* __MULK_F1_TYPEDEFS__ */\n", &f1_defs, 1);
@@ -584,11 +735,14 @@ struct CGen {
     emitted_opt_owns: HashSet<String>,
     emitted_fn_typedefs: HashSet<String>,
     emitted_f2_defs: HashSet<String>,
+    pre_rec_typedef_buf: String,
     fn_typedef_buf: String,
     fn_thunks_buf: String,
     source_path: Option<String>,
     last_emitted_line: usize,
     emit_lines_for_current: bool,
+    needs_parallel_pool: bool,
+    freestanding: bool,
 }
 
 impl CGen {
@@ -845,79 +999,94 @@ impl CGen {
 
     fn emit_program(&mut self, main_module: &Module, imported_modules: &[Module]) {
         self.out.push_str("// Generated by mulkc stage0 (zero-GC C23 backend)\n");
-        self.out.push_str("#if defined(__linux__)\n");
-        self.out.push_str("#ifndef _DEFAULT_SOURCE\n");
-        self.out.push_str("#define _DEFAULT_SOURCE 1\n");
-        self.out.push_str("#endif\n");
-        self.out.push_str("#ifndef _GNU_SOURCE\n");
-        self.out.push_str("#define _GNU_SOURCE 1\n");
-        self.out.push_str("#endif\n");
-        self.out.push_str("#ifndef _POSIX_C_SOURCE\n");
-        self.out.push_str("#define _POSIX_C_SOURCE 200809L\n");
-        self.out.push_str("#endif\n");
-        self.out.push_str("#endif\n");
-        self.out.push_str("#include <stdint.h>\n");
-        self.out.push_str("#include <stdbool.h>\n");
-        self.out.push_str("#include <stdio.h>\n");
-        self.out.push_str("#include <stdlib.h>\n");
-        self.out.push_str("#include <string.h>\n");
-        self.out.push_str("#if defined(_WIN32)\n");
-        self.out.push_str("#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)\n#undef _WIN32_WINNT\n#define _WIN32_WINNT 0x0601\n#endif\n");
-        self.out.push_str("#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n");
-        self.out.push_str("#include <winsock2.h>\n#include <windows.h>\n#include <process.h>\n#include <fcntl.h>\n#include <io.h>\n");
-        self.out.push_str("#endif\n");
-        self.out.push_str("#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)\n");
-        self.out.push_str("typedef struct { volatile LONG inited; CRITICAL_SECTION cs; } pthread_mutex_t;\n");
-        self.out.push_str("typedef struct { CONDITION_VARIABLE cv; } pthread_cond_t;\n");
-        self.out.push_str("typedef struct { SRWLOCK lock; int excl; } pthread_rwlock_t;\n");
-        self.out.push_str("typedef HANDLE pthread_t;\n");
-        self.out.push_str("typedef struct { int detached; } pthread_attr_t;\n");
-        self.out.push_str("typedef INIT_ONCE pthread_once_t;\n");
-        self.out.push_str("#define PTHREAD_MUTEX_INITIALIZER { 0 }\n");
-        self.out.push_str("#define PTHREAD_COND_INITIALIZER { CONDITION_VARIABLE_INIT }\n");
-        self.out.push_str("#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT\n");
-        self.out.push_str("#define PTHREAD_CREATE_DETACHED 1\n");
-        self.out.push_str("static inline int pthread_mutex_lock(pthread_mutex_t* m) {\n");
-        self.out.push_str("    LONG st = InterlockedCompareExchange(&m->inited, 1, 0);\n");
-        self.out.push_str("    if (st == 0) { InitializeCriticalSection(&m->cs); InterlockedExchange(&m->inited, 2); }\n");
-        self.out.push_str("    else { while (InterlockedCompareExchange(&m->inited, 2, 2) != 2) { SwitchToThread(); } }\n");
-        self.out.push_str("    EnterCriticalSection(&m->cs); return 0;\n}\n");
-        self.out.push_str("static inline int pthread_mutex_unlock(pthread_mutex_t* m) { LeaveCriticalSection(&m->cs); return 0; }\n");
-        self.out.push_str("static inline int pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) { SleepConditionVariableCS(&c->cv, &m->cs, INFINITE); return 0; }\n");
-        self.out.push_str("static inline int pthread_cond_broadcast(pthread_cond_t* c) { WakeAllConditionVariable(&c->cv); return 0; }\n");
-        self.out.push_str("static inline int pthread_rwlock_rdlock(pthread_rwlock_t* rw) { AcquireSRWLockShared(&rw->lock); rw->excl = 0; return 0; }\n");
-        self.out.push_str("static inline int pthread_rwlock_wrlock(pthread_rwlock_t* rw) { AcquireSRWLockExclusive(&rw->lock); rw->excl = 1; return 0; }\n");
-        self.out.push_str("static inline int pthread_rwlock_unlock(pthread_rwlock_t* rw) { if (rw->excl) ReleaseSRWLockExclusive(&rw->lock); else ReleaseSRWLockShared(&rw->lock); return 0; }\n");
-        self.out.push_str("static inline int pthread_attr_init(pthread_attr_t* a) { a->detached = 0; return 0; }\n");
-        self.out.push_str("static inline int pthread_attr_setdetachstate(pthread_attr_t* a, int d) { a->detached = d; return 0; }\n");
-        self.out.push_str("static inline int pthread_attr_destroy(pthread_attr_t* a) { (void)a; return 0; }\n");
-        self.out.push_str("typedef struct { void* (*fn)(void*); void* arg; } MulkWinThr;\n");
-        self.out.push_str("static DWORD WINAPI mulk_win_thr_trampoline(LPVOID p) { MulkWinThr t = *(MulkWinThr*)p; HeapFree(GetProcessHeap(), 0, p); (void)t.fn(t.arg); return 0; }\n");
-        self.out.push_str("static inline int pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*fn)(void*), void* arg) {\n");
-        self.out.push_str("    MulkWinThr* w = (MulkWinThr*)HeapAlloc(GetProcessHeap(), 0, sizeof(MulkWinThr)); if (!w) return -1; w->fn = fn; w->arg = arg;\n");
-        self.out.push_str("    HANDLE h = CreateThread(NULL, 0, mulk_win_thr_trampoline, w, 0, NULL); if (!h) { HeapFree(GetProcessHeap(), 0, w); return -1; }\n");
-        self.out.push_str("    if (a && a->detached) CloseHandle(h); else if (t) *t = h; return 0;\n}\n");
-        self.out.push_str("static inline int pthread_join(pthread_t t, void** r) { (void)r; if (t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); } return 0; }\n");
-        self.out.push_str("static BOOL CALLBACK mulk_win_once_cb(PINIT_ONCE o, PVOID p, PVOID* c) { (void)o; (void)c; ((void (*)(void))(uintptr_t)p)(); return TRUE; }\n");
-        self.out.push_str("static inline int pthread_once(pthread_once_t* o, void (*fn)(void)) { InitOnceExecuteOnce(o, mulk_win_once_cb, (PVOID)(uintptr_t)fn, NULL); return 0; }\n");
-        self.out.push_str("#else\n");
-        self.out.push_str("#include <pthread.h>\n");
-        self.out.push_str("#endif\n");
-        self.out.push_str("#include <stdatomic.h>\n");
-        self.out.push_str("#include <time.h>\n");
-        self.out.push_str("#include <errno.h>\n");
-        self.out.push_str("#ifdef MULK_DEBUG\n");
-        self.out.push_str("#include <signal.h>\n");
-        self.out.push_str("#if defined(__APPLE__) || (defined(__linux__) && defined(__GLIBC__))\n");
-        self.out.push_str("#include <execinfo.h>\n");
-        self.out.push_str("#endif\n");
-        self.out.push_str("#endif\n");
         let src_define = self.source_path.as_deref().unwrap_or("<mulk>");
-        self.out.push_str(&format!("#define MULK_SOURCE_FILE {:?}\n", src_define));
-        self.out.push_str("#if defined(__unix__) || defined(__APPLE__)\n");
-        self.out.push_str("#include <unistd.h>\n");
-        self.out.push_str("#include <sys/wait.h>\n");
-        self.out.push_str("#endif\n\n");
+        if self.freestanding {
+            self.out.push_str("#ifndef __MULK_BARE_METAL__\n#define __MULK_BARE_METAL__ 1\n#endif\n");
+            self.out.push_str("#include <stdint.h>\n");
+            self.out.push_str("#include <stdbool.h>\n");
+            self.out.push_str("#include <stddef.h>\n");
+            self.out.push_str("#include <stdatomic.h>\n");
+            self.out.push_str(&format!("#define MULK_SOURCE_FILE {:?}\n\n", src_define));
+        } else {
+            self.out.push_str("#if defined(__linux__)\n");
+            self.out.push_str("#ifndef _DEFAULT_SOURCE\n");
+            self.out.push_str("#define _DEFAULT_SOURCE 1\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#ifndef _GNU_SOURCE\n");
+            self.out.push_str("#define _GNU_SOURCE 1\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#ifndef _POSIX_C_SOURCE\n");
+            self.out.push_str("#define _POSIX_C_SOURCE 200809L\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#include <stdint.h>\n");
+            self.out.push_str("#include <stdbool.h>\n");
+            self.out.push_str("#include <stdio.h>\n");
+            self.out.push_str("#include <stdlib.h>\n");
+            self.out.push_str("#include <string.h>\n");
+            self.out.push_str("#if defined(_WIN32)\n");
+            self.out.push_str("#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)\n#undef _WIN32_WINNT\n#define _WIN32_WINNT 0x0601\n#endif\n");
+            self.out.push_str("#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n");
+            self.out.push_str("#include <winsock2.h>\n#include <windows.h>\n#include <process.h>\n#include <fcntl.h>\n#include <io.h>\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__MINGW64__)\n");
+            self.out.push_str("typedef struct { volatile LONG inited; CRITICAL_SECTION cs; } pthread_mutex_t;\n");
+            self.out.push_str("typedef struct { CONDITION_VARIABLE cv; } pthread_cond_t;\n");
+            self.out.push_str("typedef struct { SRWLOCK lock; int excl; } pthread_rwlock_t;\n");
+            self.out.push_str("typedef HANDLE pthread_t;\n");
+            self.out.push_str("typedef struct { int detached; } pthread_attr_t;\n");
+            self.out.push_str("typedef INIT_ONCE pthread_once_t;\n");
+            self.out.push_str("#define PTHREAD_MUTEX_INITIALIZER { 0 }\n");
+            self.out.push_str("#define PTHREAD_COND_INITIALIZER { CONDITION_VARIABLE_INIT }\n");
+            self.out.push_str("#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT\n");
+            self.out.push_str("#define PTHREAD_CREATE_DETACHED 1\n");
+            self.out.push_str("static inline int pthread_mutex_lock(pthread_mutex_t* m) {\n");
+            self.out.push_str("    LONG st = InterlockedCompareExchange(&m->inited, 1, 0);\n");
+            self.out.push_str("    if (st == 0) { InitializeCriticalSection(&m->cs); InterlockedExchange(&m->inited, 2); }\n");
+            self.out.push_str("    else { while (InterlockedCompareExchange(&m->inited, 2, 2) != 2) { SwitchToThread(); } }\n");
+            self.out.push_str("    EnterCriticalSection(&m->cs); return 0;\n}\n");
+            self.out.push_str("static inline int pthread_mutex_unlock(pthread_mutex_t* m) { LeaveCriticalSection(&m->cs); return 0; }\n");
+            self.out.push_str("static inline int pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) { SleepConditionVariableCS(&c->cv, &m->cs, INFINITE); return 0; }\n");
+            self.out.push_str("static inline int pthread_cond_broadcast(pthread_cond_t* c) { WakeAllConditionVariable(&c->cv); return 0; }\n");
+            self.out.push_str("static inline int pthread_rwlock_rdlock(pthread_rwlock_t* rw) { AcquireSRWLockShared(&rw->lock); rw->excl = 0; return 0; }\n");
+            self.out.push_str("static inline int pthread_rwlock_wrlock(pthread_rwlock_t* rw) { AcquireSRWLockExclusive(&rw->lock); rw->excl = 1; return 0; }\n");
+            self.out.push_str("static inline int pthread_rwlock_unlock(pthread_rwlock_t* rw) { if (rw->excl) ReleaseSRWLockExclusive(&rw->lock); else ReleaseSRWLockShared(&rw->lock); return 0; }\n");
+            self.out.push_str("static inline int pthread_attr_init(pthread_attr_t* a) { a->detached = 0; return 0; }\n");
+            self.out.push_str("static inline int pthread_attr_setdetachstate(pthread_attr_t* a, int d) { a->detached = d; return 0; }\n");
+            self.out.push_str("static inline int pthread_attr_destroy(pthread_attr_t* a) { (void)a; return 0; }\n");
+            self.out.push_str("typedef struct { void* (*fn)(void*); void* arg; } MulkWinThr;\n");
+            self.out.push_str("static DWORD WINAPI mulk_win_thr_trampoline(LPVOID p) { MulkWinThr t = *(MulkWinThr*)p; HeapFree(GetProcessHeap(), 0, p); (void)t.fn(t.arg); return 0; }\n");
+            self.out.push_str("static inline int pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*fn)(void*), void* arg) {\n");
+            self.out.push_str("    MulkWinThr* w = (MulkWinThr*)HeapAlloc(GetProcessHeap(), 0, sizeof(MulkWinThr)); if (!w) return -1; w->fn = fn; w->arg = arg;\n");
+            self.out.push_str("    HANDLE h = CreateThread(NULL, 0, mulk_win_thr_trampoline, w, 0, NULL); if (!h) { HeapFree(GetProcessHeap(), 0, w); return -1; }\n");
+            self.out.push_str("    if (a && a->detached) CloseHandle(h); else if (t) *t = h; return 0;\n}\n");
+            self.out.push_str("static inline int pthread_join(pthread_t t, void** r) { (void)r; if (t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); } return 0; }\n");
+            self.out.push_str("static BOOL CALLBACK mulk_win_once_cb(PINIT_ONCE o, PVOID p, PVOID* c) { (void)o; (void)c; ((void (*)(void))(uintptr_t)p)(); return TRUE; }\n");
+            self.out.push_str("static inline int pthread_once(pthread_once_t* o, void (*fn)(void)) { InitOnceExecuteOnce(o, mulk_win_once_cb, (PVOID)(uintptr_t)fn, NULL); return 0; }\n");
+            self.out.push_str("#else\n");
+            self.out.push_str("#include <pthread.h>\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#include <stdatomic.h>\n");
+            self.out.push_str("#include <time.h>\n");
+            self.out.push_str("#include <errno.h>\n");
+            self.out.push_str("#ifdef MULK_DEBUG\n");
+            self.out.push_str("#include <signal.h>\n");
+            self.out.push_str("#if defined(__APPLE__) || (defined(__linux__) && defined(__GLIBC__))\n");
+            self.out.push_str("#include <execinfo.h>\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str(&format!("#define MULK_SOURCE_FILE {:?}\n", src_define));
+            self.out.push_str("#if defined(__unix__) || defined(__APPLE__)\n");
+            self.out.push_str("#include <unistd.h>\n");
+            self.out.push_str("#include <sys/wait.h>\n");
+            self.out.push_str("#include <sched.h>\n");
+            self.out.push_str("#endif\n");
+            self.out.push_str("#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)\n");
+            self.out.push_str("#include <mach/mach.h>\n");
+            self.out.push_str("#include <mach/mach_time.h>\n");
+            self.out.push_str("#include <mach/thread_policy.h>\n");
+            self.out.push_str("#endif\n\n");
+        }
 
         let mut included_hdrs = HashSet::new();
         for m in imported_modules.iter().chain(std::iter::once(main_module)) {
@@ -970,6 +1139,11 @@ impl CGen {
                  \x20   if (!p) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); }\n\
                  \x20   return p;\n\
                  }\n\
+                 MULK_UNUSED static inline void* mulk_heap_raw(size_t sz) {\n\
+                 \x20   void* p = malloc(sz ? sz : 1u);\n\
+                 \x20   if (MULK_UNLIKELY(!p)) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); }\n\
+                 \x20   return p;\n\
+                 }\n\
                  MULK_UNUSED static inline void* mulk_heap_realloc(void* p, size_t sz) {\n\
                  \x20   void* np = realloc(p, sz ? sz : 1u);\n\
                  \x20   if (!np) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); }\n\
@@ -978,7 +1152,7 @@ impl CGen {
                  MULK_UNUSED static inline char* mulk_heap_strdup(const char* s) {\n\
                  \x20   if (!s) s = \"\";\n\
                  \x20   size_t n = strlen(s);\n\
-                 \x20   char* cp = (char*)mulk_heap_alloc(n + 1u);\n\
+                 \x20   char* cp = (char*)mulk_heap_raw(n + 1u);\n\
                  \x20   memcpy(cp, s, n + 1u);\n\
                  \x20   return cp;\n\
                  }\n\
@@ -1011,7 +1185,7 @@ impl CGen {
             .iter()
             .chain(std::iter::once(main_module))
             .any(|m| m.items.iter().any(|it| matches!(it, Item::Record(_))));
-        if has_records {
+        if has_records && !self.freestanding {
             self.out.push_str(include_str!("../../../std/schema/schema_rt.h"));
             self.out.push('\n');
         }
@@ -1118,6 +1292,7 @@ impl CGen {
         }
         // Pre-instantiate generic enums & OptOwn / Fn typedefs referenced in types
         self.collect_and_emit_f1_type_decls(imported_modules, main_module, &mut emitted_types);
+        self.out.push_str("/* __MULK_PRE_REC_TYPEDEFS__ */\n");
         for m in imported_modules.iter().chain(std::iter::once(main_module)) {
             for item in &m.items {
                 if let Item::Record(r) = item {
@@ -1310,14 +1485,15 @@ impl CGen {
         // Emit tasks, test blocks, and routes from main module
         self.emit_lines_for_current = true;
         self.last_emitted_line = 0;
-        let mut tasks: Vec<(String, Option<u64>, bool)> = Vec::new();
+        let mut tasks: Vec<(String, Option<u64>, Option<u64>, bool)> = Vec::new();
         let mut tests: Vec<(usize, String)> = Vec::new();
         let mut routes: Vec<&RouteDecl> = Vec::new();
         for item in &main_module.items {
             match item {
                 Item::Task(t) => {
                     let period_ns = t.every.as_ref().and_then(parse_time_ns);
-                    tasks.push((t.name.clone(), period_ns, t.params.is_empty()));
+                    let within_ns = t.within.as_ref().and_then(parse_time_ns);
+                    tasks.push((t.name.clone(), period_ns, within_ns, t.params.is_empty()));
                     self.emit_task(t);
                 }
                 Item::Test(t) => {
@@ -1335,8 +1511,43 @@ impl CGen {
         self.emit_lines_for_current = false;
 
         // Emit C main entrypoint with optional test suite / live `mulk serve` / MULK_TICKS loop
+        if self.freestanding {
+            self.out.push_str("int main(void) {\n");
+            let zero_tasks: Vec<&(String, Option<u64>, Option<u64>, bool)> =
+                tasks.iter().filter(|(_, _, _, zero_arg)| *zero_arg).collect();
+            let one_shot: Vec<_> = zero_tasks.iter().filter(|(_, p, _, _)| p.is_none()).collect();
+            let periodic: Vec<_> = zero_tasks.iter().filter(|(_, p, _, _)| p.is_some()).collect();
+            for (name, _, _, _) in one_shot {
+                self.out.push_str(&format!("    mulk_task_{}();\n", name));
+            }
+            if periodic.len() == 1 {
+                let (name, p_opt, _, _) = periodic[0];
+                let ns = p_opt.unwrap_or(1_000_000).max(1);
+                self.out.push_str("    uint64_t __rt_t0 = mulk_now_ns();\n");
+                self.out.push_str("    for (uint64_t __tick = 0; __tick < 1ULL; ++__tick) {\n");
+                self.out.push_str(&format!("        uint64_t __slot_ns = __rt_t0 + __tick * {}ULL;\n", ns));
+                self.out.push_str("        if (__tick > 0ULL) mulk_sleep_until_ns(__slot_ns);\n");
+                self.out.push_str(&format!("        mulk_task_{}();\n", name));
+                self.out.push_str("    }\n");
+            } else if periodic.len() > 1 {
+                let min_ns = periodic.iter().filter_map(|(_, p, _, _)| *p).min().unwrap_or(1_000_000).max(1);
+                self.out.push_str("    uint64_t __rt_t0 = mulk_now_ns();\n");
+                self.out.push_str("    for (uint64_t __tick = 0; __tick < 1ULL; ++__tick) {\n");
+                self.out.push_str(&format!("        uint64_t __slot_ns = __rt_t0 + __tick * {}ULL;\n", min_ns));
+                self.out.push_str("        if (__tick > 0ULL) mulk_sleep_until_ns(__slot_ns);\n");
+                for (name, _, _, _) in periodic {
+                    self.out.push_str(&format!("        mulk_task_{}();\n", name));
+                }
+                self.out.push_str("    }\n");
+            }
+            self.out.push_str("    return 0;\n}\n");
+            return;
+        }
         self.out.push_str("int main(int __mulk_argc, char** __mulk_argv) {\n#if defined(_WIN32)\n    (void)_setmode(_fileno(stdout), _O_BINARY);\n    (void)_setmode(_fileno(stderr), _O_BINARY);\n#endif\n    mulk_os_argc = __mulk_argc;\n    mulk_os_argv = __mulk_argv;\n");
         self.out.push_str("#ifdef MULK_DEBUG\n    mulk_install_crash_handler();\n#endif\n");
+        if self.needs_parallel_pool {
+            self.out.push_str("    mulk_pool_warm();\n");
+        }
         if !routes.is_empty() {
             for rt in &routes {
                 let fn_name = route_fn_name(rt);
@@ -1385,15 +1596,21 @@ impl CGen {
                 self.out.push_str("    }\n");
             }
         }
-        let zero_tasks: Vec<&(String, Option<u64>, bool)> =
-            tasks.iter().filter(|(_, _, zero_arg)| *zero_arg).collect();
+        let zero_tasks: Vec<&(String, Option<u64>, Option<u64>, bool)> =
+            tasks.iter().filter(|(_, _, _, zero_arg)| *zero_arg).collect();
         if zero_tasks.len() == 1 {
-            let (name, period_ns, _) = zero_tasks[0];
+            let (name, period_ns, within_ns, _) = zero_tasks[0];
             if let Some(ns) = period_ns {
+                let budget_ns = within_ns.unwrap_or_else(|| (ns * 8) / 10).min(*ns).max(1);
+                self.out.push_str(&format!(
+                    "    (void)mulk_rt_enter_time_constraint({}ULL, {}ULL);\n",
+                    ns, budget_ns
+                ));
                 self.out.push_str("    const char* ticks_env = getenv(\"MULK_TICKS\");\n");
                 self.out.push_str("    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n");
                 self.out.push_str("    if (ticks < 1) ticks = 1;\n");
                 self.out.push_str("    uint64_t __rt_t0 = mulk_now_ns();\n");
+                self.out.push_str("    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n");
                 self.out.push_str("    for (int64_t __tick = 0; __tick < ticks; ++__tick) {\n");
                 self.out.push_str(&format!(
                     "        uint64_t __slot_ns = __rt_t0 + (uint64_t)__tick * {}ULL;\n",
@@ -1402,8 +1619,11 @@ impl CGen {
                 self.out.push_str("        if (__tick > 0) {\n");
                 self.out.push_str("            mulk_sleep_until_ns(__slot_ns);\n");
                 self.out.push_str("            uint64_t __wake_ns = mulk_now_ns();\n");
-                self.out.push_str("            atomic_store_explicit(&mulk_rt_last_jitter_ns_val, (__wake_ns >= __slot_ns) ? (int64_t)(__wake_ns - __slot_ns) : -(int64_t)(__slot_ns - __wake_ns), memory_order_relaxed);\n");
+                self.out.push_str("            int64_t __jns = (__wake_ns >= __slot_ns) ? (int64_t)(__wake_ns - __slot_ns) : -(int64_t)(__slot_ns - __wake_ns);\n");
+                self.out.push_str("            atomic_store_explicit(&mulk_rt_last_jitter_ns_val, __jns, memory_order_relaxed);\n");
+                self.out.push_str("            mulk_rt_record_tick_jitter(__jns);\n");
                 self.out.push_str("        }\n");
+                self.out.push_str("        atomic_store_explicit(&mulk_rt_tick_total, __tick + 1, memory_order_relaxed);\n");
                 self.out.push_str("        uint64_t __tsk_start = mulk_now_ns();\n");
                 self.out.push_str(&format!("        mulk_task_{}();\n", name));
                 self.out.push_str("        uint64_t __tsk_end = mulk_now_ns();\n");
@@ -1416,17 +1636,29 @@ impl CGen {
                 self.out.push_str(&format!("    mulk_task_{}();\n", name));
             }
         } else if zero_tasks.len() > 1 {
-            let one_shot: Vec<_> = zero_tasks.iter().filter(|(_, p, _)| p.is_none()).collect();
-            let periodic: Vec<_> = zero_tasks.iter().filter(|(_, p, _)| p.is_some()).collect();
-            for (name, _, _) in one_shot {
+            let one_shot: Vec<_> = zero_tasks.iter().filter(|(_, p, _, _)| p.is_none()).collect();
+            let periodic: Vec<_> = zero_tasks.iter().filter(|(_, p, _, _)| p.is_some()).collect();
+            for (name, _, _, _) in one_shot {
                 self.out.push_str(&format!("    mulk_task_{}();\n", name));
             }
             if !periodic.is_empty() {
-                let min_ns = periodic.iter().filter_map(|(_, p, _)| *p).min().unwrap_or(1_000_000).max(1);
+                let min_ns = periodic.iter().filter_map(|(_, p, _, _)| *p).min().unwrap_or(1_000_000).max(1);
+                let budget_ns = periodic
+                    .iter()
+                    .filter_map(|(_, _, w, _)| *w)
+                    .min()
+                    .unwrap_or_else(|| (min_ns * 8) / 10)
+                    .min(min_ns)
+                    .max(1);
+                self.out.push_str(&format!(
+                    "    (void)mulk_rt_enter_time_constraint({}ULL, {}ULL);\n",
+                    min_ns, budget_ns
+                ));
                 self.out.push_str("    const char* ticks_env = getenv(\"MULK_TICKS\");\n");
                 self.out.push_str("    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n");
                 self.out.push_str("    if (ticks < 1) ticks = 1;\n");
                 self.out.push_str("    uint64_t __rt_t0 = mulk_now_ns();\n");
+                self.out.push_str("    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n");
                 self.out.push_str("    for (int64_t __tick = 0; __tick < ticks; ++__tick) {\n");
                 self.out.push_str(&format!(
                     "        uint64_t __slot_ns = __rt_t0 + (uint64_t)__tick * {}ULL;\n",
@@ -1435,9 +1667,12 @@ impl CGen {
                 self.out.push_str("        if (__tick > 0) {\n");
                 self.out.push_str("            mulk_sleep_until_ns(__slot_ns);\n");
                 self.out.push_str("            uint64_t __wake_ns = mulk_now_ns();\n");
-                self.out.push_str("            atomic_store(&mulk_rt_last_jitter_ns_val, (__wake_ns >= __slot_ns) ? (int64_t)(__wake_ns - __slot_ns) : -(int64_t)(__slot_ns - __wake_ns));\n");
+                self.out.push_str("            int64_t __jns = (__wake_ns >= __slot_ns) ? (int64_t)(__wake_ns - __slot_ns) : -(int64_t)(__slot_ns - __wake_ns);\n");
+                self.out.push_str("            atomic_store(&mulk_rt_last_jitter_ns_val, __jns);\n");
+                self.out.push_str("            mulk_rt_record_tick_jitter(__jns);\n");
                 self.out.push_str("        }\n");
-                for (name, p_opt, _) in periodic {
+                self.out.push_str("        atomic_store_explicit(&mulk_rt_tick_total, __tick + 1, memory_order_relaxed);\n");
+                for (name, p_opt, _, _) in periodic {
                     let p_ns = p_opt.unwrap_or(min_ns).max(min_ns);
                     let step = (p_ns / min_ns).max(1);
                     self.out.push_str(&format!("        if ((uint64_t)__tick % {}ULL == 0ULL) {{\n", step));
@@ -1636,14 +1871,208 @@ impl CGen {
         }
     }
 
+    fn emit_freestanding_runtime_shims(&mut self) {
+        self.out.push_str(
+            r#"/* Stage-0 Freestanding Bare-Metal HAL & Checked Arithmetic Runtime (Zero Libc) */
+#if defined(__GNUC__) || defined(__clang__)
+#define MULK_UNUSED __attribute__((unused))
+#define MULK_COLD __attribute__((noinline, cold, noreturn))
+#define MULK_WEAK __attribute__((weak))
+#define MULK_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define MULK_UNUSED
+#define MULK_COLD
+#define MULK_WEAK
+#define MULK_UNLIKELY(x) (x)
+#endif
+
+MULK_WEAK void mulk_board_putc(char c) { (void)c; }
+MULK_WEAK uint64_t mulk_board_now_ns(void) { return 0ULL; }
+MULK_WEAK void mulk_board_delay_ns(uint64_t ns) { (void)ns; }
+MULK_WEAK double mulk_board_canbus_angles(void) { return 0.15; }
+MULK_WEAK void mulk_board_canbus_send(double v) { (void)v; }
+
+MULK_UNUSED static inline void mulk_board_puts(const char* s) {
+    if (!s) return;
+    while (*s) { mulk_board_putc(*s++); }
+}
+MULK_UNUSED static inline void mulk_board_put_i64(int64_t v) {
+    char buf[24];
+    int n = 0;
+    uint64_t uv = (v < 0) ? ((uint64_t)(-(v + 1)) + 1ULL) : (uint64_t)v;
+    if (v < 0) mulk_board_putc('-');
+    do { buf[n++] = (char)('0' + (uv % 10ULL)); uv /= 10ULL; } while (uv > 0ULL && n < 24);
+    while (n > 0) mulk_board_putc(buf[--n]);
+}
+MULK_UNUSED MULK_COLD static void mulk_freestanding_trap(void) {
+    for (;;) {
+#if defined(__arm__) || defined(__thumb__) || defined(__riscv) || defined(__aarch64__)
+        __asm__ __volatile__("nop" ::: "memory");
+#endif
+    }
+}
+MULK_UNUSED MULK_COLD static void mulk_panic_line(const char* msg, int line) {
+    mulk_board_puts(msg);
+    mulk_board_puts(" at line ");
+    mulk_board_put_i64((int64_t)line);
+    mulk_board_putc('\n');
+    mulk_freestanding_trap();
+}
+MULK_UNUSED MULK_COLD static void mulk_panic_msg(const char* msg) {
+    mulk_board_puts(msg);
+    mulk_board_putc('\n');
+    mulk_freestanding_trap();
+}
+MULK_UNUSED MULK_COLD static void mulk_panic_list_oob(int64_t idx, int64_t len, int line) {
+    (void)idx; (void)len;
+    mulk_panic_line("panic: bounds", line);
+}
+MULK_UNUSED static inline double mulk_limit(double v, double lo, double hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+MULK_UNUSED static inline uint64_t mulk_now_ns(void) { return mulk_board_now_ns(); }
+MULK_UNUSED static inline void mulk_sleep_ns(uint64_t ns) { mulk_board_delay_ns(ns); }
+MULK_UNUSED static inline void mulk_sleep_until_ns(uint64_t deadline_ns) {
+    uint64_t now = mulk_now_ns();
+    if (deadline_ns > now) mulk_sleep_ns(deadline_ns - now);
+}
+MULK_UNUSED static _Atomic int64_t mulk_rt_overrun_count = 0;
+MULK_UNUSED static _Atomic int64_t mulk_rt_last_jitter_ns_val = 0;
+MULK_UNUSED static _Atomic int64_t mulk_rt_tick_total = 0;
+MULK_UNUSED static _Atomic uint64_t mulk_rt_start_ns_val = 0;
+MULK_UNUSED static int64_t mulk_rt_jitter_ring[512] = {0};
+MULK_UNUSED static int64_t mulk_rt_jitter_cnt = 0;
+MULK_UNUSED static inline void mulk_rt_record_tick_jitter(int64_t jns) {
+    int64_t abs_j = (jns >= 0) ? jns : -jns;
+    int64_t idx = mulk_rt_jitter_cnt++;
+    mulk_rt_jitter_ring[(size_t)(idx % 512)] = abs_j;
+}
+MULK_UNUSED static inline int64_t mulk_rt_overruns(void) { return atomic_load(&mulk_rt_overrun_count); }
+MULK_UNUSED static inline int64_t mulk_rt_last_jitter_ns(void) { return atomic_load(&mulk_rt_last_jitter_ns_val); }
+MULK_UNUSED static inline int64_t mulk_rt_ticks(void) { return atomic_load(&mulk_rt_tick_total); }
+MULK_UNUSED static inline int64_t mulk_rt_elapsed_ns(void) {
+    uint64_t s = atomic_load(&mulk_rt_start_ns_val);
+    uint64_t n = mulk_now_ns();
+    return (s > 0ULL && n >= s) ? (int64_t)(n - s) : 0;
+}
+MULK_UNUSED static inline int64_t mulk_rt_p99_jitter_ns(void) {
+    int64_t n = mulk_rt_jitter_cnt;
+    if (n <= 0) return 0;
+    if (n > 512) n = 512;
+    int64_t tmp[512];
+    for (int64_t i = 0; i < n; ++i) tmp[i] = mulk_rt_jitter_ring[i];
+    for (int64_t i = 1; i < n; ++i) {
+        int64_t k = tmp[i];
+        int64_t j = i - 1;
+        while (j >= 0 && tmp[j] > k) { tmp[j + 1] = tmp[j]; --j; }
+        tmp[j + 1] = k;
+    }
+    int64_t p99_idx = ((n - 1) * 99) / 100;
+    return tmp[p99_idx];
+}
+
+typedef struct MulkOptI64 { bool has_value; int64_t value; } MulkOptI64;
+typedef struct MulkOptF64 { bool has_value; double value; } MulkOptF64;
+typedef struct MulkOptStr { bool has_value; const char* value; } MulkOptStr;
+MULK_UNUSED static inline MulkOptI64 mulk_some_i64(int64_t v) { MulkOptI64 o = {true, v}; return o; }
+MULK_UNUSED static inline MulkOptI64 mulk_none_i64(void) { MulkOptI64 o = {false, 0}; return o; }
+MULK_UNUSED static inline int64_t mulk_unwrap_or_i64(MulkOptI64 o, int64_t fb) { return o.has_value ? o.value : fb; }
+MULK_UNUSED static inline MulkOptF64 mulk_some_f64(double v) { MulkOptF64 o = {true, v}; return o; }
+MULK_UNUSED static inline MulkOptF64 mulk_none_f64(void) { MulkOptF64 o = {false, 0.0}; return o; }
+MULK_UNUSED static inline double mulk_unwrap_or_f64(MulkOptF64 o, double fb) { return o.has_value ? o.value : fb; }
+MULK_UNUSED static inline MulkOptStr mulk_some_str(const char* v) { MulkOptStr o = {true, v}; return o; }
+MULK_UNUSED static inline MulkOptStr mulk_none_str(void) { MulkOptStr o = {false, ""}; return o; }
+MULK_UNUSED static inline const char* mulk_unwrap_or_str(MulkOptStr o, const char* fb) { return o.has_value ? o.value : fb; }
+
+MULK_UNUSED static inline int64_t mulk_add_i64(int64_t a, int64_t b, int line) {
+    int64_t r = 0;
+    if (MULK_UNLIKELY(__builtin_add_overflow(a, b, &r))) mulk_panic_line("panic: +", line);
+    return r;
+}
+MULK_UNUSED static inline int64_t mulk_sub_i64(int64_t a, int64_t b, int line) {
+    int64_t r = 0;
+    if (MULK_UNLIKELY(__builtin_sub_overflow(a, b, &r))) mulk_panic_line("panic: -", line);
+    return r;
+}
+MULK_UNUSED static inline int64_t mulk_mul_i64(int64_t a, int64_t b, int line) {
+    int64_t r = 0;
+    if (MULK_UNLIKELY(__builtin_mul_overflow(a, b, &r))) mulk_panic_line("panic: *", line);
+    return r;
+}
+MULK_UNUSED static inline int64_t mulk_neg_i64(int64_t a, int line) {
+    if (MULK_UNLIKELY(a == INT64_MIN)) mulk_panic_line("panic: neg", line);
+    return -a;
+}
+MULK_UNUSED static inline int64_t mulk_div_i64(int64_t a, int64_t b, int line) {
+    if (MULK_UNLIKELY(b == 0 || (a == INT64_MIN && b == -1))) mulk_panic_line("panic: /", line);
+    return a / b;
+}
+MULK_UNUSED static inline int64_t mulk_mod_i64(int64_t a, int64_t b, int line) {
+    if (MULK_UNLIKELY(b == 0)) mulk_panic_line("panic: %", line);
+    return (a == INT64_MIN && b == -1) ? 0 : (a % b);
+}
+MULK_UNUSED static inline double mulk_div_f64(double a, double b, int line) {
+    if (MULK_UNLIKELY(b == 0.0)) mulk_panic_line("panic: /", line);
+    return a / b;
+}
+MULK_UNUSED static inline int64_t mulk_bounds_check(int64_t idx, size_t len) {
+    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) mulk_panic_msg("panic: bounds");
+    return idx;
+}
+MULK_UNUSED static inline void mulk_assert(bool cond, int line) {
+    if (!cond) mulk_panic_line("panic: assert", line);
+}
+MULK_UNUSED static inline int64_t mulk_ct_select_i64(int64_t cond, int64_t if_one, int64_t if_zero) {
+    uint64_t mask = 0ULL - ((uint64_t)cond & 1ULL);
+    return (int64_t)((((uint64_t)if_one) & mask) | (((uint64_t)if_zero) & (~mask)));
+}
+MULK_UNUSED static inline double mulk_canbus_joint_angles(void) { return mulk_board_canbus_angles(); }
+MULK_UNUSED static inline void mulk_send_canbus_f64(double v) { mulk_board_canbus_send(v); }
+MULK_UNUSED static inline void mulk_send_console_str(const char* s) { mulk_board_puts(s); mulk_board_putc('\n'); }
+MULK_UNUSED static const int64_t npu0 = 0;
+MULK_UNUSED static const int64_t npu1 = 0;
+MULK_UNUSED static const int64_t gpu0 = 0;
+MULK_UNUSED static const int64_t canBus = 0;
+MULK_UNUSED static const int64_t radio = 0;
+MULK_UNUSED static const int64_t net = 0;
+MULK_UNUSED static const int64_t fs = 0;
+MULK_UNUSED static const int64_t files = 0;
+MULK_UNUSED static const int64_t env = 0;
+"#,
+        );
+    }
+
     fn emit_runtime_shims(&mut self) {
+        if self.freestanding {
+            self.emit_freestanding_runtime_shims();
+            return;
+        }
         self.out.push_str(
             r#"/* Stage-0 deterministic zero-heap HAL, RT timer & crypto shims */
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_UNUSED __attribute__((unused))
+#define MULK_COLD __attribute__((noinline, cold, noreturn))
+#define MULK_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define MULK_UNUSED
+#define MULK_COLD
+#define MULK_UNLIKELY(x) (x)
 #endif
+
+MULK_UNUSED MULK_COLD static void mulk_panic_line(const char* msg, int line) {
+    fprintf(stderr, "%s at line %d\n", msg, line);
+    exit(1);
+}
+MULK_UNUSED MULK_COLD static void mulk_panic_msg(const char* msg) {
+    fprintf(stderr, "%s\n", msg);
+    exit(1);
+}
+MULK_UNUSED MULK_COLD static void mulk_panic_list_oob(int64_t idx, int64_t len, int line) {
+    fprintf(stderr, "panic: List index %lld out of bounds (len=%lld) at line %d\n", (long long)idx, (long long)len, line);
+    exit(1);
+}
 
 MULK_UNUSED static inline void mulk_sleep_ns(uint64_t ns) {
     if (ns == 0) return;
@@ -1718,12 +2147,145 @@ MULK_UNUSED static inline uint64_t mulk_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 #endif
 }
+MULK_UNUSED static inline int64_t mulk_rt_enter_time_constraint(uint64_t period_ns, uint64_t comp_ns) {
+#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+    if (period_ns == 0ULL) period_ns = 1000000ULL;
+    uint64_t p_ns = period_ns;
+    if (p_ns < 50000ULL) p_ns = 50000ULL;
+    if (p_ns > 50000000ULL) p_ns = 50000000ULL;
+    uint64_t c_ns = (comp_ns > 0ULL && comp_ns <= p_ns) ? comp_ns : (p_ns / 2ULL);
+    if (c_ns < 50000ULL) c_ns = 50000ULL;
+    uint64_t max_c = (p_ns * 8ULL) / 10ULL;
+    if (max_c < 50000ULL) max_c = 50000ULL;
+    if (c_ns > max_c) c_ns = max_c;
+    uint64_t l_ns = (p_ns * 9ULL) / 10ULL;
+    if (l_ns < c_ns) l_ns = c_ns;
+    if (l_ns > p_ns) l_ns = p_ns;
+    mach_timebase_info_data_t tb = {0, 0};
+    mach_timebase_info(&tb);
+    if (tb.numer == 0) return -38;
+#if defined(__SIZEOF_INT128__)
+    uint64_t p_ticks = (uint64_t)((((__uint128_t)p_ns) * tb.denom) / tb.numer);
+    uint64_t c_ticks = (uint64_t)((((__uint128_t)c_ns) * tb.denom) / tb.numer);
+    uint64_t l_ticks = (uint64_t)((((__uint128_t)l_ns) * tb.denom) / tb.numer);
+#else
+    uint64_t p_ticks = (p_ns / tb.numer) * tb.denom + ((p_ns % tb.numer) * tb.denom) / tb.numer;
+    uint64_t c_ticks = (c_ns / tb.numer) * tb.denom + ((c_ns % tb.numer) * tb.denom) / tb.numer;
+    uint64_t l_ticks = (l_ns / tb.numer) * tb.denom + ((l_ns % tb.numer) * tb.denom) / tb.numer;
+#endif
+    thread_time_constraint_policy_data_t pol;
+    pol.period = (uint32_t)(p_ticks > 0ULL ? p_ticks : 1ULL);
+    pol.computation = (uint32_t)(c_ticks > 0ULL ? c_ticks : 1ULL);
+    pol.constraint = (uint32_t)(l_ticks >= pol.computation ? l_ticks : pol.computation);
+    pol.preemptible = TRUE;
+    kern_return_t kr = thread_policy_set(
+        pthread_mach_thread_np(pthread_self()),
+        THREAD_TIME_CONSTRAINT_POLICY,
+        (thread_policy_t)&pol,
+        THREAD_TIME_CONSTRAINT_POLICY_COUNT
+    );
+    return (kr == KERN_SUCCESS) ? 0 : -1;
+#else
+    (void)period_ns;
+    (void)comp_ns;
+    return 0;
+#endif
+}
+#if defined(__linux__) && !defined(__MULK_BARE_METAL__)
+MULK_UNUSED static _Atomic int64_t mulk_rt_spin_margin_cached = -1;
+MULK_UNUSED static inline uint64_t mulk_linux_rt_margin_ns(void) {
+    int64_t cached = atomic_load_explicit(&mulk_rt_spin_margin_cached, memory_order_relaxed);
+    if (cached >= 0) return (uint64_t)cached;
+    const char* env_m = getenv("MULK_RT_SPIN_MARGIN_NS");
+    uint64_t margin = 300000ULL;
+    if (env_m && env_m[0]) {
+        long long v = atoll(env_m);
+        if (v <= 0) margin = 0ULL;
+        else if ((uint64_t)v > 2000000ULL) margin = 2000000ULL;
+        else margin = (uint64_t)v;
+    } else {
+        uint64_t worst_over = 0ULL;
+        for (int i = 0; i < 3; ++i) {
+            uint64_t t0 = mulk_now_ns() + 20000ULL;
+            struct timespec req_ts;
+            req_ts.tv_sec = (time_t)(t0 / 1000000000ULL);
+            req_ts.tv_nsec = (long)(t0 % 1000000000ULL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &req_ts, NULL) == EINTR) {}
+            uint64_t t1 = mulk_now_ns();
+            if (t1 > t0 && (t1 - t0) > worst_over) worst_over = t1 - t0;
+        }
+        uint64_t measured = worst_over + 100000ULL;
+        if (measured < 150000ULL) measured = 150000ULL;
+        if (measured > 500000ULL) measured = 500000ULL;
+        margin = measured;
+    }
+    atomic_store_explicit(&mulk_rt_spin_margin_cached, (int64_t)margin, memory_order_relaxed);
+    return margin;
+}
+#endif
 MULK_UNUSED static inline void mulk_sleep_until_ns(uint64_t deadline_ns) {
 #if defined(__linux__) && !defined(__MULK_BARE_METAL__)
-    struct timespec abs_ts;
-    abs_ts.tv_sec = (time_t)(deadline_ns / 1000000000ULL);
-    abs_ts.tv_nsec = (long)(deadline_ns % 1000000000ULL);
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL) == EINTR) {}
+    int pol = sched_getscheduler(0);
+    bool is_rt = (pol == SCHED_FIFO || pol == SCHED_RR);
+#ifdef SCHED_DEADLINE
+    if (pol == SCHED_DEADLINE) is_rt = true;
+#endif
+    const char* req_pin = getenv("MULK_RT_SPIN_REQUIRE_PIN");
+    if (is_rt && req_pin && req_pin[0] == '1') {
+#ifdef CPU_COUNT
+        cpu_set_t cset;
+        CPU_ZERO(&cset);
+        if (sched_getaffinity(0, sizeof(cset), &cset) == 0 && CPU_COUNT(&cset) != 1) {
+            is_rt = false;
+        }
+#endif
+    }
+    uint64_t margin_ns = is_rt ? mulk_linux_rt_margin_ns() : 0ULL;
+    if (!is_rt || margin_ns == 0ULL) {
+        struct timespec abs_ts;
+        abs_ts.tv_sec = (time_t)(deadline_ns / 1000000000ULL);
+        abs_ts.tv_nsec = (long)(deadline_ns % 1000000000ULL);
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL) == EINTR) {}
+        return;
+    }
+    uint64_t now = mulk_now_ns();
+    if (deadline_ns <= now) return;
+    if ((deadline_ns - now) > margin_ns) {
+        uint64_t wake_ns = deadline_ns - margin_ns;
+        struct timespec wake_ts;
+        wake_ts.tv_sec = (time_t)(wake_ns / 1000000000ULL);
+        wake_ts.tv_nsec = (long)(wake_ns % 1000000000ULL);
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake_ts, NULL) == EINTR) {}
+    }
+    while (mulk_now_ns() < deadline_ns) {
+#if defined(__aarch64__) || defined(__arm64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+#elif defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+    uint64_t now = mulk_now_ns();
+    if (deadline_ns <= now) return;
+    uint64_t delta_ns = deadline_ns - now;
+    if (delta_ns > 80000ULL) {
+        static mach_timebase_info_data_t tb = {0, 0};
+        if (tb.denom == 0) mach_timebase_info(&tb);
+        uint64_t sleep_ns = delta_ns - 60000ULL;
+#if defined(__SIZEOF_INT128__)
+        uint64_t ticks = (uint64_t)((((__uint128_t)sleep_ns) * tb.denom) / tb.numer);
+#else
+        uint64_t ticks = (sleep_ns / tb.numer) * tb.denom + ((sleep_ns % tb.numer) * tb.denom) / tb.numer;
+#endif
+        mach_wait_until(mach_absolute_time() + ticks);
+    }
+    while (mulk_now_ns() < deadline_ns) {
+#if defined(__aarch64__) || defined(__arm64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
 #else
     uint64_t now = mulk_now_ns();
     if (deadline_ns <= now) return;
@@ -1732,8 +2294,38 @@ MULK_UNUSED static inline void mulk_sleep_until_ns(uint64_t deadline_ns) {
 }
 MULK_UNUSED static _Atomic int64_t mulk_rt_overrun_count = 0;
 MULK_UNUSED static _Atomic int64_t mulk_rt_last_jitter_ns_val = 0;
+MULK_UNUSED static _Atomic int64_t mulk_rt_tick_total = 0;
+MULK_UNUSED static _Atomic uint64_t mulk_rt_start_ns_val = 0;
+MULK_UNUSED static int64_t mulk_rt_jitter_ring[512] = {0};
+MULK_UNUSED static int64_t mulk_rt_jitter_cnt = 0;
+MULK_UNUSED static inline void mulk_rt_record_tick_jitter(int64_t jns) {
+    int64_t abs_j = (jns >= 0) ? jns : -jns;
+    int64_t idx = mulk_rt_jitter_cnt++;
+    mulk_rt_jitter_ring[(size_t)(idx % 512)] = abs_j;
+}
 MULK_UNUSED static inline int64_t mulk_rt_overruns(void) { return atomic_load(&mulk_rt_overrun_count); }
 MULK_UNUSED static inline int64_t mulk_rt_last_jitter_ns(void) { return atomic_load(&mulk_rt_last_jitter_ns_val); }
+MULK_UNUSED static inline int64_t mulk_rt_ticks(void) { return atomic_load(&mulk_rt_tick_total); }
+MULK_UNUSED static inline int64_t mulk_rt_elapsed_ns(void) {
+    uint64_t s = atomic_load(&mulk_rt_start_ns_val);
+    uint64_t n = mulk_now_ns();
+    return (s > 0ULL && n >= s) ? (int64_t)(n - s) : 0;
+}
+MULK_UNUSED static inline int64_t mulk_rt_p99_jitter_ns(void) {
+    int64_t n = mulk_rt_jitter_cnt;
+    if (n <= 0) return 0;
+    if (n > 512) n = 512;
+    int64_t tmp[512];
+    for (int64_t i = 0; i < n; ++i) tmp[i] = mulk_rt_jitter_ring[i];
+    for (int64_t i = 1; i < n; ++i) {
+        int64_t k = tmp[i];
+        int64_t j = i - 1;
+        while (j >= 0 && tmp[j] > k) { tmp[j + 1] = tmp[j]; --j; }
+        tmp[j + 1] = k;
+    }
+    int64_t p99_idx = ((n - 1) * 99) / 100;
+    return tmp[p99_idx];
+}
 MULK_UNUSED static _Atomic bool mulk_last_within_ok = true;
 MULK_UNUSED static inline bool mulk_within_ok(void) { return atomic_load(&mulk_last_within_ok); }
 MULK_UNUSED static _Atomic int64_t mulk_last_race_winner = -1;
@@ -1746,45 +2338,71 @@ MULK_UNUSED static inline bool mulk_race_cancelled(void) {
     return p ? atomic_load(p) : false;
 }
 
-/* M:N Persistent Worker Pool Multiplexer for parallel/race tasks (falls back to direct pthread when nested) */
+/* M:N Lock-Free Atomic Batch Worker Pool Multiplexer for parallel/race tasks */
 #define MULK_POOL_THREADS 8
 #define MULK_POOL_QCAP 512
-typedef struct MulkPoolTask {
-    void* (*fn)(void*);
-    void* arg;
-    int* rem;
-} MulkPoolTask;
+typedef struct MulkPoolBatch {
+    void* (* const * fns)(void*);
+    void* ctx;
+    size_t total;
+    _Atomic size_t next_idx;
+    _Atomic size_t done_cnt;
+} MulkPoolBatch;
 MULK_UNUSED static _Thread_local int mulk_in_pool_worker = 0;
-MULK_UNUSED static MulkPoolTask mulk_pool_q[MULK_POOL_QCAP];
-MULK_UNUSED static int mulk_pool_head = 0;
-MULK_UNUSED static int mulk_pool_tail = 0;
-MULK_UNUSED static int mulk_pool_count = 0;
+MULK_UNUSED static MulkPoolBatch mulk_pool_batch = {0};
+MULK_UNUSED static _Atomic int mulk_pool_busy = 0;
+MULK_UNUSED static _Atomic uint64_t mulk_pool_epoch = 0;
+MULK_UNUSED static _Atomic uint64_t mulk_pool_open = 0;
+MULK_UNUSED static _Atomic int mulk_pool_readers = 0;
+MULK_UNUSED static _Atomic int mulk_pool_sleeping = 0;
 MULK_UNUSED static pthread_mutex_t mulk_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 MULK_UNUSED static pthread_cond_t mulk_pool_work_cv = PTHREAD_COND_INITIALIZER;
-MULK_UNUSED static pthread_cond_t mulk_pool_done_cv = PTHREAD_COND_INITIALIZER;
 MULK_UNUSED static pthread_once_t mulk_pool_once = PTHREAD_ONCE_INIT;
+
+MULK_UNUSED static inline void mulk_pool_cpu_relax(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
 
 MULK_UNUSED static void* mulk_pool_worker_loop(void* unused) {
     (void)unused;
     mulk_in_pool_worker = 1;
+    uint64_t seen_epoch = 0;
     for (;;) {
-        pthread_mutex_lock(&mulk_pool_mu);
-        while (mulk_pool_count == 0) {
-            pthread_cond_wait(&mulk_pool_work_cv, &mulk_pool_mu);
+        uint64_t ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_acquire);
+        if (ep == seen_epoch) {
+            for (int sp = 0; sp < 512; ++sp) {
+                mulk_pool_cpu_relax();
+                ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_acquire);
+                if (ep != seen_epoch) break;
+            }
+            if (ep == seen_epoch) {
+                pthread_mutex_lock(&mulk_pool_mu);
+                atomic_fetch_add_explicit(&mulk_pool_sleeping, 1, memory_order_relaxed);
+                while ((ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_acquire)) == seen_epoch) {
+                    pthread_cond_wait(&mulk_pool_work_cv, &mulk_pool_mu);
+                }
+                atomic_fetch_sub_explicit(&mulk_pool_sleeping, 1, memory_order_relaxed);
+                pthread_mutex_unlock(&mulk_pool_mu);
+            }
         }
-        MulkPoolTask t = mulk_pool_q[mulk_pool_head];
-        mulk_pool_head = (mulk_pool_head + 1) % MULK_POOL_QCAP;
-        mulk_pool_count--;
-        pthread_mutex_unlock(&mulk_pool_mu);
-
-        (void)t.fn(t.arg);
-
-        pthread_mutex_lock(&mulk_pool_mu);
-        *(t.rem) -= 1;
-        if (*(t.rem) == 0) {
-            pthread_cond_broadcast(&mulk_pool_done_cv);
+        atomic_fetch_add_explicit(&mulk_pool_readers, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&mulk_pool_open, memory_order_seq_cst) == ep) {
+            void* (* const * fns)(void*) = mulk_pool_batch.fns;
+            void* ctx = mulk_pool_batch.ctx;
+            size_t total = mulk_pool_batch.total;
+            for (;;) {
+                size_t idx = atomic_fetch_add_explicit(&mulk_pool_batch.next_idx, 1u, memory_order_relaxed);
+                if (idx >= total) break;
+                (void)fns[idx](ctx);
+                atomic_fetch_add_explicit(&mulk_pool_batch.done_cnt, 1u, memory_order_release);
+            }
         }
-        pthread_mutex_unlock(&mulk_pool_mu);
+        seen_epoch = ep;
+        atomic_fetch_sub_explicit(&mulk_pool_readers, 1, memory_order_release);
     }
     return NULL;
 }
@@ -1800,13 +2418,17 @@ MULK_UNUSED static void mulk_pool_init(void) {
     pthread_attr_destroy(&attr);
 }
 
+MULK_UNUSED static inline void mulk_pool_warm(void) {
+    pthread_once(&mulk_pool_once, mulk_pool_init);
+}
+
 MULK_UNUSED static inline void mulk_pool_run(void* (* const * fns)(void*), void* ctx, size_t n) {
     if (n == 0u) return;
     if (n == 1u) {
         (void)fns[0](ctx);
         return;
     }
-    if (mulk_in_pool_worker || n - 1u > MULK_POOL_QCAP) {
+    if (mulk_in_pool_worker || atomic_exchange_explicit(&mulk_pool_busy, 1, memory_order_acquire) != 0) {
         pthread_t tids[64];
         size_t spawn = (n - 1u <= 64u) ? (n - 1u) : 64u;
         for (size_t i = 0u; i < spawn; ++i) pthread_create(&tids[i], NULL, fns[i + 1u], ctx);
@@ -1815,33 +2437,52 @@ MULK_UNUSED static inline void mulk_pool_run(void* (* const * fns)(void*), void*
         for (size_t i = 0u; i < spawn; ++i) pthread_join(tids[i], NULL);
         return;
     }
-    pthread_once(&mulk_pool_once, mulk_pool_init);
-    int rem = 0;
-    size_t queued = 0u;
-    pthread_mutex_lock(&mulk_pool_mu);
-    for (size_t i = 1u; i < n; ++i) {
-        if (mulk_pool_count >= MULK_POOL_QCAP) break;
-        mulk_pool_q[mulk_pool_tail].fn = fns[i];
-        mulk_pool_q[mulk_pool_tail].arg = ctx;
-        mulk_pool_q[mulk_pool_tail].rem = &rem;
-        mulk_pool_tail = (mulk_pool_tail + 1) % MULK_POOL_QCAP;
-        mulk_pool_count++;
-        rem++;
-        queued++;
+    mulk_pool_warm();
+    while (atomic_load_explicit(&mulk_pool_readers, memory_order_acquire) != 0) {
+        mulk_pool_cpu_relax();
     }
-    pthread_cond_broadcast(&mulk_pool_work_cv);
-    pthread_mutex_unlock(&mulk_pool_mu);
+    mulk_pool_batch.fns = fns;
+    mulk_pool_batch.ctx = ctx;
+    mulk_pool_batch.total = n;
+    atomic_store_explicit(&mulk_pool_batch.next_idx, 1u, memory_order_relaxed);
+    atomic_store_explicit(&mulk_pool_batch.done_cnt, 0u, memory_order_relaxed);
+    uint64_t ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_relaxed) + 1u;
+    atomic_store_explicit(&mulk_pool_open, ep, memory_order_release);
+    if (atomic_load_explicit(&mulk_pool_sleeping, memory_order_acquire) > 0) {
+        pthread_mutex_lock(&mulk_pool_mu);
+        atomic_store_explicit(&mulk_pool_epoch, ep, memory_order_release);
+        pthread_cond_broadcast(&mulk_pool_work_cv);
+        pthread_mutex_unlock(&mulk_pool_mu);
+    } else {
+        atomic_store_explicit(&mulk_pool_epoch, ep, memory_order_release);
+    }
 
     (void)fns[0](ctx);
-    for (size_t i = 1u + queued; i < n; ++i) {
-        (void)fns[i](ctx);
+    for (;;) {
+        size_t idx = atomic_fetch_add_explicit(&mulk_pool_batch.next_idx, 1u, memory_order_relaxed);
+        if (idx >= n) break;
+        (void)fns[idx](ctx);
+        atomic_fetch_add_explicit(&mulk_pool_batch.done_cnt, 1u, memory_order_release);
     }
 
-    pthread_mutex_lock(&mulk_pool_mu);
-    while (rem > 0) {
-        pthread_cond_wait(&mulk_pool_done_cv, &mulk_pool_mu);
+    size_t target = n - 1u;
+    int spin = 0;
+    while (atomic_load_explicit(&mulk_pool_batch.done_cnt, memory_order_acquire) < target) {
+        if (++spin < 256) {
+            mulk_pool_cpu_relax();
+        } else {
+#if defined(_WIN32)
+            SwitchToThread();
+#elif (defined(__unix__) || defined(__APPLE__)) && !defined(__MULK_BARE_METAL__)
+            sched_yield();
+#endif
+        }
     }
-    pthread_mutex_unlock(&mulk_pool_mu);
+    atomic_store_explicit(&mulk_pool_open, 0u, memory_order_seq_cst);
+    while (atomic_load_explicit(&mulk_pool_readers, memory_order_seq_cst) != 0) {
+        mulk_pool_cpu_relax();
+    }
+    atomic_store_explicit(&mulk_pool_busy, 0, memory_order_release);
 }
 
 /* Wait-free C11 _Atomic SPSC channel ring buffer (`Channel<T, limit: N>`, non-blocking) */
@@ -2024,9 +2665,9 @@ MULK_UNUSED static inline void mulk_assert_eq_bool(bool a, bool b, int line) {
 MULK_UNUSED static inline int64_t mulk_add_i64(int64_t a, int64_t b, int line) {
     int64_t res = 0;
 #if defined(__GNUC__) || defined(__clang__)
-    if (__builtin_add_overflow(a, b, &res)) { fprintf(stderr, "panic: signed integer overflow in `+` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(__builtin_add_overflow(a, b, &res))) mulk_panic_line("panic: signed integer overflow in `+`", line);
 #else
-    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) { fprintf(stderr, "panic: signed integer overflow in `+` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b))) mulk_panic_line("panic: signed integer overflow in `+`", line);
     res = a + b;
 #endif
     return res;
@@ -2034,9 +2675,9 @@ MULK_UNUSED static inline int64_t mulk_add_i64(int64_t a, int64_t b, int line) {
 MULK_UNUSED static inline int64_t mulk_sub_i64(int64_t a, int64_t b, int line) {
     int64_t res = 0;
 #if defined(__GNUC__) || defined(__clang__)
-    if (__builtin_sub_overflow(a, b, &res)) { fprintf(stderr, "panic: signed integer overflow in `-` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(__builtin_sub_overflow(a, b, &res))) mulk_panic_line("panic: signed integer overflow in `-`", line);
 #else
-    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) { fprintf(stderr, "panic: signed integer overflow in `-` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b))) mulk_panic_line("panic: signed integer overflow in `-`", line);
     res = a - b;
 #endif
     return res;
@@ -2044,53 +2685,53 @@ MULK_UNUSED static inline int64_t mulk_sub_i64(int64_t a, int64_t b, int line) {
 MULK_UNUSED static inline int64_t mulk_mul_i64(int64_t a, int64_t b, int line) {
     int64_t res = 0;
 #if defined(__GNUC__) || defined(__clang__)
-    if (__builtin_mul_overflow(a, b, &res)) { fprintf(stderr, "panic: signed integer overflow in `*` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(__builtin_mul_overflow(a, b, &res))) mulk_panic_line("panic: signed integer overflow in `*`", line);
 #else
-    if (a != 0 && b != 0 && ((a > 0 && b > 0 && a > INT64_MAX / b) || (a < 0 && b < 0 && a < INT64_MAX / b) || (a > 0 && b < 0 && b < INT64_MIN / a) || (a < 0 && b > 0 && a < INT64_MIN / b))) {
-        fprintf(stderr, "panic: signed integer overflow in `*` at line %d\n", line); exit(1);
+    if (MULK_UNLIKELY(a != 0 && b != 0 && ((a > 0 && b > 0 && a > INT64_MAX / b) || (a < 0 && b < 0 && a < INT64_MAX / b) || (a > 0 && b < 0 && b < INT64_MIN / a) || (a < 0 && b > 0 && a < INT64_MIN / b)))) {
+        mulk_panic_line("panic: signed integer overflow in `*`", line);
     }
     res = a * b;
 #endif
     return res;
 }
 MULK_UNUSED static inline int64_t mulk_neg_i64(int64_t a, int line) {
-    if (a == INT64_MIN) { fprintf(stderr, "panic: signed integer overflow in unary `-` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(a == INT64_MIN)) mulk_panic_line("panic: signed integer overflow in unary `-`", line);
     return -a;
 }
 MULK_UNUSED static inline uint64_t mulk_add_u64(uint64_t a, uint64_t b, int line) {
-    if (a > UINT64_MAX - b) { fprintf(stderr, "panic: unsigned integer overflow in `+` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(a > UINT64_MAX - b)) mulk_panic_line("panic: unsigned integer overflow in `+`", line);
     return a + b;
 }
 MULK_UNUSED static inline uint64_t mulk_sub_u64(uint64_t a, uint64_t b, int line) {
-    if (a < b) { fprintf(stderr, "panic: unsigned integer underflow in `-` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(a < b)) mulk_panic_line("panic: unsigned integer underflow in `-`", line);
     return a - b;
 }
 MULK_UNUSED static inline uint64_t mulk_mul_u64(uint64_t a, uint64_t b, int line) {
-    if (a != 0 && b > UINT64_MAX / a) { fprintf(stderr, "panic: unsigned integer overflow in `*` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(a != 0 && b > UINT64_MAX / a)) mulk_panic_line("panic: unsigned integer overflow in `*`", line);
     return a * b;
 }
 MULK_UNUSED static inline int8_t mulk_narrow_i8(int64_t v, int line) {
-    if (v < INT8_MIN || v > INT8_MAX) { fprintf(stderr, "panic: integer overflow narrowing to i8 at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(v < INT8_MIN || v > INT8_MAX)) mulk_panic_line("panic: integer overflow narrowing to i8", line);
     return (int8_t)v;
 }
 MULK_UNUSED static inline int16_t mulk_narrow_i16(int64_t v, int line) {
-    if (v < INT16_MIN || v > INT16_MAX) { fprintf(stderr, "panic: integer overflow narrowing to i16 at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(v < INT16_MIN || v > INT16_MAX)) mulk_panic_line("panic: integer overflow narrowing to i16", line);
     return (int16_t)v;
 }
 MULK_UNUSED static inline int32_t mulk_narrow_i32(int64_t v, int line) {
-    if (v < INT32_MIN || v > INT32_MAX) { fprintf(stderr, "panic: integer overflow narrowing to i32 at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(v < INT32_MIN || v > INT32_MAX)) mulk_panic_line("panic: integer overflow narrowing to i32", line);
     return (int32_t)v;
 }
 MULK_UNUSED static inline uint8_t mulk_narrow_u8(int64_t v, int line) {
-    if (v < 0 || v > UINT8_MAX) { fprintf(stderr, "panic: integer overflow narrowing to u8 at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(v < 0 || v > UINT8_MAX)) mulk_panic_line("panic: integer overflow narrowing to u8", line);
     return (uint8_t)v;
 }
 MULK_UNUSED static inline uint16_t mulk_narrow_u16(int64_t v, int line) {
-    if (v < 0 || v > UINT16_MAX) { fprintf(stderr, "panic: integer overflow narrowing to u16 at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(v < 0 || v > UINT16_MAX)) mulk_panic_line("panic: integer overflow narrowing to u16", line);
     return (uint16_t)v;
 }
 MULK_UNUSED static inline uint32_t mulk_narrow_u32(int64_t v, int line) {
-    if (v < 0 || v > UINT32_MAX) { fprintf(stderr, "panic: integer overflow narrowing to u32 at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(v < 0 || v > UINT32_MAX)) mulk_panic_line("panic: integer overflow narrowing to u32", line);
     return (uint32_t)v;
 }
 MULK_UNUSED static inline int64_t mulk_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
@@ -2138,25 +2779,25 @@ MULK_UNUSED static inline MulkOptI64 mulk_checked_mul(int64_t a, int64_t b) {
 #endif
 }
 MULK_UNUSED static inline int64_t mulk_div_i64(int64_t a, int64_t b, int line) {
-    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
-    if (a == INT64_MIN && b == -1) { fprintf(stderr, "panic: signed integer overflow in `/` at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(b == 0)) mulk_panic_line("panic: division by zero", line);
+    if (MULK_UNLIKELY(a == INT64_MIN && b == -1)) mulk_panic_line("panic: signed integer overflow in `/`", line);
     return a / b;
 }
 MULK_UNUSED static inline int64_t mulk_mod_i64(int64_t a, int64_t b, int line) {
-    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
-    if (a == INT64_MIN && b == -1) return 0;
+    if (MULK_UNLIKELY(b == 0)) mulk_panic_line("panic: division by zero", line);
+    if (MULK_UNLIKELY(a == INT64_MIN && b == -1)) return 0;
     return a % b;
 }
 MULK_UNUSED static inline uint64_t mulk_div_u64(uint64_t a, uint64_t b, int line) {
-    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(b == 0)) mulk_panic_line("panic: division by zero", line);
     return a / b;
 }
 MULK_UNUSED static inline uint64_t mulk_mod_u64(uint64_t a, uint64_t b, int line) {
-    if (b == 0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(b == 0)) mulk_panic_line("panic: division by zero", line);
     return a % b;
 }
 MULK_UNUSED static inline double mulk_div_f64(double a, double b, int line) {
-    if (b == 0.0) { fprintf(stderr, "panic: division by zero at line %d\n", line); exit(1); }
+    if (MULK_UNLIKELY(b == 0.0)) mulk_panic_line("panic: division by zero", line);
     return a / b;
 }
 
@@ -2444,6 +3085,9 @@ MULK_UNUSED static const int64_t env = 0;
     }
 
     fn emit_record_schema_funcs(&mut self, r: &RecordDecl) {
+        if self.freestanding {
+            return;
+        }
         // 1. Unified zero-allocation validator across JSON (mode=0), Form (mode=1), and Env (mode=2)
         self.out.push_str(&format!(
             "MULK_UNUSED static inline bool mulk_schema_validate_src_{}(int mode, const char* src, {}* out_rec, size_t max_bytes, size_t max_depth) {{\n    (void)out_rec;\n",
@@ -2925,7 +3569,7 @@ MULK_UNUSED static const int64_t env = 0;
         if f.abi_stable {
             self.out.push_str(&format!("{} {}({});\n", ret, c_name, param_str));
         } else {
-            self.out.push_str(&format!("MULK_UNUSED static {} {}({});\n", ret, c_name, param_str));
+            self.out.push_str(&format!("MULK_UNUSED static inline {} {}({});\n", ret, c_name, param_str));
         }
         self.active_tparams.clear();
         self.active_edit_vars.clear();
@@ -2953,7 +3597,7 @@ MULK_UNUSED static const int64_t env = 0;
             ));
         } else {
             self.out
-                .push_str(&format!("MULK_UNUSED static {} {}({}) {{\n", ret, c_name, param_str));
+                .push_str(&format!("MULK_UNUSED static inline {} {}({}) {{\n", ret, c_name, param_str));
         }
         if f.params.iter().any(|p| p.name == "self") {
             self.out.push_str("    (void)self;\n");
@@ -3358,6 +4002,33 @@ MULK_UNUSED static const int64_t env = 0;
                         "if (!mulk_channel_send(&{}, (int64_t)({}))) {{ fprintf(stderr, \"panic: channel full or closed at line {}\\n\"); abort(); }}\n",
                         ch_s, val_s, value.span.line
                     ));
+                    return;
+                }
+                if self.freestanding {
+                    match (target_s, val_ty) {
+                        ("canBus", _) => self
+                            .out
+                            .push_str(&format!("mulk_send_canbus_f64((double)({}));\n", val_s)),
+                        ("console", CType::Str) => self
+                            .out
+                            .push_str(&format!("mulk_send_console_str({});\n", val_s)),
+                        ("console", CType::Bool) => self.out.push_str(&format!(
+                            "mulk_board_puts(({}) ? \"[console] true\\n\" : \"[console] false\\n\");\n",
+                            val_s
+                        )),
+                        ("console", CType::F32 | CType::F64) => self.out.push_str(&format!(
+                            "do {{ mulk_board_puts(\"[console] \"); mulk_board_put_i64((int64_t)(((double)({})) * 1000.0)); mulk_board_puts(\"e-3\\n\"); }} while (0);\n",
+                            val_s
+                        )),
+                        ("console", _) => self.out.push_str(&format!(
+                            "do {{ mulk_board_puts(\"[console] \"); mulk_board_put_i64((int64_t)({})); mulk_board_putc('\\n'); }} while (0);\n",
+                            val_s
+                        )),
+                        _ => self.out.push_str(&format!(
+                            "do {{ (void)({}); mulk_board_puts(\"[hal] tx\\n\"); }} while (0);\n",
+                            val_s
+                        )),
+                    }
                     return;
                 }
                 match (target_s, val_ty) {
@@ -3933,6 +4604,7 @@ MULK_UNUSED static const int64_t env = 0;
                             fn_names.join(", ")
                         ));
                         self.indent(level + 1);
+                        self.needs_parallel_pool = true;
                         self.out.push_str(&format!("mulk_pool_run(__fns, &__ctx, {});\n", branch_count));
                         if is_race {
                             self.indent(level + 1);
@@ -4709,7 +5381,7 @@ MULK_UNUSED static const int64_t env = 0;
                         },
                         CType::TextBuf => match member.as_str() {
                             "asStr" => return CType::Str,
-                            "len" | "add" | "addLine" | "addInt" | "clear" | "free" => return CType::I64,
+                            "len" | "add" | "addLine" | "addInt" | "addByte" | "byteAt" | "clear" | "free" => return CType::I64,
                             _ => {}
                         },
                         CType::Bytes => match member.as_str() {
@@ -4793,8 +5465,9 @@ MULK_UNUSED static const int64_t env = 0;
                     "send" | "trySend" | "withinOk" | "raceCancelled" => CType::Bool,
                     "recv" | "tryRecv" => CType::OptI64,
                     "remaining" | "reset" | "raceWinner" | "superviseRestarts"
-                    | "rtOverruns" | "rtLastJitterNs" => CType::I64,
-                    "transform" | "toKelvin" | "toCelsius" => CType::F64,
+                    | "rtOverruns" | "rtLastJitterNs" | "rtTicks" | "rtP99JitterNs"
+                    | "rtElapsedNs" => CType::I64,
+                    "transform" | "toKelvin" | "toCelsius" | "jointAngles" | "limit" => CType::F64,
                     "ctSelect" => CType::I64,
                     "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint"
                     | "muidNew" | "muidNewTyped" | "muidNewFor" | "muidNewUuidV7"
@@ -4878,10 +5551,13 @@ MULK_UNUSED static const int64_t env = 0;
                                 return ret_ty.clone();
                             }
                         }
+                        if let Some(CType::Fn(_, ret)) = self.var_types.get(other) {
+                            return (**ret).clone();
+                        }
                         self.func_ret_types
                             .get(other)
                             .cloned()
-                            .unwrap_or(CType::F64)
+                            .unwrap_or(CType::I64)
                     }
                 }
             }
@@ -5324,6 +6000,8 @@ MULK_UNUSED static const int64_t env = 0;
                             "add" if args.len() == 1 => return format!("mulk_textbuf_add(&({}), {})", t_s, self.emit_expr(&args[0].value)),
                             "addLine" if args.len() == 1 => return format!("mulk_textbuf_add_line(&({}), {})", t_s, self.emit_expr(&args[0].value)),
                             "addInt" if args.len() == 1 => return format!("mulk_textbuf_add_int(&({}), (int64_t)({}))", t_s, self.emit_expr(&args[0].value)),
+                            "addByte" if args.len() == 1 => return format!("mulk_textbuf_add_byte(&({}), (int64_t)({}))", t_s, self.emit_expr(&args[0].value)),
+                            "byteAt" if args.len() == 1 => return format!("mulk_textbuf_byte_at(&({}), (int64_t)({}), {})", t_s, self.emit_expr(&args[0].value), expr.span.line),
                             "asStr" if args.is_empty() => return format!("mulk_textbuf_as_str(&({}))", t_s),
                             "len" if args.is_empty() => return format!("({}).len", t_s),
                             "clear" if args.is_empty() => return format!("mulk_textbuf_clear(&({}))", t_s),
@@ -5431,6 +6109,15 @@ MULK_UNUSED static const int64_t env = 0;
                     }
                     if fn_name == "rtLastJitterNs" && args.is_empty() {
                         return "mulk_rt_last_jitter_ns()".to_string();
+                    }
+                    if fn_name == "rtTicks" && args.is_empty() {
+                        return "mulk_rt_ticks()".to_string();
+                    }
+                    if fn_name == "rtP99JitterNs" && args.is_empty() {
+                        return "mulk_rt_p99_jitter_ns()".to_string();
+                    }
+                    if fn_name == "rtElapsedNs" && args.is_empty() {
+                        return "mulk_rt_elapsed_ns()".to_string();
                     }
                     if fn_name == "toKelvin" && args.len() == 1 {
                         return format!("(double)({})", self.emit_expr(&args[0].value));
@@ -6154,6 +6841,9 @@ fn opt_type_for(ty: &CType) -> CType {
         CType::F64 | CType::F32 => CType::OptF64,
         CType::Str => CType::OptStr,
         CType::Named(r) => CType::OptNamed(r.clone()),
+        CType::TextBuf | CType::Bytes | CType::List(_) | CType::Map(_, _) | CType::Set(_) => {
+            CType::OptNamed(ty.mangle_suffix())
+        }
         CType::Own(inner) => CType::OptOwn(inner.clone()),
         _ => CType::OptI64,
     }
@@ -6164,6 +6854,9 @@ fn opt_none_expr(ty: &CType) -> String {
         CType::F64 | CType::F32 => "mulk_none_f64()".to_string(),
         CType::Str => "mulk_none_str()".to_string(),
         CType::Named(r) => format!("((MulkOpt_{r}){{ .has_value = false }})"),
+        CType::TextBuf | CType::Bytes | CType::List(_) | CType::Map(_, _) | CType::Set(_) => {
+            format!("((MulkOpt_{}){{ .has_value = false }})", ty.mangle_suffix())
+        }
         CType::Own(inner) => format!(
             "((MulkOptOwn_{}){{ .has_value = false, .value = NULL }})",
             inner.mangle_suffix()
@@ -6177,6 +6870,12 @@ fn opt_some_expr(ty: &CType, val_expr: &str) -> String {
         CType::F64 | CType::F32 => format!("mulk_some_f64((double)({val_expr}))"),
         CType::Str => format!("mulk_some_str({val_expr})"),
         CType::Named(r) => format!("((MulkOpt_{r}){{ .has_value = true, .value = ({val_expr}) }})"),
+        CType::TextBuf | CType::Bytes | CType::List(_) | CType::Map(_, _) | CType::Set(_) => {
+            format!(
+                "((MulkOpt_{}){{ .has_value = true, .value = ({val_expr}) }})",
+                ty.mangle_suffix()
+            )
+        }
         CType::Own(inner) => format!(
             "((MulkOptOwn_{}){{ .has_value = true, .value = ({val_expr}) }})",
             inner.mangle_suffix()
@@ -6533,6 +7232,24 @@ impl CGen {
         }
     }
 
+    fn ensure_opt_f2_typedef(&mut self, inner: &CType) {
+        if matches!(
+            inner,
+            CType::TextBuf | CType::Bytes | CType::List(_) | CType::Map(_, _) | CType::Set(_)
+        ) {
+            self.ensure_f2_type_def(inner);
+            let suffix = inner.mangle_suffix();
+            let opt_key = format!("MulkOpt_{suffix}");
+            if self.emitted_opt_owns.insert(opt_key) {
+                let ic = inner.as_c();
+                self.fn_typedef_buf.push_str(&format!(
+                    "typedef struct MulkOpt_{suffix} {{ bool has_value; {ic} value; }} MulkOpt_{suffix};\n\
+                     MULK_UNUSED static inline {ic} mulk_unwrap_or_{suffix}(MulkOpt_{suffix} o, {ic} fb) {{ return o.has_value ? o.value : fb; }}\n"
+                ));
+            }
+        }
+    }
+
     fn ensure_opt_own_typedef(&mut self, inner: &CType) {
         let key = format!("MulkOptOwn_{}", inner.mangle_suffix());
         if self.emitted_opt_owns.insert(key.clone()) {
@@ -6570,6 +7287,12 @@ impl CGen {
         let m = cty.mangle_suffix();
         match cty {
             CType::List(elem) => {
+                if matches!(
+                    **elem,
+                    CType::TextBuf | CType::Bytes | CType::List(_) | CType::Map(_, _) | CType::Set(_)
+                ) {
+                    self.ensure_opt_f2_typedef(elem);
+                }
                 if let CType::OptOwn(ref i) = **elem {
                     self.ensure_opt_own_typedef(i);
                 }
@@ -6582,11 +7305,18 @@ impl CGen {
                 } else {
                     "memcmp(&l->data[i], &v, sizeof(v)) == 0"
                 };
+                self.pre_rec_typedef_buf.push_str(&format!(
+                    "typedef struct {key} {{ {ec}* data; int64_t len; int64_t cap; }} {key};\n"
+                ));
                 self.fn_typedef_buf.push_str(&format!(
-                    "typedef struct {key} {{ {ec}* data; int64_t len; int64_t cap; }} {key};\n\
-                     MULK_UNUSED static inline {key} mulk_{m}_new(void) {{ return ({key}){{ NULL, 0, 0 }}; }}\n\
+                    "MULK_UNUSED static inline {key} mulk_{m}_new(void) {{ return ({key}){{ NULL, 0, 0 }}; }}\n\
+                     MULK_UNUSED static void mulk_{m}_grow({key}* l) {{\n\
+                     \x20   int64_t nc = l->cap ? l->cap * 2 : 16;\n\
+                     \x20   l->data = ({ec}*)mulk_heap_realloc(l->data, (size_t)nc * sizeof({ec}));\n\
+                     \x20   l->cap = nc;\n\
+                     }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_add({key}* l, {ec} v) {{\n\
-                     \x20   if (l->len >= l->cap) {{ int64_t nc = l->cap ? l->cap * 2 : 8; l->data = ({ec}*)mulk_heap_realloc(l->data, (size_t)nc * sizeof({ec})); l->cap = nc; }}\n\
+                     \x20   if (MULK_UNLIKELY(l->len >= l->cap)) mulk_{m}_grow(l);\n\
                      \x20   l->data[l->len++] = v; return l->len;\n\
                      }}\n\
                      MULK_UNUSED static inline {opt_c} mulk_{m}_pop({key}* l) {{\n\
@@ -6594,11 +7324,11 @@ impl CGen {
                      \x20   l->len--; return {opt_some};\n\
                      }}\n\
                      MULK_UNUSED static inline {ec} mulk_{m}_get(const {key}* l, int64_t idx, int line) {{\n\
-                     \x20   if (idx < 0 || idx >= l->len) {{ fprintf(stderr, \"panic: List index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)l->len, line); exit(1); }}\n\
+                     \x20   if (MULK_UNLIKELY((uint64_t)idx >= (uint64_t)l->len)) mulk_panic_list_oob(idx, l->len, line);\n\
                      \x20   return l->data[idx];\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_set({key}* l, int64_t idx, {ec} v, int line) {{\n\
-                     \x20   if (idx < 0 || idx >= l->len) {{ fprintf(stderr, \"panic: List index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)l->len, line); exit(1); }}\n\
+                     \x20   if (MULK_UNLIKELY((uint64_t)idx >= (uint64_t)l->len)) mulk_panic_list_oob(idx, l->len, line);\n\
                      \x20   l->data[idx] = v; return 0;\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_len(const {key}* l) {{ return l->len; }}\n\
@@ -6611,6 +7341,12 @@ impl CGen {
                 ));
             }
             CType::Map(k, v) => {
+                if matches!(
+                    **v,
+                    CType::TextBuf | CType::Bytes | CType::List(_) | CType::Map(_, _) | CType::Set(_)
+                ) {
+                    self.ensure_opt_f2_typedef(v);
+                }
                 if let CType::OptOwn(ref i) = **v {
                     self.ensure_opt_own_typedef(i);
                 }
@@ -6618,8 +7354,9 @@ impl CGen {
                 let vc = v.as_c();
                 let opt_c = opt_type_for(v).as_c();
                 let opt_none = opt_none_expr(v);
-                let opt_some = opt_some_expr(v, "mp->vals[idx]");
+                let opt_some = opt_some_expr(v, "mp->slots[idx].v");
                 let is_str_key = **k == CType::Str;
+                let is_str_val = **v == CType::Str;
                 let hash_fn = if is_str_key {
                     format!(
                         "MULK_UNUSED static inline uint64_t mulk_{m}_hash({kc} k) {{\n\
@@ -6631,8 +7368,8 @@ impl CGen {
                 } else {
                     format!(
                         "MULK_UNUSED static inline uint64_t mulk_{m}_hash({kc} k) {{\n\
-                         \x20   uint64_t x = (uint64_t)k; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;\n\
-                         \x20   return x ^ (x >> 27);\n\
+                         \x20   uint64_t x = (uint64_t)k * 11400714819323198485ULL;\n\
+                         \x20   return x ^ (x >> 29);\n\
                          }}\n"
                     )
                 };
@@ -6642,49 +7379,69 @@ impl CGen {
                     "a == b"
                 };
                 let store_key = if is_str_key { "mulk_heap_strdup(k)" } else { "k" };
-                let free_key = if is_str_key { "mulk_heap_free((void*)mp->keys[i]);" } else { "(void)0;" };
+                let free_key = if is_str_key { "mulk_heap_free((void*)mp->slots[i].k);" } else { "(void)0;" };
+                let store_val = if is_str_val { "mulk_heap_strdup(v)" } else { "v" };
+                let free_val = if is_str_val { "mulk_heap_free((void*)mp->slots[i].v);" } else { "(void)0;" };
+                let update_val = if is_str_val {
+                    "const char* __ov = mp->slots[idx].v; mp->slots[idx].v = mulk_heap_strdup(v); mulk_heap_free((void*)__ov);"
+                } else {
+                    "mp->slots[idx].v = v;"
+                };
+                let map_struct_def = format!(
+                    "typedef struct {key}Slot {{ {kc} k; {vc} v; }} {key}Slot;\n\
+                     typedef struct {key} {{ {key}Slot* slots; uint8_t* states; int64_t len; int64_t cap; }} {key};\n"
+                );
+                if matches!(**k, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 | CType::F32 | CType::F64 | CType::Bool | CType::Str)
+                    && matches!(**v, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64 | CType::F32 | CType::F64 | CType::Bool | CType::Str | CType::TextBuf | CType::Bytes | CType::List(_))
+                {
+                    self.pre_rec_typedef_buf.push_str(&map_struct_def);
+                } else {
+                    self.fn_typedef_buf.push_str(&map_struct_def);
+                }
                 self.fn_typedef_buf.push_str(&format!(
-                    "typedef struct {key} {{ {kc}* keys; {vc}* vals; uint8_t* states; int64_t len; int64_t cap; }} {key};\n\
-                     {hash_fn}\
+                    "{hash_fn}\
                      MULK_UNUSED static inline bool mulk_{m}_eq({kc} a, {kc} b) {{ return {eq_expr}; }}\n\
-                     MULK_UNUSED static inline {key} mulk_{m}_new(void) {{ return ({key}){{ NULL, NULL, NULL, 0, 0 }}; }}\n\
-                     MULK_UNUSED static inline void mulk_{m}_rehash({key}* mp, int64_t ncap) {{\n\
-                     \x20   {kc}* nk = ({kc}*)mulk_heap_alloc((size_t)ncap * sizeof({kc}));\n\
-                     \x20   {vc}* nv = ({vc}*)mulk_heap_alloc((size_t)ncap * sizeof({vc}));\n\
+                     MULK_UNUSED static inline {key} mulk_{m}_new(void) {{ return ({key}){{ NULL, NULL, 0, 0 }}; }}\n\
+                     MULK_UNUSED static void mulk_{m}_rehash({key}* mp, int64_t ncap) {{\n\
+                     \x20   {key}Slot* nslots = ({key}Slot*)mulk_heap_raw((size_t)ncap * sizeof({key}Slot));\n\
                      \x20   uint8_t* ns = (uint8_t*)mulk_heap_alloc((size_t)ncap);\n\
                      \x20   uint64_t mask = (uint64_t)(ncap - 1);\n\
                      \x20   for (int64_t i = 0; i < mp->cap; ++i) {{\n\
-                     \x20       if (mp->states && mp->states[i] == 1) {{\n\
-                     \x20           uint64_t idx = mulk_{m}_hash(mp->keys[i]) & mask;\n\
-                     \x20           while (ns[idx] == 1) idx = (idx + 1u) & mask;\n\
-                     \x20           nk[idx] = mp->keys[i]; nv[idx] = mp->vals[i]; ns[idx] = 1;\n\
+                     \x20       if (mp->states && (mp->states[i] & 0x80u)) {{\n\
+                     \x20           uint64_t h = mulk_{m}_hash(mp->slots[i].k);\n\
+                     \x20           uint64_t idx = h & mask;\n\
+                     \x20           while (ns[idx] & 0x80u) idx = (idx + 1u) & mask;\n\
+                     \x20           nslots[idx] = mp->slots[i]; ns[idx] = (uint8_t)(0x80u | (h >> 57));\n\
                      \x20       }}\n\
                      \x20   }}\n\
-                     \x20   if (mp->keys) mulk_heap_free(mp->keys);\n\
-                     \x20   if (mp->vals) mulk_heap_free(mp->vals);\n\
+                     \x20   if (mp->slots) mulk_heap_free(mp->slots);\n\
                      \x20   if (mp->states) mulk_heap_free(mp->states);\n\
-                     \x20   mp->keys = nk; mp->vals = nv; mp->states = ns; mp->cap = ncap;\n\
+                     \x20   mp->slots = nslots; mp->states = ns; mp->cap = ncap;\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_set({key}* mp, {kc} k, {vc} v) {{\n\
-                     \x20   if (mp->len * 2 >= mp->cap) mulk_{m}_rehash(mp, mp->cap ? mp->cap * 2 : 16);\n\
+                     \x20   if (MULK_UNLIKELY(mp->len * 2 >= mp->cap)) mulk_{m}_rehash(mp, mp->cap ? mp->cap * 2 : 32);\n\
+                     \x20   uint64_t h = mulk_{m}_hash(k);\n\
                      \x20   uint64_t mask = (uint64_t)(mp->cap - 1);\n\
-                     \x20   uint64_t idx = mulk_{m}_hash(k) & mask; int64_t tomb = -1;\n\
+                     \x20   uint8_t tag = (uint8_t)(0x80u | (h >> 57));\n\
+                     \x20   uint64_t idx = h & mask; int64_t tomb = -1;\n\
                      \x20   for (;;) {{\n\
                      \x20       uint8_t st = mp->states[idx];\n\
-                     \x20       if (st == 0) {{ uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; mp->keys[dst] = {store_key}; mp->vals[dst] = v; mp->states[dst] = 1; mp->len++; return mp->len; }}\n\
-                     \x20       if (st == 2 && tomb < 0) tomb = (int64_t)idx;\n\
-                     \x20       if (st == 1 && mulk_{m}_eq(mp->keys[idx], k)) {{ mp->vals[idx] = v; return mp->len; }}\n\
+                     \x20       if (st == 0u) {{ uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; mp->slots[dst].k = {store_key}; mp->slots[dst].v = {store_val}; mp->states[dst] = tag; mp->len++; return mp->len; }}\n\
+                     \x20       if (st == tag && mulk_{m}_eq(mp->slots[idx].k, k)) {{ {update_val} return mp->len; }}\n\
+                     \x20       if (st == 1u && tomb < 0) tomb = (int64_t)idx;\n\
                      \x20       idx = (idx + 1u) & mask;\n\
                      \x20   }}\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_find(const {key}* mp, {kc} k) {{\n\
-                     \x20   if (mp->cap <= 0 || !mp->states) return -1;\n\
+                     \x20   if (MULK_UNLIKELY(mp->cap <= 0 || !mp->states)) return -1;\n\
+                     \x20   uint64_t h = mulk_{m}_hash(k);\n\
                      \x20   uint64_t mask = (uint64_t)(mp->cap - 1);\n\
-                     \x20   uint64_t idx = mulk_{m}_hash(k) & mask;\n\
+                     \x20   uint8_t tag = (uint8_t)(0x80u | (h >> 57));\n\
+                     \x20   uint64_t idx = h & mask;\n\
                      \x20   for (int64_t n = 0; n < mp->cap; ++n) {{\n\
                      \x20       uint8_t st = mp->states[idx];\n\
-                     \x20       if (st == 0) return -1;\n\
-                     \x20       if (st == 1 && mulk_{m}_eq(mp->keys[idx], k)) return (int64_t)idx;\n\
+                     \x20       if (st == 0u) return -1;\n\
+                     \x20       if (st == tag && mulk_{m}_eq(mp->slots[idx].k, k)) return (int64_t)idx;\n\
                      \x20       idx = (idx + 1u) & mask;\n\
                      \x20   }}\n\
                      \x20   return -1;\n\
@@ -6694,22 +7451,22 @@ impl CGen {
                      \x20   return {opt_some};\n\
                      }}\n\
                      MULK_UNUSED static inline {vc} mulk_{m}_get_or(const {key}* mp, {kc} k, {vc} fb) {{\n\
-                     \x20   int64_t idx = mulk_{m}_find(mp, k); return (idx >= 0) ? mp->vals[idx] : fb;\n\
+                     \x20   int64_t idx = mulk_{m}_find(mp, k); return (idx >= 0) ? mp->slots[idx].v : fb;\n\
                      }}\n\
                      MULK_UNUSED static inline bool mulk_{m}_has(const {key}* mp, {kc} k) {{ return mulk_{m}_find(mp, k) >= 0; }}\n\
                      MULK_UNUSED static inline bool mulk_{m}_remove({key}* mp, {kc} k) {{\n\
                      \x20   int64_t i = mulk_{m}_find(mp, k); if (i < 0) return false;\n\
-                     \x20   {free_key} mp->states[i] = 2; mp->len--; return true;\n\
+                     \x20   {free_key} {free_val} mp->states[i] = 1u; mp->len--; return true;\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_len(const {key}* mp) {{ return mp->len; }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_clear({key}* mp) {{\n\
-                     \x20   if (mp->states) {{ for (int64_t i = 0; i < mp->cap; ++i) {{ if (mp->states[i] == 1) {{ {free_key} }} mp->states[i] = 0; }} }}\n\
+                     \x20   if (mp->states) {{ for (int64_t i = 0; i < mp->cap; ++i) {{ if (mp->states[i] & 0x80u) {{ {free_key} {free_val} }} mp->states[i] = 0u; }} }}\n\
                      \x20   mp->len = 0; return 0;\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_free({key}* mp) {{\n\
                      \x20   mulk_{m}_clear(mp);\n\
-                     \x20   if (mp->keys) mulk_heap_free(mp->keys); if (mp->vals) mulk_heap_free(mp->vals); if (mp->states) mulk_heap_free(mp->states);\n\
-                     \x20   mp->keys = NULL; mp->vals = NULL; mp->states = NULL; mp->cap = 0; return 0;\n\
+                     \x20   if (mp->slots) mulk_heap_free(mp->slots); if (mp->states) mulk_heap_free(mp->states);\n\
+                     \x20   mp->slots = NULL; mp->states = NULL; mp->cap = 0; return 0;\n\
                      }}\n\n"
                 ));
             }
@@ -6727,8 +7484,8 @@ impl CGen {
                 } else {
                     format!(
                         "MULK_UNUSED static inline uint64_t mulk_{m}_hash({kc} k) {{\n\
-                         \x20   uint64_t x = (uint64_t)k; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;\n\
-                         \x20   return x ^ (x >> 27);\n\
+                         \x20   uint64_t x = (uint64_t)k * 11400714819323198485ULL;\n\
+                         \x20   return x ^ (x >> 29);\n\
                          }}\n"
                     )
                 };
@@ -6739,45 +7496,52 @@ impl CGen {
                 };
                 let store_key = if is_str_key { "mulk_heap_strdup(k)" } else { "k" };
                 let free_key = if is_str_key { "mulk_heap_free((void*)sp->keys[i]);" } else { "(void)0;" };
+                self.pre_rec_typedef_buf.push_str(&format!(
+                    "typedef struct {key} {{ {kc}* keys; uint8_t* states; int64_t len; int64_t cap; }} {key};\n"
+                ));
                 self.fn_typedef_buf.push_str(&format!(
-                    "typedef struct {key} {{ {kc}* keys; uint8_t* states; int64_t len; int64_t cap; }} {key};\n\
-                     {hash_fn}\
+                    "{hash_fn}\
                      MULK_UNUSED static inline bool mulk_{m}_eq({kc} a, {kc} b) {{ return {eq_expr}; }}\n\
                      MULK_UNUSED static inline {key} mulk_{m}_new(void) {{ return ({key}){{ NULL, NULL, 0, 0 }}; }}\n\
                      MULK_UNUSED static inline void mulk_{m}_rehash({key}* sp, int64_t ncap) {{\n\
-                     \x20   {kc}* nk = ({kc}*)mulk_heap_alloc((size_t)ncap * sizeof({kc}));\n\
+                     \x20   {kc}* nk = ({kc}*)mulk_heap_raw((size_t)ncap * sizeof({kc}));\n\
                      \x20   uint8_t* ns = (uint8_t*)mulk_heap_alloc((size_t)ncap);\n\
                      \x20   uint64_t mask = (uint64_t)(ncap - 1);\n\
                      \x20   for (int64_t i = 0; i < sp->cap; ++i) {{\n\
-                     \x20       if (sp->states && sp->states[i] == 1) {{\n\
+                     \x20       if (sp->states && (sp->states[i] & 0x80u)) {{\n\
+                     \x20           uint8_t h2 = sp->states[i];\n\
                      \x20           uint64_t idx = mulk_{m}_hash(sp->keys[i]) & mask;\n\
-                     \x20           while (ns[idx] == 1) idx = (idx + 1u) & mask;\n\
-                     \x20           nk[idx] = sp->keys[i]; ns[idx] = 1;\n\
+                     \x20           while (ns[idx] & 0x80u) idx = (idx + 1u) & mask;\n\
+                     \x20           nk[idx] = sp->keys[i]; ns[idx] = h2;\n\
                      \x20       }}\n\
                      \x20   }}\n\
                      \x20   if (sp->keys) mulk_heap_free(sp->keys); if (sp->states) mulk_heap_free(sp->states);\n\
                      \x20   sp->keys = nk; sp->states = ns; sp->cap = ncap;\n\
                      }}\n\
                      MULK_UNUSED static inline bool mulk_{m}_add({key}* sp, {kc} k) {{\n\
-                     \x20   if (sp->len * 2 >= sp->cap) mulk_{m}_rehash(sp, sp->cap ? sp->cap * 2 : 16);\n\
+                     \x20   if (MULK_UNLIKELY(sp->len * 2 >= sp->cap)) mulk_{m}_rehash(sp, sp->cap ? sp->cap * 2 : 32);\n\
+                     \x20   uint64_t h = mulk_{m}_hash(k);\n\
+                     \x20   uint8_t h2 = (uint8_t)(0x80u | (h >> 57));\n\
                      \x20   uint64_t mask = (uint64_t)(sp->cap - 1);\n\
-                     \x20   uint64_t idx = mulk_{m}_hash(k) & mask; int64_t tomb = -1;\n\
+                     \x20   uint64_t idx = h & mask; int64_t tomb = -1;\n\
                      \x20   for (;;) {{\n\
                      \x20       uint8_t st = sp->states[idx];\n\
-                     \x20       if (st == 0) {{ uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; sp->keys[dst] = {store_key}; sp->states[dst] = 1; sp->len++; return true; }}\n\
-                     \x20       if (st == 2 && tomb < 0) tomb = (int64_t)idx;\n\
-                     \x20       if (st == 1 && mulk_{m}_eq(sp->keys[idx], k)) return false;\n\
+                     \x20       if (st == 0u) {{ uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; sp->keys[dst] = {store_key}; sp->states[dst] = h2; sp->len++; return true; }}\n\
+                     \x20       if (st == h2 && mulk_{m}_eq(sp->keys[idx], k)) return false;\n\
+                     \x20       if (st == 1u && tomb < 0) tomb = (int64_t)idx;\n\
                      \x20       idx = (idx + 1u) & mask;\n\
                      \x20   }}\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_find(const {key}* sp, {kc} k) {{\n\
-                     \x20   if (sp->cap <= 0 || !sp->states) return -1;\n\
+                     \x20   if (MULK_UNLIKELY(sp->cap <= 0 || !sp->states)) return -1;\n\
+                     \x20   uint64_t h = mulk_{m}_hash(k);\n\
+                     \x20   uint8_t h2 = (uint8_t)(0x80u | (h >> 57));\n\
                      \x20   uint64_t mask = (uint64_t)(sp->cap - 1);\n\
-                     \x20   uint64_t idx = mulk_{m}_hash(k) & mask;\n\
+                     \x20   uint64_t idx = h & mask;\n\
                      \x20   for (int64_t n = 0; n < sp->cap; ++n) {{\n\
                      \x20       uint8_t st = sp->states[idx];\n\
-                     \x20       if (st == 0) return -1;\n\
-                     \x20       if (st == 1 && mulk_{m}_eq(sp->keys[idx], k)) return (int64_t)idx;\n\
+                     \x20       if (st == 0u) return -1;\n\
+                     \x20       if (st == h2 && mulk_{m}_eq(sp->keys[idx], k)) return (int64_t)idx;\n\
                      \x20       idx = (idx + 1u) & mask;\n\
                      \x20   }}\n\
                      \x20   return -1;\n\
@@ -6785,11 +7549,11 @@ impl CGen {
                      MULK_UNUSED static inline bool mulk_{m}_has(const {key}* sp, {kc} k) {{ return mulk_{m}_find(sp, k) >= 0; }}\n\
                      MULK_UNUSED static inline bool mulk_{m}_remove({key}* sp, {kc} k) {{\n\
                      \x20   int64_t i = mulk_{m}_find(sp, k); if (i < 0) return false;\n\
-                     \x20   {free_key} sp->states[i] = 2; sp->len--; return true;\n\
+                     \x20   {free_key} sp->states[i] = 1u; sp->len--; return true;\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_len(const {key}* sp) {{ return sp->len; }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_clear({key}* sp) {{\n\
-                     \x20   if (sp->states) {{ for (int64_t i = 0; i < sp->cap; ++i) {{ if (sp->states[i] == 1) {{ {free_key} }} sp->states[i] = 0; }} }}\n\
+                     \x20   if (sp->states) {{ for (int64_t i = 0; i < sp->cap; ++i) {{ if (sp->states[i] & 0x80u) {{ {free_key} }} sp->states[i] = 0u; }} }}\n\
                      \x20   sp->len = 0; return 0;\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_free({key}* sp) {{\n\
@@ -6800,9 +7564,11 @@ impl CGen {
                 ));
             }
             CType::TextBuf => {
+                self.pre_rec_typedef_buf.push_str(
+                    "typedef struct MulkTextBuf { char* data; int64_t len; int64_t cap; } MulkTextBuf;\n",
+                );
                 self.fn_typedef_buf.push_str(
-                    "typedef struct MulkTextBuf { char* data; int64_t len; int64_t cap; } MulkTextBuf;\n\
-                     MULK_UNUSED static inline MulkTextBuf mulk_textbuf_new(void) {\n\
+                    "MULK_UNUSED static inline MulkTextBuf mulk_textbuf_new(void) {\n\
                      \x20   char* d = (char*)mulk_heap_alloc(32); d[0] = '\\0'; return (MulkTextBuf){ d, 0, 32 };\n\
                      }\n\
                      MULK_UNUSED static inline void mulk_textbuf_grow(MulkTextBuf* tb, int64_t extra) {\n\
@@ -6819,15 +7585,25 @@ impl CGen {
                      MULK_UNUSED static inline int64_t mulk_textbuf_add_int(MulkTextBuf* tb, int64_t n) {\n\
                      \x20   char buf[32]; size_t i = sizeof(buf); uint64_t u = (n < 0) ? (0ULL - (uint64_t)n) : (uint64_t)n; do { buf[--i] = (char)('0' + (u % 10ULL)); u /= 10ULL; } while (u > 0ULL); if (n < 0) buf[--i] = '-'; size_t sl = sizeof(buf) - i; mulk_textbuf_grow(tb, (int64_t)sl); memcpy(tb->data + tb->len, buf + i, sl); tb->len += (int64_t)sl; tb->data[tb->len] = '\\0'; return tb->len;\n\
                      }\n\
+                     MULK_UNUSED static inline int64_t mulk_textbuf_add_byte(MulkTextBuf* tb, int64_t b) {\n\
+                     \x20   if (b < 0 || b > 255) mulk_panic_msg(\"panic: Text.addByte value out of 0..255 range\");\n\
+                     \x20   mulk_textbuf_grow(tb, 1); tb->data[tb->len++] = (char)(uint8_t)b; tb->data[tb->len] = '\\0'; return tb->len;\n\
+                     }\n\
+                     MULK_UNUSED static inline int64_t mulk_textbuf_byte_at(const MulkTextBuf* tb, int64_t idx, int line) {\n\
+                     \x20   if (idx < 0 || idx >= tb->len) { fprintf(stderr, \"panic: Text index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)tb->len, line); exit(1); }\n\
+                     \x20   return (int64_t)(uint8_t)tb->data[idx];\n\
+                     }\n\
                      MULK_UNUSED static inline const char* mulk_textbuf_as_str(const MulkTextBuf* tb) { return tb->data ? tb->data : \"\"; }\n\
                      MULK_UNUSED static inline int64_t mulk_textbuf_clear(MulkTextBuf* tb) { tb->len = 0; if (tb->data) tb->data[0] = '\\0'; return 0; }\n\
                      MULK_UNUSED static inline int64_t mulk_textbuf_free(MulkTextBuf* tb) { if (tb->data) mulk_heap_free(tb->data); tb->data = NULL; tb->len = 0; tb->cap = 0; return 0; }\n\n",
                 );
             }
             CType::Bytes => {
+                self.pre_rec_typedef_buf.push_str(
+                    "typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;\n",
+                );
                 self.fn_typedef_buf.push_str(
-                    "typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;\n\
-                     MULK_UNUSED static inline MulkBytes mulk_bytes_new(void) { return (MulkBytes){ NULL, 0, 0 }; }\n\
+                    "MULK_UNUSED static inline MulkBytes mulk_bytes_new(void) { return (MulkBytes){ NULL, 0, 0 }; }\n\
                      MULK_UNUSED static inline int64_t mulk_bytes_add_byte(MulkBytes* b, int64_t byte_v) {\n\
                      \x20   if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.addByte value %lld out of 0..255 range\\n\", (long long)byte_v); exit(1); }\n\
                      \x20   if (b->len >= b->cap) { int64_t nc = b->cap ? b->cap * 2 : 32; b->data = (uint8_t*)mulk_heap_realloc(b->data, (size_t)nc); b->cap = nc; }\n\
@@ -6877,11 +7653,11 @@ impl CGen {
                 let ic = inner.as_c();
                 let fast_add = if **inner == CType::I64 {
                     format!(
-                        "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ uint64_t prev = atomic_fetch_add((_Atomic uint64_t*)&a->val, (uint64_t)d); {ic} next; if (__builtin_add_overflow(({ic})prev, d, &next)) {{ fprintf(stderr, \"panic: signed integer overflow in Atomic.add\\n\"); exit(1); }} return next; }}"
+                        "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ uint64_t prev = atomic_fetch_add_explicit((_Atomic uint64_t*)&a->val, (uint64_t)d, memory_order_relaxed); {ic} next; if (MULK_UNLIKELY(__builtin_add_overflow(({ic})prev, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); return next; }}"
                     )
                 } else {
                     format!(
-                        "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ {ic} cur = atomic_load(&a->val); for (;;) {{ {ic} next; if (__builtin_add_overflow(cur, d, &next)) {{ fprintf(stderr, \"panic: signed integer overflow in Atomic.add\\n\"); exit(1); }} if (atomic_compare_exchange_weak(&a->val, &cur, next)) return next; }} }}"
+                        "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ {ic} cur = atomic_load(&a->val); for (;;) {{ {ic} next; if (MULK_UNLIKELY(__builtin_add_overflow(cur, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); if (atomic_compare_exchange_weak(&a->val, &cur, next)) return next; }} }}"
                     )
                 };
                 self.fn_typedef_buf.push_str(&format!(
@@ -8047,7 +8823,7 @@ fn build_json_schema(r: &RecordDecl) -> String {
     )
 }
 
-fn parse_time_ns(expr: &Expr) -> Option<u64> {
+pub(crate) fn parse_time_ns(expr: &Expr) -> Option<u64> {
     match &expr.kind {
         ExprKind::Int {
             raw,
@@ -8455,7 +9231,11 @@ mod tests {
         let sf = SourceFile::new(0, "std/tensor/tensor.mlk", src);
         let parsed = parse_tokens(&tokenize(&sf).tokens);
         let mlir = emit_mlir(&parsed.module, &[]);
+        assert!(mlir.contains("affine_map<(d0, d1) -> (d0, d1)>"));
         assert!(mlir.contains("linalg.matmul"));
+        assert!(mlir.contains("mulk.tile_sizes = [16, 16, 16]"));
+        assert!(mlir.contains("linalg.generic"));
+        assert!(mlir.contains("linalg.yield"));
         assert!(mlir.contains("tensor<4x16xf16>"));
         assert!(mlir.contains("arith.addf"));
     }
@@ -8469,6 +9249,10 @@ mod tests {
         assert!(ptx.contains(".version 8.0"));
         assert!(ptx.contains(".target sm_87"));
         assert!(ptx.contains(".visible .entry mlpForward("));
+        assert!(ptx.contains(".shared .align 4 .f32 smem_a[256];"));
+        assert!(ptx.contains("bar.sync"));
+        assert!(ptx.contains("param_bias"));
+        assert!(ptx.contains("mov.u32\t%r3, 16;"));
     }
 
     #[test]
@@ -8479,6 +9263,10 @@ mod tests {
         let spv = emit_spirv(&parsed.module, &[]);
         assert!(spv.contains("OpCapability Shader"));
         assert!(spv.contains("OpEntryPoint GLCompute %main \"mlpForward\""));
+        assert!(spv.contains("Workgroup"));
+        assert!(spv.contains("OpControlBarrier"));
+        assert!(spv.contains("OpConstant %u32 16"));
+        assert!(spv.contains("%buf_bias"));
         assert!(spv.contains("OpFAdd %f32"));
     }
 
@@ -8620,5 +9408,170 @@ mod tests {
         assert_eq!(&coff_x64[20..28], b".text\0\0\0");
         let coff_arm64 = emit_native_object(&m, Some("aarch64-pc-windows-msvc"));
         assert_eq!(&coff_arm64[0..2], &[0x64, 0xAA]);
+    }
+
+    #[test]
+    fn wasm_wasi_clock_time_get_and_mulkir_v02_ops() {
+        let src = r#"
+        module wasi_ir_demo
+        func tickOnce() -> i64 memory: noHeap allow: [clock] {
+            let t0: i64 = monotonicNs()
+            return t0
+        }
+        task main allow: [clock] {
+            within: 25.ms {
+                let _t = tickOnce()
+            }
+        }
+        "#;
+        let sf = SourceFile::new(0, "wasi_ir_demo.mlk", src);
+        let m = parse_tokens(&tokenize(&sf).tokens).module;
+        let wasm = emit_wasm_wasip3(&m);
+        let wat = emit_wat_wasip3(&m);
+        assert_eq!(&wasm[0..8], b"\x00asm\x01\x00\x00\x00");
+        assert!(wasm.windows(14).any(|w| w == b"clock_time_get"));
+        assert!(wat.contains("clock_time_get"));
+        assert!(wat.contains("(memory (export \"memory\") 1)"));
+
+        let ir = lower_to_mulk_ir(&m, &[], None);
+        assert!(verify_mulk_ir(&ir, &m, &[]).is_ok());
+        let formatted = format_mulk_ir(&ir);
+        assert!(formatted.contains("MulkIR v0.2"), "{formatted}");
+        assert!(formatted.contains("call @monotonicNs(0 args)"), "{formatted}");
+        assert!(formatted.contains("structured within [deadline_ns=25000000]"), "{formatted}");
+        assert!(formatted.contains("ret val"), "{formatted}");
+
+        let arm_ld = emit_mcu_linker_script(Some("thumbv8m"));
+        assert!(arm_ld.contains("0x08000000") && arm_ld.contains("Reset_Handler"));
+        let rv_ld = emit_mcu_linker_script(Some("riscv32"));
+        assert!(rv_ld.contains("0x80000000") && rv_ld.contains("ENTRY(_start)"));
+        let arm_c = emit_mcu_startup_c(&m, Some("thumbv8m"));
+        assert!(arm_c.contains("mulk_isr_vector") && arm_c.contains("mulk_mmio_write32"));
+        let rv_c = emit_mcu_startup_c(&m, Some("riscv32"));
+        assert!(rv_c.contains("mulk_trap_vector") && rv_c.contains("mulk_plic_enable_irq"));
+    }
+
+    #[test]
+    fn wasm_wasi_preview23_http_sockets_random_env_and_ir_switch() {
+        let src = r#"
+        module wasi_p23_demo
+        enum Mode {
+            Idle
+            Active
+        }
+        func probeHost(m: Mode) -> i64 memory: noHeap allow: [net, clock, env] {
+            let r = csprngU64()
+            let ac = osArgCount()
+            let ec = osEnvCount()
+            let st = httpGetStatus("https://example.org")
+            let fd = tcpConnect("127.0.0.1", 8080)
+            let sw = match m {
+                .Idle => 0
+                .Active => 1
+            }
+            for i in 0..<3 {
+                if i == 2 {
+                    break
+                }
+            }
+            return r + ac + ec + st + fd + sw
+        }
+        task main allow: [console, net, clock, env] {
+            send "WASI_P23_READY" to console
+            let _x = probeHost(Mode.Active)
+        }
+        "#;
+        let sf = SourceFile::new(0, "wasi_p23_demo.mlk", src);
+        let m = parse_tokens(&tokenize(&sf).tokens).module;
+        let wasm = emit_wasm_wasip3(&m);
+        let wat = emit_wat_wasip3(&m);
+
+        // Validate real WebAssembly binary header & section framing end-to-end
+        assert_eq!(&wasm[0..8], b"\x00asm\x01\x00\x00\x00");
+        let mut off = 8usize;
+        let mut prev_id = 0u8;
+        let mut seen_secs = Vec::new();
+        while off < wasm.len() {
+            let sec_id = wasm[off];
+            off += 1;
+            assert!(sec_id > prev_id && sec_id <= 11, "bad section order: {sec_id}");
+            prev_id = sec_id;
+            seen_secs.push(sec_id);
+            let mut size = 0usize;
+            let mut shift = 0u32;
+            loop {
+                let b = wasm[off];
+                off += 1;
+                size |= ((b & 0x7f) as usize) << shift;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            assert!(off + size <= wasm.len(), "truncated wasm section {sec_id}");
+            off += size;
+        }
+        assert_eq!(off, wasm.len());
+        assert_eq!(seen_secs, vec![1, 2, 3, 5, 7, 10, 11]);
+
+        for sym in [
+            "fd_write",
+            "random_get",
+            "args_sizes_get",
+            "environ_sizes_get",
+            "wasi:http/outgoing-handler@0.2.0",
+            "wasi:sockets/tcp@0.2.0",
+            "start-connect",
+        ] {
+            assert!(
+                wasm.windows(sym.len()).any(|w| w == sym.as_bytes()),
+                "missing WASI symbol `{sym}` in wasm binary"
+            );
+            assert!(wat.contains(sym), "missing WASI symbol `{sym}` in WAT output");
+        }
+
+        let ir = lower_to_mulk_ir(&m, &[], Some("wasm32-wasip3"));
+        if let Err(errs) = verify_mulk_ir(&ir, &m, &[]) {
+            panic!("verify_mulk_ir failed: {:?}", errs);
+        }
+        let formatted = format_mulk_ir(&ir);
+        assert!(formatted.contains("switch (2 arms)"), "{formatted}");
+        assert!(formatted.contains("jump break"), "{formatted}");
+    }
+
+    #[test]
+    fn mulkir_lowers_impl_arith_construct_and_rejects_broken_ir() {
+        let src = r#"
+        module ir_full_demo
+        record Vec2 { x: i64, y: i64 }
+        impl Vec2 {
+            func sum(read self: Vec2) -> i64 allow: [] {
+                return self.x + self.y
+            }
+        }
+        task main allow: [] {
+            let v = Vec2 { x: 4, y: 5 }
+            let _s = v.sum()
+        }
+        "#;
+        let sf = SourceFile::new(0, "ir_full_demo.mlk", src);
+        let m = parse_tokens(&tokenize(&sf).tokens).module;
+        let ir = verify_backend_ir(&m, &[], None);
+        let txt = format_mulk_ir(&ir);
+        assert!(txt.contains("func @Vec2_sum"), "{txt}");
+        assert!(txt.contains("arith add"), "{txt}");
+        assert!(txt.contains("construct %Rec_Vec2"), "{txt}");
+
+        let bad_src = r#"
+        module bad_ir
+        func oops() -> i64 allow: [] {
+            break
+            return 0
+        }
+        "#;
+        let bad_sf = SourceFile::new(0, "bad_ir.mlk", bad_src);
+        let bad_m = parse_tokens(&tokenize(&bad_sf).tokens).module;
+        let bad_ir = lower_to_mulk_ir(&bad_m, &[], None);
+        assert!(verify_mulk_ir(&bad_ir, &bad_m, &[]).is_err());
     }
 }

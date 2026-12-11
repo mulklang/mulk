@@ -8,7 +8,7 @@ Mulk follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 | Stage | Version form | Example | Git tag |
 | :--- | :--- | :--- | :--- |
-| Alpha (APIs and syntax may change) | `0.1.0-alpha.N` | `0.1.0-alpha.5` | `v0.1.0-alpha.5` |
+| Alpha (APIs and syntax may change; default until explicitly promoted) | `0.1.0-alpha.N` | `0.1.0-alpha.5` | `v0.1.0-alpha.5` |
 | Beta (feature-complete for the release, bug fixes only) | `0.1.0-beta.N` | `0.1.0-beta.1` | `v0.1.0-beta.1` |
 | Release candidate | `0.1.0-rc.N` | `0.1.0-rc.1` | `v0.1.0-rc.1` |
 | Stable | `MAJOR.MINOR.PATCH` | `0.1.0` | `v0.1.0` |
@@ -57,7 +57,7 @@ Mulk follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
      ```bash
      curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash
      ```
-7. **Update Homebrew:** put the three published `.sha256` values into `packaging/homebrew/mulk.rb` in a follow-up `chore(release)` pull request.
+7. **Update Homebrew:** `.github/workflows/release.yml` automatically renders and attaches `mulk.rb` via `scripts/update-homebrew-formula.sh` on release tags. Download the attached `mulk.rb` (or run `bash scripts/update-homebrew-formula.sh X.Y.Z dist`) and merge it into `packaging/homebrew/mulk.rb` in a follow-up `chore(release)` pull request.
 8. **Announce** the release with a short summary and a link to its changelog section.
 
 ## If a release is broken

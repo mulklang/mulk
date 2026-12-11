@@ -4,7 +4,7 @@ description: Write, fix, review and test Mulk (`.mlk`) programs with the `mulk` 
 version: 0.1.0-alpha-4
 edition: "2027"
 owner: Mulk Docs & Course (see feedback.md)
-verified: 2026-12-07 against mulk 0.1.0-alpha-4 (every code block and diagnostic below was run)
+verified: 2026-12-11 against mulk 0.1.0-alpha-4 (every code block and diagnostic below was run)
 ---
 
 # SKILLS.md: Mulk for AI code agents
@@ -226,7 +226,8 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
 
 - Host builds of `canBus.jointAngles()` and `aiPolicy.predict(...)` are **simulated**, and they print a `simulated` notice on stderr. Real hardware needs a HAL binding.
 - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are `[preview]`.
-- `mulk selfhost` is a template bootstrap, not real self-hosting. `mulk bench` is a synthetic micro-harness.
+- `mulk selfhost` executes triple-stage pure-Mulk self-hosting (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`, including `neg_parity: 4/4` and `run_parity`: every `examples/` + `tests/` program built by both compilers must print the same output); `stage0/` (Rust) remains the primary CLI. `mulk bench` is a synthetic loop harness (`benchmarks/lang-suite/` contains the full 12-suite cross-language benchmark).
+- `std.robot.realtime` returns `-ENOTSUP` (`-45`) on macOS for `lockMemory`/`unlockMemory` and Apple Silicon `pinCpu`, activates `THREAD_TIME_CONSTRAINT_POLICY` in `setFifoPriority`, and TLS defaults to TLS 1.3 minimum across OpenSSL & SecureTransport (`TLS 1.2` opt-in).
 - Affine temperature units (`degC`/`TempC`, `degF`/`TempF`, `DeltaC`) follow [RFC 0002](spec/rfcs/0002-affine-units.md): use `toKelvin(t)`/`toCelsius(k)` or `DeltaC` displacements rather than adding two absolute temperatures (`E0311`).
 - **Recent fixes in `0.1.0-alpha-4`:**
   - Fixed-size array parameters (`read xs: [i64; 8]`, `edit xs: [i64; 8]`) are supported with compile-time `[E0316]` and runtime bounds checks (`P1-16`).

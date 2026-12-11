@@ -11,7 +11,7 @@ const qn = Math.sqrt(qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3]);
 
 const t0 = process.hrtime.bigint();
 let hits = 0;
-for (let q = 0; q < 2000; q++) {
+for (let q = 0; q < 850000; q++) {
   let bestS = -1e9;
   let bestId = "";
   for (let i = 0; i < 200; i++) {
@@ -24,11 +24,11 @@ for (let q = 0; q < 2000; q++) {
   if (bestId === "vec_best") hits++;
 }
 let dotAcc = 0;
-for (let k = 0; k < 2000000; k++) {
+for (let k = 0; k < 4000000; k++) {
   const a = (k % 7) - 3;
   const b = (k % 5) - 2;
   dotAcc += a * 3 + 2 * -1 + b * 4 + 1 * 2;
 }
 const dt = Number(process.hrtime.bigint() - t0);
-const ops = (2002000 * 1e9) / Math.max(dt, 1);
+const ops = (4850000 * 1e9) / Math.max(dt, 1);
 console.log(`BENCH ns=${dt} val=${ops.toFixed(1)} unit=ops/s sum=${hits + dotAcc}`);

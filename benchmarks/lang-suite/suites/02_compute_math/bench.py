@@ -34,7 +34,10 @@ def matmul_trace(n: int) -> float:
         diag_sum += acc
     return diag_sum
 
-primes = count_primes(250000)
-mat_acc = sum(matmul_trace(160) for _ in range(12))
+primes = 0
+mat_acc = 0.0
+for r in range(24):
+    primes += count_primes(250000 + r)
+    mat_acc += sum(matmul_trace(160) for _ in range(12))
 check = primes + (1 if mat_acc > 1000.0 else 0)
 print(f"BENCH sum={check}")

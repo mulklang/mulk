@@ -68,3 +68,52 @@ func exchangeEcatPdo(slaveIdx: i64, cmdMnm: i64) -> i64
     let fb = mulk_ecat_pdo_exchange(slaveIdx, cmdMnm)
     return fb
 }
+
+/// Receives a torque telemetry frame (mNm) from an opened SocketCAN-FD `bus` handle.
+///
+/// # Parameters
+/// - `bus`: Opened CAN-FD handle from `openCanFd`.
+/// - `canId`: Expected arbitration ID (or `-1` to accept any).
+/// - `timeoutMs`: Poll timeout in milliseconds (`0` for non-blocking).
+///
+/// # Returns
+/// Decoded torque (`mNm`), `-11` (`-EAGAIN`) on timeout/mismatch, or `-19` (`-ENODEV`) in strict mode.
+func rxCanFdTorque(bus: i64, canId: i64, timeoutMs: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    return mulk_canfd_rx_torque_mNm(bus, canId, timeoutMs) + (canBus - canBus)
+}
+
+/// Sends a CiA 402 CANopen RPDO1 frame (`0x200 + nodeId`) with `controlWord` and torque (`mNm`).
+///
+/// # Parameters
+/// - `bus`: Opened CAN-FD handle from `openCanFd`.
+/// - `nodeId`: CANopen node identifier (`1..127`).
+/// - `controlWord`: CiA 402 16-bit controlword (e.g., `15` for Enable Operation).
+/// - `torqueMnm`: Target torque in milli-Newton-meters.
+///
+/// # Returns
+/// Transmitted CANopen COB-ID (`0x200 + nodeId`), `-22` on invalid `nodeId`, or `-19` in strict mode.
+func sendCanOpenTorque(bus: i64, nodeId: i64, controlWord: i64, torqueMnm: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    return mulk_canopen_tx_rpdo1(bus, nodeId, controlWord, torqueMnm) + (canBus - canBus)
+}
+
+/// Applies integer DBC linear signal scaling: `(raw * factorNum) / factorDen + offset`.
+func scaleDbcSignal(raw: i64, factorNum: i64, factorDen: i64, offset: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_scale_dbc_signal(raw, factorNum, factorDen, offset)
+}
+
+/// Performs IEEE 802.3 raw EtherCAT (`0x88A4`) PDO exchange bound to `iface` (returns `-19` in strict mode without NIC).
+func exchangeEcatPdoOn(iface: str, slaveIdx: i64, cmdMnm: i64) -> i64
+    memory: noHeap
+    allow: [canBus]
+{
+    return mulk_ecat_pdo_exchange_iface(iface, slaveIdx, cmdMnm) + (canBus - canBus)
+}

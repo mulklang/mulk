@@ -75,7 +75,7 @@ int main(void) {
     static const char HEX[] = "0123456789abcdef";
     uint64_t t0 = now_ns();
     int64_t acc = 0;
-    for (int i = 0; i < 400; ++i) {
+    for (int i = 0; i < 2800; ++i) {
         FILE* fw = fopen(path, "wb");
         if (!fw) return 1;
         size_t wn = fwrite(payload, 1u, 32768u, fw);
@@ -107,7 +107,7 @@ int main(void) {
     unlink(path);
     free(payload);
     free(rbuf);
-    double ops = 400.0 * 1e9 / (double)(dt ? dt : 1);
+    double ops = 2800.0 * 1e9 / (double)(dt ? dt : 1);
     printf("BENCH ns=%llu val=%.1f unit=files/s sum=%lld\n", (unsigned long long)dt, ops, (long long)acc);
     return 0;
 }

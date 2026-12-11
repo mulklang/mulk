@@ -7,6 +7,7 @@ const vscode = require('vscode');
 let lspProc = null;
 let outBuf = Buffer.alloc(0);
 let reqId = 1;
+let warnedMissingLsp = false;
 const pendingReqs = new Map();
 const docDiagnostics = vscode.languages.createDiagnosticCollection('mulk');
 let statusBar = null;
@@ -61,7 +62,7 @@ function sendRequest(method, params) {
     const timer = setTimeout(() => {
       pendingReqs.delete(id);
       resolve(null);
-    }, 2000);
+    }, 3500);
     pendingReqs.set(id, (result) => {
       clearTimeout(timer);
       resolve(result);
@@ -88,7 +89,7 @@ function updateStatusBar() {
     }
   });
   statusBar.text = errors === 0 ? '$(shield) Mulk: Ready' : `$(error) Mulk: ${errors} issue(s)`;
-  statusBar.tooltip = 'Mulk Language Server (Zero-GC · Zero-Trust)';
+  statusBar.tooltip = 'Mulk Language Server (Zero-GC · Zero-Trust · Real-Time)';
   statusBar.show();
 }
 
@@ -189,7 +190,26 @@ function startLspProcess() {
   lspProc = proc;
 
   proc.on('error', (err) => {
-    vscode.window.showWarningMessage(`Mulk LSP failed to start (${bin}): ${err.message}`);
+    if (err && err.code === 'ENOENT') {
+      if (!warnedMissingLsp) {
+        warnedMissingLsp = true;
+        vscode.window
+          .showWarningMessage(
+            `Mulk Language Server binary (${bin}) was not found. Install the Mulk toolchain or configure \`mulk.lsp.path\`.`,
+            'Install Guide',
+            'Open Settings',
+          )
+          .then((choice) => {
+            if (choice === 'Install Guide') {
+              vscode.commands.executeCommand('mulk.installGuide');
+            } else if (choice === 'Open Settings') {
+              vscode.commands.executeCommand('workbench.action.openSettings', 'mulk.lsp.path');
+            }
+          });
+      }
+    } else {
+      vscode.window.showWarningMessage(`Mulk LSP failed to start (${bin}): ${err.message}`);
+    }
     if (lspProc === proc) lspProc = null;
   });
 
@@ -210,9 +230,11 @@ function startLspProcess() {
     }
   });
 
+  const folders = vscode.workspace.workspaceFolders || [];
+  const rootUri = folders.length > 0 ? folders[0].uri.toString() : null;
   sendRequest('initialize', {
     processId: process.pid,
-    rootUri: null,
+    rootUri,
     capabilities: {},
   });
   vscode.workspace.textDocuments.forEach(syncDocToLsp);
@@ -363,9 +385,27 @@ function activate(context) {
   if (vscode.languages.registerCodeActionsProvider) {
     context.subscriptions.push(
       vscode.languages.registerCodeActionsProvider('mulk', {
-        async provideCodeActions(doc) {
+        async provideCodeActions(doc, range, ctx) {
           const res = await sendRequest('textDocument/codeAction', {
             textDocument: { uri: doc.uri.toString() },
+            range: range
+              ? {
+                  start: { line: range.start.line, character: range.start.character },
+                  end: { line: range.end.line, character: range.end.character },
+                }
+              : undefined,
+            context: ctx && Array.isArray(ctx.diagnostics)
+              ? {
+                  diagnostics: ctx.diagnostics.map((d) => ({
+                    range: {
+                      start: { line: d.range.start.line, character: d.range.start.character },
+                      end: { line: d.range.end.line, character: d.range.end.character },
+                    },
+                    code: d.code,
+                    message: d.message,
+                  })),
+                }
+              : undefined,
           });
           if (!Array.isArray(res)) return [];
           return res.map((a) => {
@@ -675,6 +715,42 @@ function activate(context) {
           runMulkTerminalCommand(['build', JSON.stringify(ed.document.uri.fsPath), '--emit-llvm', '--emit-ir']);
         }
       }),
+      vscode.commands.registerCommand('mulk.buildRelease', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', '--release', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.buildFreestanding', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', '--profile=freestanding', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.buildWasi', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', '--emit-wasm', '--target=wasm32-wasip3', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.profileFile', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['profile', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.docPreview', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['doc', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.docCheck', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['doc', '--check', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
       vscode.commands.registerCommand('mulk.dockerGen', () => {
         const ed = vscode.window.activeTextEditor;
         if (ed && ed.document.languageId === 'mulk') {
@@ -700,8 +776,12 @@ function activate(context) {
         runMulkTerminalCommand(['ci', 'examples']);
       }),
       vscode.commands.registerCommand('mulk.restartLsp', () => {
+        warnedMissingLsp = false;
         startLspProcess();
         vscode.window.showInformationMessage('Mulk Language Server (mulk-lsp) restarted.');
+      }),
+      vscode.commands.registerCommand('mulk.installGuide', () => {
+        vscode.env.openExternal(vscode.Uri.parse('https://github.com/mulklang/mulk#install'));
       }),
     );
   }

@@ -1409,8 +1409,13 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
     let source = SourceFile::new(0, &path, src);
     let lex = mulk_lexer::tokenize(&source);
     let parsed = mulk_parser::parse_tokens(&lex.tokens);
-    let (sema, wcet_ns, target_name, _, import_diags) =
-        crate::analyze_module_with_context(&path, &parsed.module, Some(&target));
+    let ctx = crate::analyze_module_with_full_context(&path, &parsed.module, Some(&target));
+    let sema = ctx.sema;
+    let wcet_ns = ctx.wcet_ns;
+    let target_name = ctx.target_name;
+    let imported_mods = ctx.imported;
+    let import_diags = ctx.import_diags;
+    let c_ret_types = ctx.c_ret_types;
 
     let mut all_diags = lex.diagnostics;
     all_diags.extend(parsed.diagnostics);
@@ -1425,8 +1430,15 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let fw_bytes = mulk_codegen::emit_standalone_elf64(&parsed.module, Some(&target));
-    let fw_sha = mulk_sema::manifest::sha256_hex(&fw_bytes);
+    let ld_script = mulk_codegen::emit_mcu_linker_script(Some(&target));
+    let startup_c = mulk_codegen::emit_mcu_startup_c(&parsed.module, Some(&target));
+    let app_c = mulk_codegen::emit_c23_program_with_options(
+        &parsed.module,
+        &imported_mods,
+        Some(&path),
+        &c_ret_types,
+        true,
+    );
     let cache_dir = Path::new(".mulk-cache");
     let _ = fs::create_dir_all(cache_dir);
     let stem = Path::new(&path)
@@ -1434,23 +1446,156 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "firmware".to_string());
     let fw_path = cache_dir.join(format!("{}.{}.fw.elf", stem, target));
-    if let Err(e) = fs::write(&fw_path, &fw_bytes) {
-        eprintln!("error: failed to write firmware `{}`: {}", fw_path.display(), e);
-        return ExitCode::FAILURE;
-    }
+    let ld_path = cache_dir.join(format!("{}.{}.ld", stem, target));
+    let startup_path = cache_dir.join(format!("{}.{}.startup.c", stem, target));
+    let app_c_path = cache_dir.join(format!("{}.{}.app.c", stem, target));
+    let _ = fs::write(&ld_path, &ld_script);
+    let _ = fs::write(&startup_path, &startup_c);
+    let _ = fs::write(&app_c_path, &app_c);
 
-    let mode = if dry_run || super::probe_command("probe-rs", &["--version"]).is_none() {
-        "verified-dry-run"
+    // Attempt real external bare-metal compilation + linking (`arm-none-eabi-gcc`, `riscv*-elf-gcc`, or `clang` + `ld.lld`)
+    let triple = mulk_codegen::resolve_target_triple(Some(&target));
+    let is_riscv = triple.contains("riscv32") || target.contains("riscv32");
+    let linked_ext_bytes: Option<Vec<u8>> = {
+        let ext_gcc = if is_riscv {
+            super::probe_command("riscv32-unknown-elf-gcc", &["--version"])
+                .map(|_| "riscv32-unknown-elf-gcc")
+                .or_else(|| {
+                    super::probe_command("riscv64-unknown-elf-gcc", &["--version"])
+                        .map(|_| "riscv64-unknown-elf-gcc")
+                })
+        } else {
+            super::probe_command("arm-none-eabi-gcc", &["--version"])
+                .map(|_| "arm-none-eabi-gcc")
+        };
+        if let Some(gcc_bin) = ext_gcc {
+            let mut cmd = Command::new(gcc_bin);
+            cmd.args(["-ffreestanding", "-nostdlib", "-Os", "-std=c17"]);
+            if is_riscv {
+                cmd.args(["-march=rv32imac", "-mabi=ilp32"]);
+            } else {
+                cmd.args(["-mcpu=cortex-m33", "-mthumb"]);
+            }
+            let st = cmd
+                .arg("-T")
+                .arg(&ld_path)
+                .arg(&startup_path)
+                .arg(&app_c_path)
+                .arg("-o")
+                .arg(&fw_path)
+                .status();
+            if st.is_ok_and(|s| s.success()) {
+                fs::read(&fw_path).ok()
+            } else {
+                None
+            }
+        } else if super::probe_command("ld.lld", &["--version"]).is_some()
+            && super::probe_command("clang", &["--version"]).is_some()
+        {
+            let o1 = cache_dir.join(format!("{}.{}.startup.o", stem, target));
+            let o2 = cache_dir.join(format!("{}.{}.app.o", stem, target));
+            let mut c1 = Command::new("clang");
+            c1.args([
+                "-target",
+                triple,
+                "-ffreestanding",
+                "-std=c17",
+                "-Os",
+                "-c",
+            ]);
+            if is_riscv {
+                c1.args(["-march=rv32imac", "-mabi=ilp32"]);
+            }
+            let ok1 = c1.arg(&startup_path).arg("-o").arg(&o1).status().is_ok_and(|s| s.success());
+            let mut c2 = Command::new("clang");
+            c2.args([
+                "-target",
+                triple,
+                "-ffreestanding",
+                "-std=c17",
+                "-Os",
+                "-c",
+            ]);
+            if is_riscv {
+                c2.args(["-march=rv32imac", "-mabi=ilp32"]);
+            }
+            let ok2 = c2.arg(&app_c_path).arg("-o").arg(&o2).status().is_ok_and(|s| s.success());
+            if ok1 && ok2 {
+                let lld_ok = Command::new("ld.lld")
+                    .arg("-T")
+                    .arg(&ld_path)
+                    .arg(&o1)
+                    .arg(&o2)
+                    .arg("-o")
+                    .arg(&fw_path)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if lld_ok {
+                    fs::read(&fw_path).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let (fw_bytes, linked_external) = match linked_ext_bytes {
+        Some(bytes) => (bytes, true),
+        None => {
+            let elf32 = mulk_codegen::emit_baremetal_elf32(&parsed.module, Some(&target));
+            if let Err(e) = fs::write(&fw_path, &elf32) {
+                eprintln!("error: failed to write firmware `{}`: {}", fw_path.display(), e);
+                return ExitCode::FAILURE;
+            }
+            (elf32, false)
+        }
+    };
+    let fw_sha = mulk_sema::manifest::sha256_hex(&fw_bytes);
+
+    let mode = if !linked_external {
+        "not-linked-dry-run"
+    } else if dry_run {
+        "verified-linked-dry-run"
+    } else if super::probe_command("probe-rs", &["--version"]).is_some() {
+        let chip = if target.contains("riscv32") {
+            "ESP32-C3"
+        } else {
+            "STM32U575ZITx"
+        };
+        let status = Command::new("probe-rs")
+            .args(["download", "--chip", chip, fw_path.to_str().unwrap_or("")])
+            .status();
+        match status {
+            Ok(st) if st.success() => "probe-rs-flashed",
+            _ => "probe-rs-failed",
+        }
+    } else if super::probe_command("openocd", &["--version"]).is_some() {
+        let prog_cmd = format!("program {} verify reset exit", fw_path.display());
+        let status = Command::new("openocd")
+            .args(["-c", &prog_cmd])
+            .status();
+        match status {
+            Ok(st) if st.success() => "openocd-flashed",
+            _ => "openocd-failed",
+        }
     } else {
-        "probe-rs-ready"
+        "verified-linked-dry-run"
     };
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"flash\",\"ok\":true,\"target\":\"{}\",\"wcet_ns\":{},\"firmware\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"mode\":\"{}\"}}",
+            "{{\"tool\":\"mulk\",\"command\":\"flash\",\"ok\":true,\"linked\":{},\"target\":\"{}\",\"wcet_ns\":{},\"firmware\":\"{}\",\"linker_script\":\"{}\",\"startup_c\":\"{}\",\"app_c\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"mode\":\"{}\"}}",
+            linked_external,
             json_escape_str(target_name),
             wcet_ns.unwrap_or(0),
             json_escape_str(&fw_path.display().to_string()),
+            json_escape_str(&ld_path.display().to_string()),
+            json_escape_str(&startup_path.display().to_string()),
+            json_escape_str(&app_c_path.display().to_string()),
             fw_bytes.len(),
             fw_sha,
             mode
@@ -1458,9 +1603,16 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
     } else {
         println!("MulkFlash ({}):", mode);
         println!("  Target   : {} (WCET_est={} ns)", target_name, wcet_ns.unwrap_or(0));
-        println!("  Firmware : {} ({} bytes, sha256={})", fw_path.display(), fw_bytes.len(), &fw_sha[..16]);
+        println!("  Linker   : {}", ld_path.display());
+        println!("  Startup  : {}", startup_path.display());
+        println!("  App C    : {}", app_c_path.display());
+        println!("  Firmware : {} ({} bytes, linked={}, sha256={})", fw_path.display(), fw_bytes.len(), linked_external, &fw_sha[..16]);
     }
-    ExitCode::SUCCESS
+    if mode.ends_with("-failed") {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 pub(crate) fn cmd_monitor(args: &[String]) -> ExitCode {

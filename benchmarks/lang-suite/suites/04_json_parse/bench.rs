@@ -167,7 +167,7 @@ fn parse_payload(b: &[u8]) -> Option<(i64, usize, i64, i64)> {
 
 fn main() {
     let payload = br#"{"user":{"id":42,"role":"admin","active":true,"tier":"enterprise"},"meta":{"region":"us-east-1","retries":3},"tags":["prod","mlk"]}"#;
-    let iters = 25000usize;
+    let iters = 2500000usize;
     let t0 = Instant::now();
     let mut acc = 0i64;
     for _ in 0..iters {

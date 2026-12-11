@@ -14,7 +14,7 @@ db.exec("CREATE INDEX IF NOT EXISTS idx_kv_key ON _mulk_kv(tbl, col_key);");
 
 const ins = db.prepare("INSERT INTO _mulk_kv (tbl, col_key, col_val, amount) VALUES (?1, ?2, ?3, ?4);");
 db.exec("BEGIN;");
-for (let i = 0; i < 5000; i++) {
+for (let i = 0; i < 100000; i++) {
   ins.run("items", keys[i % 20], "payload_val", i);
 }
 db.exec("COMMIT;");
@@ -22,7 +22,7 @@ db.exec("COMMIT;");
 const cnt = db.prepare("SELECT COUNT(*) AS c FROM _mulk_kv WHERE tbl = ?1;").get("items").c;
 const sel = db.prepare("SELECT col_val FROM _mulk_kv WHERE tbl = ?1 AND col_key = ?2 ORDER BY rowid DESC LIMIT 1;");
 let hits = 0;
-for (let q = 0; q < 2500; q++) {
+for (let q = 0; q < 50000; q++) {
   const row = sel.get("items", keys[q % 20]);
   if (row && row.col_val === "payload_val") hits++;
 }

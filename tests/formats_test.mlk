@@ -5,7 +5,7 @@ module tests.formats_test
 import std.fmt.text.{jsonValidate, jsonStripComments, jsonGetStr, jsonGetI64, jsonGetF64, jsonGetBool, jsonMinify, ndjsonCount, ndjsonAt, tomlGetStr, tomlGetI64, tomlGetBool, tomlToJson, yamlGetStr, yamlGetI64, yamlGetBool, yamlToJson, csvRowCount, csvColCount, csvCell, csvCellByCol, csvSumColF64, xmlGetText, xmlGetAttr, iniGetStr, iniGetI64}
 import std.fmt.bin.{mpackEncodeMap2Hex, mpackGetStrHex, mpackGetI64Hex, cborEncodeMap2Hex, cborGetStrHex, cborGetI64Hex, pbEncodeMsg3Hex, pbReadStrHex, pbReadI64Hex, zcPackHex, zcReadI64Hex, zcReadF64Hex, zcReadStrHex}
 import std.fmt.columnar.{stPackF32Weights4Hex, stReadHeaderJsonHex, stReadF32AtHex, stDotF32Hex, colOpen, colAppendCsv, colRowCount, colSumF64, colDotF64, colExportArrowIpcHex, colVerifyArrowIpcHex, colClose}
-import std.fs.file.{fileExists, writeFileStr, readFileStr}
+import std.fs.file.{fileExists, writeFileStr, readFileStr, deleteFile}
 import std.core.str.{strContains, strEq}
 import hal.{fs}
 
@@ -16,9 +16,9 @@ test "Group A: JSON, JSONC, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI with
     let jsoncSrc = "{\n  // Service config\n  \"service\": {\n    \"name\": \"edge-search\",\n    \"ports\": [8080, 8443],\n    \"tls\": true,\n    \"rate\": 12.5,\n  },\n}"
     let cleanJson = jsonStripComments(jsoncSrc)
     assertEq(jsonValidate(cleanJson), 1)
-    assert(writeFileStr("/tmp/mulk_fmt_test.json", cleanJson) > 0)
-    assert(fileExists("/tmp/mulk_fmt_test.json"))
-    let loadedJson = readFileStr("/tmp/mulk_fmt_test.json")
+    assert(writeFileStr("mulk_fmt_test.json", cleanJson) > 0)
+    assert(fileExists("mulk_fmt_test.json"))
+    let loadedJson = readFileStr("mulk_fmt_test.json")
     assert(strEq(jsonGetStr(loadedJson, "service.name"), "edge-search"))
     assertEq(jsonGetI64(loadedJson, "service.ports[1]", 0), 8443)
     assertEq(jsonGetBool(loadedJson, "service.tls", 0), 1)
@@ -29,8 +29,8 @@ test "Group A: JSON, JSONC, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI with
     assertEq(jsonGetI64(ndjsonAt(nd, 1), "id", 0), 2)
     assert(strEq(jsonGetStr(ndjsonAt(nd, 1), "msg"), "live"))
     let tomlSrc = "# App manifest\nname = \"mulk-node\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 9_000 # pooled port\nhttp3 = true\n"
-    assert(writeFileStr("/tmp/mulk_fmt_test.toml", tomlSrc) > 0)
-    let loadedToml = readFileStr("/tmp/mulk_fmt_test.toml")
+    assert(writeFileStr("mulk_fmt_test.toml", tomlSrc) > 0)
+    let loadedToml = readFileStr("mulk_fmt_test.toml")
     assert(strEq(tomlGetStr(loadedToml, "name"), "mulk-node"))
     assert(strEq(tomlGetStr(loadedToml, "server.host"), "127.0.0.1"))
     assertEq(tomlGetI64(loadedToml, "server.port", 0), 9000)
@@ -39,14 +39,18 @@ test "Group A: JSON, JSONC, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI with
     assertEq(jsonValidate(tj), 1)
     assert(strEq(jsonGetStr(tj, "server.host"), "127.0.0.1"))
     let yamlSrc = "---\nservice:\n  name: vector-api\n  http:\n    port: 8085\n    enabled: true\n"
-    assert(writeFileStr("/tmp/mulk_fmt_test.yaml", yamlSrc) > 0)
-    let loadedYaml = readFileStr("/tmp/mulk_fmt_test.yaml")
+    assert(writeFileStr("mulk_fmt_test.yaml", yamlSrc) > 0)
+    let loadedYaml = readFileStr("mulk_fmt_test.yaml")
     assert(strEq(yamlGetStr(loadedYaml, "service.name"), "vector-api"))
     assertEq(yamlGetI64(loadedYaml, "service.http.port", 0), 8085)
     assertEq(yamlGetBool(loadedYaml, "service.http.enabled", 0), 1)
     let yj = yamlToJson(loadedYaml)
     assertEq(jsonValidate(yj), 1)
     assertEq(jsonGetI64(yj, "service.http.port", 0), 8085)
+    // Files are relative to the working directory so concurrent runs do not share them.
+    let _dj = deleteFile("mulk_fmt_test.json")
+    let _dt = deleteFile("mulk_fmt_test.toml")
+    let _dy = deleteFile("mulk_fmt_test.yaml")
     let csvSrc = "id,item,qty,price\n1,\"Edge, ARM64 \"\"Pro\"\"\",2,150.5\n2,IMU,4,25.0\n"
     assertEq(csvRowCount(csvSrc, 1), 2)
     assertEq(csvColCount(csvSrc, ","), 4)

@@ -6,13 +6,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
-#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+#if defined(__aarch64__) && !defined(__MULK_BARE_METAL__) && (defined(__linux__) || defined(__ARM_FEATURE_SHA2))
+#include <arm_neon.h>
+#endif
+#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__) && !(defined(__aarch64__) && defined(__ARM_FEATURE_SHA2))
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #elif !defined(__MULK_BARE_METAL__)
 #include <stdatomic.h>
 #if defined(__linux__) && defined(__aarch64__)
-#include <arm_neon.h>
 #include <sys/auxv.h>
 #ifndef HWCAP_SHA2
 #define HWCAP_SHA2 (1UL << 6)
@@ -70,7 +72,10 @@ typedef struct {
     size_t buf_len;
 } MulkSha256Ctx;
 
-#if defined(__linux__) && defined(__aarch64__) && !defined(__MULK_BARE_METAL__)
+#if defined(__aarch64__) && !defined(__MULK_BARE_METAL__) && (defined(__linux__) || defined(__ARM_FEATURE_SHA2))
+#if defined(__ARM_FEATURE_SHA2)
+static inline int mulk_has_hw_sha2_arm64(void) { return 1; }
+#else
 MULK_SHA_UNUSED static atomic_int mulk_hw_sha2_arm64 = -1;
 
 static inline int mulk_has_hw_sha2_arm64(void) {
@@ -83,7 +88,8 @@ static inline int mulk_has_hw_sha2_arm64(void) {
 }
 
 __attribute__((target("+crypto")))
-static inline void mulk_sha256_transform_arm64(uint32_t state[8], const uint8_t blk[64]) {
+#endif
+static inline void mulk_sha256_blocks_arm64(uint32_t state[8], const uint8_t* blk, size_t nblocks) {
     static const uint32_t K[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -96,33 +102,45 @@ static inline void mulk_sha256_transform_arm64(uint32_t state[8], const uint8_t 
     };
     uint32x4_t s0 = vld1q_u32(state);
     uint32x4_t s1 = vld1q_u32(state + 4);
-    uint32x4_t s0_orig = s0;
-    uint32x4_t s1_orig = s1;
-    uint32x4_t msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk)));
-    uint32x4_t msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
-    uint32x4_t msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
-    uint32x4_t msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+    while (nblocks-- > 0u) {
+        uint32x4_t s0_orig = s0;
+        uint32x4_t s1_orig = s1;
+        uint32x4_t msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk)));
+        uint32x4_t msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 16)));
+        uint32x4_t msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 32)));
+        uint32x4_t msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blk + 48)));
+        blk += 64u;
 
-    for (int r = 0; r < 64; r += 16) {
-        uint32x4_t t, tmp;
-        t = vaddq_u32(msg0, vld1q_u32(&K[r]));
-        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
-        if (r < 48) msg0 = vsha256su1q_u32(vsha256su0q_u32(msg0, msg1), msg2, msg3);
+        for (int r = 0; r < 64; r += 16) {
+            uint32x4_t t, tmp;
+            t = vaddq_u32(msg0, vld1q_u32(&K[r]));
+            tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+            if (r < 48) msg0 = vsha256su1q_u32(vsha256su0q_u32(msg0, msg1), msg2, msg3);
 
-        t = vaddq_u32(msg1, vld1q_u32(&K[r + 4]));
-        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
-        if (r < 48) msg1 = vsha256su1q_u32(vsha256su0q_u32(msg1, msg2), msg3, msg0);
+            t = vaddq_u32(msg1, vld1q_u32(&K[r + 4]));
+            tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+            if (r < 48) msg1 = vsha256su1q_u32(vsha256su0q_u32(msg1, msg2), msg3, msg0);
 
-        t = vaddq_u32(msg2, vld1q_u32(&K[r + 8]));
-        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
-        if (r < 48) msg2 = vsha256su1q_u32(vsha256su0q_u32(msg2, msg3), msg0, msg1);
+            t = vaddq_u32(msg2, vld1q_u32(&K[r + 8]));
+            tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+            if (r < 48) msg2 = vsha256su1q_u32(vsha256su0q_u32(msg2, msg3), msg0, msg1);
 
-        t = vaddq_u32(msg3, vld1q_u32(&K[r + 12]));
-        tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
-        if (r < 48) msg3 = vsha256su1q_u32(vsha256su0q_u32(msg3, msg0), msg1, msg2);
+            t = vaddq_u32(msg3, vld1q_u32(&K[r + 12]));
+            tmp = s0; s0 = vsha256hq_u32(s0, s1, t); s1 = vsha256h2q_u32(s1, tmp, t);
+            if (r < 48) msg3 = vsha256su1q_u32(vsha256su0q_u32(msg3, msg0), msg1, msg2);
+        }
+        s0 = vaddq_u32(s0_orig, s0);
+        s1 = vaddq_u32(s1_orig, s1);
     }
-    vst1q_u32(state, vaddq_u32(s0_orig, s0));
-    vst1q_u32(state + 4, vaddq_u32(s1_orig, s1));
+    vst1q_u32(state, s0);
+    vst1q_u32(state + 4, s1);
+}
+
+#if !defined(__ARM_FEATURE_SHA2)
+__attribute__((target("+crypto")))
+#endif
+static inline void mulk_sha256_transform_arm64(uint32_t state[8], const uint8_t blk[64]) {
+    mulk_sha256_blocks_arm64(state, blk, 1u);
 }
 #endif
 
@@ -215,7 +233,7 @@ static inline void mulk_sha256_transform_x86(uint32_t state[8], const uint8_t bl
 #endif
 
 MULK_SHA_UNUSED static inline void mulk_sha256_transform(MulkSha256Ctx* ctx, const uint8_t blk[64]) {
-#if defined(__linux__) && defined(__aarch64__) && !defined(__MULK_BARE_METAL__)
+#if defined(__aarch64__) && !defined(__MULK_BARE_METAL__) && (defined(__linux__) || defined(__ARM_FEATURE_SHA2))
     if (mulk_has_hw_sha2_arm64()) {
         mulk_sha256_transform_arm64(ctx->state, blk);
         return;
@@ -270,7 +288,7 @@ MULK_SHA_UNUSED static inline void mulk_sha256_init(MulkSha256Ctx* ctx) {
 
 MULK_SHA_UNUSED static inline void mulk_sha256_update(MulkSha256Ctx* ctx, const uint8_t* data, size_t len) {
     ctx->total_len += len;
-    while (len > 0) {
+    if (ctx->buf_len > 0u && len > 0u) {
         size_t take = 64u - ctx->buf_len;
         if (take > len) take = len;
         memcpy(ctx->buf + ctx->buf_len, data, take);
@@ -279,8 +297,27 @@ MULK_SHA_UNUSED static inline void mulk_sha256_update(MulkSha256Ctx* ctx, const 
         len -= take;
         if (ctx->buf_len == 64u) {
             mulk_sha256_transform(ctx, ctx->buf);
-            ctx->buf_len = 0;
+            ctx->buf_len = 0u;
         }
+    }
+    if (len >= 64u) {
+#if defined(__aarch64__) && !defined(__MULK_BARE_METAL__) && (defined(__linux__) || defined(__ARM_FEATURE_SHA2))
+        if (mulk_has_hw_sha2_arm64()) {
+            size_t nblocks = len >> 6u;
+            mulk_sha256_blocks_arm64(ctx->state, data, nblocks);
+            data += nblocks * 64u;
+            len &= 63u;
+        }
+#endif
+        while (len >= 64u) {
+            mulk_sha256_transform(ctx, data);
+            data += 64u;
+            len -= 64u;
+        }
+    }
+    if (len > 0u) {
+        memcpy(ctx->buf, data, len);
+        ctx->buf_len = len;
     }
 }
 
@@ -290,18 +327,17 @@ MULK_SHA_UNUSED static inline void mulk_sha256_final(MulkSha256Ctx* ctx, uint8_t
     if (ctx->buf_len > 56u) {
         memset(ctx->buf + ctx->buf_len, 0, 64u - ctx->buf_len);
         mulk_sha256_transform(ctx, ctx->buf);
-        ctx->buf_len = 0;
+        ctx->buf_len = 0u;
     }
     memset(ctx->buf + ctx->buf_len, 0, 56u - ctx->buf_len);
-    for (int i = 0; i < 8; ++i) {
-        ctx->buf[56 + i] = (uint8_t)(bit_len >> ((7 - i) * 8));
-    }
+    mulk_store_be32(ctx->buf + 56u, (uint32_t)(bit_len >> 32));
+    mulk_store_be32(ctx->buf + 60u, (uint32_t)bit_len);
     mulk_sha256_transform(ctx, ctx->buf);
     for (int i = 0; i < 8; ++i) mulk_store_be32(out + i * 4, ctx->state[i]);
 }
 
 MULK_SHA_UNUSED static inline void mulk_sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
-#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__) && !(defined(__aarch64__) && defined(__ARM_FEATURE_SHA2))
     CC_SHA256(data ? data : (const uint8_t*)"", (CC_LONG)len, out);
 #else
     MulkSha256Ctx ctx;
@@ -314,7 +350,7 @@ MULK_SHA_UNUSED static inline void mulk_sha256(const uint8_t* data, size_t len, 
 MULK_SHA_UNUSED static inline void mulk_hmac_sha256(
     const uint8_t* key, size_t klen, const uint8_t* data, size_t dlen, uint8_t out[32]
 ) {
-#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)
+#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__) && !(defined(__aarch64__) && defined(__ARM_FEATURE_SHA2))
     CCHmac(kCCHmacAlgSHA256, key ? key : (const uint8_t*)"", klen, data ? data : (const uint8_t*)"", dlen, out);
 #else
     uint8_t kblk[64];
@@ -353,49 +389,67 @@ MULK_SHA_UNUSED static inline bool mulk_ct_memeq(const void* a, const void* b, s
     return acc == 0;
 }
 
-MULK_SHA_UNUSED static inline const char* mulk_sha256_hex(const char* input) {
-    static _Thread_local char hex_slots[4][65];
-    static _Thread_local size_t hex_slot_idx = 0;
-    char* hex_buf = hex_slots[hex_slot_idx];
-    hex_slot_idx = (hex_slot_idx + 1u) % 4u;
+typedef struct {
+    size_t idx;
+    char slots[4][65];
+} MulkShaHexTls;
+
+MULK_SHA_UNUSED static _Thread_local MulkShaHexTls mulk_sha_hex_tls = {0u, {{0}}};
+
+MULK_SHA_UNUSED static inline void mulk_digest_to_hex(const uint8_t digest[32], char out[65]) {
     static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i) {
+        uint8_t b = digest[i];
+        out[i * 2] = HEX[b >> 4];
+        out[i * 2 + 1] = HEX[b & 0xfu];
+    }
+    out[64] = '\0';
+}
+
+MULK_SHA_UNUSED static inline const char* mulk_sha256_hex(const char* input) {
+    MulkShaHexTls* tls = &mulk_sha_hex_tls;
+    char* hex_buf = tls->slots[tls->idx];
+    tls->idx = (tls->idx + 1u) & 3u;
     uint8_t digest[32];
     mulk_sha256((const uint8_t*)(input ? input : ""), input ? strlen(input) : 0u, digest);
-    for (int i = 0; i < 32; ++i) {
-        hex_buf[i * 2] = HEX[(digest[i] >> 4) & 0xf];
-        hex_buf[i * 2 + 1] = HEX[digest[i] & 0xf];
-    }
-    hex_buf[64] = '\0';
+    mulk_digest_to_hex(digest, hex_buf);
     return hex_buf;
 }
 
 MULK_SHA_UNUSED static inline const char* mulk_hmac_sha256_hex(const char* key, const char* msg) {
-    static _Thread_local char hex_slots[4][65];
-    static _Thread_local size_t hex_slot_idx = 0;
-    char* hex_buf = hex_slots[hex_slot_idx];
-    hex_slot_idx = (hex_slot_idx + 1u) % 4u;
-    static const char HEX[] = "0123456789abcdef";
+    MulkShaHexTls* tls = &mulk_sha_hex_tls;
+    char* hex_buf = tls->slots[tls->idx];
+    tls->idx = (tls->idx + 1u) & 3u;
     uint8_t mac[32];
     mulk_hmac_sha256(
         (const uint8_t*)(key ? key : ""), key ? strlen(key) : 0u,
         (const uint8_t*)(msg ? msg : ""), msg ? strlen(msg) : 0u,
         mac
     );
-    for (int i = 0; i < 32; ++i) {
-        hex_buf[i * 2] = HEX[(mac[i] >> 4) & 0xf];
-        hex_buf[i * 2 + 1] = HEX[mac[i] & 0xf];
-    }
-    hex_buf[64] = '\0';
+    mulk_digest_to_hex(mac, hex_buf);
     return hex_buf;
 }
 
 MULK_SHA_UNUSED static inline int mulk_b64_val(unsigned char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '-' || c == '+') return 62;
-    if (c == '_' || c == '/') return 63;
-    return -1;
+    static const int8_t LUT[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    return (int)LUT[c];
 }
 
 MULK_SHA_UNUSED static inline int64_t mulk_b64url_decode(

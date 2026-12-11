@@ -19,9 +19,9 @@ typedef struct {
 static void* worker(void* p) {
     WArg* a = (WArg*)p;
     int64_t s = a->seed;
-    for (int64_t i = 0; i < 200000; ++i) {
+    for (int64_t i = 0; i < 4000000; ++i) {
         s += (i * 17) + 31;
-        if ((i & 3) == 0) atomic_fetch_add_explicit(a->hits, 1, memory_order_seq_cst);
+        if ((i & 3) == 0) atomic_fetch_add_explicit(a->hits, 1, memory_order_relaxed);
     }
     a->out = s;
     return NULL;
@@ -40,7 +40,7 @@ int main(void) {
     }
     for (int i = 0; i < 8; ++i) pthread_join(th[i], NULL);
     uint64_t dt = now_ns() - t0;
-    int64_t total_hits = atomic_load(&hits);
+    int64_t total_hits = atomic_load_explicit(&hits, memory_order_relaxed);
     double ops = (double)total_hits * 1e9 / (double)(dt ? dt : 1);
     printf("BENCH ns=%llu val=%.1f unit=ops/s sum=%lld\n", (unsigned long long)dt, ops, (long long)total_hits);
     return 0;

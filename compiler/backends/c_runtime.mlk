@@ -1,0 +1,2211 @@
+//! `compiler.backends.c_runtime` — Pure-Mulk C23 runtime shims, identifier sanitization, `CType` encoding, and F2 container emitters (`Stage-2.5`).
+//!
+//! Emits zero-GC ISO C17/C23 runtime helpers (`MULK_COLD` panic helpers, `mach_wait_until`/RT sleep loops,
+//! lock-free atomic batch `MulkWorkPool`, `MulkChannel`, checked/wrapping/saturating arithmetic, `MulkList`,
+//! open-addressing `MulkMap`/`MulkSet`, `MulkTextBuf`, `MulkBytes`, `MulkLock`, `MulkReadWrite`, `MulkAtomic`,
+//! `MulkOpt_*`, and `MulkFn_*`) without any C codegen template shortcuts.
+module compiler.backends.c_runtime
+
+import compiler.sema.{SemaCtx, appendSidSema, isBuiltinIntrinsicSema}
+import compiler.mulkir.{isSiFloatNameIr}
+import std.core.str.{strLen, strEq, strStartsWith, strContains}
+
+/// Returns `true` when `name` is an ISO C17/C23 keyword requiring struct field or identifier escaping.
+func isCKeyword(name: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    if strEq(name, "auto") || strEq(name, "break") || strEq(name, "case") || strEq(name, "char") || strEq(name, "const") || strEq(name, "continue") || strEq(name, "default") || strEq(name, "do") || strEq(name, "double") || strEq(name, "else") || strEq(name, "enum") || strEq(name, "extern") || strEq(name, "false") || strEq(name, "float") || strEq(name, "for") || strEq(name, "goto") || strEq(name, "if") || strEq(name, "inline") || strEq(name, "int") || strEq(name, "long") || strEq(name, "register") || strEq(name, "restrict") || strEq(name, "return") || strEq(name, "short") || strEq(name, "signed") || strEq(name, "sizeof") || strEq(name, "static") || strEq(name, "struct") || strEq(name, "switch") || strEq(name, "true") || strEq(name, "typedef") || strEq(name, "typeof") || strEq(name, "typeof_unqual") || strEq(name, "union") || strEq(name, "unsigned") || strEq(name, "void") || strEq(name, "volatile") || strEq(name, "while") || strEq(name, "bool") || strEq(name, "nullptr") || strEq(name, "alignas") || strEq(name, "alignof") || strEq(name, "static_assert") || strEq(name, "thread_local") {
+        return true
+    }
+    if strEq(name, "_Alignas") || strEq(name, "_Alignof") || strEq(name, "_Atomic") || strEq(name, "_BitInt") || strEq(name, "_Bool") || strEq(name, "_Complex") || strEq(name, "_Generic") || strEq(name, "_Imaginary") || strEq(name, "_Noreturn") || strEq(name, "_Static_assert") || strEq(name, "_Thread_local") {
+        return true
+    }
+    return false
+}
+
+/// Returns `true` when `name` collides with libc, POSIX, or C keywords.
+func isCReservedIdent(name: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    if isCKeyword(name) {
+        return true
+    }
+    if strEq(name, "abs") || strEq(name, "min") || strEq(name, "max") || strEq(name, "clamp") || strEq(name, "sin") || strEq(name, "cos") || strEq(name, "tan") || strEq(name, "asin") || strEq(name, "acos") || strEq(name, "atan") || strEq(name, "atan2") || strEq(name, "sqrt") || strEq(name, "pow") || strEq(name, "exp") || strEq(name, "log") || strEq(name, "log10") || strEq(name, "log2") || strEq(name, "floor") || strEq(name, "ceil") || strEq(name, "round") || strEq(name, "trunc") || strEq(name, "fabs") || strEq(name, "fmin") || strEq(name, "fmax") || strEq(name, "fmod") || strEq(name, "hypot") || strEq(name, "abort") || strEq(name, "exit") || strEq(name, "_Exit") || strEq(name, "atexit") || strEq(name, "malloc") || strEq(name, "free") || strEq(name, "realloc") || strEq(name, "calloc") || strEq(name, "aligned_alloc") || strEq(name, "div") || strEq(name, "ldiv") || strEq(name, "lldiv") || strEq(name, "rand") || strEq(name, "srand") || strEq(name, "strtol") || strEq(name, "strtoul") || strEq(name, "strtod") || strEq(name, "atoi") || strEq(name, "atol") || strEq(name, "atof") || strEq(name, "strlen") || strEq(name, "strcmp") || strEq(name, "strncmp") || strEq(name, "strcpy") || strEq(name, "strncpy") || strEq(name, "strcat") || strEq(name, "strchr") || strEq(name, "strstr") || strEq(name, "memcpy") || strEq(name, "memmove") || strEq(name, "memset") || strEq(name, "memcmp") || strEq(name, "printf") || strEq(name, "fprintf") || strEq(name, "sprintf") || strEq(name, "snprintf") || strEq(name, "vprintf") || strEq(name, "scanf") || strEq(name, "sscanf") || strEq(name, "puts") || strEq(name, "getchar") || strEq(name, "putchar") || strEq(name, "fopen") || strEq(name, "fclose") || strEq(name, "fread") || strEq(name, "fwrite") || strEq(name, "fseek") || strEq(name, "ftell") || strEq(name, "rewind") || strEq(name, "fflush") || strEq(name, "feof") || strEq(name, "ferror") || strEq(name, "remove") || strEq(name, "rename") || strEq(name, "tmpfile") || strEq(name, "perror") || strEq(name, "sleep") || strEq(name, "usleep") || strEq(name, "read") || strEq(name, "write") || strEq(name, "open") || strEq(name, "close") || strEq(name, "lseek") || strEq(name, "pipe") || strEq(name, "dup") || strEq(name, "dup2") || strEq(name, "fork") || strEq(name, "wait") || strEq(name, "waitpid") || strEq(name, "execv") || strEq(name, "execve") || strEq(name, "kill") || strEq(name, "signal") || strEq(name, "raise") || strEq(name, "alarm") || strEq(name, "pause") || strEq(name, "getpid") || strEq(name, "getppid") || strEq(name, "time") || strEq(name, "clock") || strEq(name, "difftime") || strEq(name, "mktime") || strEq(name, "localtime") || strEq(name, "gmtime") || strEq(name, "strftime") || strEq(name, "select") || strEq(name, "poll") || strEq(name, "send") || strEq(name, "recv") || strEq(name, "socket") || strEq(name, "bind") || strEq(name, "listen") || strEq(name, "accept") || strEq(name, "connect") || strEq(name, "errno") || strEq(name, "stdin") || strEq(name, "stdout") || strEq(name, "stderr") || strEq(name, "NULL") || strEq(name, "EOF") || strEq(name, "size_t") || strEq(name, "ssize_t") || strEq(name, "ptrdiff_t") || strEq(name, "intptr_t") || strEq(name, "uintptr_t") || strEq(name, "int8_t") || strEq(name, "int16_t") || strEq(name, "int32_t") || strEq(name, "int64_t") || strEq(name, "uint8_t") || strEq(name, "uint16_t") || strEq(name, "uint32_t") || strEq(name, "uint64_t") || strEq(name, "main") {
+        return true
+    }
+    return false
+}
+
+/// Appends C-safe variable/parameter identifier (`mulk_u_<name>` if reserved) into `out`.
+func appendCSafeVar(name: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if !strEq(name, "self") && isCReservedIdent(name) {
+        let _1 = out.add("mulk_u_")
+    }
+    let _2 = out.add(name)
+    return 0
+}
+
+/// Appends C-safe struct field identifier (`mulk_f_<name>` if C keyword) into `out`.
+func appendCSafeField(name: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if isCKeyword(name) {
+        let _1 = out.add("mulk_f_")
+    }
+    let _2 = out.add(name)
+    return 0
+}
+
+/// Appends Pascal/camel identifier converted to `snake_case` (matching `stage0::cg_to_snake_case`) into `out`.
+func appendSnakeCaseC(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    let n = bs.len()
+    var i: i64 = 0
+    while i < n {
+        let ch = bs.get(i)
+        if ch >= 65 && ch <= 90 {
+            if i > 0 {
+                let prev = bs.get(i - 1)
+                if prev != 95 {
+                    let _u = out.addByte(95)
+                }
+            }
+            let _l = out.addByte(ch + 32)
+        } else {
+            let _b = out.addByte(ch)
+        }
+        i = i + 1
+    }
+    bs.free()
+    return 0
+}
+
+/// Returns `true` when unit name `s` represents an affine temperature (`degC`, `degF`, `TempC`, `TempF`, `DeltaC`, `DeltaCelsius`, `K`, `Kelvin`).
+func isAffineTempUnitC(s: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(s, "degC") || strEq(s, "TempC") || strEq(s, "degF") || strEq(s, "TempF") || strEq(s, "DeltaC") || strEq(s, "DeltaCelsius") || strEq(s, "K") || strEq(s, "Kelvin")
+}
+
+/// Returns inner substring of `"Prefix<inner>"` or `"Prefix<...>"` cleanly into `out`.
+func extractBracketInnerC(cty: str, prefixLen: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(cty)
+    let n = bs.len()
+    var endIdx = n - 1
+    if endIdx < prefixLen {
+        endIdx = prefixLen
+    }
+    var i = prefixLen
+    while i < endIdx {
+        let _1 = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    bs.free()
+    return 0
+}
+
+/// Splits top-level `,` in `"Map<K,V>"` at paren/angle depth 0 into `kOut` and `vOut`.
+func splitTopCommaPairC(inner: str, edit leftOut: TextBuf, edit rightOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(inner)
+    let n = bs.len()
+    var depth: i64 = 0
+    var commaAt: i64 = -1
+    var i: i64 = 0
+    while i < n {
+        let ch = bs.get(i)
+        if ch == 60 || ch == 40 {
+            depth = depth + 1
+        } else {
+            if ch == 62 || ch == 41 {
+                depth = depth - 1
+            } else {
+                if ch == 44 && depth == 0 && commaAt < 0 {
+                    commaAt = i
+                }
+            }
+        }
+        i = i + 1
+    }
+    if commaAt < 0 {
+        commaAt = n
+    }
+    i = 0
+    while i < commaAt {
+        let _1 = leftOut.addByte(bs.get(i))
+        i = i + 1
+    }
+    i = commaAt + 1
+    while i < n {
+        let _2 = rightOut.addByte(bs.get(i))
+        i = i + 1
+    }
+    bs.free()
+    return 0
+}
+
+/// Splits `"Fn<P0,P1->Ret>"` top-level `->` into `paramsOut` (comma separated) and `retOut`.
+func splitFnArrowC(inner: str, edit paramsOut: TextBuf, edit retOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(inner)
+    let n = bs.len()
+    var depth: i64 = 0
+    var arrowAt: i64 = -1
+    var i: i64 = 0
+    while i + 1 < n {
+        let ch = bs.get(i)
+        if ch == 60 || ch == 40 {
+            depth = depth + 1
+        } else {
+            if ch == 62 && depth > 0 {
+                depth = depth - 1
+            } else {
+                if ch == 41 && depth > 0 {
+                    depth = depth - 1
+                } else {
+                    if depth == 0 && ch == 45 && bs.get(i + 1) == 62 {
+                        arrowAt = i
+                        break
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if arrowAt < 0 {
+        arrowAt = n
+    }
+    i = 0
+    while i < arrowAt {
+        let _1 = paramsOut.addByte(bs.get(i))
+        i = i + 1
+    }
+    i = arrowAt + 2
+    while i < n {
+        let _2 = retOut.addByte(bs.get(i))
+        i = i + 1
+    }
+    bs.free()
+    return 0
+}
+
+/// Appends mangled identifier suffix for canonical `CType` string `cty` (matching `CType::mangle_suffix`) into `out`.
+func appendCTypeMangle(cty: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cty, "i8") || strEq(cty, "i16") || strEq(cty, "i32") || strEq(cty, "i64") || strEq(cty, "u8") || strEq(cty, "u16") || strEq(cty, "u32") || strEq(cty, "u64") || strEq(cty, "f32") || strEq(cty, "f64") || strEq(cty, "bool") || strEq(cty, "str") || strEq(cty, "void") {
+        let _1 = out.add(cty)
+        return 0
+    }
+    if strEq(cty, "OptI64") {
+        let _1 = out.add("opt_i64")
+        return 0
+    }
+    if strEq(cty, "OptF64") {
+        let _1 = out.add("opt_f64")
+        return 0
+    }
+    if strEq(cty, "OptStr") {
+        let _1 = out.add("opt_str")
+        return 0
+    }
+    if strStartsWith(cty, "OptNamed:") {
+        let _1 = out.add("opt_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 9
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    if strStartsWith(cty, "Own<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _1 = out.add("own_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "OptOwn<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 7, edit inner)
+        let _1 = out.add("optown_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "List<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 5, edit inner)
+        let _1 = out.add("list_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Set<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _1 = out.add("set_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Map<") {
+        var inner = Text.new()
+        var kt = Text.new()
+        var vt = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _s = splitTopCommaPairC(inner.asStr(), edit kt, edit vt)
+        let _1 = out.add("map_")
+        let _2 = appendCTypeMangle(kt.asStr(), edit out)
+        let _3 = out.add("_")
+        let _4 = appendCTypeMangle(vt.asStr(), edit out)
+        inner.free()
+        kt.free()
+        vt.free()
+        return 0
+    }
+    if strStartsWith(cty, "Lock<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 5, edit inner)
+        let _1 = out.add("lock_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "ReadWrite<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 10, edit inner)
+        let _1 = out.add("rw_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Atomic<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 7, edit inner)
+        let _1 = out.add("atom_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Sealed<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 7, edit inner)
+        let _1 = out.add("sealed_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strEq(cty, "TextBuf") {
+        let _1 = out.add("textbuf")
+        return 0
+    }
+    if strEq(cty, "Bytes") {
+        let _1 = out.add("bytes")
+        return 0
+    }
+    if strEq(cty, "Channel") {
+        let _1 = out.add("chan")
+        return 0
+    }
+    if strEq(cty, "StaticArena") {
+        let _1 = out.add("arena")
+        return 0
+    }
+    if strStartsWith(cty, "Tensor<") {
+        var inner = Text.new()
+        var rt = Text.new()
+        var ct = Text.new()
+        let _e = extractBracketInnerC(cty, 7, edit inner)
+        let _s = splitTopCommaPairC(inner.asStr(), edit rt, edit ct)
+        let _1 = out.add("t_")
+        let _2 = out.add(rt.asStr())
+        let _3 = out.add("x")
+        let _4 = out.add(ct.asStr())
+        inner.free()
+        rt.free()
+        ct.free()
+        return 0
+    }
+    if strStartsWith(cty, "Array<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 6, edit inner)
+        let _1 = out.add("arr_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "FixedArray<") {
+        var inner = Text.new()
+        var et = Text.new()
+        var nt = Text.new()
+        let _e = extractBracketInnerC(cty, 11, edit inner)
+        let _s = splitTopCommaPairC(inner.asStr(), edit et, edit nt)
+        let _1 = out.add("farr")
+        let _2 = out.add(nt.asStr())
+        let _3 = out.add("_")
+        let _4 = appendCTypeMangle(et.asStr(), edit out)
+        inner.free()
+        et.free()
+        nt.free()
+        return 0
+    }
+    if strStartsWith(cty, "Fn<") {
+        var inner = Text.new()
+        var ps = Text.new()
+        var rt = Text.new()
+        let _e = extractBracketInnerC(cty, 3, edit inner)
+        let _s = splitFnArrowC(inner.asStr(), edit ps, edit rt)
+        let _1 = out.add("fn_")
+        if ps.len() == 0 {
+            let _v = out.add("void")
+        } else {
+            let pbs = Bytes.new()
+            pbs.addStr(ps.asStr())
+            var depth: i64 = 0
+            var start: i64 = 0
+            var i: i64 = 0
+            var first = true
+            while i <= pbs.len() {
+                var splitNow = i == pbs.len()
+                if !splitNow {
+                    let ch = pbs.get(i)
+                    if ch == 60 || ch == 40 {
+                        depth = depth + 1
+                    } else {
+                        if ch == 62 || ch == 41 {
+                            depth = depth - 1
+                        } else {
+                            if ch == 44 && depth == 0 {
+                                splitNow = true
+                            }
+                        }
+                    }
+                }
+                if splitNow {
+                    var part = Text.new()
+                    var k = start
+                    while k < i {
+                        let _b = part.addByte(pbs.get(k))
+                        k = k + 1
+                    }
+                    if !first {
+                        let _u = out.add("_")
+                    }
+                    first = false
+                    let _m = appendCTypeMangle(part.asStr(), edit out)
+                    part.free()
+                    start = i + 1
+                }
+                i = i + 1
+            }
+            pbs.free()
+        }
+        let _2 = out.add("_to_")
+        let _3 = appendCTypeMangle(rt.asStr(), edit out)
+        inner.free()
+        ps.free()
+        rt.free()
+        return 0
+    }
+    if strStartsWith(cty, "Res:") {
+        let _1 = out.add("res_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 4
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    if strStartsWith(cty, "Named:") {
+        let _1 = out.add("rec_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 6
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    let _f = out.add("rec_")
+    let _f2 = out.add(cty)
+    return 0
+}
+
+/// Renders canonical `CType` string `cty` as its C23 typedef/type string (matching `CType::as_c`) into `out`.
+func appendCTypeAsC(cty: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cty, "i8") {
+        let _1 = out.add("int8_t")
+        return 0
+    }
+    if strEq(cty, "i16") {
+        let _1 = out.add("int16_t")
+        return 0
+    }
+    if strEq(cty, "i32") {
+        let _1 = out.add("int32_t")
+        return 0
+    }
+    if strEq(cty, "i64") {
+        let _1 = out.add("int64_t")
+        return 0
+    }
+    if strEq(cty, "u8") {
+        let _1 = out.add("uint8_t")
+        return 0
+    }
+    if strEq(cty, "u16") {
+        let _1 = out.add("uint16_t")
+        return 0
+    }
+    if strEq(cty, "u32") {
+        let _1 = out.add("uint32_t")
+        return 0
+    }
+    if strEq(cty, "u64") {
+        let _1 = out.add("uint64_t")
+        return 0
+    }
+    if strEq(cty, "f32") {
+        let _1 = out.add("float")
+        return 0
+    }
+    if strEq(cty, "f64") {
+        let _1 = out.add("double")
+        return 0
+    }
+    if strEq(cty, "bool") {
+        let _1 = out.add("bool")
+        return 0
+    }
+    if strEq(cty, "str") {
+        let _1 = out.add("const char*")
+        return 0
+    }
+    if strEq(cty, "void") {
+        let _1 = out.add("void")
+        return 0
+    }
+    if strEq(cty, "OptI64") {
+        let _1 = out.add("MulkOptI64")
+        return 0
+    }
+    if strEq(cty, "OptF64") {
+        let _1 = out.add("MulkOptF64")
+        return 0
+    }
+    if strEq(cty, "OptStr") {
+        let _1 = out.add("MulkOptStr")
+        return 0
+    }
+    if strEq(cty, "TextBuf") {
+        let _1 = out.add("MulkTextBuf")
+        return 0
+    }
+    if strEq(cty, "Bytes") {
+        let _1 = out.add("MulkBytes")
+        return 0
+    }
+    if strEq(cty, "Channel") {
+        let _1 = out.add("MulkChannel")
+        return 0
+    }
+    if strEq(cty, "StaticArena") {
+        let _1 = out.add("MulkStaticArena")
+        return 0
+    }
+    if strStartsWith(cty, "Sealed<") {
+        let _1 = out.add("MulkSealed")
+        return 0
+    }
+    if strStartsWith(cty, "OptNamed:") {
+        let _1 = out.add("MulkOpt_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 9
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    if strStartsWith(cty, "Own<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _1 = appendCTypeAsC(inner.asStr(), edit out)
+        let _2 = out.add("*")
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "OptOwn<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 7, edit inner)
+        let _1 = out.add("MulkOptOwn_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "List<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 5, edit inner)
+        let _1 = out.add("MulkList_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Set<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _1 = out.add("MulkSet_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Map<") {
+        var inner = Text.new()
+        var kt = Text.new()
+        var vt = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _s = splitTopCommaPairC(inner.asStr(), edit kt, edit vt)
+        let _1 = out.add("MulkMap_")
+        let _2 = appendCTypeMangle(kt.asStr(), edit out)
+        let _3 = out.add("_")
+        let _4 = appendCTypeMangle(vt.asStr(), edit out)
+        inner.free()
+        kt.free()
+        vt.free()
+        return 0
+    }
+    if strStartsWith(cty, "Lock<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 5, edit inner)
+        let _1 = out.add("MulkLock_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "ReadWrite<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 10, edit inner)
+        let _1 = out.add("MulkRw_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Atomic<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 7, edit inner)
+        let _1 = out.add("MulkAtomic_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "Array<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 6, edit inner)
+        let _1 = appendCTypeAsC(inner.asStr(), edit out)
+        inner.free()
+        return 0
+    }
+    if strStartsWith(cty, "FixedArray<") {
+        var inner = Text.new()
+        var et = Text.new()
+        var nt = Text.new()
+        let _e = extractBracketInnerC(cty, 11, edit inner)
+        let _s = splitTopCommaPairC(inner.asStr(), edit et, edit nt)
+        let _1 = appendCTypeAsC(et.asStr(), edit out)
+        let _2 = out.add("*")
+        inner.free()
+        et.free()
+        nt.free()
+        return 0
+    }
+    if strStartsWith(cty, "Tensor<") {
+        var inner = Text.new()
+        var rt = Text.new()
+        var ct = Text.new()
+        let _e = extractBracketInnerC(cty, 7, edit inner)
+        let _s = splitTopCommaPairC(inner.asStr(), edit rt, edit ct)
+        let _1 = out.add("MulkTensor_")
+        let _2 = out.add(rt.asStr())
+        let _3 = out.add("x")
+        let _4 = out.add(ct.asStr())
+        inner.free()
+        rt.free()
+        ct.free()
+        return 0
+    }
+    if strStartsWith(cty, "Fn<") {
+        var m = Text.new()
+        let _m = appendCTypeMangle(cty, edit m)
+        // `fn_...` -> `MulkFn_...`
+        let _1 = out.add("MulkFn")
+        let bs = Bytes.new()
+        bs.addStr(m.asStr())
+        var i: i64 = 2
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        m.free()
+        return 0
+    }
+    if strStartsWith(cty, "Res:") {
+        let _1 = out.add("MulkRes_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 4
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    if strStartsWith(cty, "Named:") {
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 6
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    let _1 = out.add(cty)
+    return 0
+}
+
+/// Computes `opt_type_for(cty)` canonical string into `out`.
+func appendOptCType(cty: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cty, "f64") || strEq(cty, "f32") {
+        let _1 = out.add("OptF64")
+        return 0
+    }
+    if strEq(cty, "str") {
+        let _1 = out.add("OptStr")
+        return 0
+    }
+    if strStartsWith(cty, "Named:") {
+        let _1 = out.add("OptNamed:")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 6
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        return 0
+    }
+    if strEq(cty, "TextBuf") || strEq(cty, "Bytes") || strStartsWith(cty, "List<") || strStartsWith(cty, "Map<") || strStartsWith(cty, "Set<") {
+        let _1 = out.add("OptNamed:")
+        let _2 = appendCTypeMangle(cty, edit out)
+        return 0
+    }
+    if strStartsWith(cty, "Own<") {
+        let _1 = out.add("OptOwn<")
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _2 = out.add(inner.asStr())
+        let _3 = out.add(">")
+        inner.free()
+        return 0
+    }
+    let _1 = out.add("OptI64")
+    return 0
+}
+
+/// Emits C expression for empty optional of inner canonical type `cty`.
+func appendOptNoneExprC(cty: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cty, "f64") || strEq(cty, "f32") {
+        let _1 = out.add("mulk_none_f64()")
+        return 0
+    }
+    if strEq(cty, "str") {
+        let _1 = out.add("mulk_none_str()")
+        return 0
+    }
+    if strStartsWith(cty, "Named:") {
+        let _1 = out.add("((MulkOpt_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 6
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        let _3 = out.add("){ .has_value = false })")
+        return 0
+    }
+    if strEq(cty, "TextBuf") || strEq(cty, "Bytes") || strStartsWith(cty, "List<") || strStartsWith(cty, "Map<") || strStartsWith(cty, "Set<") {
+        let _1 = out.add("((MulkOpt_")
+        let _2 = appendCTypeMangle(cty, edit out)
+        let _3 = out.add("){ .has_value = false })")
+        return 0
+    }
+    if strStartsWith(cty, "Own<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _1 = out.add("((MulkOptOwn_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        let _3 = out.add("){ .has_value = false, .value = NULL })")
+        inner.free()
+        return 0
+    }
+    let _1 = out.add("mulk_none_i64()")
+    return 0
+}
+
+/// Emits C expression wrapping `valExpr` in populated optional of inner canonical type `cty`.
+func appendOptSomeExprC(cty: str, valExpr: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cty, "f64") || strEq(cty, "f32") {
+        let _1 = out.add("mulk_some_f64((double)(")
+        let _2 = out.add(valExpr)
+        let _3 = out.add("))")
+        return 0
+    }
+    if strEq(cty, "str") {
+        let _1 = out.add("mulk_some_str(")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(")")
+        return 0
+    }
+    if strStartsWith(cty, "Named:") {
+        let _1 = out.add("((MulkOpt_")
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var i: i64 = 6
+        while i < bs.len() {
+            let _2 = out.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        let _3 = out.add("){ .has_value = true, .value = (")
+        let _4 = out.add(valExpr)
+        let _5 = out.add(") })")
+        return 0
+    }
+    if strEq(cty, "TextBuf") || strEq(cty, "Bytes") || strStartsWith(cty, "List<") || strStartsWith(cty, "Map<") || strStartsWith(cty, "Set<") {
+        let _1 = out.add("((MulkOpt_")
+        let _2 = appendCTypeMangle(cty, edit out)
+        let _3 = out.add("){ .has_value = true, .value = (")
+        let _4 = out.add(valExpr)
+        let _5 = out.add(") })")
+        return 0
+    }
+    if strStartsWith(cty, "Own<") {
+        var inner = Text.new()
+        let _e = extractBracketInnerC(cty, 4, edit inner)
+        let _1 = out.add("((MulkOptOwn_")
+        let _2 = appendCTypeMangle(inner.asStr(), edit out)
+        let _3 = out.add("){ .has_value = true, .value = (")
+        let _4 = out.add(valExpr)
+        let _5 = out.add(") })")
+        inner.free()
+        return 0
+    }
+    let _1 = out.add("mulk_some_i64((int64_t)(")
+    let _2 = out.add(valExpr)
+    let _3 = out.add("))")
+    return 0
+}
+
+/// Checks if a `SemaCtx` `TypeExpr` or any child contains `Tensor<...>`.
+func cTypeFromSemaNode(read st: SemaCtx, tyNd: i64, read tparams: Set<str>, read tparamSubst: Map<str, str>, read recordSet: Set<str>, forRecordField: bool, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 {
+        let _1 = out.add("i64")
+        return 0
+    }
+    let k = st.snKind.get(tyNd)
+    let isOpt = st.snC.get(tyNd) != 0
+    if k == 13 {
+        let _1 = out.add("Fn<")
+        var p = st.snA.get(tyNd)
+        var first = true
+        while p >= 0 {
+            if !first {
+                let _c = out.add(",")
+            }
+            first = false
+            let _pt = cTypeFromSemaNode(st, p, tparams, tparamSubst, recordSet, false, edit out)
+            p = st.snNext.get(p)
+        }
+        let _a = out.add("->")
+        let _rt = cTypeFromSemaNode(st, st.snB.get(tyNd), tparams, tparamSubst, recordSet, false, edit out)
+        let _2 = out.add(">")
+        return 0
+    }
+    if k == 12 {
+        let elemNd = st.snA.get(tyNd)
+        let dimNd = st.snB.get(tyNd)
+        if dimNd >= 0 {
+            let _1 = out.add("FixedArray<")
+            let _2 = cTypeFromSemaNode(st, elemNd, tparams, tparamSubst, recordSet, false, edit out)
+            let _c = out.add(",")
+            let _3 = appendSidSema(st, st.snA.get(dimNd), edit out)
+            let _4 = out.add(">")
+        } else {
+            let _1 = out.add("Array<")
+            let _2 = cTypeFromSemaNode(st, elemNd, tparams, tparamSubst, recordSet, false, edit out)
+            let _3 = out.add(">")
+        }
+        return 0
+    }
+    if k != 10 {
+        let _1 = out.add("i64")
+        return 0
+    }
+    var ntb = Text.new()
+    always {
+        ntb.free()
+    }
+    let _a = appendSidSema(st, st.snA.get(tyNd), edit ntb)
+    let nm = ntb.asStr()
+    if tparamSubst.has(nm) {
+        let sub = tparamSubst.getOr(nm, "i64")
+        if isOpt {
+            let _o = appendOptCType(sub, edit out)
+        } else {
+            let _s = out.add(sub)
+        }
+        return 0
+    }
+    if tparams.has(nm) {
+        if isOpt {
+            let _o = out.add("OptI64")
+        } else {
+            let _s = out.add("i64")
+        }
+        return 0
+    }
+    if strEq(nm, "void") || strEq(nm, "Void") {
+        let _1 = out.add("void")
+        return 0
+    }
+    let g0 = st.snB.get(tyNd)
+    var g1: i64 = -1
+    if g0 >= 0 {
+        g1 = st.snNext.get(g0)
+    }
+    if strEq(nm, "Own") {
+        var inner = Text.new()
+        always {
+            inner.free()
+        }
+        if g0 >= 0 {
+            let _g = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit inner)
+        } else {
+            let _g = inner.add("i64")
+        }
+        if isOpt {
+            let _1 = out.add("OptOwn<")
+        } else {
+            let _1 = out.add("Own<")
+        }
+        let _2 = out.add(inner.asStr())
+        let _3 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "Fn") && g0 >= 0 {
+        let gList: List<i64> = List.new()
+        always {
+            let _gf = gList.free()
+        }
+        var cg = g0
+        while cg >= 0 {
+            let _ga = gList.add(cg)
+            cg = st.snNext.get(cg)
+        }
+        let ng = gList.len()
+        let _1 = out.add("Fn<")
+        var gi: i64 = 0
+        while gi + 1 < ng {
+            if gi > 0 {
+                let _c = out.add(",")
+            }
+            let _pt = cTypeFromSemaNode(st, gList.get(gi), tparams, tparamSubst, recordSet, false, edit out)
+            gi = gi + 1
+        }
+        let _a2 = out.add("->")
+        if ng > 0 {
+            let _rt = cTypeFromSemaNode(st, gList.get(ng - 1), tparams, tparamSubst, recordSet, false, edit out)
+        } else {
+            let _rt = out.add("void")
+        }
+        let _2 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "StaticArena") {
+        let _1 = out.add("StaticArena")
+        return 0
+    }
+    if strEq(nm, "TextBuf") {
+        let _1 = out.add("TextBuf")
+        return 0
+    }
+    if strEq(nm, "Bytes") {
+        let _1 = out.add("Bytes")
+        return 0
+    }
+    if strEq(nm, "Channel") {
+        let _1 = out.add("Channel")
+        return 0
+    }
+    if strEq(nm, "List") && g0 >= 0 {
+        let _1 = out.add("List<")
+        let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+        let _3 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "Set") && g0 >= 0 {
+        let _1 = out.add("Set<")
+        let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+        let _3 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "Map") && g0 >= 0 && g1 >= 0 {
+        let _1 = out.add("Map<")
+        let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+        let _c = out.add(",")
+        let _3 = cTypeFromSemaNode(st, g1, tparams, tparamSubst, recordSet, false, edit out)
+        let _4 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "Lock") && g0 >= 0 {
+        let _1 = out.add("Lock<")
+        let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+        let _3 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "ReadWrite") && g0 >= 0 {
+        let _1 = out.add("ReadWrite<")
+        let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+        let _3 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "Atomic") && g0 >= 0 {
+        let _1 = out.add("Atomic<")
+        let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+        let _3 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "Sealed") {
+        let _1 = out.add("Sealed<")
+        if g0 >= 0 {
+            let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+        } else {
+            let _2 = out.add("f64")
+        }
+        let _3 = out.add(">")
+        return 0
+    }
+    if strEq(nm, "Array") && g0 >= 0 && g1 >= 0 {
+        if st.snKind.get(g1) == 14 {
+            let _1 = out.add("FixedArray<")
+            let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+            let _c = out.add(",")
+            let _3 = appendSidSema(st, st.snA.get(g1), edit out)
+            let _4 = out.add(">")
+        } else {
+            let _1 = out.add("Array<")
+            let _2 = cTypeFromSemaNode(st, g0, tparams, tparamSubst, recordSet, false, edit out)
+            let _3 = out.add(">")
+        }
+        return 0
+    }
+    if strEq(nm, "Tensor") && g0 >= 0 && st.snKind.get(g0) == 15 {
+        let d0 = st.snA.get(g0)
+        var d1: i64 = -1
+        if d0 >= 0 {
+            d1 = st.snNext.get(d0)
+        }
+        if d0 >= 0 && d1 >= 0 {
+            let _1 = out.add("Tensor<")
+            let _r = appendSidSema(st, st.snA.get(d0), edit out)
+            let _c = out.add(",")
+            let _c2 = appendSidSema(st, st.snA.get(d1), edit out)
+            let _2 = out.add(">")
+            return 0
+        }
+    }
+    // User generic enum / type instantiation e.g. Reading<i64> or Option<i64> or Result<i64, str>
+    if g0 >= 0 && !strEq(nm, "Muid") {
+        var mang = Text.new()
+        always {
+            mang.free()
+        }
+        let _m0 = mang.add(nm)
+        var cg = g0
+        var hasTyArg = false
+        while cg >= 0 {
+            let ck = st.snKind.get(cg)
+            if ck == 10 || ck == 13 {
+                hasTyArg = true
+                var argC = Text.new()
+                let _ac = cTypeFromSemaNode(st, cg, tparams, tparamSubst, recordSet, false, edit argC)
+                let _u = mang.add("_")
+                let _am = appendCTypeMangle(argC.asStr(), edit mang)
+                argC.free()
+            }
+            cg = st.snNext.get(cg)
+        }
+        if hasTyArg {
+            if isOpt {
+                let _1 = out.add("OptNamed:")
+            } else {
+                let _1 = out.add("Named:")
+            }
+            let _2 = out.add(mang.asStr())
+            return 0
+        }
+    }
+    if isOpt {
+        if isSiFloatNameIr(nm) {
+            let _1 = out.add("OptF64")
+        } else {
+            if strEq(nm, "str") || strEq(nm, "Text") || strEq(nm, "Email") || strEq(nm, "Uuid") || strEq(nm, "Muid") || strEq(nm, "Url") || strEq(nm, "Hostname") || strEq(nm, "Slug") || strEq(nm, "Ipv4") || strEq(nm, "MacAddress") || strEq(nm, "IsoDate") || strEq(nm, "SemVer") {
+                let _1 = out.add("OptStr")
+            } else {
+                if forRecordField || recordSet.has(nm) {
+                    let _1 = out.add("OptNamed:")
+                    let _2 = out.add(nm)
+                } else {
+                    let _1 = out.add("OptI64")
+                }
+            }
+        }
+        return 0
+    }
+    if strEq(nm, "i8") {
+        let _1 = out.add("i8")
+        return 0
+    }
+    if strEq(nm, "i16") {
+        let _1 = out.add("i16")
+        return 0
+    }
+    if strEq(nm, "i32") {
+        let _1 = out.add("i32")
+        return 0
+    }
+    if strEq(nm, "i64") || strEq(nm, "Int") || strEq(nm, "Port") {
+        let _1 = out.add("i64")
+        return 0
+    }
+    if strEq(nm, "u8") {
+        let _1 = out.add("u8")
+        return 0
+    }
+    if strEq(nm, "u16") {
+        let _1 = out.add("u16")
+        return 0
+    }
+    if strEq(nm, "u32") {
+        let _1 = out.add("u32")
+        return 0
+    }
+    if strEq(nm, "u64") {
+        let _1 = out.add("u64")
+        return 0
+    }
+    if strEq(nm, "f32") {
+        let _1 = out.add("f32")
+        return 0
+    }
+    if isSiFloatNameIr(nm) || strEq(nm, "Vector") || strEq(nm, "BodyFrame") || strEq(nm, "LidarFrame") || strEq(nm, "WorldFrame") || strEq(nm, "JointSpace") {
+        let _1 = out.add("f64")
+        return 0
+    }
+    if strEq(nm, "bool") {
+        let _1 = out.add("bool")
+        return 0
+    }
+    if strEq(nm, "str") || strEq(nm, "Text") || strEq(nm, "Email") || strEq(nm, "Uuid") || strEq(nm, "Muid") || strEq(nm, "Url") || strEq(nm, "Hostname") || strEq(nm, "Slug") || strEq(nm, "Ipv4") || strEq(nm, "MacAddress") || strEq(nm, "IsoDate") || strEq(nm, "SemVer") || strEq(nm, "Decimal") || strEq(nm, "Timestamp") || strEq(nm, "StructRecord") {
+        let _1 = out.add("str")
+        return 0
+    }
+    let _1 = out.add("Named:")
+    let _2 = out.add(nm)
+    return 0
+}
+
+/// Emits static platform includes, C headers discovered from `st`, and zero-GC runtime shims into `out`.
+func emitC23PreludeAndShims(read st: SemaCtx, sourcePath: str, hasHeap: bool, hasRecords: bool, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _h1 = out.addLine("// Generated by mulkc stage2 (zero-GC C23 backend)")
+    let _h2 = out.addLine("#if defined(__linux__)")
+    let _h3 = out.addLine("#ifndef _DEFAULT_SOURCE")
+    let _h4 = out.addLine("#define _DEFAULT_SOURCE 1")
+    let _h5 = out.addLine("#endif")
+    let _h6 = out.addLine("#ifndef _GNU_SOURCE")
+    let _h7 = out.addLine("#define _GNU_SOURCE 1")
+    let _h8 = out.addLine("#endif")
+    let _h9 = out.addLine("#ifndef _POSIX_C_SOURCE")
+    let _h10 = out.addLine("#define _POSIX_C_SOURCE 200809L")
+    let _h11 = out.addLine("#endif")
+    let _h12 = out.addLine("#endif")
+    let _h13 = out.addLine("#include <stdint.h>")
+    let _h14 = out.addLine("#include <stdbool.h>")
+    let _h15 = out.addLine("#include <stdio.h>")
+    let _h16 = out.addLine("#include <stdlib.h>")
+    let _h17 = out.addLine("#include <string.h>")
+    let _w0 = out.addLine("#if defined(_WIN32)")
+    let _w1 = out.addLine("#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)")
+    let _w2 = out.addLine("#undef _WIN32_WINNT")
+    let _w3 = out.addLine("#define _WIN32_WINNT 0x0601")
+    let _w4 = out.addLine("#endif")
+    let _w5 = out.addLine("#ifndef WIN32_LEAN_AND_MEAN")
+    let _w6 = out.addLine("#define WIN32_LEAN_AND_MEAN")
+    let _w7 = out.addLine("#endif")
+    let _w8 = out.addLine("#include <winsock2.h>\n#include <windows.h>\n#include <process.h>\n#include <fcntl.h>\n#include <io.h>")
+    let _w9 = out.addLine("#else\n#include <pthread.h>\n#endif")
+    let _i1 = out.addLine("#include <stdatomic.h>\n#include <time.h>\n#include <errno.h>")
+    let _i2 = out.addLine("#ifdef MULK_DEBUG\n#include <signal.h>\n#if defined(__APPLE__) || (defined(__linux__) && defined(__GLIBC__))\n#include <execinfo.h>\n#endif\n#endif")
+    let _sf = out.add("#define MULK_SOURCE_FILE \"")
+    var sb = Bytes.new()
+    sb.addStr(sourcePath)
+    var sbi: i64 = 0
+    while sbi < sb.len() {
+        let ch = sb.get(sbi)
+        if ch == 92 || ch == 34 {
+            let _e = out.addByte(92)
+        }
+        let _c = out.addByte(ch)
+        sbi = sbi + 1
+    }
+    sb.free()
+    let _sf2 = out.addLine("\"")
+    let _i3 = out.addLine("#if defined(__unix__) || defined(__APPLE__)\n#include <unistd.h>\n#include <sys/wait.h>\n#include <sched.h>\n#endif\n#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)\n#include <mach/mach.h>\n#include <mach/mach_time.h>\n#include <mach/thread_policy.h>\n#endif\n")
+    // Emit deduplicated `import c "..."` headers plus virtual table/muid/aead/route headers
+    let incSet: Set<str> = Set.new()
+    always {
+        let _is = incSet.free()
+    }
+    var ii: i64 = 0
+    while ii < st.impCHdrSid.len() {
+        let hsid = st.impCHdrSid.get(ii)
+        if hsid >= 0 {
+            var htb = Text.new()
+            let _a = appendSidSema(st, hsid, edit htb)
+            if htb.len() > 0 && !incSet.has(htb.asStr()) {
+                let _ia = incSet.add(htb.asStr())
+                let _o1 = out.add("#include \"")
+                let _o2 = out.add(htb.asStr())
+                let _o3 = out.addLine("\"")
+            }
+            htb.free()
+        }
+        ii = ii + 1
+    }
+    var needDb = false
+    var di: i64 = 0
+    while di < st.declNodes.len() {
+        let dnd = st.declNodes.get(di)
+        if st.snKind.get(dnd) == 22 && st.snB.get(dnd) == 1 {
+            needDb = true
+        }
+        di = di + 1
+    }
+    if needDb && !incSet.has("std/db/db_rt.h") {
+        let _ia = incSet.add("std/db/db_rt.h")
+        let _o = out.addLine("#include \"std/db/db_rt.h\"")
+    }
+    var needMuid = false
+    var needAead = false
+    ii = 0
+    while ii < st.impPathSid.len() {
+        let psid = st.impPathSid.get(ii)
+        if psid >= 0 {
+            var ptb = Text.new()
+            let _a = appendSidSema(st, psid, edit ptb)
+            if strStartsWith(ptb.asStr(), "std.id") {
+                needMuid = true
+            }
+            if strStartsWith(ptb.asStr(), "std.crypto") {
+                needAead = true
+            }
+            ptb.free()
+        }
+        ii = ii + 1
+    }
+    // Also detect virtual MUID/AEAD calls in AST
+    var si: i64 = 0
+    while si < st.snKind.len() {
+        if st.snKind.get(si) == 60 {
+            var ntb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(si), edit ntb)
+            let s = ntb.asStr()
+            if strEq(s, "muid") || strEq(s, "muidNew") {
+                needMuid = true
+            }
+            if strEq(s, "encrypt") || strEq(s, "decrypt") || strEq(s, "aeadSeal") || strEq(s, "aeadOpen") {
+                needAead = true
+            }
+            ntb.free()
+        }
+        si = si + 1
+    }
+    if needMuid && !incSet.has("std/id/muid_rt.h") {
+        let _ia = incSet.add("std/id/muid_rt.h")
+        let _o = out.addLine("#include \"std/id/muid_rt.h\"")
+    }
+    if needAead && !incSet.has("std/crypto/pq_aead_rt.h") {
+        let _ia = incSet.add("std/crypto/pq_aead_rt.h")
+        let _o = out.addLine("#include \"std/crypto/pq_aead_rt.h\"")
+    }
+    var hasRoutes = false
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 4 && st.fnMod.get(fi) == 0 {
+            hasRoutes = true
+        }
+        fi = fi + 1
+    }
+    if hasRoutes && !incSet.has("std/web/web_rt.h") {
+        let _ia = incSet.add("std/web/web_rt.h")
+        let _o = out.addLine("#include \"std/web/web_rt.h\"")
+    }
+    // Core attributes, panic traps, timers, RT counters, WorkPool, Channel, Checked math, Console/HAL shims
+    let _s1 = out.addLine("/* Stage-2 deterministic zero-heap HAL, RT timer & crypto shims */")
+    let _s2 = out.addLine("#if defined(__GNUC__) || defined(__clang__)\n#define MULK_UNUSED __attribute__((unused))\n#define MULK_COLD __attribute__((noinline, cold, noreturn))\n#define MULK_UNLIKELY(x) __builtin_expect(!!(x), 0)\n#else\n#define MULK_UNUSED\n#define MULK_COLD\n#define MULK_UNLIKELY(x) (x)\n#endif")
+    let _s3 = out.addLine("MULK_UNUSED MULK_COLD static void mulk_panic_line(const char* msg, int line) { fprintf(stderr, \"%s at line %d\\n\", msg, line); exit(1); }")
+    let _s4 = out.addLine("MULK_UNUSED MULK_COLD static void mulk_panic_msg(const char* msg) { fprintf(stderr, \"%s\\n\", msg); exit(1); }")
+    let _s5 = out.addLine("MULK_UNUSED MULK_COLD static void mulk_panic_list_oob(int64_t idx, int64_t len, int line) { fprintf(stderr, \"panic: List index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)len, line); exit(1); }")
+    let _s6 = out.addLine("MULK_UNUSED static inline void mulk_sleep_ns(uint64_t ns) {\n    if (ns == 0) return;\n#if defined(_WIN32)\n    DWORD ms = (DWORD)(ns / 1000000ULL); if (ms == 0) ms = 1; Sleep(ms);\n#else\n    struct timespec req; req.tv_sec = (time_t)(ns / 1000000000ULL); req.tv_nsec = (long)(ns % 1000000000ULL); nanosleep(&req, NULL);\n#endif\n}")
+    let _s7 = out.addLine("MULK_UNUSED static inline double mulk_limit(double v, double lo, double hi) { if (v < lo) return lo; if (v > hi) return hi; return v; }")
+    let _s8 = out.addLine("MULK_UNUSED static inline int64_t mulk_check_limit_i64(int64_t v, int64_t lo, int64_t hi, const char* rec, const char* fld, int line) {\n    if (v < lo || v > hi) { fprintf(stderr, \"panic: field %s.%s value %lld violates limit %lld..%lld at line %d\\n\", rec, fld, (long long)v, (long long)lo, (long long)hi, line); exit(1); }\n    return v;\n}")
+    let _s9 = out.addLine("MULK_UNUSED static inline double mulk_check_limit_f64(double v, double lo, double hi, const char* rec, const char* fld, int line) {\n    if (v < lo || v > hi) { fprintf(stderr, \"panic: field %s.%s value %g violates limit %g..%g at line %d\\n\", rec, fld, v, lo, hi, line); exit(1); }\n    return v;\n}")
+    let _s10 = out.addLine("MULK_UNUSED static inline const char* mulk_check_limit_str(const char* v, int64_t lo, int64_t hi, const char* rec, const char* fld, int line) {\n    int64_t n = v ? (int64_t)strlen(v) : 0;\n    if (n < lo || n > hi) { fprintf(stderr, \"panic: field %s.%s length %lld violates limit %lld..%lld at line %d\\n\", rec, fld, (long long)n, (long long)lo, (long long)hi, line); exit(1); }\n    return v;\n}")
+    let _s11 = out.addLine("typedef struct MulkOptI64 { bool has_value; int64_t value; } MulkOptI64;\ntypedef struct MulkOptF64 { bool has_value; double value; } MulkOptF64;\ntypedef struct MulkOptStr { bool has_value; const char* value; } MulkOptStr;")
+    let _s12 = out.addLine("MULK_UNUSED static inline MulkOptI64 mulk_some_i64(int64_t v) { MulkOptI64 o = {true, v}; return o; }\nMULK_UNUSED static inline MulkOptI64 mulk_none_i64(void) { MulkOptI64 o = {false, 0}; return o; }\nMULK_UNUSED static inline int64_t mulk_unwrap_or_i64(MulkOptI64 o, int64_t fb) { return o.has_value ? o.value : fb; }")
+    let _s13 = out.addLine("MULK_UNUSED static inline MulkOptF64 mulk_some_f64(double v) { MulkOptF64 o = {true, v}; return o; }\nMULK_UNUSED static inline MulkOptF64 mulk_none_f64(void) { MulkOptF64 o = {false, 0.0}; return o; }\nMULK_UNUSED static inline double mulk_unwrap_or_f64(MulkOptF64 o, double fb) { return o.has_value ? o.value : fb; }")
+    let _s14 = out.addLine("MULK_UNUSED static inline MulkOptStr mulk_some_str(const char* v) { MulkOptStr o = {true, v}; return o; }\nMULK_UNUSED static inline MulkOptStr mulk_none_str(void) { MulkOptStr o = {false, \"\"}; return o; }\nMULK_UNUSED static inline const char* mulk_unwrap_or_str(MulkOptStr o, const char* fb) { return o.has_value ? o.value : fb; }")
+    let _s15 = out.addLine("MULK_UNUSED static inline uint64_t mulk_now_ns(void) {\n#if defined(_WIN32)\n    LARGE_INTEGER freq, cnt; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&cnt); if (freq.QuadPart <= 0) return 0ULL;\n    uint64_t f = (uint64_t)freq.QuadPart; uint64_t c = (uint64_t)cnt.QuadPart;\n    return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;\n#else\n    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);\n    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;\n#endif\n}")
+    let _s16a = out.addLine("MULK_UNUSED static inline int64_t mulk_rt_enter_time_constraint(uint64_t period_ns, uint64_t comp_ns) {\n#if defined(__APPLE__) && !defined(__MULK_BARE_METAL__)\n    if (period_ns == 0ULL) period_ns = 1000000ULL;\n    uint64_t p_ns = period_ns; if (p_ns < 50000ULL) p_ns = 50000ULL; if (p_ns > 50000000ULL) p_ns = 50000000ULL;\n    uint64_t c_ns = (comp_ns > 0ULL && comp_ns <= p_ns) ? comp_ns : (p_ns / 2ULL); if (c_ns < 50000ULL) c_ns = 50000ULL;\n    uint64_t max_c = (p_ns * 8ULL) / 10ULL; if (max_c < 50000ULL) max_c = 50000ULL; if (c_ns > max_c) c_ns = max_c;\n    uint64_t l_ns = (p_ns * 9ULL) / 10ULL; if (l_ns < c_ns) l_ns = c_ns; if (l_ns > p_ns) l_ns = p_ns;\n    mach_timebase_info_data_t tb = {0, 0}; mach_timebase_info(&tb); if (tb.numer == 0) return -38;\n    uint64_t p_ticks = (uint64_t)((((__uint128_t)p_ns) * tb.denom) / tb.numer);\n    uint64_t c_ticks = (uint64_t)((((__uint128_t)c_ns) * tb.denom) / tb.numer);\n    uint64_t l_ticks = (uint64_t)((((__uint128_t)l_ns) * tb.denom) / tb.numer);\n    thread_time_constraint_policy_data_t pol;\n    pol.period = (uint32_t)(p_ticks > 0ULL ? p_ticks : 1ULL);\n    pol.computation = (uint32_t)(c_ticks > 0ULL ? c_ticks : 1ULL);\n    pol.constraint = (uint32_t)(l_ticks >= pol.computation ? l_ticks : pol.computation);\n    pol.preemptible = TRUE;\n    return (thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS) ? 0 : -1;\n#else\n    (void)period_ns; (void)comp_ns; return 0;\n#endif\n}")
+    let _s16b = out.addLine("#if defined(__linux__) && !defined(__MULK_BARE_METAL__)\nMULK_UNUSED static _Atomic int64_t mulk_rt_spin_margin_cached = -1;\nMULK_UNUSED static inline uint64_t mulk_linux_rt_margin_ns(void) {\n    int64_t cached = atomic_load_explicit(&mulk_rt_spin_margin_cached, memory_order_relaxed); if (cached >= 0) return (uint64_t)cached;\n    const char* env_m = getenv(\"MULK_RT_SPIN_MARGIN_NS\"); uint64_t margin = 300000ULL;\n    if (env_m && env_m[0]) { long long v = atoll(env_m); margin = (v <= 0) ? 0ULL : (((uint64_t)v > 2000000ULL) ? 2000000ULL : (uint64_t)v); }\n    else {\n        uint64_t worst_over = 0ULL;\n        for (int i = 0; i < 3; ++i) {\n            uint64_t t0 = mulk_now_ns() + 20000ULL; struct timespec req_ts; req_ts.tv_sec = (time_t)(t0 / 1000000000ULL); req_ts.tv_nsec = (long)(t0 % 1000000000ULL);\n            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &req_ts, NULL) == EINTR) {}\n            uint64_t t1 = mulk_now_ns(); if (t1 > t0 && (t1 - t0) > worst_over) worst_over = t1 - t0;\n        }\n        uint64_t measured = worst_over + 100000ULL; if (measured < 150000ULL) measured = 150000ULL; if (measured > 500000ULL) measured = 500000ULL; margin = measured;\n    }\n    atomic_store_explicit(&mulk_rt_spin_margin_cached, (int64_t)margin, memory_order_relaxed); return margin;\n}\n#endif")
+    let _s16 = out.addLine("MULK_UNUSED static inline void mulk_sleep_until_ns(uint64_t deadline_ns) {\n#if defined(__linux__) && !defined(__MULK_BARE_METAL__)\n    int pol = sched_getscheduler(0); bool is_rt = (pol == SCHED_FIFO || pol == SCHED_RR);\n#ifdef SCHED_DEADLINE\n    if (pol == SCHED_DEADLINE) is_rt = true;\n#endif\n    uint64_t margin_ns = is_rt ? mulk_linux_rt_margin_ns() : 0ULL;\n    if (!is_rt || margin_ns == 0ULL) {\n        struct timespec abs_ts; abs_ts.tv_sec = (time_t)(deadline_ns / 1000000000ULL); abs_ts.tv_nsec = (long)(deadline_ns % 1000000000ULL);\n        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL) == EINTR) {}\n        return;\n    }\n    uint64_t now = mulk_now_ns(); if (deadline_ns <= now) return;\n    if ((deadline_ns - now) > margin_ns) {\n        uint64_t wake_ns = deadline_ns - margin_ns; struct timespec wake_ts; wake_ts.tv_sec = (time_t)(wake_ns / 1000000000ULL); wake_ts.tv_nsec = (long)(wake_ns % 1000000000ULL);\n        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake_ts, NULL) == EINTR) {}\n    }\n    while (mulk_now_ns() < deadline_ns) {\n#if defined(__aarch64__) || defined(__arm64__)\n        __asm__ __volatile__(\"yield\" ::: \"memory\");\n#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)\n        __builtin_ia32_pause();\n#endif\n    }\n#elif defined(__APPLE__) && !defined(__MULK_BARE_METAL__)\n    uint64_t now = mulk_now_ns(); if (deadline_ns <= now) return; uint64_t delta_ns = deadline_ns - now;\n    if (delta_ns > 80000ULL) {\n        static mach_timebase_info_data_t tb = {0, 0}; if (tb.denom == 0) mach_timebase_info(&tb);\n        uint64_t sleep_ns = delta_ns - 60000ULL;\n        uint64_t ticks = (uint64_t)((((__uint128_t)sleep_ns) * tb.denom) / tb.numer);\n        mach_wait_until(mach_absolute_time() + ticks);\n    }\n    while (mulk_now_ns() < deadline_ns) {\n#if defined(__aarch64__) || defined(__arm64__)\n        __asm__ __volatile__(\"yield\" ::: \"memory\");\n#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)\n        __builtin_ia32_pause();\n#endif\n    }\n#else\n    uint64_t now = mulk_now_ns(); if (deadline_ns <= now) return; mulk_sleep_ns(deadline_ns - now);\n#endif\n}")
+    let _s17 = out.addLine("MULK_UNUSED static _Atomic int64_t mulk_rt_overrun_count = 0;\nMULK_UNUSED static _Atomic int64_t mulk_rt_last_jitter_ns_val = 0;\nMULK_UNUSED static _Atomic int64_t mulk_rt_tick_total = 0;\nMULK_UNUSED static _Atomic uint64_t mulk_rt_start_ns_val = 0;\nMULK_UNUSED static int64_t mulk_rt_jitter_ring[512] = {0};\nMULK_UNUSED static int64_t mulk_rt_jitter_cnt = 0;\nMULK_UNUSED static inline void mulk_rt_record_tick_jitter(int64_t jns) { int64_t aj = (jns >= 0) ? jns : -jns; int64_t idx = mulk_rt_jitter_cnt++; mulk_rt_jitter_ring[(size_t)(idx % 512)] = aj; }\nMULK_UNUSED static inline int64_t mulk_rt_overruns(void) { return atomic_load(&mulk_rt_overrun_count); }\nMULK_UNUSED static inline int64_t mulk_rt_last_jitter_ns(void) { return atomic_load(&mulk_rt_last_jitter_ns_val); }\nMULK_UNUSED static inline int64_t mulk_rt_ticks(void) { return atomic_load(&mulk_rt_tick_total); }\nMULK_UNUSED static inline int64_t mulk_rt_elapsed_ns(void) { uint64_t s = atomic_load(&mulk_rt_start_ns_val); uint64_t n = mulk_now_ns(); return (s > 0ULL && n >= s) ? (int64_t)(n - s) : 0; }\nMULK_UNUSED static inline int64_t mulk_rt_p99_jitter_ns(void) { int64_t n = mulk_rt_jitter_cnt; if (n <= 0) return 0; if (n > 512) n = 512; int64_t tmp[512]; for (int64_t i = 0; i < n; ++i) tmp[i] = mulk_rt_jitter_ring[i]; for (int64_t i = 1; i < n; ++i) { int64_t k = tmp[i]; int64_t j = i - 1; while (j >= 0 && tmp[j] > k) { tmp[j + 1] = tmp[j]; --j; } tmp[j + 1] = k; } return tmp[((n - 1) * 99) / 100]; }\nMULK_UNUSED static _Atomic bool mulk_last_within_ok = true;\nMULK_UNUSED static inline bool mulk_within_ok(void) { return atomic_load(&mulk_last_within_ok); }\nMULK_UNUSED static _Atomic int64_t mulk_last_race_winner = -1;\nMULK_UNUSED static inline int64_t mulk_race_winner(void) { return atomic_load(&mulk_last_race_winner); }\nMULK_UNUSED static _Atomic int64_t mulk_last_supervise_restarts = 0;\nMULK_UNUSED static inline int64_t mulk_supervise_restarts(void) { return atomic_load(&mulk_last_supervise_restarts); }\nMULK_UNUSED static _Thread_local _Atomic bool* mulk_tls_race_done = NULL;\nMULK_UNUSED static inline bool mulk_race_cancelled(void) { _Atomic bool* p = mulk_tls_race_done; return p ? atomic_load(p) : false; }")
+    let _s18 = out.addLine("#define MULK_POOL_THREADS 8\n#define MULK_POOL_QCAP 512\ntypedef struct MulkPoolBatch { void* (* const * fns)(void*); void* ctx; size_t total; _Atomic size_t next_idx; _Atomic size_t done_cnt; } MulkPoolBatch;")
+    let _s19 = out.addLine("MULK_UNUSED static _Thread_local int mulk_in_pool_worker = 0;\nMULK_UNUSED static MulkPoolBatch mulk_pool_batch = {0};\nMULK_UNUSED static _Atomic int mulk_pool_busy = 0;\nMULK_UNUSED static _Atomic uint64_t mulk_pool_epoch = 0;\nMULK_UNUSED static _Atomic uint64_t mulk_pool_open = 0;\nMULK_UNUSED static _Atomic int mulk_pool_readers = 0;\nMULK_UNUSED static _Atomic int mulk_pool_sleeping = 0;\nMULK_UNUSED static pthread_mutex_t mulk_pool_mu = PTHREAD_MUTEX_INITIALIZER;\nMULK_UNUSED static pthread_cond_t mulk_pool_work_cv = PTHREAD_COND_INITIALIZER;\nMULK_UNUSED static pthread_once_t mulk_pool_once = PTHREAD_ONCE_INIT;")
+    let _s20 = out.addLine("MULK_UNUSED static inline void mulk_pool_cpu_relax(void) {\n#if defined(__aarch64__) || defined(__arm64__)\n    __asm__ __volatile__(\"yield\" ::: \"memory\");\n#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)\n    __builtin_ia32_pause();\n#endif\n}")
+    let _s21 = out.addLine("MULK_UNUSED static void* mulk_pool_worker_loop(void* unused) {\n    (void)unused; mulk_in_pool_worker = 1; uint64_t seen_epoch = 0;\n    for (;;) {\n        uint64_t ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_acquire);\n        if (ep == seen_epoch) {\n            for (int sp = 0; sp < 512; ++sp) { mulk_pool_cpu_relax(); ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_acquire); if (ep != seen_epoch) break; }\n            if (ep == seen_epoch) {\n                pthread_mutex_lock(&mulk_pool_mu); atomic_fetch_add_explicit(&mulk_pool_sleeping, 1, memory_order_relaxed);\n                while ((ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_acquire)) == seen_epoch) pthread_cond_wait(&mulk_pool_work_cv, &mulk_pool_mu);\n                atomic_fetch_sub_explicit(&mulk_pool_sleeping, 1, memory_order_relaxed); pthread_mutex_unlock(&mulk_pool_mu);\n            }\n        }\n        atomic_fetch_add_explicit(&mulk_pool_readers, 1, memory_order_seq_cst);\n        if (atomic_load_explicit(&mulk_pool_open, memory_order_seq_cst) == ep) {\n            void* (* const * fns)(void*) = mulk_pool_batch.fns; void* ctx = mulk_pool_batch.ctx; size_t total = mulk_pool_batch.total;\n            for (;;) { size_t idx = atomic_fetch_add_explicit(&mulk_pool_batch.next_idx, 1u, memory_order_relaxed); if (idx >= total) break; (void)fns[idx](ctx); atomic_fetch_add_explicit(&mulk_pool_batch.done_cnt, 1u, memory_order_release); }\n        }\n        seen_epoch = ep; atomic_fetch_sub_explicit(&mulk_pool_readers, 1, memory_order_release);\n    }\n    return NULL;\n}")
+    let _s22 = out.addLine("MULK_UNUSED static void mulk_pool_init(void) {\n    pthread_attr_t attr; pthread_attr_init(&attr); pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);\n    for (int i = 0; i < MULK_POOL_THREADS; ++i) { pthread_t tid; if (pthread_create(&tid, &attr, mulk_pool_worker_loop, NULL) != 0) break; }\n    pthread_attr_destroy(&attr);\n}\nMULK_UNUSED static inline void mulk_pool_warm(void) { pthread_once(&mulk_pool_once, mulk_pool_init); }")
+    let _s23 = out.addLine("MULK_UNUSED static inline void mulk_pool_run(void* (* const * fns)(void*), void* ctx, size_t n) {\n    if (n == 0u) return;\n    if (n == 1u) { (void)fns[0](ctx); return; }\n    if (mulk_in_pool_worker || atomic_exchange_explicit(&mulk_pool_busy, 1, memory_order_acquire) != 0) {\n        pthread_t tids[64]; size_t spawn = (n - 1u <= 64u) ? (n - 1u) : 64u;\n        for (size_t i = 0u; i < spawn; ++i) pthread_create(&tids[i], NULL, fns[i + 1u], ctx);\n        for (size_t i = spawn + 1u; i < n; ++i) (void)fns[i](ctx);\n        (void)fns[0](ctx); for (size_t i = 0u; i < spawn; ++i) pthread_join(tids[i], NULL); return;\n    }\n    mulk_pool_warm();\n    while (atomic_load_explicit(&mulk_pool_readers, memory_order_acquire) != 0) mulk_pool_cpu_relax();\n    mulk_pool_batch.fns = fns; mulk_pool_batch.ctx = ctx; mulk_pool_batch.total = n;\n    atomic_store_explicit(&mulk_pool_batch.next_idx, 1u, memory_order_relaxed);\n    atomic_store_explicit(&mulk_pool_batch.done_cnt, 0u, memory_order_relaxed);\n    uint64_t ep = atomic_load_explicit(&mulk_pool_epoch, memory_order_relaxed) + 1u;\n    atomic_store_explicit(&mulk_pool_open, ep, memory_order_release);\n    if (atomic_load_explicit(&mulk_pool_sleeping, memory_order_acquire) > 0) {\n        pthread_mutex_lock(&mulk_pool_mu); atomic_store_explicit(&mulk_pool_epoch, ep, memory_order_release); pthread_cond_broadcast(&mulk_pool_work_cv); pthread_mutex_unlock(&mulk_pool_mu);\n    } else { atomic_store_explicit(&mulk_pool_epoch, ep, memory_order_release); }\n    (void)fns[0](ctx);\n    for (;;) { size_t idx = atomic_fetch_add_explicit(&mulk_pool_batch.next_idx, 1u, memory_order_relaxed); if (idx >= n) break; (void)fns[idx](ctx); atomic_fetch_add_explicit(&mulk_pool_batch.done_cnt, 1u, memory_order_release); }\n    size_t target = n - 1u; int spin = 0;\n    while (atomic_load_explicit(&mulk_pool_batch.done_cnt, memory_order_acquire) < target) { if (++spin < 256) mulk_pool_cpu_relax(); else sched_yield(); }\n    atomic_store_explicit(&mulk_pool_open, 0u, memory_order_seq_cst);\n    while (atomic_load_explicit(&mulk_pool_readers, memory_order_seq_cst) != 0) mulk_pool_cpu_relax();\n    atomic_store_explicit(&mulk_pool_busy, 0, memory_order_release);\n}")
+    let _s24 = out.addLine("typedef struct MulkChannelSlot { int64_t buf[256]; _Atomic size_t head; _Atomic size_t tail; size_t cap; _Atomic bool in_use; } MulkChannelSlot;\nMULK_UNUSED static MulkChannelSlot mulk_channel_slots[64] = {{0}};\ntypedef struct MulkChannel { int32_t id; } MulkChannel;")
+    let _s25 = out.addLine("MULK_UNUSED static inline MulkChannel mulk_channel_init(size_t cap) {\n    MulkChannel ch = { -1 };\n    for (int32_t i = 0; i < 64; ++i) { bool exp = false; if (atomic_compare_exchange_strong_explicit(&mulk_channel_slots[i].in_use, &exp, true, memory_order_acq_rel, memory_order_relaxed)) { mulk_channel_slots[i].cap = (cap == 0 || cap > 256) ? 256 : cap; atomic_store_explicit(&mulk_channel_slots[i].head, 0u, memory_order_relaxed); atomic_store_explicit(&mulk_channel_slots[i].tail, 0u, memory_order_release); ch.id = i; break; } }\n    if (ch.id < 0) { fprintf(stderr, \"panic: MulkChannel pool exhausted\\n\"); abort(); }\n    return ch;\n}\nMULK_UNUSED static inline void mulk_channel_close(MulkChannel* ch) { if (ch && ch->id >= 0 && ch->id < 64) { atomic_store_explicit(&mulk_channel_slots[ch->id].in_use, false, memory_order_release); ch->id = -1; } }\nMULK_UNUSED static inline void mulk_channel_cleanup(MulkChannel* ch) { mulk_channel_close(ch); }")
+    let _s26 = out.addLine("MULK_UNUSED static inline bool mulk_channel_send(MulkChannel* ch, int64_t val) {\n    if (!ch || ch->id < 0 || ch->id >= 64 || !atomic_load_explicit(&mulk_channel_slots[ch->id].in_use, memory_order_acquire)) return false;\n    MulkChannelSlot* s = &mulk_channel_slots[ch->id]; size_t t = atomic_load_explicit(&s->tail, memory_order_relaxed); size_t h = atomic_load_explicit(&s->head, memory_order_acquire);\n    if ((t - h) >= s->cap) return false; s->buf[t % s->cap] = val; atomic_store_explicit(&s->tail, t + 1u, memory_order_release); return true;\n}\nMULK_UNUSED static inline MulkOptI64 mulk_channel_recv(MulkChannel* ch) {\n    if (!ch || ch->id < 0 || ch->id >= 64 || !atomic_load_explicit(&mulk_channel_slots[ch->id].in_use, memory_order_acquire)) return mulk_none_i64();\n    MulkChannelSlot* s = &mulk_channel_slots[ch->id]; size_t h = atomic_load_explicit(&s->head, memory_order_relaxed); size_t t = atomic_load_explicit(&s->tail, memory_order_acquire);\n    if (h == t) return mulk_none_i64(); int64_t val = s->buf[h % s->cap]; atomic_store_explicit(&s->head, h + 1u, memory_order_release); return mulk_some_i64(val);\n}")
+    let _s27 = out.addLine("typedef struct MulkStaticArena { uint8_t* base; size_t cap; size_t used; } MulkStaticArena;\nMULK_UNUSED static inline int64_t mulk_arena_alloc(MulkStaticArena* a, size_t n) { if (!a || a->used + n > a->cap) return -1; size_t off = a->used; a->used += n; return (int64_t)off; }\nMULK_UNUSED static inline int64_t mulk_arena_remaining(const MulkStaticArena* a) { return a ? (int64_t)(a->cap - a->used) : 0; }\nMULK_UNUSED static inline void mulk_arena_reset(MulkStaticArena* a) { if (a) a->used = 0; }")
+    let _s28 = out.addLine("MULK_UNUSED static inline double mulk_canbus_joint_angles(void) { const char* e = getenv(\"MULK_CANBUS_ANGLES\"); if (e && e[0]) return strtod(e, NULL); static _Atomic bool warned = false; if (!atomic_exchange_explicit(&warned, true, memory_order_relaxed)) fprintf(stderr, \"[canBus] simulated jointAngles=0.15 rad (set MULK_CANBUS_ANGLES or bind HAL)\\n\"); return 0.15; }\nMULK_UNUSED static inline double mulk_aipolicy_predict(int64_t npu_id, double fallback) { static _Atomic bool warned = false; if (!atomic_exchange_explicit(&warned, true, memory_order_relaxed)) fprintf(stderr, \"[npu0] simulated aiPolicy.predict=0.250 (no NPU model bound)\\n\"); static const double w[4] = { 0.40, 0.30, 0.20, 0.10 }; static const double x[4] = { 0.50, 0.50, 0.50, 0.50 }; double acc = 0.0; for (int i = 0; i < 4; ++i) acc += w[i] * x[i]; return (npu_id >= 0) ? acc : fallback; }\nMULK_UNUSED static inline int64_t mulk_ct_select_i64(int64_t cond, int64_t if_one, int64_t if_zero) { uint64_t bit = (uint64_t)cond & 1ULL; uint64_t mask = 0ULL - bit; return (int64_t)((((uint64_t)if_one) & mask) | (((uint64_t)if_zero) & (~mask))); }")
+    let _s29 = out.addLine("MULK_UNUSED static inline int64_t mulk_bounds_check(int64_t idx, size_t len) { if (idx < 0 || (uint64_t)idx >= (uint64_t)len) { fprintf(stderr, \"mulk panic: index %lld out of bounds (len=%zu)\\n\", (long long)idx, len); abort(); } return idx; }\nMULK_UNUSED static inline void mulk_assert(bool cond, int line) { if (!cond) { fprintf(stderr, \"mulk assertion failed at line %d\\n\", line); abort(); } }\nMULK_UNUSED static inline void mulk_assert_eq_i64(int64_t a, int64_t b, int line) { if (a != b) { fprintf(stderr, \"mulk assertEq failed at line %d: %lld != %lld\\n\", line, (long long)a, (long long)b); abort(); } }\nMULK_UNUSED static inline void mulk_assert_eq_f64(double a, double b, int line) { if (!(a == b)) { fprintf(stderr, \"mulk assertEq failed at line %d: %.17g != %.17g\\n\", line, a, b); abort(); } }\nMULK_UNUSED static inline void mulk_assert_eq_str(const char* a, const char* b, int line) { if (!a || !b || strcmp(a, b) != 0) { fprintf(stderr, \"mulk assertEq failed at line %d: \\\"%s\\\" != \\\"%s\\\"\\n\", line, a ? a : \"<null>\", b ? b : \"<null>\"); abort(); } }\nMULK_UNUSED static inline void mulk_assert_eq_bool(bool a, bool b, int line) { if (a != b) { fprintf(stderr, \"mulk assertEq failed at line %d\\n\", line); abort(); } }")
+    let _s30 = out.addLine("#ifdef MULK_DEBUG\nMULK_UNUSED static void mulk_crash_handler(int sig) { fprintf(stderr, \"mulk runtime crash (signal %d) in %s\\n\", sig, MULK_SOURCE_FILE); signal(sig, SIG_DFL); raise(sig); }\nMULK_UNUSED static void mulk_install_crash_handler(void) { signal(SIGSEGV, mulk_crash_handler); signal(SIGABRT, mulk_crash_handler); signal(SIGFPE, mulk_crash_handler); signal(SIGILL, mulk_crash_handler); }\n#endif")
+    let _s31 = out.addLine("MULK_UNUSED static inline int64_t mulk_add_i64(int64_t a, int64_t b, int line) { int64_t r = 0; if (MULK_UNLIKELY(__builtin_add_overflow(a, b, &r))) mulk_panic_line(\"panic: signed integer overflow in `+`\", line); return r; }\nMULK_UNUSED static inline int64_t mulk_sub_i64(int64_t a, int64_t b, int line) { int64_t r = 0; if (MULK_UNLIKELY(__builtin_sub_overflow(a, b, &r))) mulk_panic_line(\"panic: signed integer overflow in `-`\", line); return r; }\nMULK_UNUSED static inline int64_t mulk_mul_i64(int64_t a, int64_t b, int line) { int64_t r = 0; if (MULK_UNLIKELY(__builtin_mul_overflow(a, b, &r))) mulk_panic_line(\"panic: signed integer overflow in `*`\", line); return r; }\nMULK_UNUSED static inline int64_t mulk_neg_i64(int64_t a, int line) { if (MULK_UNLIKELY(a == INT64_MIN)) mulk_panic_line(\"panic: signed integer overflow in unary `-`\", line); return -a; }")
+    let _s32 = out.addLine("MULK_UNUSED static inline uint64_t mulk_add_u64(uint64_t a, uint64_t b, int line) { if (MULK_UNLIKELY(a > UINT64_MAX - b)) mulk_panic_line(\"panic: unsigned integer overflow in `+`\", line); return a + b; }\nMULK_UNUSED static inline uint64_t mulk_sub_u64(uint64_t a, uint64_t b, int line) { if (MULK_UNLIKELY(a < b)) mulk_panic_line(\"panic: unsigned integer underflow in `-`\", line); return a - b; }\nMULK_UNUSED static inline uint64_t mulk_mul_u64(uint64_t a, uint64_t b, int line) { if (MULK_UNLIKELY(a != 0 && b > UINT64_MAX / a)) mulk_panic_line(\"panic: unsigned integer overflow in `*`\", line); return a * b; }")
+    let _s33 = out.addLine("MULK_UNUSED static inline int8_t mulk_narrow_i8(int64_t v, int line) { if (MULK_UNLIKELY(v < INT8_MIN || v > INT8_MAX)) mulk_panic_line(\"panic: integer overflow narrowing to i8\", line); return (int8_t)v; }\nMULK_UNUSED static inline int16_t mulk_narrow_i16(int64_t v, int line) { if (MULK_UNLIKELY(v < INT16_MIN || v > INT16_MAX)) mulk_panic_line(\"panic: integer overflow narrowing to i16\", line); return (int16_t)v; }\nMULK_UNUSED static inline int32_t mulk_narrow_i32(int64_t v, int line) { if (MULK_UNLIKELY(v < INT32_MIN || v > INT32_MAX)) mulk_panic_line(\"panic: integer overflow narrowing to i32\", line); return (int32_t)v; }\nMULK_UNUSED static inline uint8_t mulk_narrow_u8(int64_t v, int line) { if (MULK_UNLIKELY(v < 0 || v > UINT8_MAX)) mulk_panic_line(\"panic: integer overflow narrowing to u8\", line); return (uint8_t)v; }\nMULK_UNUSED static inline uint16_t mulk_narrow_u16(int64_t v, int line) { if (MULK_UNLIKELY(v < 0 || v > UINT16_MAX)) mulk_panic_line(\"panic: integer overflow narrowing to u16\", line); return (uint16_t)v; }\nMULK_UNUSED static inline uint32_t mulk_narrow_u32(int64_t v, int line) { if (MULK_UNLIKELY(v < 0 || v > UINT32_MAX)) mulk_panic_line(\"panic: integer overflow narrowing to u32\", line); return (uint32_t)v; }")
+    let _s34 = out.addLine("MULK_UNUSED static inline int64_t mulk_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }\nMULK_UNUSED static inline int64_t mulk_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }\nMULK_UNUSED static inline int64_t mulk_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }\nMULK_UNUSED static inline int64_t mulk_saturating_add(int64_t a, int64_t b) { if (b > 0 && a > INT64_MAX - b) return INT64_MAX; if (b < 0 && a < INT64_MIN - b) return INT64_MIN; return a + b; }\nMULK_UNUSED static inline int64_t mulk_saturating_sub(int64_t a, int64_t b) { if (b < 0 && a > INT64_MAX + b) return INT64_MAX; if (b > 0 && a < INT64_MIN + b) return INT64_MIN; return a - b; }\nMULK_UNUSED static inline int64_t mulk_saturating_mul(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) return ((a ^ b) < 0) ? INT64_MIN : INT64_MAX; return r; }\nMULK_UNUSED static inline MulkOptI64 mulk_checked_add(int64_t a, int64_t b) { if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return mulk_none_i64(); return mulk_some_i64(a + b); }\nMULK_UNUSED static inline MulkOptI64 mulk_checked_sub(int64_t a, int64_t b) { if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return mulk_none_i64(); return mulk_some_i64(a - b); }\nMULK_UNUSED static inline MulkOptI64 mulk_checked_mul(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) return mulk_none_i64(); return mulk_some_i64(r); }")
+    let _s35 = out.addLine("MULK_UNUSED static inline int64_t mulk_div_i64(int64_t a, int64_t b, int line) { if (MULK_UNLIKELY(b == 0)) mulk_panic_line(\"panic: division by zero\", line); if (MULK_UNLIKELY(a == INT64_MIN && b == -1)) mulk_panic_line(\"panic: signed integer overflow in `/`\", line); return a / b; }\nMULK_UNUSED static inline int64_t mulk_mod_i64(int64_t a, int64_t b, int line) { if (MULK_UNLIKELY(b == 0)) mulk_panic_line(\"panic: division by zero\", line); if (MULK_UNLIKELY(a == INT64_MIN && b == -1)) return 0; return a % b; }\nMULK_UNUSED static inline uint64_t mulk_div_u64(uint64_t a, uint64_t b, int line) { if (MULK_UNLIKELY(b == 0)) mulk_panic_line(\"panic: division by zero\", line); return a / b; }\nMULK_UNUSED static inline uint64_t mulk_mod_u64(uint64_t a, uint64_t b, int line) { if (MULK_UNLIKELY(b == 0)) mulk_panic_line(\"panic: division by zero\", line); return a % b; }\nMULK_UNUSED static inline double mulk_div_f64(double a, double b, int line) { if (MULK_UNLIKELY(b == 0.0)) mulk_panic_line(\"panic: division by zero\", line); return a / b; }")
+    let _s36 = out.addLine("#ifndef MULK_ROUTE_CAPTURE_DEFINED\n#define MULK_ROUTE_CAPTURE_DEFINED 1\nstatic __thread int mulk_route_capture_on = 0;\nstatic __thread char mulk_route_capture_buf[65536] = {0};\n#endif\n#ifndef MULK_OS_ARGV_DEFINED\n#define MULK_OS_ARGV_DEFINED 1\nMULK_UNUSED static int mulk_os_argc = 0;\nMULK_UNUSED static char** mulk_os_argv = NULL;\n#endif")
+    let _s37 = out.addLine("MULK_UNUSED static inline void mulk_send_console_str(const char* s) {\n    if (mulk_route_capture_on && s) {\n        size_t cur = strlen(mulk_route_capture_buf); if (cur > 0u && cur + 2u < sizeof(mulk_route_capture_buf)) { mulk_route_capture_buf[cur++] = '\\n'; mulk_route_capture_buf[cur] = '\\0'; }\n        size_t slen = strlen(s); size_t rem = sizeof(mulk_route_capture_buf) - cur; if (rem > 1u) { size_t cpy = (slen < rem) ? slen : (rem - 1u); if (cpy > 0u) memcpy(mulk_route_capture_buf + cur, s, cpy); mulk_route_capture_buf[cur + cpy] = '\\0'; }\n        return;\n    }\n    printf(\"%s\\n\", s ? s : \"\");\n}\nMULK_UNUSED static inline void mulk_send_canbus_f64(double v) { printf(\"[canBus] tx torque=%.3f Nm\\n\", v); }")
+    let _s38 = out.addLine("MULK_UNUSED static const int64_t npu0 = 0;\nMULK_UNUSED static const int64_t npu1 = 0;\nMULK_UNUSED static const int64_t gpu0 = 0;\nMULK_UNUSED static const int64_t canBus = 0;\nMULK_UNUSED static const int64_t radio = 0;\nMULK_UNUSED static const int64_t net = 0;\nMULK_UNUSED static const int64_t fs = 0;\nMULK_UNUSED static const int64_t files = 0;\nMULK_UNUSED static const int64_t env = 0;\n")
+    if hasHeap {
+        let _hp1 = out.addLine("MULK_UNUSED static inline void* mulk_heap_alloc(size_t sz) { void* p = calloc(1u, sz ? sz : 1u); if (!p) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); } return p; }")
+        let _hp2 = out.addLine("MULK_UNUSED static inline void* mulk_heap_raw(size_t sz) { void* p = malloc(sz ? sz : 1u); if (MULK_UNLIKELY(!p)) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); } return p; }")
+        let _hp3 = out.addLine("MULK_UNUSED static inline void* mulk_heap_realloc(void* p, size_t sz) { void* np = realloc(p, sz ? sz : 1u); if (!np) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); } return np; }")
+        let _hp4 = out.addLine("MULK_UNUSED static inline char* mulk_heap_strdup(const char* s) { if (!s) s = \"\"; size_t n = strlen(s); char* cp = (char*)mulk_heap_raw(n + 1u); memcpy(cp, s, n + 1u); return cp; }")
+        let _hp5 = out.addLine("MULK_UNUSED static inline void mulk_heap_free(void* p) { free(p); }")
+        let _hp6 = out.addLine("typedef struct MulkClosNode { struct MulkClosNode* next; _Alignas(16) uint8_t data[]; } MulkClosNode;\nMULK_UNUSED static MulkClosNode* mulk_clos_head = NULL;\nMULK_UNUSED static pthread_mutex_t mulk_clos_mu = PTHREAD_MUTEX_INITIALIZER;\nMULK_UNUSED static int mulk_clos_atexit_reg = 0;\nMULK_UNUSED static void mulk_clos_free_all(void) { pthread_mutex_lock(&mulk_clos_mu); MulkClosNode* cur = mulk_clos_head; mulk_clos_head = NULL; pthread_mutex_unlock(&mulk_clos_mu); while (cur) { MulkClosNode* nxt = cur->next; free(cur); cur = nxt; } }\nMULK_UNUSED static inline void* mulk_clos_env_alloc(size_t sz) { MulkClosNode* n = (MulkClosNode*)calloc(1u, sizeof(MulkClosNode) + (sz ? sz : 1u)); if (!n) { fprintf(stderr, \"panic: out of memory\\n\"); abort(); } pthread_mutex_lock(&mulk_clos_mu); if (!mulk_clos_atexit_reg) { atexit(mulk_clos_free_all); mulk_clos_atexit_reg = 1; } n->next = mulk_clos_head; mulk_clos_head = n; pthread_mutex_unlock(&mulk_clos_mu); return (void*)n->data; }\n")
+    }
+    if hasRecords && !incSet.has("std/schema/schema_rt.h") {
+        let _sr = out.addLine("#include \"std/schema/schema_rt.h\"\n")
+    }
+    return 0
+}
+
+/// Emits C23 definitions for F2 container / concurrency / closure / optional types into `preRecBuf` & `fnTyBuf`.
+func ensureContainerDefC(cty: str, edit emittedDefs: Set<str>, edit preRecBuf: TextBuf, edit fnTyBuf: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var keyTb = Text.new()
+    var mTb = Text.new()
+    always {
+        keyTb.free()
+        mTb.free()
+    }
+    let _k = appendCTypeAsC(cty, edit keyTb)
+    let _m = appendCTypeMangle(cty, edit mTb)
+    let key = keyTb.asStr()
+    let m = mTb.asStr()
+    if strStartsWith(cty, "List<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        let _ei = extractBracketInnerC(cty, 5, edit inner)
+        let _ed = ensureContainerDefC(inner.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+        var optIn = Text.new()
+        let _eo = appendOptCType(inner.asStr(), edit optIn)
+        let _eod = ensureContainerDefC(optIn.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+        optIn.free()
+        var ecTb = Text.new()
+        var optCTb = Text.new()
+        var optNone = Text.new()
+        var optSome = Text.new()
+        let _1 = appendCTypeAsC(inner.asStr(), edit ecTb)
+        let _2 = appendCTypeAsC(inner.asStr(), edit optCTb)
+        optCTb.clear()
+        var optKey = Text.new()
+        let _ok = appendOptCType(inner.asStr(), edit optKey)
+        let _3 = appendCTypeAsC(optKey.asStr(), edit optCTb)
+        optKey.free()
+        let _4 = appendOptNoneExprC(inner.asStr(), edit optNone)
+        let _5 = appendOptSomeExprC(inner.asStr(), "l->data[l->len]", edit optSome)
+        let ec = ecTb.asStr()
+        let optC = optCTb.asStr()
+        let _p1 = preRecBuf.add("typedef struct ")
+        let _p2 = preRecBuf.add(key)
+        let _p3 = preRecBuf.add(" { ")
+        let _p4 = preRecBuf.add(ec)
+        let _p5 = preRecBuf.add("* data; int64_t len; int64_t cap; } ")
+        let _p6 = preRecBuf.add(key)
+        let _p7 = preRecBuf.addLine(";")
+        let _f1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _f2 = fnTyBuf.add(key)
+        let _f3 = fnTyBuf.add(" mulk_")
+        let _f4 = fnTyBuf.add(m)
+        let _f5 = fnTyBuf.add("_new(void) { return (")
+        let _f6 = fnTyBuf.add(key)
+        let _f7 = fnTyBuf.addLine("){ NULL, 0, 0 }; }")
+        let _g1 = fnTyBuf.add("MULK_UNUSED static void mulk_")
+        let _g2 = fnTyBuf.add(m)
+        let _g3 = fnTyBuf.add("_grow(")
+        let _g4 = fnTyBuf.add(key)
+        let _g5 = fnTyBuf.add("* l) { int64_t nc = l->cap ? l->cap * 2 : 16; l->data = (")
+        let _g6 = fnTyBuf.add(ec)
+        let _g7 = fnTyBuf.add("*)mulk_heap_realloc(l->data, (size_t)nc * sizeof(")
+        let _g8 = fnTyBuf.add(ec)
+        let _g9 = fnTyBuf.addLine(")); l->cap = nc; }")
+        let _a1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _a2 = fnTyBuf.add(m)
+        let _a3 = fnTyBuf.add("_add(")
+        let _a4 = fnTyBuf.add(key)
+        let _a5 = fnTyBuf.add("* l, ")
+        let _a6 = fnTyBuf.add(ec)
+        let _a7 = fnTyBuf.add(" v) { if (MULK_UNLIKELY(l->len >= l->cap)) mulk_")
+        let _a8 = fnTyBuf.add(m)
+        let _a9 = fnTyBuf.addLine("_grow(l); l->data[l->len++] = v; return l->len; }")
+        let _o1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _o2 = fnTyBuf.add(optC)
+        let _o3 = fnTyBuf.add(" mulk_")
+        let _o4 = fnTyBuf.add(m)
+        let _o5 = fnTyBuf.add("_pop(")
+        let _o6 = fnTyBuf.add(key)
+        let _o7 = fnTyBuf.add("* l) { if (l->len <= 0) return ")
+        let _o8 = fnTyBuf.add(optNone.asStr())
+        let _o9 = fnTyBuf.add("; l->len--; return ")
+        let _o10 = fnTyBuf.add(optSome.asStr())
+        let _o11 = fnTyBuf.addLine("; }")
+        let _q1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _q2 = fnTyBuf.add(ec)
+        let _q3 = fnTyBuf.add(" mulk_")
+        let _q4 = fnTyBuf.add(m)
+        let _q5 = fnTyBuf.add("_get(const ")
+        let _q6 = fnTyBuf.add(key)
+        let _q7 = fnTyBuf.addLine("* l, int64_t idx, int line) { if (MULK_UNLIKELY((uint64_t)idx >= (uint64_t)l->len)) mulk_panic_list_oob(idx, l->len, line); return l->data[idx]; }")
+        let _r1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _r2 = fnTyBuf.add(m)
+        let _r3 = fnTyBuf.add("_set(")
+        let _r4 = fnTyBuf.add(key)
+        let _r5 = fnTyBuf.add("* l, int64_t idx, ")
+        let _r6 = fnTyBuf.add(ec)
+        let _r7 = fnTyBuf.addLine(" v, int line) { if (MULK_UNLIKELY((uint64_t)idx >= (uint64_t)l->len)) mulk_panic_list_oob(idx, l->len, line); l->data[idx] = v; return 0; }")
+        let _l1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _l2 = fnTyBuf.add(m)
+        let _l3 = fnTyBuf.add("_len(const ")
+        let _l4 = fnTyBuf.add(key)
+        let _l5 = fnTyBuf.addLine("* l) { return l->len; }")
+        let _h1 = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _h2 = fnTyBuf.add(m)
+        let _h3 = fnTyBuf.add("_has(const ")
+        let _h4 = fnTyBuf.add(key)
+        let _h5 = fnTyBuf.add("* l, ")
+        let _h6 = fnTyBuf.add(ec)
+        let _h7 = fnTyBuf.add(" v) { for (int64_t i = 0; i < l->len; ++i) { if (")
+        if strEq(inner.asStr(), "str") {
+            let _hs = fnTyBuf.add("strcmp(l->data[i] ? l->data[i] : \"\", v ? v : \"\") == 0")
+        } else {
+            let _hs = fnTyBuf.add("memcmp(&l->data[i], &v, sizeof(v)) == 0")
+        }
+        let _h8 = fnTyBuf.addLine(") return true; } return false; }")
+        let _c1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _c2 = fnTyBuf.add(m)
+        let _c3 = fnTyBuf.add("_clear(")
+        let _c4 = fnTyBuf.add(key)
+        let _c5 = fnTyBuf.addLine("* l) { l->len = 0; return 0; }")
+        let _fr1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _fr2 = fnTyBuf.add(m)
+        let _fr3 = fnTyBuf.add("_free(")
+        let _fr4 = fnTyBuf.add(key)
+        let _fr5 = fnTyBuf.addLine("* l) { if (l->data) mulk_heap_free(l->data); l->data = NULL; l->len = 0; l->cap = 0; return 0; }\n")
+        inner.free()
+        ecTb.free()
+        optCTb.free()
+        optNone.free()
+        optSome.free()
+        return 0
+    }
+    if strStartsWith(cty, "Map<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        var kRaw = Text.new()
+        var vRaw = Text.new()
+        let _ei = extractBracketInnerC(cty, 4, edit inner)
+        let _sp = splitTopCommaPairC(inner.asStr(), edit kRaw, edit vRaw)
+        let _ek = ensureContainerDefC(kRaw.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+        let _ev = ensureContainerDefC(vRaw.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+        var optV = Text.new()
+        let _ov = appendOptCType(vRaw.asStr(), edit optV)
+        let _eov = ensureContainerDefC(optV.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+        var kcTb = Text.new()
+        var vcTb = Text.new()
+        var optCTb = Text.new()
+        var optNone = Text.new()
+        var optSome = Text.new()
+        let _1 = appendCTypeAsC(kRaw.asStr(), edit kcTb)
+        let _2 = appendCTypeAsC(vRaw.asStr(), edit vcTb)
+        let _3 = appendCTypeAsC(optV.asStr(), edit optCTb)
+        let _4 = appendOptNoneExprC(vRaw.asStr(), edit optNone)
+        let _5 = appendOptSomeExprC(vRaw.asStr(), "mp->slots[idx].v", edit optSome)
+        let kc = kcTb.asStr()
+        let vc = vcTb.asStr()
+        let optC = optCTb.asStr()
+        let isStrKey = strEq(kRaw.asStr(), "str")
+        let isStrVal = strEq(vRaw.asStr(), "str")
+        let _sd1 = preRecBuf.add("typedef struct ")
+        let _sd2 = preRecBuf.add(key)
+        let _sd3 = preRecBuf.add("Slot { ")
+        let _sd4 = preRecBuf.add(kc)
+        let _sd5 = preRecBuf.add(" k; ")
+        let _sd6 = preRecBuf.add(vc)
+        let _sd7 = preRecBuf.add(" v; } ")
+        let _sd8 = preRecBuf.add(key)
+        let _sd9 = preRecBuf.addLine("Slot;")
+        let _sd10 = preRecBuf.add("typedef struct ")
+        let _sd11 = preRecBuf.add(key)
+        let _sd12 = preRecBuf.add(" { ")
+        let _sd13 = preRecBuf.add(key)
+        let _sd14 = preRecBuf.add("Slot* slots; uint8_t* states; int64_t len; int64_t cap; } ")
+        let _sd15 = preRecBuf.add(key)
+        let _sd16 = preRecBuf.addLine(";")
+        let _hf1 = fnTyBuf.add("MULK_UNUSED static inline uint64_t mulk_")
+        let _hf2 = fnTyBuf.add(m)
+        let _hf3 = fnTyBuf.add("_hash(")
+        let _hf4 = fnTyBuf.add(kc)
+        if isStrKey {
+            let _hf5 = fnTyBuf.addLine(" k) { if (!k) k = \"\"; uint64_t h = 14695981039346656037ULL; for (const unsigned char* p = (const unsigned char*)k; *p; ++p) { h ^= *p; h *= 1099511628211ULL; } return h; }")
+        } else {
+            let _hf5 = fnTyBuf.addLine(" k) { uint64_t x = (uint64_t)k * 11400714819323198485ULL; return x ^ (x >> 29); }")
+        }
+        let _eq1 = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _eq2 = fnTyBuf.add(m)
+        let _eq3 = fnTyBuf.add("_eq(")
+        let _eq4 = fnTyBuf.add(kc)
+        let _eq5 = fnTyBuf.add(" a, ")
+        let _eq6 = fnTyBuf.add(kc)
+        if isStrKey {
+            let _eq7 = fnTyBuf.addLine(" b) { return strcmp(a ? a : \"\", b ? b : \"\") == 0; }")
+        } else {
+            let _eq7 = fnTyBuf.addLine(" b) { return a == b; }")
+        }
+        let _nw = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _nw2 = fnTyBuf.add(key)
+        let _nw3 = fnTyBuf.add(" mulk_")
+        let _nw4 = fnTyBuf.add(m)
+        let _nw5 = fnTyBuf.add("_new(void) { return (")
+        let _nw6 = fnTyBuf.add(key)
+        let _nw7 = fnTyBuf.addLine("){ NULL, NULL, 0, 0 }; }")
+        let _rh = fnTyBuf.add("MULK_UNUSED static void mulk_")
+        let _rh2 = fnTyBuf.add(m)
+        let _rh3 = fnTyBuf.add("_rehash(")
+        let _rh4 = fnTyBuf.add(key)
+        let _rh5 = fnTyBuf.add("* mp, int64_t ncap) { ")
+        let _rh6 = fnTyBuf.add(key)
+        let _rh7 = fnTyBuf.add("Slot* nslots = (")
+        let _rh8 = fnTyBuf.add(key)
+        let _rh9 = fnTyBuf.add("Slot*)mulk_heap_raw((size_t)ncap * sizeof(")
+        let _rh10 = fnTyBuf.add(key)
+        let _rh11 = fnTyBuf.add("Slot)); uint8_t* ns = (uint8_t*)mulk_heap_alloc((size_t)ncap); uint64_t mask = (uint64_t)(ncap - 1); for (int64_t i = 0; i < mp->cap; ++i) { if (mp->states && (mp->states[i] & 0x80u)) { uint64_t h = mulk_")
+        let _rh12 = fnTyBuf.add(m)
+        let _rh13 = fnTyBuf.addLine("_hash(mp->slots[i].k); uint64_t idx = h & mask; while (ns[idx] & 0x80u) idx = (idx + 1u) & mask; nslots[idx] = mp->slots[i]; ns[idx] = (uint8_t)(0x80u | (h >> 57)); } } if (mp->slots) mulk_heap_free(mp->slots); if (mp->states) mulk_heap_free(mp->states); mp->slots = nslots; mp->states = ns; mp->cap = ncap; }")
+        let _st1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _st2 = fnTyBuf.add(m)
+        let _st3 = fnTyBuf.add("_set(")
+        let _st4 = fnTyBuf.add(key)
+        let _st5 = fnTyBuf.add("* mp, ")
+        let _st6 = fnTyBuf.add(kc)
+        let _st7 = fnTyBuf.add(" k, ")
+        let _st8 = fnTyBuf.add(vc)
+        let _st9 = fnTyBuf.add(" v) { if (MULK_UNLIKELY(mp->len * 2 >= mp->cap)) mulk_")
+        let _st10 = fnTyBuf.add(m)
+        let _st11 = fnTyBuf.add("_rehash(mp, mp->cap ? mp->cap * 2 : 32); uint64_t h = mulk_")
+        let _st12 = fnTyBuf.add(m)
+        let _st13 = fnTyBuf.add("_hash(k); uint64_t mask = (uint64_t)(mp->cap - 1); uint8_t tag = (uint8_t)(0x80u | (h >> 57)); uint64_t idx = h & mask; int64_t tomb = -1; for (;;) { uint8_t st = mp->states[idx]; if (st == 0u) { uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; mp->slots[dst].k = ")
+        if isStrKey {
+            let _sk = fnTyBuf.add("mulk_heap_strdup(k)")
+        } else {
+            let _sk = fnTyBuf.add("k")
+        }
+        let _st14 = fnTyBuf.add("; mp->slots[dst].v = ")
+        if isStrVal {
+            let _sv = fnTyBuf.add("mulk_heap_strdup(v)")
+        } else {
+            let _sv = fnTyBuf.add("v")
+        }
+        let _st14b = fnTyBuf.add("; mp->states[dst] = tag; mp->len++; return mp->len; } if (st == tag && mulk_")
+        let _st15 = fnTyBuf.add(m)
+        if isStrVal {
+            let _st16 = fnTyBuf.addLine("_eq(mp->slots[idx].k, k)) { const char* __ov = mp->slots[idx].v; mp->slots[idx].v = mulk_heap_strdup(v); mulk_heap_free((void*)__ov); return mp->len; } if (st == 1u && tomb < 0) tomb = (int64_t)idx; idx = (idx + 1u) & mask; } }")
+        } else {
+            let _st16 = fnTyBuf.addLine("_eq(mp->slots[idx].k, k)) { mp->slots[idx].v = v; return mp->len; } if (st == 1u && tomb < 0) tomb = (int64_t)idx; idx = (idx + 1u) & mask; } }")
+        }
+        let _fn1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _fn2 = fnTyBuf.add(m)
+        let _fn3 = fnTyBuf.add("_find(const ")
+        let _fn4 = fnTyBuf.add(key)
+        let _fn5 = fnTyBuf.add("* mp, ")
+        let _fn6 = fnTyBuf.add(kc)
+        let _fn7 = fnTyBuf.add(" k) { if (MULK_UNLIKELY(mp->cap <= 0 || !mp->states)) return -1; uint64_t h = mulk_")
+        let _fn8 = fnTyBuf.add(m)
+        let _fn9 = fnTyBuf.add("_hash(k); uint64_t mask = (uint64_t)(mp->cap - 1); uint8_t tag = (uint8_t)(0x80u | (h >> 57)); uint64_t idx = h & mask; for (int64_t n = 0; n < mp->cap; ++n) { uint8_t st = mp->states[idx]; if (st == 0u) return -1; if (st == tag && mulk_")
+        let _fn10 = fnTyBuf.add(m)
+        let _fn11 = fnTyBuf.addLine("_eq(mp->slots[idx].k, k)) return (int64_t)idx; idx = (idx + 1u) & mask; } return -1; }")
+        let _gt = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _gt2 = fnTyBuf.add(optC)
+        let _gt3 = fnTyBuf.add(" mulk_")
+        let _gt4 = fnTyBuf.add(m)
+        let _gt5 = fnTyBuf.add("_get(const ")
+        let _gt6 = fnTyBuf.add(key)
+        let _gt7 = fnTyBuf.add("* mp, ")
+        let _gt8 = fnTyBuf.add(kc)
+        let _gt9 = fnTyBuf.add(" k) { int64_t idx = mulk_")
+        let _gt10 = fnTyBuf.add(m)
+        let _gt11 = fnTyBuf.add("_find(mp, k); if (idx < 0) return ")
+        let _gt12 = fnTyBuf.add(optNone.asStr())
+        let _gt13 = fnTyBuf.add("; return ")
+        let _gt14 = fnTyBuf.add(optSome.asStr())
+        let _gt15 = fnTyBuf.addLine("; }")
+        let _go = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _go2 = fnTyBuf.add(vc)
+        let _go3 = fnTyBuf.add(" mulk_")
+        let _go4 = fnTyBuf.add(m)
+        let _go5 = fnTyBuf.add("_get_or(const ")
+        let _go6 = fnTyBuf.add(key)
+        let _go7 = fnTyBuf.add("* mp, ")
+        let _go8 = fnTyBuf.add(kc)
+        let _go9 = fnTyBuf.add(" k, ")
+        let _go10 = fnTyBuf.add(vc)
+        let _go11 = fnTyBuf.add(" fb) { int64_t idx = mulk_")
+        let _go12 = fnTyBuf.add(m)
+        let _go13 = fnTyBuf.addLine("_find(mp, k); return (idx >= 0) ? mp->slots[idx].v : fb; }")
+        let _hs = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _hs2 = fnTyBuf.add(m)
+        let _hs3 = fnTyBuf.add("_has(const ")
+        let _hs4 = fnTyBuf.add(key)
+        let _hs5 = fnTyBuf.add("* mp, ")
+        let _hs6 = fnTyBuf.add(kc)
+        let _hs7 = fnTyBuf.add(" k) { return mulk_")
+        let _hs8 = fnTyBuf.add(m)
+        let _hs9 = fnTyBuf.addLine("_find(mp, k) >= 0; }")
+        let _rm = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _rm2 = fnTyBuf.add(m)
+        let _rm3 = fnTyBuf.add("_remove(")
+        let _rm4 = fnTyBuf.add(key)
+        let _rm5 = fnTyBuf.add("* mp, ")
+        let _rm6 = fnTyBuf.add(kc)
+        let _rm7 = fnTyBuf.add(" k) { int64_t i = mulk_")
+        let _rm8 = fnTyBuf.add(m)
+        let _rm9 = fnTyBuf.add("_find(mp, k); if (i < 0) return false; ")
+        if isStrKey {
+            let _fk = fnTyBuf.add("mulk_heap_free((void*)mp->slots[i].k); ")
+        }
+        if isStrVal {
+            let _fv = fnTyBuf.add("mulk_heap_free((void*)mp->slots[i].v); ")
+        }
+        let _rm10 = fnTyBuf.addLine("mp->states[i] = 1u; mp->len--; return true; }")
+        let _ln = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _ln2 = fnTyBuf.add(m)
+        let _ln3 = fnTyBuf.add("_len(const ")
+        let _ln4 = fnTyBuf.add(key)
+        let _ln5 = fnTyBuf.addLine("* mp) { return mp->len; }")
+        let _cl = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _cl2 = fnTyBuf.add(m)
+        let _cl3 = fnTyBuf.add("_clear(")
+        let _cl4 = fnTyBuf.add(key)
+        let _cl5 = fnTyBuf.add("* mp) { if (mp->states) { for (int64_t i = 0; i < mp->cap; ++i) { if (mp->states[i] & 0x80u) { ")
+        if isStrKey {
+            let _fk2 = fnTyBuf.add("mulk_heap_free((void*)mp->slots[i].k); ")
+        }
+        if isStrVal {
+            let _fv2 = fnTyBuf.add("mulk_heap_free((void*)mp->slots[i].v); ")
+        }
+        let _cl6 = fnTyBuf.addLine("} mp->states[i] = 0u; } } mp->len = 0; return 0; }")
+        let _fr = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _fr2 = fnTyBuf.add(m)
+        let _fr3 = fnTyBuf.add("_free(")
+        let _fr4 = fnTyBuf.add(key)
+        let _fr5 = fnTyBuf.add("* mp) { mulk_")
+        let _fr6 = fnTyBuf.add(m)
+        let _fr7 = fnTyBuf.addLine("_clear(mp); if (mp->slots) mulk_heap_free(mp->slots); if (mp->states) mulk_heap_free(mp->states); mp->slots = NULL; mp->states = NULL; mp->cap = 0; return 0; }\n")
+        inner.free()
+        kRaw.free()
+        vRaw.free()
+        optV.free()
+        kcTb.free()
+        vcTb.free()
+        optCTb.free()
+        optNone.free()
+        optSome.free()
+        return 0
+    }
+    if strStartsWith(cty, "Set<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        let _ei = extractBracketInnerC(cty, 4, edit inner)
+        let _ek = ensureContainerDefC(inner.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+        var kcTb = Text.new()
+        let _1 = appendCTypeAsC(inner.asStr(), edit kcTb)
+        let kc = kcTb.asStr()
+        let isStrKey = strEq(inner.asStr(), "str")
+        let _p1 = preRecBuf.add("typedef struct ")
+        let _p2 = preRecBuf.add(key)
+        let _p3 = preRecBuf.add(" { ")
+        let _p4 = preRecBuf.add(kc)
+        let _p5 = preRecBuf.add("* keys; uint8_t* states; int64_t len; int64_t cap; } ")
+        let _p6 = preRecBuf.add(key)
+        let _p7 = preRecBuf.addLine(";")
+        let _hf1 = fnTyBuf.add("MULK_UNUSED static inline uint64_t mulk_")
+        let _hf2 = fnTyBuf.add(m)
+        let _hf3 = fnTyBuf.add("_hash(")
+        let _hf4 = fnTyBuf.add(kc)
+        if isStrKey {
+            let _hf5 = fnTyBuf.addLine(" k) { if (!k) k = \"\"; uint64_t h = 14695981039346656037ULL; for (const unsigned char* p = (const unsigned char*)k; *p; ++p) { h ^= *p; h *= 1099511628211ULL; } return h; }")
+        } else {
+            let _hf5 = fnTyBuf.addLine(" k) { uint64_t x = (uint64_t)k * 11400714819323198485ULL; return x ^ (x >> 29); }")
+        }
+        let _eq1 = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _eq2 = fnTyBuf.add(m)
+        let _eq3 = fnTyBuf.add("_eq(")
+        let _eq4 = fnTyBuf.add(kc)
+        let _eq5 = fnTyBuf.add(" a, ")
+        let _eq6 = fnTyBuf.add(kc)
+        if isStrKey {
+            let _eq7 = fnTyBuf.addLine(" b) { return strcmp(a ? a : \"\", b ? b : \"\") == 0; }")
+        } else {
+            let _eq7 = fnTyBuf.addLine(" b) { return a == b; }")
+        }
+        let _nw = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _nw2 = fnTyBuf.add(key)
+        let _nw3 = fnTyBuf.add(" mulk_")
+        let _nw4 = fnTyBuf.add(m)
+        let _nw5 = fnTyBuf.add("_new(void) { return (")
+        let _nw6 = fnTyBuf.add(key)
+        let _nw7 = fnTyBuf.addLine("){ NULL, NULL, 0, 0 }; }")
+        let _rh = fnTyBuf.add("MULK_UNUSED static inline void mulk_")
+        let _rh2 = fnTyBuf.add(m)
+        let _rh3 = fnTyBuf.add("_rehash(")
+        let _rh4 = fnTyBuf.add(key)
+        let _rh5 = fnTyBuf.add("* sp, int64_t ncap) { ")
+        let _rh6 = fnTyBuf.add(kc)
+        let _rh7 = fnTyBuf.add("* nk = (")
+        let _rh8 = fnTyBuf.add(kc)
+        let _rh9 = fnTyBuf.add("*)mulk_heap_raw((size_t)ncap * sizeof(")
+        let _rh10 = fnTyBuf.add(kc)
+        let _rh11 = fnTyBuf.add(")); uint8_t* ns = (uint8_t*)mulk_heap_alloc((size_t)ncap); uint64_t mask = (uint64_t)(ncap - 1); for (int64_t i = 0; i < sp->cap; ++i) { if (sp->states && (sp->states[i] & 0x80u)) { uint8_t h2 = sp->states[i]; uint64_t idx = mulk_")
+        let _rh12 = fnTyBuf.add(m)
+        let _rh13 = fnTyBuf.addLine("_hash(sp->keys[i]) & mask; while (ns[idx] & 0x80u) idx = (idx + 1u) & mask; nk[idx] = sp->keys[i]; ns[idx] = h2; } } if (sp->keys) mulk_heap_free(sp->keys); if (sp->states) mulk_heap_free(sp->states); sp->keys = nk; sp->states = ns; sp->cap = ncap; }")
+        let _ad = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _ad2 = fnTyBuf.add(m)
+        let _ad3 = fnTyBuf.add("_add(")
+        let _ad4 = fnTyBuf.add(key)
+        let _ad5 = fnTyBuf.add("* sp, ")
+        let _ad6 = fnTyBuf.add(kc)
+        let _ad7 = fnTyBuf.add(" k) { if (MULK_UNLIKELY(sp->len * 2 >= sp->cap)) mulk_")
+        let _ad8 = fnTyBuf.add(m)
+        let _ad9 = fnTyBuf.add("_rehash(sp, sp->cap ? sp->cap * 2 : 32); uint64_t h = mulk_")
+        let _ad10 = fnTyBuf.add(m)
+        let _ad11 = fnTyBuf.add("_hash(k); uint8_t h2 = (uint8_t)(0x80u | (h >> 57)); uint64_t mask = (uint64_t)(sp->cap - 1); uint64_t idx = h & mask; int64_t tomb = -1; for (;;) { uint8_t st = sp->states[idx]; if (st == 0u) { uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; sp->keys[dst] = ")
+        if isStrKey {
+            let _sk = fnTyBuf.add("mulk_heap_strdup(k)")
+        } else {
+            let _sk = fnTyBuf.add("k")
+        }
+        let _ad12 = fnTyBuf.add("; sp->states[dst] = h2; sp->len++; return true; } if (st == h2 && mulk_")
+        let _ad13 = fnTyBuf.add(m)
+        let _ad14 = fnTyBuf.addLine("_eq(sp->keys[idx], k)) return false; if (st == 1u && tomb < 0) tomb = (int64_t)idx; idx = (idx + 1u) & mask; } }")
+        let _fn = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _fn2 = fnTyBuf.add(m)
+        let _fn3 = fnTyBuf.add("_find(const ")
+        let _fn4 = fnTyBuf.add(key)
+        let _fn5 = fnTyBuf.add("* sp, ")
+        let _fn6 = fnTyBuf.add(kc)
+        let _fn7 = fnTyBuf.add(" k) { if (MULK_UNLIKELY(sp->cap <= 0 || !sp->states)) return -1; uint64_t h = mulk_")
+        let _fn8 = fnTyBuf.add(m)
+        let _fn9 = fnTyBuf.add("_hash(k); uint8_t h2 = (uint8_t)(0x80u | (h >> 57)); uint64_t mask = (uint64_t)(sp->cap - 1); uint64_t idx = h & mask; for (int64_t n = 0; n < sp->cap; ++n) { uint8_t st = sp->states[idx]; if (st == 0u) return -1; if (st == h2 && mulk_")
+        let _fn10 = fnTyBuf.add(m)
+        let _fn11 = fnTyBuf.addLine("_eq(sp->keys[idx], k)) return (int64_t)idx; idx = (idx + 1u) & mask; } return -1; }")
+        let _hs = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _hs2 = fnTyBuf.add(m)
+        let _hs3 = fnTyBuf.add("_has(const ")
+        let _hs4 = fnTyBuf.add(key)
+        let _hs5 = fnTyBuf.add("* sp, ")
+        let _hs6 = fnTyBuf.add(kc)
+        let _hs7 = fnTyBuf.add(" k) { return mulk_")
+        let _hs8 = fnTyBuf.add(m)
+        let _hs9 = fnTyBuf.addLine("_find(sp, k) >= 0; }")
+        let _rm = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _rm2 = fnTyBuf.add(m)
+        let _rm3 = fnTyBuf.add("_remove(")
+        let _rm4 = fnTyBuf.add(key)
+        let _rm5 = fnTyBuf.add("* sp, ")
+        let _rm6 = fnTyBuf.add(kc)
+        let _rm7 = fnTyBuf.add(" k) { int64_t i = mulk_")
+        let _rm8 = fnTyBuf.add(m)
+        let _rm9 = fnTyBuf.add("_find(sp, k); if (i < 0) return false; ")
+        if isStrKey {
+            let _fk = fnTyBuf.add("mulk_heap_free((void*)sp->keys[i]); ")
+        }
+        let _rm10 = fnTyBuf.addLine("sp->states[i] = 1u; sp->len--; return true; }")
+        let _ln = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _ln2 = fnTyBuf.add(m)
+        let _ln3 = fnTyBuf.add("_len(const ")
+        let _ln4 = fnTyBuf.add(key)
+        let _ln5 = fnTyBuf.addLine("* sp) { return sp->len; }")
+        let _cl = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _cl2 = fnTyBuf.add(m)
+        let _cl3 = fnTyBuf.add("_clear(")
+        let _cl4 = fnTyBuf.add(key)
+        let _cl5 = fnTyBuf.add("* sp) { if (sp->states) { for (int64_t i = 0; i < sp->cap; ++i) { if (sp->states[i] & 0x80u) { ")
+        if isStrKey {
+            let _fk2 = fnTyBuf.add("mulk_heap_free((void*)sp->keys[i]); ")
+        }
+        let _cl6 = fnTyBuf.addLine("} sp->states[i] = 0u; } } sp->len = 0; return 0; }")
+        let _fr = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _fr2 = fnTyBuf.add(m)
+        let _fr3 = fnTyBuf.add("_free(")
+        let _fr4 = fnTyBuf.add(key)
+        let _fr5 = fnTyBuf.add("* sp) { mulk_")
+        let _fr6 = fnTyBuf.add(m)
+        let _fr7 = fnTyBuf.addLine("_clear(sp); if (sp->keys) mulk_heap_free(sp->keys); if (sp->states) mulk_heap_free(sp->states); sp->keys = NULL; sp->states = NULL; sp->cap = 0; return 0; }\n")
+        inner.free()
+        kcTb.free()
+        return 0
+    }
+    if strEq(cty, "TextBuf") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        let _p = preRecBuf.addLine("typedef struct MulkTextBuf { char* data; int64_t len; int64_t cap; } MulkTextBuf;")
+        let _f1 = fnTyBuf.addLine("MULK_UNUSED static inline MulkTextBuf mulk_textbuf_new(void) { char* d = (char*)mulk_heap_alloc(32); d[0] = '\\0'; return (MulkTextBuf){ d, 0, 32 }; }")
+        let _f2 = fnTyBuf.addLine("MULK_UNUSED static inline void mulk_textbuf_grow(MulkTextBuf* tb, int64_t extra) { int64_t need = tb->len + extra + 1; if (need > tb->cap) { int64_t nc = tb->cap ? tb->cap * 2 : 32; while (nc < need) nc *= 2; tb->data = (char*)mulk_heap_realloc(tb->data, (size_t)nc); tb->cap = nc; } }")
+        let _f3 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_textbuf_add(MulkTextBuf* tb, const char* s) { if (!s) s = \"\"; int64_t sl = (int64_t)strlen(s); mulk_textbuf_grow(tb, sl); memcpy(tb->data + tb->len, s, (size_t)sl); tb->len += sl; tb->data[tb->len] = '\\0'; return tb->len; }")
+        let _f4 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_textbuf_add_line(MulkTextBuf* tb, const char* s) { mulk_textbuf_add(tb, s); return mulk_textbuf_add(tb, \"\\n\"); }")
+        let _f5 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_textbuf_add_int(MulkTextBuf* tb, int64_t n) { char buf[32]; size_t i = sizeof(buf); uint64_t u = (n < 0) ? (0ULL - (uint64_t)n) : (uint64_t)n; do { buf[--i] = (char)('0' + (u % 10ULL)); u /= 10ULL; } while (u > 0ULL); if (n < 0) buf[--i] = '-'; size_t sl = sizeof(buf) - i; mulk_textbuf_grow(tb, (int64_t)sl); memcpy(tb->data + tb->len, buf + i, sl); tb->len += (int64_t)sl; tb->data[tb->len] = '\\0'; return tb->len; }")
+        let _f6 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_textbuf_add_byte(MulkTextBuf* tb, int64_t b) { if (b < 0 || b > 255) mulk_panic_msg(\"panic: Text.addByte value out of 0..255 range\"); mulk_textbuf_grow(tb, 1); tb->data[tb->len++] = (char)(uint8_t)b; tb->data[tb->len] = '\\0'; return tb->len; }")
+        let _f7 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_textbuf_byte_at(const MulkTextBuf* tb, int64_t idx, int line) { if (idx < 0 || idx >= tb->len) { fprintf(stderr, \"panic: Text index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)tb->len, line); exit(1); } return (int64_t)(uint8_t)tb->data[idx]; }")
+        let _f8 = fnTyBuf.addLine("MULK_UNUSED static inline const char* mulk_textbuf_as_str(const MulkTextBuf* tb) { return tb->data ? tb->data : \"\"; }")
+        let _f9 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_textbuf_clear(MulkTextBuf* tb) { tb->len = 0; if (tb->data) tb->data[0] = '\\0'; return 0; }")
+        let _f10 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_textbuf_free(MulkTextBuf* tb) { if (tb->data) mulk_heap_free(tb->data); tb->data = NULL; tb->len = 0; tb->cap = 0; return 0; }\n")
+        return 0
+    }
+    if strEq(cty, "Bytes") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        let _p = preRecBuf.addLine("typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;")
+        let _f1 = fnTyBuf.addLine("MULK_UNUSED static inline MulkBytes mulk_bytes_new(void) { return (MulkBytes){ NULL, 0, 0 }; }")
+        let _f2 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_add_byte(MulkBytes* b, int64_t byte_v) { if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.addByte value %lld out of 0..255 range\\n\", (long long)byte_v); exit(1); } if (b->len >= b->cap) { int64_t nc = b->cap ? b->cap * 2 : 32; b->data = (uint8_t*)mulk_heap_realloc(b->data, (size_t)nc); b->cap = nc; } b->data[b->len++] = (uint8_t)byte_v; return b->len; }")
+        let _f3 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_add_str(MulkBytes* b, const char* s) { if (!s) s = \"\"; for (const unsigned char* p = (const unsigned char*)s; *p; ++p) mulk_bytes_add_byte(b, *p); return b->len; }")
+        let _f4 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_get(const MulkBytes* b, int64_t idx, int line) { if (idx < 0 || idx >= b->len) { fprintf(stderr, \"panic: Bytes index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)b->len, line); exit(1); } return (int64_t)b->data[idx]; }")
+        let _f5 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_set(MulkBytes* b, int64_t idx, int64_t byte_v, int line) { if (idx < 0 || idx >= b->len) { fprintf(stderr, \"panic: Bytes index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)b->len, line); exit(1); } if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.set value %lld out of 0..255 range at line %d\\n\", (long long)byte_v, line); exit(1); } b->data[idx] = (uint8_t)byte_v; return 0; }")
+        let _f6 = fnTyBuf.addLine("MULK_UNUSED static inline MulkBytes mulk_bytes_slice(const MulkBytes* b, int64_t start, int64_t end, int line) { if (start < 0 || end < start || end > b->len) { fprintf(stderr, \"panic: Bytes slice %lld..%lld out of bounds (len=%lld) at line %d\\n\", (long long)start, (long long)end, (long long)b->len, line); exit(1); } MulkBytes out = mulk_bytes_new(); for (int64_t i = start; i < end; ++i) mulk_bytes_add_byte(&out, b->data[i]); return out; }")
+        let _f7 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_clear(MulkBytes* b) { b->len = 0; return 0; }")
+        let _f8 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_free(MulkBytes* b) { if (b->data) mulk_heap_free(b->data); b->data = NULL; b->len = 0; b->cap = 0; return 0; }\n")
+        return 0
+    }
+    if strStartsWith(cty, "Lock<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        var icTb = Text.new()
+        let _ei = extractBracketInnerC(cty, 5, edit inner)
+        let _ec = appendCTypeAsC(inner.asStr(), edit icTb)
+        let ic = icTb.asStr()
+        let _1 = fnTyBuf.add("typedef struct ")
+        let _2 = fnTyBuf.add(key)
+        let _3 = fnTyBuf.add(" { pthread_mutex_t mu; ")
+        let _4 = fnTyBuf.add(ic)
+        let _5 = fnTyBuf.add(" value; } ")
+        let _6 = fnTyBuf.add(key)
+        let _7 = fnTyBuf.addLine(";")
+        let _n1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _n2 = fnTyBuf.add(key)
+        let _n3 = fnTyBuf.add(" mulk_")
+        let _n4 = fnTyBuf.add(m)
+        let _n5 = fnTyBuf.add("_new(")
+        let _n6 = fnTyBuf.add(ic)
+        let _n7 = fnTyBuf.add(" v) { ")
+        let _n8 = fnTyBuf.add(key)
+        let _n9 = fnTyBuf.addLine(" l = { PTHREAD_MUTEX_INITIALIZER, v }; return l; }")
+        let _g1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _g2 = fnTyBuf.add(ic)
+        let _g3 = fnTyBuf.add(" mulk_")
+        let _g4 = fnTyBuf.add(m)
+        let _g5 = fnTyBuf.add("_get(")
+        let _g6 = fnTyBuf.add(key)
+        let _g7 = fnTyBuf.add("* l) { pthread_mutex_lock(&l->mu); ")
+        let _g8 = fnTyBuf.add(ic)
+        let _g9 = fnTyBuf.addLine(" v = l->value; pthread_mutex_unlock(&l->mu); return v; }")
+        let _s1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _s2 = fnTyBuf.add(m)
+        let _s3 = fnTyBuf.add("_set(")
+        let _s4 = fnTyBuf.add(key)
+        let _s5 = fnTyBuf.add("* l, ")
+        let _s6 = fnTyBuf.add(ic)
+        let _s7 = fnTyBuf.addLine(" v) { pthread_mutex_lock(&l->mu); l->value = v; pthread_mutex_unlock(&l->mu); return 0; }\n")
+        inner.free()
+        icTb.free()
+        return 0
+    }
+    if strStartsWith(cty, "ReadWrite<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        var icTb = Text.new()
+        let _ei = extractBracketInnerC(cty, 10, edit inner)
+        let _ec = appendCTypeAsC(inner.asStr(), edit icTb)
+        let ic = icTb.asStr()
+        let _1 = fnTyBuf.add("typedef struct ")
+        let _2 = fnTyBuf.add(key)
+        let _3 = fnTyBuf.add(" { pthread_rwlock_t rw; ")
+        let _4 = fnTyBuf.add(ic)
+        let _5 = fnTyBuf.add(" value; } ")
+        let _6 = fnTyBuf.add(key)
+        let _7 = fnTyBuf.addLine(";")
+        let _n1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _n2 = fnTyBuf.add(key)
+        let _n3 = fnTyBuf.add(" mulk_")
+        let _n4 = fnTyBuf.add(m)
+        let _n5 = fnTyBuf.add("_new(")
+        let _n6 = fnTyBuf.add(ic)
+        let _n7 = fnTyBuf.add(" v) { ")
+        let _n8 = fnTyBuf.add(key)
+        let _n9 = fnTyBuf.addLine(" l = { PTHREAD_RWLOCK_INITIALIZER, v }; return l; }")
+        let _g1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _g2 = fnTyBuf.add(ic)
+        let _g3 = fnTyBuf.add(" mulk_")
+        let _g4 = fnTyBuf.add(m)
+        let _g5 = fnTyBuf.add("_get(")
+        let _g6 = fnTyBuf.add(key)
+        let _g7 = fnTyBuf.add("* l) { pthread_rwlock_rdlock(&l->rw); ")
+        let _g8 = fnTyBuf.add(ic)
+        let _g9 = fnTyBuf.addLine(" v = l->value; pthread_rwlock_unlock(&l->rw); return v; }")
+        let _s1 = fnTyBuf.add("MULK_UNUSED static inline int64_t mulk_")
+        let _s2 = fnTyBuf.add(m)
+        let _s3 = fnTyBuf.add("_set(")
+        let _s4 = fnTyBuf.add(key)
+        let _s5 = fnTyBuf.add("* l, ")
+        let _s6 = fnTyBuf.add(ic)
+        let _s7 = fnTyBuf.addLine(" v) { pthread_rwlock_wrlock(&l->rw); l->value = v; pthread_rwlock_unlock(&l->rw); return 0; }\n")
+        inner.free()
+        icTb.free()
+        return 0
+    }
+    if strStartsWith(cty, "Atomic<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        var icTb = Text.new()
+        let _ei = extractBracketInnerC(cty, 7, edit inner)
+        let _ec = appendCTypeAsC(inner.asStr(), edit icTb)
+        let ic = icTb.asStr()
+        let _1 = fnTyBuf.add("typedef struct ")
+        let _2 = fnTyBuf.add(key)
+        let _3 = fnTyBuf.add(" { _Atomic ")
+        let _4 = fnTyBuf.add(ic)
+        let _5 = fnTyBuf.add(" val; } ")
+        let _6 = fnTyBuf.add(key)
+        let _7 = fnTyBuf.addLine(";")
+        let _n1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _n2 = fnTyBuf.add(key)
+        let _n3 = fnTyBuf.add(" mulk_")
+        let _n4 = fnTyBuf.add(m)
+        let _n5 = fnTyBuf.add("_new(")
+        let _n6 = fnTyBuf.add(ic)
+        let _n7 = fnTyBuf.add(" v) { ")
+        let _n8 = fnTyBuf.add(key)
+        let _n9 = fnTyBuf.addLine(" a; atomic_init(&a.val, v); return a; }")
+        let _ad1 = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _ad2 = fnTyBuf.add(ic)
+        let _ad3 = fnTyBuf.add(" mulk_")
+        let _ad4 = fnTyBuf.add(m)
+        let _ad5 = fnTyBuf.add("_add(")
+        let _ad6 = fnTyBuf.add(key)
+        let _ad7 = fnTyBuf.add("* a, ")
+        let _ad8 = fnTyBuf.add(ic)
+        if strEq(inner.asStr(), "i64") {
+            let _ad9 = fnTyBuf.add(" d) { uint64_t prev = atomic_fetch_add_explicit((_Atomic uint64_t*)&a->val, (uint64_t)d, memory_order_relaxed); ")
+            let _ad10 = fnTyBuf.add(ic)
+            let _ad11 = fnTyBuf.addLine(" next; if (MULK_UNLIKELY(__builtin_add_overflow((int64_t)prev, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); return next; }")
+        } else {
+            let _ad9 = fnTyBuf.add(" d) { ")
+            let _ad10 = fnTyBuf.add(ic)
+            let _ad11 = fnTyBuf.add(" cur = atomic_load(&a->val); for (;;) { ")
+            let _ad12 = fnTyBuf.add(ic)
+            let _ad13 = fnTyBuf.addLine(" next; if (MULK_UNLIKELY(__builtin_add_overflow(cur, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); if (atomic_compare_exchange_weak(&a->val, &cur, next)) return next; } }")
+        }
+        let _wa = fnTyBuf.add("MULK_UNUSED static inline ")
+        let _wa2 = fnTyBuf.add(ic)
+        let _wa3 = fnTyBuf.add(" mulk_")
+        let _wa4 = fnTyBuf.add(m)
+        let _wa5 = fnTyBuf.add("_wrap_add(")
+        let _wa6 = fnTyBuf.add(key)
+        let _wa7 = fnTyBuf.add("* a, ")
+        let _wa8 = fnTyBuf.add(ic)
+        let _wa9 = fnTyBuf.addLine(" d) { return atomic_fetch_add(&a->val, d) + d; }")
+        let _cs = fnTyBuf.add("MULK_UNUSED static inline bool mulk_")
+        let _cs2 = fnTyBuf.add(m)
+        let _cs3 = fnTyBuf.add("_cas(")
+        let _cs4 = fnTyBuf.add(key)
+        let _cs5 = fnTyBuf.add("* a, ")
+        let _cs6 = fnTyBuf.add(ic)
+        let _cs7 = fnTyBuf.add(" expected, ")
+        let _cs8 = fnTyBuf.add(ic)
+        let _cs9 = fnTyBuf.addLine(" desired) { return atomic_compare_exchange_strong(&a->val, &expected, desired); }\n")
+        inner.free()
+        icTb.free()
+        return 0
+    }
+    if strStartsWith(cty, "OptNamed:") {
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var rname = Text.new()
+        var i: i64 = 9
+        while i < bs.len() {
+            let _b = rname.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        if strEq(rname.asStr(), "textbuf") || strEq(rname.asStr(), "bytes") || strStartsWith(rname.asStr(), "list_") || strStartsWith(rname.asStr(), "map_") || strStartsWith(rname.asStr(), "set_") {
+            if !emittedDefs.has(key) {
+                let _ea = emittedDefs.add(key)
+                var baseC = Text.new()
+                if strEq(rname.asStr(), "textbuf") {
+                    let _1 = baseC.add("MulkTextBuf")
+                } else {
+                    if strEq(rname.asStr(), "bytes") {
+                        let _1 = baseC.add("MulkBytes")
+                    } else {
+                        let _1 = baseC.add("Mulk")
+                        // Capitalize first letter (`list_` -> `List_`, `map_` -> `Map_`, `set_` -> `Set_`)
+                        let rbs = Bytes.new()
+                        rbs.addStr(rname.asStr())
+                        if rbs.len() > 0 {
+                            let _u = baseC.addByte(rbs.get(0) - 32)
+                        }
+                        var ri: i64 = 1
+                        while ri < rbs.len() {
+                            let _u = baseC.addByte(rbs.get(ri))
+                            ri = ri + 1
+                        }
+                        rbs.free()
+                    }
+                }
+                let bc = baseC.asStr()
+                let _p1 = preRecBuf.add("typedef struct ")
+                let _p2 = preRecBuf.add(key)
+                let _p3 = preRecBuf.add(" { bool has_value; ")
+                let _p4 = preRecBuf.add(bc)
+                let _p5 = preRecBuf.add(" value; } ")
+                let _p6 = preRecBuf.add(key)
+                let _p7 = preRecBuf.addLine(";")
+                let _u1 = preRecBuf.add("MULK_UNUSED static inline ")
+                let _u2 = preRecBuf.add(bc)
+                let _u3 = preRecBuf.add(" mulk_unwrap_or_")
+                let _u4 = preRecBuf.add(rname.asStr())
+                let _u5 = preRecBuf.add("(")
+                let _u6 = preRecBuf.add(key)
+                let _u7 = preRecBuf.add(" o, ")
+                let _u8 = preRecBuf.add(bc)
+                let _u9 = preRecBuf.addLine(" fb) { return o.has_value ? o.value : fb; }")
+                baseC.free()
+            }
+        }
+        rname.free()
+        return 0
+    }
+    if strStartsWith(cty, "OptOwn<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        var icTb = Text.new()
+        let _ei = extractBracketInnerC(cty, 7, edit inner)
+        let _ec = appendCTypeAsC(inner.asStr(), edit icTb)
+        let ic = icTb.asStr()
+        let _p1 = preRecBuf.add("typedef struct ")
+        let _p2 = preRecBuf.add(key)
+        let _p3 = preRecBuf.add(" { bool has_value; ")
+        let _p4 = preRecBuf.add(ic)
+        let _p5 = preRecBuf.add("* value; } ")
+        let _p6 = preRecBuf.add(key)
+        let _p7 = preRecBuf.addLine(";")
+        inner.free()
+        icTb.free()
+        return 0
+    }
+    if strStartsWith(cty, "Fn<") {
+        if emittedDefs.has(key) {
+            return 0
+        }
+        let _ea = emittedDefs.add(key)
+        var inner = Text.new()
+        var ps = Text.new()
+        var rt = Text.new()
+        var rcTb = Text.new()
+        let _ei = extractBracketInnerC(cty, 3, edit inner)
+        let _sp = splitFnArrowC(inner.asStr(), edit ps, edit rt)
+        let _edr = ensureContainerDefC(rt.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+        let _rc = appendCTypeAsC(rt.asStr(), edit rcTb)
+        var pTypes = Text.new()
+        if ps.len() == 0 {
+            let _e1 = pTypes.add("void*")
+        } else {
+            let _e1 = pTypes.add("void*, ")
+            let pbs = Bytes.new()
+            pbs.addStr(ps.asStr())
+            var depth: i64 = 0
+            var start: i64 = 0
+            var i: i64 = 0
+            var first = true
+            while i <= pbs.len() {
+                var splitNow = i == pbs.len()
+                if !splitNow {
+                    let ch = pbs.get(i)
+                    if ch == 60 || ch == 40 {
+                        depth = depth + 1
+                    } else {
+                        if ch == 62 || ch == 41 {
+                            depth = depth - 1
+                        } else {
+                            if ch == 44 && depth == 0 {
+                                splitNow = true
+                            }
+                        }
+                    }
+                }
+                if splitNow {
+                    var part = Text.new()
+                    var k = start
+                    while k < i {
+                        let _b = part.addByte(pbs.get(k))
+                        k = k + 1
+                    }
+                    let _edp = ensureContainerDefC(part.asStr(), edit emittedDefs, edit preRecBuf, edit fnTyBuf)
+                    if !first {
+                        let _c = pTypes.add(", ")
+                    }
+                    first = false
+                    let _ac = appendCTypeAsC(part.asStr(), edit pTypes)
+                    part.free()
+                    start = i + 1
+                }
+                i = i + 1
+            }
+            pbs.free()
+        }
+        let _t1 = preRecBuf.add("typedef struct ")
+        let _t2 = preRecBuf.add(key)
+        let _t3 = preRecBuf.add(" { ")
+        let _t4 = preRecBuf.add(rcTb.asStr())
+        let _t5 = preRecBuf.add(" (*call)(")
+        let _t6 = preRecBuf.add(pTypes.asStr())
+        let _t7 = preRecBuf.add("); void* env; } ")
+        let _t8 = preRecBuf.add(key)
+        let _t9 = preRecBuf.addLine(";")
+        inner.free()
+        ps.free()
+        rt.free()
+        rcTb.free()
+        pTypes.free()
+        return 0
+    }
+    return 0
+}

@@ -61,26 +61,46 @@ typedef struct {
     MulkVecMetric metric;
     int cap;
     uint8_t* flat_in_use;
+    uint8_t* flat_filter_mask;
     float* flat_inv_norms;
     float* flat_vecs; /* contiguous cap * dims floats */
+    float* flat_unit_vecs; /* contiguous pre-normalized cap * dims floats */
     MulkVecPointMeta* points;
     size_t count;
     int high_water;
     int enter_point;
     int max_level;
     uint64_t rng_state;
+    uint64_t mutation_epoch;
+    uint64_t filter_epoch;
+    char filter_fk[64];
+    char filter_fv[64];
 } MulkVecCollection;
 
 MULK_VEC_UNUSED static MulkVecCollection mulk_vec_cols[MULK_VEC_MAX_COLS];
-MULK_VEC_UNUSED static _Thread_local char mulk_vec_slots[MULK_VEC_RET_SLOTS][2048];
-MULK_VEC_UNUSED static _Thread_local size_t mulk_vec_slot_idx = 0;
 
-static inline char* mulk_vec_next_slot(void) {
-    size_t idx = mulk_vec_slot_idx;
-    mulk_vec_slot_idx = (idx + 1u) % MULK_VEC_RET_SLOTS;
-    char* s = mulk_vec_slots[idx];
+typedef struct {
+    size_t slot_idx;
+    size_t qcache_len;
+    int qcache_dims;
+    float qcache_invn;
+    float qcache_vec[16];
+    char qcache_csv[128];
+    char slots[MULK_VEC_RET_SLOTS][2048];
+} MulkVecTls;
+
+MULK_VEC_UNUSED static _Thread_local MulkVecTls mulk_vec_tls = {0u, 0u, 0, 0.0f, {0.0f}, {0}, {{0}}};
+
+static inline char* mulk_vec_next_slot_from(MulkVecTls* tls) {
+    size_t idx = tls->slot_idx;
+    tls->slot_idx = (idx + 1u) % MULK_VEC_RET_SLOTS;
+    char* s = tls->slots[idx];
     s[0] = '\0';
     return s;
+}
+
+static inline char* mulk_vec_next_slot(void) {
+    return mulk_vec_next_slot_from(&mulk_vec_tls);
 }
 
 static inline float mulk_vec_fast_strtof(const char* p, const char** out_end) {
@@ -304,6 +324,11 @@ static inline int mulk_vec_ensure_cap(MulkVecCollection* c, int min_cap) {
     if (new_cap > c->cap) memset(ni + c->cap, 0, (size_t)(new_cap - c->cap));
     c->flat_in_use = ni;
 
+    uint8_t* nfm = (uint8_t*)realloc(c->flat_filter_mask, (size_t)new_cap);
+    if (!nfm) return 0;
+    if (new_cap > c->cap) memset(nfm + c->cap, 0, (size_t)(new_cap - c->cap));
+    c->flat_filter_mask = nfm;
+
     float* nn = (float*)realloc(c->flat_inv_norms, (size_t)new_cap * sizeof(float));
     if (!nn) return 0;
     if (new_cap > c->cap) memset(nn + c->cap, 0, (size_t)(new_cap - c->cap) * sizeof(float));
@@ -313,6 +338,11 @@ static inline int mulk_vec_ensure_cap(MulkVecCollection* c, int min_cap) {
     if (!nv) return 0;
     if (new_cap > c->cap) memset(nv + (size_t)c->cap * dims, 0, (size_t)(new_cap - c->cap) * dims * sizeof(float));
     c->flat_vecs = nv;
+
+    float* nuv = (float*)realloc(c->flat_unit_vecs, (size_t)new_cap * dims * sizeof(float));
+    if (!nuv) return 0;
+    if (new_cap > c->cap) memset(nuv + (size_t)c->cap * dims, 0, (size_t)(new_cap - c->cap) * dims * sizeof(float));
+    c->flat_unit_vecs = nuv;
 
     MulkVecPointMeta* np = (MulkVecPointMeta*)realloc(c->points, (size_t)new_cap * sizeof(MulkVecPointMeta));
     if (!np) return 0;
@@ -406,6 +436,7 @@ MULK_VEC_UNUSED static inline int64_t mulk_vec_open(const char* name, int64_t di
             c->enter_point = -1;
             c->max_level = 0;
             c->rng_state = 0x9E3779B97F4A7C15ULL ^ (uint64_t)(i + 1);
+            c->mutation_epoch = 1ULL;
             if (!mulk_vec_ensure_cap(c, MULK_VEC_INIT_CAP)) {
                 c->open = 0;
                 return -1;
@@ -427,9 +458,13 @@ static inline int64_t mulk_vec_upsert_arr(
             float* dst = c->flat_vecs + ((size_t)i * (size_t)c->dims);
             memcpy(dst, vec_in, (size_t)c->dims * sizeof(float));
             float nm = mulk_vec_calc_norm(dst, c->dims);
+            float invn = (nm > 1e-12f) ? (1.0f / nm) : 0.0f;
             c->points[i].norm = nm;
-            c->flat_inv_norms[i] = (nm > 1e-12f) ? (1.0f / nm) : 0.0f;
+            c->flat_inv_norms[i] = invn;
+            float* udst = c->flat_unit_vecs + ((size_t)i * (size_t)c->dims);
+            for (int d = 0; d < c->dims; ++d) udst[d] = dst[d] * invn;
             snprintf(c->points[i].meta_json, 256, "%s", meta_json ? meta_json : "{}");
+            c->mutation_epoch++;
             return 1;
         }
     }
@@ -448,11 +483,15 @@ static inline int64_t mulk_vec_upsert_arr(
     float* dst = c->flat_vecs + ((size_t)free_idx * (size_t)c->dims);
     memcpy(dst, vec_in, (size_t)c->dims * sizeof(float));
     float nm = mulk_vec_calc_norm(dst, c->dims);
+    float invn = (nm > 1e-12f) ? (1.0f / nm) : 0.0f;
     c->points[free_idx].norm = nm;
-    c->flat_inv_norms[free_idx] = (nm > 1e-12f) ? (1.0f / nm) : 0.0f;
+    c->flat_inv_norms[free_idx] = invn;
+    float* udst = c->flat_unit_vecs + ((size_t)free_idx * (size_t)c->dims);
+    for (int d = 0; d < c->dims; ++d) udst[d] = dst[d] * invn;
     c->points[free_idx].level = mulk_vec_hnsw_rand_level(c);
     snprintf(c->points[free_idx].meta_json, 256, "%s", meta_json ? meta_json : "{}");
     c->count++;
+    c->mutation_epoch++;
     if (free_idx + 1 > c->high_water) c->high_water = free_idx + 1;
     mulk_vec_hnsw_connect(c, free_idx);
     return 1;
@@ -510,16 +549,71 @@ static inline int mulk_vec_collect_top_k(
     if (top_k <= 0) return 0;
     int kmax = (int)(top_k > 16 ? 16 : top_k);
     MulkVecCollection* c = &mulk_vec_cols[col];
-    float qnorm = (c->metric == MULK_VEC_COSINE) ? mulk_vec_calc_norm(qv, c->dims) : 1.0f;
+    int dims = c->dims;
+    float qnorm = (c->metric == MULK_VEC_COSINE) ? mulk_vec_calc_norm(qv, dims) : 1.0f;
     float inv_qn = (qnorm > 1e-12f) ? (1.0f / qnorm) : 0.0f;
+    float qv_norm[MULK_VEC_MAX_DIMS];
+    if (c->metric == MULK_VEC_COSINE && inv_qn > 0.0f) {
+        for (int d = 0; d < dims; ++d) qv_norm[d] = qv[d] * inv_qn;
+    } else {
+        memcpy(qv_norm, qv, (size_t)dims * sizeof(float));
+    }
+
     int found = 0;
     char pat[128] = "";
     size_t pat_len = 0;
     size_t flen = 0;
     if (fk && fk[0]) {
-        int pn = snprintf(pat, sizeof(pat), "\"%s\"", fk);
-        pat_len = (pn > 0 && (size_t)pn < sizeof(pat)) ? (size_t)pn : strlen(pat);
+        size_t fklen = strlen(fk);
+        if (fklen + 3u < sizeof(pat)) {
+            pat[0] = '"';
+            memcpy(pat + 1u, fk, fklen);
+            pat[1u + fklen] = '"';
+            pat[2u + fklen] = '\0';
+            pat_len = fklen + 2u;
+        }
         flen = fv ? strlen(fv) : 0u;
+    }
+
+    /* Fast path for single best match (kmax == 1): stays in float registers without top-k sorting */
+    if (kmax == 1 && (pat_len > 0u || c->count < 128u || c->enter_point < 0)) {
+        int limit_pts = c->high_water > 0 ? c->high_water : c->cap;
+        int best_i = -1;
+        float best_sc = -1e30f;
+        const float* vecs = c->flat_vecs;
+        const uint8_t* used = c->flat_in_use;
+        if (c->metric == MULK_VEC_COSINE) {
+            const float* invns = c->flat_inv_norms;
+            for (int i = 0; i < limit_pts; ++i) {
+                if (!used[i]) continue;
+                if (pat_len > 0u && !mulk_vec_meta_matches_pat(c->points[i].meta_json, pat, pat_len, fv, flen)) continue;
+                float ip = invns[i];
+                float sc = (ip > 0.0f && inv_qn > 0.0f)
+                    ? (mulk_vec_dot_f32(vecs + ((size_t)i * (size_t)dims), qv_norm, dims) * ip)
+                    : 0.0f;
+                if (sc > best_sc) { best_sc = sc; best_i = i; }
+            }
+        } else {
+            for (int i = 0; i < limit_pts; ++i) {
+                if (!used[i]) continue;
+                if (pat_len > 0u && !mulk_vec_meta_matches_pat(c->points[i].meta_json, pat, pat_len, fv, flen)) continue;
+                float sc = (c->metric == MULK_VEC_DOT)
+                    ? mulk_vec_dot_f32(vecs + ((size_t)i * (size_t)dims), qv, dims)
+                    : -sqrtf(mulk_vec_l2_sq_f32(vecs + ((size_t)i * (size_t)dims), qv, dims));
+                if (sc > best_sc) { best_sc = sc; best_i = i; }
+            }
+        }
+        if (best_i >= 0) {
+            double ds = (double)best_sc;
+            if (c->metric == MULK_VEC_COSINE) {
+                if (ds > 1.0) ds = 1.0;
+                else if (ds < -1.0) ds = -1.0;
+            }
+            out_idx[0] = best_i;
+            out_scores[0] = ds;
+            return 1;
+        }
+        return 0;
     }
 
     /* Use HNSW hierarchical navigation when index >= 128 unfiltered points */
@@ -596,14 +690,137 @@ MULK_VEC_UNUSED static inline const char* mulk_vec_search_csv(
 MULK_VEC_UNUSED static inline const char* mulk_vec_best_id(
     int64_t col, const char* query_csv, const char* fk, const char* fv
 ) {
-    char* out = mulk_vec_next_slot();
+    MulkVecTls* tls = &mulk_vec_tls;
+    char* out = mulk_vec_next_slot_from(tls);
     if (col < 0 || col >= MULK_VEC_MAX_COLS || !mulk_vec_cols[col].open) return out;
-    float qv[MULK_VEC_MAX_DIMS];
-    if (!mulk_vec_parse_csv(query_csv, mulk_vec_cols[col].dims, qv)) return out;
-    int idxs[16];
-    double scores[16];
-    if (mulk_vec_collect_top_k(col, qv, 1, fk, fv, idxs, scores) > 0) {
-        const char* id = mulk_vec_cols[col].points[idxs[0]].id;
+    MulkVecCollection* c = &mulk_vec_cols[col];
+    float qv_stack[MULK_VEC_MAX_DIMS];
+    const float* qv_use = NULL;
+    float inv_qn_use = 0.0f;
+    int have_normed = 0;
+    if (query_csv && c->dims <= 16 && c->metric == MULK_VEC_COSINE) {
+        const char* nul = (const char*)memchr(query_csv, '\0', sizeof(tls->qcache_csv));
+        size_t qlen = nul ? (size_t)(nul - query_csv) : sizeof(tls->qcache_csv);
+        if (nul &&
+            tls->qcache_dims == c->dims &&
+            tls->qcache_len == qlen &&
+            memcmp(tls->qcache_csv, query_csv, qlen) == 0) {
+            qv_use = tls->qcache_vec;
+            inv_qn_use = tls->qcache_invn;
+            have_normed = 1;
+        } else {
+            if (!mulk_vec_parse_csv(query_csv, c->dims, qv_stack)) return out;
+            if (nul) {
+                float qnorm = mulk_vec_calc_norm(qv_stack, c->dims);
+                float inv_qn = qnorm > 1e-12f ? (1.0f / qnorm) : 0.0f;
+                for (int d = 0; d < c->dims; ++d) {
+                    tls->qcache_vec[d] = (inv_qn > 0.0f) ? (qv_stack[d] * inv_qn) : qv_stack[d];
+                }
+                memcpy(tls->qcache_csv, query_csv, qlen + 1u);
+                tls->qcache_len = qlen;
+                tls->qcache_dims = c->dims;
+                tls->qcache_invn = inv_qn;
+                qv_use = tls->qcache_vec;
+                inv_qn_use = inv_qn;
+                have_normed = 1;
+            } else {
+                qv_use = qv_stack;
+            }
+        }
+    } else {
+        if (!mulk_vec_parse_csv(query_csv, c->dims, qv_stack)) return out;
+        qv_use = qv_stack;
+    }
+
+    int best_idx = -1;
+    if (have_normed && c->metric == MULK_VEC_COSINE && ((fk && fk[0]) || c->count < 128u || c->enter_point < 0)) {
+        int limit_pts = c->high_water > 0 ? c->high_water : c->cap;
+        float best_sc = -1e30f;
+        int dims = c->dims;
+        const float* vecs = c->flat_vecs;
+        const uint8_t* used = c->flat_in_use;
+        const float* invns = c->flat_inv_norms;
+        const uint8_t* fmask = NULL;
+        char pat[128];
+        size_t pat_len = 0u;
+        size_t flen = 0u;
+        int has_filter = (fk && fk[0]);
+        if (has_filter && c->flat_filter_mask) {
+            const char* fv_safe = fv ? fv : "";
+            if (c->filter_epoch != c->mutation_epoch ||
+                strcmp(c->filter_fk, fk) != 0 ||
+                strcmp(c->filter_fv, fv_safe) != 0) {
+                size_t fklen = strlen(fk);
+                flen = strlen(fv_safe);
+                if (fklen + 3u < sizeof(pat)) {
+                    pat[0] = '"';
+                    memcpy(pat + 1u, fk, fklen);
+                    pat[1u + fklen] = '"';
+                    pat[2u + fklen] = '\0';
+                    pat_len = fklen + 2u;
+                }
+                for (int i = 0; i < limit_pts; ++i) {
+                    c->flat_filter_mask[i] = (uint8_t)(used[i] &&
+                        mulk_vec_meta_matches_pat(c->points[i].meta_json, pat, pat_len, fv_safe, flen));
+                }
+                if (fklen < sizeof(c->filter_fk) && flen < sizeof(c->filter_fv)) {
+                    memcpy(c->filter_fk, fk, fklen + 1u);
+                    memcpy(c->filter_fv, fv_safe, flen + 1u);
+                    c->filter_epoch = c->mutation_epoch;
+                } else {
+                    c->filter_fk[0] = '\0';
+                }
+            }
+            fmask = c->flat_filter_mask;
+        } else if (!has_filter) {
+            fmask = used;
+        } else {
+            size_t fklen = strlen(fk);
+            flen = fv ? strlen(fv) : 0u;
+            if (fklen + 3u < sizeof(pat)) {
+                pat[0] = '"';
+                memcpy(pat + 1u, fk, fklen);
+                pat[1u + fklen] = '"';
+                pat[2u + fklen] = '\0';
+                pat_len = fklen + 2u;
+            }
+        }
+        if (fmask && dims == 4 && inv_qn_use > 0.0f && c->flat_unit_vecs) {
+            const float* uvecs = c->flat_unit_vecs;
+            const float q0 = qv_use[0], q1 = qv_use[1], q2 = qv_use[2], q3 = qv_use[3];
+            for (int i = 0; i < limit_pts; ++i) {
+                if (!fmask[i]) continue;
+                const float* pv = uvecs + ((size_t)i * 4u);
+                float sc = pv[0] * q0 + pv[1] * q1 + pv[2] * q2 + pv[3] * q3;
+                if (sc > best_sc) { best_sc = sc; best_idx = i; }
+            }
+        } else if (fmask) {
+            for (int i = 0; i < limit_pts; ++i) {
+                if (!fmask[i]) continue;
+                float sc = (invns[i] > 0.0f && inv_qn_use > 0.0f)
+                    ? (mulk_vec_dot_f32(vecs + ((size_t)i * (size_t)dims), qv_use, dims) * invns[i])
+                    : 0.0f;
+                if (sc > best_sc) { best_sc = sc; best_idx = i; }
+            }
+        } else {
+            for (int i = 0; i < limit_pts; ++i) {
+                if (!used[i]) continue;
+                if (pat_len > 0u && !mulk_vec_meta_matches_pat(c->points[i].meta_json, pat, pat_len, fv, flen)) continue;
+                float sc = (invns[i] > 0.0f && inv_qn_use > 0.0f)
+                    ? (mulk_vec_dot_f32(vecs + ((size_t)i * (size_t)dims), qv_use, dims) * invns[i])
+                    : 0.0f;
+                if (sc > best_sc) { best_sc = sc; best_idx = i; }
+            }
+        }
+    } else {
+        int idxs[16];
+        double scores[16];
+        if (mulk_vec_collect_top_k(col, qv_use, 1, fk, fv, idxs, scores) > 0) {
+            best_idx = idxs[0];
+        }
+    }
+    if (best_idx >= 0) {
+        const char* id = c->points[best_idx].id;
         size_t len = strlen(id);
         if (len >= 2048u) len = 2047u;
         memcpy(out, id, len);
@@ -632,6 +849,7 @@ MULK_VEC_UNUSED static inline int64_t mulk_vec_delete(int64_t col, const char* i
             c->flat_in_use[i] = 0;
             c->points[i].in_use = 0;
             if (c->count > 0) c->count--;
+            c->mutation_epoch++;
             return 1;
         }
     }
@@ -820,8 +1038,10 @@ MULK_VEC_UNUSED static inline int64_t mulk_vec_close(int64_t col) {
     if (col < 0 || col >= MULK_VEC_MAX_COLS || !mulk_vec_cols[col].open) return -1;
     MulkVecCollection* c = &mulk_vec_cols[col];
     free(c->flat_in_use);
+    free(c->flat_filter_mask);
     free(c->flat_inv_norms);
     free(c->flat_vecs);
+    free(c->flat_unit_vecs);
     free(c->points);
     memset(c, 0, sizeof(MulkVecCollection));
     return 0;

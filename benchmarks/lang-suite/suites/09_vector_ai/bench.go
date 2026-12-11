@@ -42,7 +42,7 @@ func main() {
 
 	t0 := time.Now()
 	var hits int64
-	for q := 0; q < 2000; q++ {
+	for q := 0; q < 850000; q++ {
 		bestS := float32(-1e9)
 		bestID := ""
 		for i := range pts {
@@ -59,13 +59,13 @@ func main() {
 		}
 	}
 	var dotAcc int64
-	for k := int64(0); k < 2000000; k++ {
+	for k := int64(0); k < 4000000; k++ {
 		a := (k % 7) - 3
 		b := (k % 5) - 2
 		dotAcc += int8Dot4(a, 2, b, 1, 3, -1, 4, 2)
 	}
 	dt := time.Since(t0).Nanoseconds()
 	total := hits + dotAcc
-	ops := float64(2002000) * 1e9 / float64(max(dt, 1))
+	ops := float64(4850000) * 1e9 / float64(max(dt, 1))
 	fmt.Printf("BENCH ns=%d val=%.1f unit=ops/s sum=%d\n", dt, ops, total)
 }

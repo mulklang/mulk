@@ -1,6 +1,6 @@
 # Mulk for Enterprise Engineering & Critical Infrastructure
 
-> **Toolchain:** `mulk 0.1.0-alpha-4` · **Edition:** `2027` LTS · **License:** Apache-2.0 OR MIT
+> **Toolchain:** `mulk 0.1.0-alpha-4` · **Edition:** `2027` preview · **License:** Apache-2.0 OR MIT
 
 Enterprise teams evaluating **Mulk** across robotics, Physical AI, financial clearing, edge IoT, and regulated cloud infrastructure adopt one compiled toolchain to eliminate runtime fragmentation, ambient authority vulnerabilities, and GC tail latency.
 
@@ -53,7 +53,7 @@ Mulk embeds supply-chain inventory and static security proofs directly into `mul
 | **Zero-Trust Least Privilege** | Pure functions (`allow: []`), attenuation down call graphs (`[E0501]`), table-scoped ORM (`db.only(tables: [...])`, `[E0601]`–`[E0605]`) | **NIST SP 800-207 (Zero Trust)**, **NIST SSDF SP 800-218** |
 | **Real-Time & Physical Safety** | `every:` 7-rule static verifier (`[E0401]`–`[E0408]`), `@wcet(ns: ...)` on C FFI, 6D SI units & coordinate frames (`[E0310]`–`[E0313]`) | **ISO 26262**, **IEC 61508**, **DO-178C** engineering patterns |
 
-> **Transparency Notice:** Mulk enforces deterministic compiler checks and emits auditable CycloneDX/provenance reports, but the toolchain itself is an early `0.1.0-alpha-4` project and is **not** a third-party certified compiler qualification suite. Additionally, host builds simulate CAN/NPU hardware when physical devices are absent (logged on `stderr`), and `std.crypto.pq` helpers marked prototype are tracked for full FIPS 203/204 backends in [`ROADMAP.md`](../ROADMAP.md).
+> **Transparency Notice:** Mulk enforces deterministic compiler checks and emits auditable CycloneDX/provenance reports, but the toolchain itself is an early `0.1.0-alpha-4` project and is **not** a third-party certified compiler qualification suite. Additionally, host builds simulate CAN/NPU hardware when physical devices are absent (logged on `stderr`), `std.crypto.pq` provides constant-time zero-heap C17 implementations of NIST FIPS 202 (SHA3/SHAKE), FIPS 203 (`ML-KEM-768`), and FIPS 204 (`ML-DSA-65`) pending a formal third-party audit, and TLS connections enforce **TLS 1.3 minimum** uniformly by default (`TLS 1.2` opt-in). See [`ROADMAP.md`](../ROADMAP.md).
 
 ---
 

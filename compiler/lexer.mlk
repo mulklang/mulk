@@ -1,5 +1,8 @@
-//! `compiler.lexer` — Stage-1 zero-heap lexical token tags, cursor tracking, and ASCII classifiers.
+//! `compiler.lexer` — Self-hosted UTF-8 Mulk tokenizer, keyword classifier, and cursor state (`Stage-2.1`).
 module compiler.lexer
+
+import c "std/core/io_rt.h"
+import hal.{fs}
 
 /// Token categories produced by the Stage-1 tokenizer.
 enum TokenTag {
@@ -124,4 +127,707 @@ func advanceCursorLine(line: u32, ch: u8) -> u32
         return line + 1
     }
     return line
+}
+
+/// Returns byte length (`1..4`) of a UTF-8 sequence starting at lead byte `b0`.
+func utf8CharByteLen(b0: u8) -> i64
+    memory: noHeap
+    allow: []
+{
+    if b0 < 128 {
+        return 1
+    }
+    if b0 < 224 {
+        return 2
+    }
+    if b0 < 240 {
+        return 3
+    }
+    return 4
+}
+
+/// Returns `true` when ASCII byte `b` is treated as lexical whitespace.
+func isWsByte(b: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+/// Returns `true` when byte `b` starts a Mulk identifier (ASCII alpha, `_`, or non-ASCII UTF-8 lead).
+func isIdentStartByte(b: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    return isAsciiAlpha(b) || b >= 128
+}
+
+/// Returns `true` when byte `b` may continue a Mulk identifier (UTF-8 alphanumeric/underscore).
+func isIdentContinueByte(b: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    return isAsciiAlpha(b) || isAsciiDigit(b) || b >= 128
+}
+
+/// Returns `true` when byte `b` is a valid digit in `radix` (`2`, `8`, or `16`).
+func isRadixDigit(b: u8, radix: i64) -> bool
+    memory: noHeap
+    allow: []
+{
+    if radix == 2 {
+        return b == 48 || b == 49
+    }
+    if radix == 8 {
+        return b >= 48 && b <= 55
+    }
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    if b >= 65 && b <= 70 {
+        return true
+    }
+    return b >= 97 && b <= 102
+}
+
+/// Writes non-negative decimal integer `v` to `mulk_io_out_byte`.
+func emitLexDec(v: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if v == 0 {
+        mulk_io_out_byte(48)
+        return 1
+    }
+    var n = v
+    var pow: i64 = 1
+    var tmp = n / 10
+    for _p in 0..<24 {
+        if tmp <= 0 {
+            break
+        }
+        pow = pow * 10
+        tmp = tmp / 10
+    }
+    for _d in 0..<24 {
+        if pow <= 0 {
+            break
+        }
+        let dig = n / pow
+        mulk_io_out_byte(48 + dig)
+        n = n % pow
+        pow = pow / 10
+    }
+    return 0
+}
+
+/// Emits one `tag:offset:line:col:len\n` token line into the static output buffer.
+func emitLexTokenLine(tag: i64, off: i64, line: i64, col: i64, len: i64) -> i64
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    let _0 = emitLexDec(tag)
+    mulk_io_out_byte(58)
+    let _1 = emitLexDec(off)
+    mulk_io_out_byte(58)
+    let _2 = emitLexDec(line)
+    mulk_io_out_byte(58)
+    let _3 = emitLexDec(col)
+    mulk_io_out_byte(58)
+    let _4 = emitLexDec(len)
+    mulk_io_out_byte(10)
+    return 0
+}
+
+/// Matches 2..4 byte identifier slices against reserved Mulk keywords cleanly without allocation.
+func isKeyword2(a: u8, b: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    if a == 116 && b == 111 {
+        return true
+    }
+    if a == 105 && b == 102 {
+        return true
+    }
+    if a == 111 && b == 114 {
+        return true
+    }
+    return a == 105 && b == 110
+}
+
+/// Checks whether source byte slice `[start..start+len)` is one of Mulk's 29 reserved keywords.
+func isKeywordSpan(start: i64, len: i64) -> bool
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    let c0 = mulk_io_source_byte(start)
+    if len == 2 {
+        return isKeyword2(c0, mulk_io_source_byte(start + 1))
+    }
+    if len == 3 {
+        let c1 = mulk_io_source_byte(start + 1)
+        let c2 = mulk_io_source_byte(start + 2)
+        if c0 == 108 && c1 == 101 && c2 == 116 {
+            return true
+        }
+        if c0 == 118 && c1 == 97 && c2 == 114 {
+            return true
+        }
+        return c0 == 102 && c1 == 111 && c2 == 114
+    }
+    let c1 = mulk_io_source_byte(start + 1)
+    let c2 = mulk_io_source_byte(start + 2)
+    let c3 = mulk_io_source_byte(start + 3)
+    if len == 4 {
+        if c0 == 116 && c1 == 97 && c2 == 115 && c3 == 107 {
+            return true
+        }
+        if c0 == 102 && c1 == 117 && c2 == 110 && c3 == 99 {
+            return true
+        }
+        if c0 == 101 && c1 == 110 && c2 == 117 && c3 == 109 {
+            return true
+        }
+        if c0 == 114 && c1 == 101 && c2 == 97 && c3 == 100 {
+            return true
+        }
+        if c0 == 101 && c1 == 100 && c2 == 105 && c3 == 116 {
+            return true
+        }
+        if c0 == 116 && c1 == 97 && c2 == 107 && c3 == 101 {
+            return true
+        }
+        if c0 == 115 && c1 == 101 && c2 == 110 && c3 == 100 {
+            return true
+        }
+        if c0 == 101 && c1 == 108 && c2 == 115 && c3 == 101 {
+            return true
+        }
+        return c0 == 116 && c1 == 114 && c2 == 117 && c3 == 101
+    }
+    if len == 5 {
+        let c4 = mulk_io_source_byte(start + 4)
+        if c0 == 97 && c1 == 108 && c2 == 108 && c3 == 111 && c4 == 119 {
+            return true
+        }
+        if c0 == 101 && c1 == 118 && c2 == 101 && c3 == 114 && c4 == 121 {
+            return true
+        }
+        if c0 == 109 && c1 == 97 && c2 == 116 && c3 == 99 && c4 == 104 {
+            return true
+        }
+        return c0 == 102 && c1 == 97 && c2 == 108 && c3 == 115 && c4 == 101
+    }
+    if len == 6 {
+        let c4 = mulk_io_source_byte(start + 4)
+        let c5 = mulk_io_source_byte(start + 5)
+        if c0 == 109 && c1 == 111 && c2 == 100 && c3 == 117 && c4 == 108 && c5 == 101 {
+            return true
+        }
+        if c0 == 105 && c1 == 109 && c2 == 112 && c3 == 111 && c4 == 114 && c5 == 116 {
+            return true
+        }
+        if c0 == 114 && c1 == 101 && c2 == 99 && c3 == 111 && c4 == 114 && c5 == 100 {
+            return true
+        }
+        if c0 == 109 && c1 == 101 && c2 == 109 && c3 == 111 && c4 == 114 && c5 == 121 {
+            return true
+        }
+        if c0 == 115 && c1 == 101 && c2 == 99 && c3 == 114 && c4 == 101 && c5 == 116 {
+            return true
+        }
+        if c0 == 108 && c1 == 97 && c2 == 116 && c3 == 101 && c4 == 115 && c5 == 116 {
+            return true
+        }
+        return c0 == 114 && c1 == 101 && c2 == 116 && c3 == 117 && c4 == 114 && c5 == 110
+    }
+    if len == 7 {
+        let c4 = mulk_io_source_byte(start + 4)
+        let c5 = mulk_io_source_byte(start + 5)
+        let c6 = mulk_io_source_byte(start + 6)
+        return c0 == 101 && c1 == 110 && c2 == 115 && c3 == 117 && c4 == 114 && c5 == 101 && c6 == 115
+    }
+    if len == 8 {
+        let c4 = mulk_io_source_byte(start + 4)
+        let c5 = mulk_io_source_byte(start + 5)
+        let c6 = mulk_io_source_byte(start + 6)
+        let c7 = mulk_io_source_byte(start + 7)
+        return c0 == 114 && c1 == 101 && c2 == 113 && c3 == 117 && c4 == 105 && c5 == 114 && c6 == 101 && c7 == 115
+    }
+    return false
+}
+
+/// Scans `byteLen` UTF-8 bytes from the loaded buffer (`mulk_io_source_byte`), returns non-EOF token count,
+/// and optionally emits every `(tag:offset:line:col:len)` token line into `mulk_io_out_byte`.
+func lexAllStage2(byteLen: i64, emitOut: bool) -> u32
+    memory: noHeap
+    allow: [fs, ffi]
+{
+    if emitOut {
+        mulk_io_out_reset()
+    }
+    mulk_io_tok2_clear()
+    var pos: i64 = 0
+    var line: i64 = 1
+    var col: i64 = 1
+    var count: u32 = 0
+    for _tokStep in 0..<1048576 {
+        if pos >= byteLen {
+            break
+        }
+        // Skip whitespace, // line comments, and nested /* ... */ block comments
+        var skipping = true
+        for _skipStep in 0..<1048576 {
+            if !skipping || pos >= byteLen {
+                break
+            }
+            for _ws in 0..<1048576 {
+                if pos >= byteLen || !isWsByte(mulk_io_source_byte(pos)) {
+                    break
+                }
+                let wb = mulk_io_source_byte(pos)
+                pos = pos + 1
+                if wb == 10 {
+                    line = line + 1
+                    col = 1
+                } else {
+                    col = col + 1
+                }
+            }
+            if pos + 1 < byteLen && mulk_io_source_byte(pos) == 47 && mulk_io_source_byte(pos + 1) == 47 {
+                pos = pos + 2
+                col = col + 2
+                for _lc in 0..<1048576 {
+                    if pos >= byteLen || mulk_io_source_byte(pos) == 10 {
+                        break
+                    }
+                    let b0 = mulk_io_source_byte(pos)
+                    var cl = utf8CharByteLen(b0)
+                    if pos + cl > byteLen {
+                        cl = byteLen - pos
+                    }
+                    pos = pos + cl
+                    col = col + 1
+                }
+            } else {
+                if pos + 1 < byteLen && mulk_io_source_byte(pos) == 47 && mulk_io_source_byte(pos + 1) == 42 {
+                    pos = pos + 2
+                    col = col + 2
+                    var cmtDepth: i64 = 1
+                    for _bc in 0..<1048576 {
+                        if cmtDepth <= 0 || pos >= byteLen {
+                            break
+                        }
+                        if pos + 1 < byteLen && mulk_io_source_byte(pos) == 47 && mulk_io_source_byte(pos + 1) == 42 {
+                            cmtDepth = cmtDepth + 1
+                            pos = pos + 2
+                            col = col + 2
+                        } else {
+                            if pos + 1 < byteLen && mulk_io_source_byte(pos) == 42 && mulk_io_source_byte(pos + 1) == 47 {
+                                cmtDepth = cmtDepth - 1
+                                pos = pos + 2
+                                col = col + 2
+                            } else {
+                                let cb = mulk_io_source_byte(pos)
+                                var cl = utf8CharByteLen(cb)
+                                if pos + cl > byteLen {
+                                    cl = byteLen - pos
+                                }
+                                pos = pos + cl
+                                if cb == 10 {
+                                    line = line + 1
+                                    col = 1
+                                } else {
+                                    col = col + 1
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    skipping = false
+                }
+            }
+        }
+        if pos >= byteLen {
+            break
+        }
+        let startPos = pos
+        let startLine = line
+        let startCol = col
+        let ch = mulk_io_source_byte(pos)
+        var tag: i64 = 0
+        if ch == 239 && pos + 2 < byteLen && mulk_io_source_byte(pos + 1) == 187 && mulk_io_source_byte(pos + 2) == 191 {
+            pos = pos + 3
+            col = col + 1
+            tag = 99
+        }
+        if tag == 0 && isIdentStartByte(ch) {
+            var cl0 = utf8CharByteLen(ch)
+            if pos + cl0 > byteLen {
+                cl0 = byteLen - pos
+            }
+            pos = pos + cl0
+            col = col + 1
+            for _id in 0..<4096 {
+                if pos >= byteLen || !isIdentContinueByte(mulk_io_source_byte(pos)) || (mulk_io_source_byte(pos) == 239 && pos + 2 < byteLen && mulk_io_source_byte(pos + 1) == 187 && mulk_io_source_byte(pos + 2) == 191) {
+                    break
+                }
+                let ib = mulk_io_source_byte(pos)
+                var cl = utf8CharByteLen(ib)
+                if pos + cl > byteLen {
+                    cl = byteLen - pos
+                }
+                pos = pos + cl
+                col = col + 1
+            }
+            if isKeywordSpan(startPos, pos - startPos) {
+                tag = 1
+            } else {
+                tag = 2
+            }
+        } else {
+            if tag == 0 && isAsciiDigit(ch) {
+                tag = 3
+                var radixHandled = false
+                if ch == 48 && pos + 1 < byteLen {
+                    let pfx = mulk_io_source_byte(pos + 1)
+                    var radix: i64 = 0
+                    if pfx == 120 || pfx == 88 {
+                        radix = 16
+                    }
+                    if pfx == 98 || pfx == 66 {
+                        radix = 2
+                    }
+                    if pfx == 111 || pfx == 79 {
+                        radix = 8
+                    }
+                    if radix > 0 {
+                        radixHandled = true
+                        pos = pos + 2
+                        col = col + 2
+                        for _rd in 0..<1024 {
+                            if pos >= byteLen || (!isRadixDigit(mulk_io_source_byte(pos), radix) && mulk_io_source_byte(pos) != 95) {
+                                break
+                            }
+                            pos = pos + 1
+                            col = col + 1
+                        }
+                    }
+                }
+                if !radixHandled {
+                    for _dd in 0..<1024 {
+                        if pos >= byteLen || (!isAsciiDigit(mulk_io_source_byte(pos)) && mulk_io_source_byte(pos) != 95) {
+                            break
+                        }
+                        pos = pos + 1
+                        col = col + 1
+                    }
+                    if pos + 1 < byteLen && mulk_io_source_byte(pos) == 46 && isAsciiDigit(mulk_io_source_byte(pos + 1)) {
+                        tag = 4
+                        pos = pos + 1
+                        col = col + 1
+                        for _fd in 0..<1024 {
+                            if pos >= byteLen || (!isAsciiDigit(mulk_io_source_byte(pos)) && mulk_io_source_byte(pos) != 95) {
+                                break
+                            }
+                            pos = pos + 1
+                            col = col + 1
+                        }
+                    }
+                    if pos < byteLen && (mulk_io_source_byte(pos) == 101 || mulk_io_source_byte(pos) == 69) {
+                        tag = 4
+                        pos = pos + 1
+                        col = col + 1
+                        if pos < byteLen && (mulk_io_source_byte(pos) == 43 || mulk_io_source_byte(pos) == 45) {
+                            pos = pos + 1
+                            col = col + 1
+                        }
+                        for _ed in 0..<1024 {
+                            if pos >= byteLen || (!isAsciiDigit(mulk_io_source_byte(pos)) && mulk_io_source_byte(pos) != 95) {
+                                break
+                            }
+                            pos = pos + 1
+                            col = col + 1
+                        }
+                    }
+                }
+                // Optional unit suffix: `.` + ASCII alpha + (alnum / `_`)*
+                if pos + 1 < byteLen && mulk_io_source_byte(pos) == 46 {
+                    let nb = mulk_io_source_byte(pos + 1)
+                    if (nb >= 65 && nb <= 90) || (nb >= 97 && nb <= 122) {
+                        pos = pos + 1
+                        col = col + 1
+                        for _ud in 0..<256 {
+                            if pos >= byteLen || (!isAsciiAlpha(mulk_io_source_byte(pos)) && !isAsciiDigit(mulk_io_source_byte(pos))) {
+                                break
+                            }
+                            pos = pos + 1
+                            col = col + 1
+                        }
+                    }
+                }
+            } else {
+                if ch == 34 {
+                    tag = 5
+                    if pos + 2 < byteLen && mulk_io_source_byte(pos + 1) == 34 && mulk_io_source_byte(pos + 2) == 34 {
+                        pos = pos + 3
+                        col = col + 3
+                        var closed = false
+                        for _ms in 0..<1048576 {
+                            if closed || pos >= byteLen {
+                                break
+                            }
+                            if pos + 2 < byteLen && mulk_io_source_byte(pos) == 34 && mulk_io_source_byte(pos + 1) == 34 && mulk_io_source_byte(pos + 2) == 34 {
+                                pos = pos + 3
+                                col = col + 3
+                                closed = true
+                            } else {
+                                let sb = mulk_io_source_byte(pos)
+                                var cl = utf8CharByteLen(sb)
+                                if pos + cl > byteLen {
+                                    cl = byteLen - pos
+                                }
+                                pos = pos + cl
+                                if sb == 10 {
+                                    line = line + 1
+                                    col = 1
+                                } else {
+                                    col = col + 1
+                                }
+                            }
+                        }
+                    } else {
+                        pos = pos + 1
+                        col = col + 1
+                        var sDone = false
+                        for _ss in 0..<1048576 {
+                            if sDone || pos >= byteLen {
+                                break
+                            }
+                            let sb = mulk_io_source_byte(pos)
+                            if sb == 34 {
+                                pos = pos + 1
+                                col = col + 1
+                                sDone = true
+                            } else {
+                                if sb == 92 {
+                                    pos = pos + 1
+                                    col = col + 1
+                                    if pos < byteLen {
+                                        let eb = mulk_io_source_byte(pos)
+                                        var ecl = utf8CharByteLen(eb)
+                                        if pos + ecl > byteLen {
+                                            ecl = byteLen - pos
+                                        }
+                                        pos = pos + ecl
+                                        if eb == 10 {
+                                            line = line + 1
+                                            col = 1
+                                        } else {
+                                            col = col + 1
+                                        }
+                                    }
+                                } else {
+                                    if sb == 10 {
+                                        sDone = true
+                                    } else {
+                                        var cl = utf8CharByteLen(sb)
+                                        if pos + cl > byteLen {
+                                            cl = byteLen - pos
+                                        }
+                                        pos = pos + cl
+                                        col = col + 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    pos = pos + 1
+                    col = col + 1
+                    if ch == 123 {
+                        tag = 6
+                    } else {
+                        if ch == 125 {
+                            tag = 7
+                        } else {
+                            if ch == 40 {
+                                tag = 8
+                            } else {
+                                if ch == 41 {
+                                    tag = 9
+                                } else {
+                                    if ch == 91 {
+                                        tag = 10
+                                    } else {
+                                        if ch == 93 {
+                                            tag = 11
+                                        } else {
+                                            if ch == 44 {
+                                                tag = 16
+                                            } else {
+                                                if ch == 58 {
+                                                    tag = 17
+                                                } else {
+                                                    if ch == 59 {
+                                                        tag = 18
+                                                    } else {
+                                                        if ch == 64 {
+                                                            tag = 19
+                                                        } else {
+                                                            if ch == 43 {
+                                                                tag = 25
+                                                            } else {
+                                                                if ch == 42 {
+                                                                    tag = 27
+                                                                } else {
+                                                                    if ch == 47 {
+                                                                        tag = 28
+                                                                    } else {
+                                                                        if ch == 37 {
+                                                                            tag = 29
+                                                                        } else {
+                                                                            if ch == 63 {
+                                                                                if pos < byteLen && mulk_io_source_byte(pos) == 63 {
+                                                                                    pos = pos + 1
+                                                                                    col = col + 1
+                                                                                    tag = 22
+                                                                                } else {
+                                                                                    if pos < byteLen && mulk_io_source_byte(pos) == 46 {
+                                                                                        pos = pos + 1
+                                                                                        col = col + 1
+                                                                                        tag = 21
+                                                                                    } else {
+                                                                                        tag = 20
+                                                                                    }
+                                                                                }
+                                                                            } else {
+                                                                                if ch == 45 {
+                                                                                    if pos < byteLen && mulk_io_source_byte(pos) == 62 {
+                                                                                        pos = pos + 1
+                                                                                        col = col + 1
+                                                                                        tag = 23
+                                                                                    } else {
+                                                                                        tag = 26
+                                                                                    }
+                                                                                } else {
+                                                                                    if ch == 61 {
+                                                                                        if pos < byteLen && mulk_io_source_byte(pos) == 61 {
+                                                                                            pos = pos + 1
+                                                                                            col = col + 1
+                                                                                            tag = 31
+                                                                                        } else {
+                                                                                            if pos < byteLen && mulk_io_source_byte(pos) == 62 {
+                                                                                                pos = pos + 1
+                                                                                                col = col + 1
+                                                                                                tag = 24
+                                                                                            } else {
+                                                                                                tag = 30
+                                                                                            }
+                                                                                        }
+                                                                                    } else {
+                                                                                        if ch == 33 {
+                                                                                            if pos < byteLen && mulk_io_source_byte(pos) == 61 {
+                                                                                                pos = pos + 1
+                                                                                                col = col + 1
+                                                                                                tag = 33
+                                                                                            } else {
+                                                                                                tag = 32
+                                                                                            }
+                                                                                        } else {
+                                                                                            if ch == 60 {
+                                                                                                if pos < byteLen && mulk_io_source_byte(pos) == 61 {
+                                                                                                    pos = pos + 1
+                                                                                                    col = col + 1
+                                                                                                    tag = 35
+                                                                                                } else {
+                                                                                                    tag = 34
+                                                                                                }
+                                                                                            } else {
+                                                                                                if ch == 62 {
+                                                                                                    if pos < byteLen && mulk_io_source_byte(pos) == 61 {
+                                                                                                        pos = pos + 1
+                                                                                                        col = col + 1
+                                                                                                        tag = 37
+                                                                                                    } else {
+                                                                                                        tag = 36
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    if ch == 38 && pos < byteLen && mulk_io_source_byte(pos) == 38 {
+                                                                                                        pos = pos + 1
+                                                                                                        col = col + 1
+                                                                                                        tag = 38
+                                                                                                    } else {
+                                                                                                        if ch == 124 && pos < byteLen && mulk_io_source_byte(pos) == 124 {
+                                                                                                            pos = pos + 1
+                                                                                                            col = col + 1
+                                                                                                            tag = 39
+                                                                                                        } else {
+                                                                                                            if ch == 46 {
+                                                                                                                if pos < byteLen && mulk_io_source_byte(pos) == 46 {
+                                                                                                                    pos = pos + 1
+                                                                                                                    col = col + 1
+                                                                                                                    if pos < byteLen && mulk_io_source_byte(pos) == 60 {
+                                                                                                                        pos = pos + 1
+                                                                                                                        col = col + 1
+                                                                                                                        tag = 14
+                                                                                                                    } else {
+                                                                                                                        if pos < byteLen && mulk_io_source_byte(pos) == 61 {
+                                                                                                                            pos = pos + 1
+                                                                                                                            col = col + 1
+                                                                                                                            tag = 15
+                                                                                                                        } else {
+                                                                                                                            tag = 13
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                } else {
+                                                                                                                    tag = 12
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if tag == 0 && pos > startPos {
+            if ch == 38 {
+                tag = 98
+            } else {
+                tag = 99
+            }
+        }
+        if tag > 0 {
+            count = count + 1
+            mulk_io_tok2_push(tag, startPos, startLine, startCol, pos - startPos)
+            if emitOut {
+                let _e = emitLexTokenLine(tag, startPos, startLine, startCol, pos - startPos)
+            }
+        }
+    }
+    mulk_io_tok2_push(0, pos, line, col, 0)
+    if emitOut {
+        let _eof = emitLexTokenLine(0, pos, line, col, 0)
+    }
+    return count
 }

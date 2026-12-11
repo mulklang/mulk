@@ -410,5 +410,53 @@
       "}"
     ],
     "description": "HTTPS TLS 1.3 route with keep-alive, /healthz, Postgres verify-full & rediss:// TLS"
+  },
+  "Atomic Relaxed Wrapping Counter": {
+    "prefix": "atomicwrap",
+    "body": [
+      "let ${1:ticks}: Atomic<i64> = Atomic.new(${2:0})",
+      "let ${3:prev} = ${1:ticks}.wrappingAdd(${4:1})"
+    ],
+    "description": "Lock-free relaxed Atomic<i64>.wrappingAdd counter for high-contention benchmarks"
+  },
+  "WCET Annotated FFI Import": {
+    "prefix": "wcet",
+    "body": [
+      "@wcet(ns: ${1:1000})",
+      "import c \"${2:hardware_hal.h}\" as ${3:hal}",
+      "import hal.{${4:readSensor}}"
+    ],
+    "description": "Typed C header import annotated with explicit @wcet bound ([E0407] compliant)"
+  },
+  "Hard Real-Time 2kHz Control Telemetry": {
+    "prefix": "rttelemetry",
+    "body": [
+      "import std.robot.realtime.{lockMemory, setFifoPriority, pinCpu}",
+      "",
+      "task ${1:controlLoop}",
+      "    every: ${2:500.us}",
+      "    memory: noHeap",
+      "    allow: [${3:console}]",
+      "{",
+      "    let ticks = rtTicks()",
+      "    let p99 = rtP99JitterNs()",
+      "    let overruns = rtOverruns()",
+      "    if ticks >= ${4:400} {",
+      "        send p99 to console",
+      "    }",
+      "}"
+    ],
+    "description": "Hard real-time periodic loop reporting live rtTicks, rtP99JitterNs and rtOverruns"
+  },
+  "Post-Quantum FIPS 203 & 204 Roundtrip": {
+    "prefix": "pqc",
+    "body": [
+      "import std.crypto.pq.{sha3Digest256Hex, mlkem768SelfTest, mldsa65SelfTest}",
+      "",
+      "let kemOk = mlkem768SelfTest()",
+      "let dsaOk = mldsa65SelfTest()",
+      "let digest = sha3Digest256Hex(\"${1:payload}\")"
+    ],
+    "description": "Constant-time NIST FIPS 202 SHA3, FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65 check"
   }
 }

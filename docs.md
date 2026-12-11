@@ -774,6 +774,8 @@ ls -la /tmp/mulk_ir/
 rm -rf /tmp/mulk_ir
 ```
 
+The SPIR-V output is a SPIR-V 1.5 compute module for **Vulkan 1.2 or newer** (Vulkan 1.0/1.1 only load SPIR-V ≤ 1.3). Check it with `spirv-as --target-env vulkan1.2 k.spvasm -o k.spv && spirv-val --target-env vulkan1.2 k.spv`. Each kernel binds set 0: `0` = A, `1` = B, `2` = output, `3` = bias (fused `matmul + bias` only), all row-major `f32`. Dispatch GEMM kernels as `ceil(N/16) × ceil(M/16) × 1` workgroups (x = column, y = row) and elementwise kernels as `ceil(M·N/64) × 1 × 1`; invocations outside the tensor write nothing.
+
 ### 5.3 Colorless Structured Concurrency & Target-Calibrated WCET
 
 Write clean lexical concurrency (`examples/alpha3_concurrency_traits.mlk`, `examples/modern_systems_showcase.mlk`) with zero `async`/`await` coloring — lowering `parallel`, `race` (with atomic winner tracking & `raceWinner()` / `raceCancelled()`), `supervise` (process-isolated `fork()`/`waitpid()` child supervision with restart tracking via `superviseRestarts()`), and `within:` (`_Atomic` deadline tracking via `withinOk()`), while `sema` statically rejects cross-branch shared-variable data races (`[E0303]`) and `MulkChannel` provides a lock-free C11 `_Atomic` SPSC ring (RFC 0003):
@@ -808,7 +810,7 @@ supervise {
 
 ### 5.4 Hardware Fieldbus (SocketCAN-FD / EtherCAT), `wasm32-wasip3` & Edge CLI Tools
 
-* **Zero-Heap Fieldbus (`std/robot/canfd_ecat_rt.h`, `std/hal/canbus_rt.h`, `examples/alpha4_fieldbus_npu.mlk`):** 64-byte BRS SocketCAN-FD frames (`mulk_canfd_open`, `mulk_canfd_tx_torque_mNm`) and EtherCAT PDO cyclic exchange (`mulk_ecat_pdo_exchange`), with deterministic host loopback/simulation when physical CAN hardware isn't attached (and `MULK_CANBUS_ANGLES="0.1,0.2,..."` env override for SIL sensor sweeps). Note: prototype post-quantum ML-DSA check helpers (`mulk_mldsa_verify_sig_prototype`) are explicitly named as prototypes until backed by full FIPS 204 polynomial lattice verification.
+* **Zero-Heap Fieldbus (`std/robot/canfd_ecat_rt.h`, `std/hal/canbus_rt.h`, `examples/alpha4_fieldbus_npu.mlk`):** 64-byte BRS SocketCAN-FD frames (`mulk_canfd_open`, `mulk_canfd_tx_torque_mNm`) and EtherCAT PDO cyclic exchange (`mulk_ecat_pdo_exchange`), with deterministic host loopback/simulation when physical CAN hardware isn't attached (and `MULK_CANBUS_ANGLES="0.1,0.2,..."` env override for SIL sensor sweeps). Post-quantum cryptography (`std.crypto.pq`, `std/crypto/fips203_rt.h`, `std/crypto/fips204_rt.h`) provides constant-time, zero-heap ISO C17 (`-DMULK_NO_HEAP`) NIST FIPS 202 (SHA3/SHAKE + ACVP KATs), FIPS 203 `ML-KEM-768`, and branchless FIPS 204 `ML-DSA-65`.
 * **`wasm32-wasip3` & `MulkPlay`:** Compile verified modules into Wasm v1 binary `.wasm` (`\0asm\x01\0\0\0`) + `.wat` or run inside the sandboxed runner:
   ```bash
   ./stage0/target/debug/mulk build --target=wasm32-wasip3 examples/hello.mlk -o /tmp/hello_wasi
@@ -862,9 +864,9 @@ task control
 * Calling C needs the `ffi` capability in `allow:` (otherwise `[E0501]`).
 * Inside an `every:` call graph, **your own** C header needs a bound on its import: `@wcet(ns: 300) import c "my.h"` (otherwise `[E0407]`: unannotated C FFI call, [RFC 0003](spec/rfcs/0003-ffi-wcet-and-channels.md)). The bound is added to the task's `WCET_est`. Trusted toolchain headers such as `std/robot/shm_ring.h` carry their own `// @mulk-wcet-ns: N`.
 
-### 5.7 Running & Testing Stage-1 Self-Hosting (`compiler/main.mlk`)
+### 5.7 Running & Testing Self-Hosting (`compiler/main.mlk` & `compiler/cli.mlk`)
 
-`compiler/` implements the Stage-1 `.mlk` compiler frontend (`main.mlk`, `lexer.mlk`, `parser.mlk`, `ast.mlk`, `sema.mlk`, `codegen.mlk`, `cli.mlk`, `mulkir/ir.mlk`, `backends/native.mlk`) backed by zero-heap `mulk_s1_compile_to_c` lowering (`1 MiB` source / `2 MiB` C output capacity) and Stage-2 bootstrap driver equivalence via `mulk selfhost --diag=json` (with `stage0/` Rust CLI as the primary toolchain).
+`compiler/` ([compiler/README.md](compiler/README.md)) implements the full pure-Mulk self-hosted `mulkc` compiler (`main.mlk`, `cli.mlk`, `loader.mlk`, `lexer.mlk`, `parser.mlk`, `fmt.mlk`, `ast.mlk`, `sema*.mlk`, `mulkir/ir.mlk`, `codegen.mlk`, and `backends/*.mlk`), achieving triple-stage bootstrap convergence (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`) and standalone CLI subcommands (`check`, `build`, `run`, `test`, `fmt`, `lint`, `doc`, `audit`, `approve`, `init`, `clean`, `doctor`) verified via `mulk selfhost --diag=json` and [ROADMAP.md §4a](ROADMAP.md#4a-deep-breakdown-stage-2-compiler-independence-compiler).
 
 ```bash
 mkdir -p /tmp/mulk_s1
@@ -1222,7 +1224,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `mulk build <file.mlk>` | Compile native binary (supports `--debug`/`-g`, `--release`, `--sign-key`, `--emit-*`, `--target`) |
 | `mulk debug <file.mlk>` / `mulk dap` | Launch `MulkDbg` zero-trust DAP server (`evaluate`, secret `<REDACTED>` masking) |
 | `mulk sim <file.mlk> [--ticks=N]` | Compile and execute deterministic SIL/HIL simulation ticks |
-| `mulk selfhost [--diag=json]` | Verify `Stage-2 == Stage-3` bootstrap driver equivalence |
+| `mulk selfhost [--diag=json]` | Verify triple-stage `Stage-2 == Stage-3` convergence (`template_bootstrap: false`) and lexer/parser/formatter parity (see [ROADMAP.md §4a](ROADMAP.md#4a-deep-breakdown-stage-2-compiler-independence-compiler)) |
 | `mulk ota <file.mlk>` / `mulk otel` | Verify signed OTA bundle or export OpenTelemetry traces |
 | `mulk run <file.mlk>` | Verify, compile, and run immediately |
 | `mulk profile <file.mlk> [--diag=json]` | Profile monotonic min/avg/p95/max execution latency (`MulkProf`) |

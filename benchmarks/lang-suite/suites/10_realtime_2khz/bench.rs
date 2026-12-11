@@ -2,7 +2,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn main() {
-    const N: usize = 200;
+    const N: usize = 400;
     let period = Duration::from_micros(500);
     let t0 = Instant::now();
     let mut next = t0 + period;

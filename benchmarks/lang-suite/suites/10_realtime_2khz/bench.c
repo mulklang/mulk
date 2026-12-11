@@ -23,9 +23,9 @@ static int cmp_i64(const void* a, const void* b) {
 }
 
 int main(void) {
-    const int N = 200;
+    const int N = 400;
     const uint64_t period = 500000ULL;
-    int64_t jit[200];
+    int64_t jit[400];
     uint64_t t0 = now_ns();
     uint64_t next = t0 + period;
     for (int i = 0; i < N; ++i) {

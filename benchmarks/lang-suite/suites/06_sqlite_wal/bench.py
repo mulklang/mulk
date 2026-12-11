@@ -16,12 +16,12 @@ cur.execute("PRAGMA journal_mode=WAL;")
 cur.execute("PRAGMA synchronous=NORMAL;")
 cur.execute("CREATE INDEX IF NOT EXISTS idx_kv_key ON _mulk_kv(tbl, col_key);")
 cur.execute("BEGIN;")
-for i in range(5000):
+for i in range(100000):
     cur.execute("INSERT INTO _mulk_kv (tbl, col_key, col_val, amount) VALUES (?, ?, ?, ?);", ("items", keys[i % 20], "payload_val", i))
 cur.execute("COMMIT;")
 cnt = cur.execute("SELECT COUNT(*) FROM _mulk_kv WHERE tbl = ?;", ("items",)).fetchone()[0]
 hits = 0
-for q in range(2500):
+for q in range(50000):
     row = cur.execute("SELECT col_val FROM _mulk_kv WHERE tbl = ? AND col_key = ? ORDER BY rowid DESC LIMIT 1;", ("items", keys[q % 20])).fetchone()
     if row and row[0] == "payload_val":
         hits += 1

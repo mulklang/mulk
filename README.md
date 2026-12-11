@@ -445,8 +445,8 @@ Every pull request and release must pass all of these; the exact results for eac
 - **Maturity notes:**
   - Simulated host fallbacks (`mulk_canbus_joint_angles`, `mulk_aipolicy_predict`) print explicit `simulated` notices on `stderr`.
   - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are **`[preview]`** features.
-  - `mulk selfhost` runs a template bootstrap driver; `stage0/` (Rust) is the primary compiler.
-  - `mulk bench` runs a synthetic C loop harness, not a full ROS 2 deployment benchmark.
+  - `mulk selfhost` executes triple-stage pure-Mulk self-hosting (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`, with positive & negative differential parity in [`compiler/`](compiler/README.md)); `stage0/` (Rust) remains the primary toolchain.
+  - `mulk bench` runs a synthetic C loop harness (`benchmarks/lang-suite/` holds the 12-suite cross-language benchmark harness and [`RESULTS.md`](benchmarks/lang-suite/RESULTS.md)).
 
 The full review ledger, including open issues, is in [feedback.md](feedback.md).
 
@@ -532,10 +532,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for code and [SECURITY.md](SECURITY.md) f
 | [examples/](examples/) | Checked `.mlk` programs: the learning track, 7 domain blueprints, showcases, multi-module projects and `guarantee_rover/` |
 | [tests/](tests/) | 9 native `test "..."` suites covering stdlib, crypto, ORM, web/WS/SSE, NoSQL/VectorDB, formats and MUID |
 | [course/](course/) | Professional engineer course, labs and auto-grader |
-| [compiler/](compiler/) | Experimental Stage-1 template bootstrap driver (`compiler/main.mlk`, `mulkir`, backends) |
+| [compiler/](compiler/) | Pure-Mulk self-hosted `mulkc` compiler (`Stage-2.0`–`Stage-2.6`, `stage2 == stage3` parity; see [compiler/README.md](compiler/README.md)) |
 | [editors/](editors/) | `vscode-mulk` extension and `tree-sitter-mulk` grammar |
 | [Dockerfile](Dockerfile) · [docker/](docker/) | Multi-stage Ubuntu 24.04 images (`toolchain` & non-root `runtime`), Compose stack and cloud deployment guide |
-| [benchmarks/](benchmarks/) · [scripts/](scripts/) · [packaging/](packaging/) | Loop harness, release archiver, installer / uninstaller and Homebrew packaging |
+| [benchmarks/](benchmarks/) · [scripts/](scripts/) · [packaging/](packaging/) | 12-suite cross-language benchmark suite ([lang-suite](benchmarks/lang-suite/RESULTS.md)) & 2 kHz RT harness, release archiver, installer / uninstaller and Homebrew packaging |
 
 ---
 

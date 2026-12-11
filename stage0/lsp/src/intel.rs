@@ -262,6 +262,8 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
                 ("idempotent", "Safe retry & 0-RTT QUIC route opt-in (`[E0702]`)"),
                 ("receipt", "Cryptographic SCITT route receipt trail (`@receipt(.scitt)`)"),
                 ("abi", "Stable C ABI symbol visibility export (`@abi(stable)`)"),
+                ("wcet", "Hard real-time FFI execution bound on C header imports (`@wcet(ns: 1000) import c ...`)"),
+                ("mmio", "Volatile memory-mapped I/O field or bare-metal peripheral symbol (`@mmio`)"),
                 ("wire", "Packed fixed wire endianness (`@wire(endian: .little)`)"),
                 ("aligned", "Cache-line struct alignment (`@aligned(64)`)"),
             ];
@@ -282,7 +284,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("std.core.env", "Zero-heap .env loader & env getters (`loadDotEnv`, `envString`, `envInt`)"),
             ("std.crypto", "Constant-time `ctSelectU64`, RFC 8439 ChaCha20-Poly1305 AEAD, SHA-256, HMAC-SHA256 & X25519 ECDH"),
             ("std.crypto.aead", "Authenticated encryption telemetry sealers"),
-            ("std.crypto.pq", "Constant-time ChaCha20 AEAD & FIPS 203/204 ML-KEM/ML-DSA PQ crypto"),
+            ("std.crypto.pq", "Constant-time zero-heap NIST FIPS 202 (SHA3/SHAKE), FIPS 203 ML-KEM-768 & FIPS 204 ML-DSA-65"),
             ("std.id", "Post-Quantum MUID-256 PQ & MUID-128s UUIDv7 (`muidNew`, `muidNewFor`, `muidFrom`, `muidMask`)"),
             ("std.math", "Deterministic scalar math & trigonometry (`abs`, `min`, `max`, `clamp`, `sqrt`, `pow`, `sin`, `cos`)"),
             ("std.time.clock", "Monotonic nanosecond & Unix millisecond clocks (`monotonicNs`, `unixMs`)"),
@@ -292,7 +294,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("std.fmt.bin", "Zero-heap MessagePack, CBOR, Protobuf wire & MZCF zero-copy frames"),
             ("std.fmt.columnar", "HuggingFace Safetensors F32 weights & Apache Arrow IPC columnar streams"),
             ("mulk.db", "Compile-time ORM (`dbAutoMigrate`, `dbInsertRecord`, `sql`, `libsqlite3`, PG Wire v3, Arrow, C11 pool)"),
-            ("std.db.vector", "Zero-heap VectorDB (`vecOpen`, `vecUpsert`, `vecSearch`, `vecBestId`, Cosine/L2/Dot, MVEC1 snapshots)"),
+            ("std.db.vector", "Zero-heap VectorDB (up to 4096D HNSW ANN, Cosine/L2/Dot, Int8 quant, MVEC2 snapshots)"),
             ("std.data.mongo", "Zero-heap MongoDB live TCP/TLS `OP_MSG` + BSON driver (`mongoConnect`, `mongoInsertOne`, `mongoFindOne`)"),
             ("std.data.dynamo", "Zero-heap DynamoDB-compatible PK/SK partition store, conditional puts & SigV4 helper (`dynamoOpen`, `dynamoPutIfAbsent`)"),
             ("mulk.web", "7-layer zero-heap HTTP engine (`route`, RFC 6455 WS, SSE, durable steps, virtual actors, OpenAPI 3.1, MOQT)"),
@@ -303,14 +305,15 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("std.data.postgres", "PostgreSQL Wire v3 transactional client (`pgConnect`, `pgInsertLedger`)"),
             ("std.data.bullmq", "BullMQ distributed queue backed by Redis/Valkey (`queueOpen`, `queueAdd`)"),
             ("std.data.drivers", "Enterprise Arrow ADBC, Kafka, RESP3, MQTT5 & PG3 wire framing"),
-            ("std.net.http", "Generic HTTP/1.1 & TLS 1.3 client (`httpGet`, `httpPost`, `httpRequest`, `httpLastStatus`) + HTTP/3 primitives"),
-            ("std.net.socket", "Generic POSIX TCP & Native TLS 1.3 sockets (`tcpConnect`, `tlsConnect`, `sockSend`, `sockRecv`, `sockClose`)"),
+            ("std.net.http", "HTTP/1.1 & TLS 1.3-default client (`httpGet`, `httpPost`, `httpRequest`, `httpLastStatus`) + HTTP/3 primitives"),
+            ("std.net.socket", "POSIX TCP & TLS 1.3-default sockets (OpenSSL & SecureTransport + strict `ca_file` pinning)"),
             ("std.net.auth", "Zero-trust OIDC/JWT HS256 & asymmetric JWKS RS256/ES256 verification (`verifyOidcFromJwksUrl`)"),
             ("std.net.otel", "Vendor-neutral OpenTelemetry OTLP/HTTP traces & metrics (`otelExportSpan`, `otelExportMetrics`)"),
             ("std.net.agent", "AI Agent structured tool-loop dispatch (`dispatchAgentTool`)"),
             ("std.net.quic", "Encrypted telemetry & non-blocking POSIX UDP/QUIC loopback transport"),
             ("std.robot.bus", "Zero-heap CAN actuator bus dispatch"),
             ("std.robot.fieldbus", "SocketCAN-FD 64-byte BRS + EtherCAT PDO cyclic frames"),
+            ("std.robot.realtime", "Deterministic OS real-time scheduling (`lockMemory`, `setFifoPriority`, `pinCpu`)"),
             ("std.robot.supervisor", "Fault-isolated POSIX worker supervision (`superviseIsolatedWorker`, `decideSupervisorAction`)"),
             ("std.sync", "Lock-free C11 atomic SPSC wait-free ring buffer (`ringOpen`, `ringPush`, `ringPop`, `ringClose`)"),
             ("std.tensor", "Compile-time shape-verified Tensor<[R, C], f16> & BF16/INT8/INT4 quantized kernels"),
@@ -340,6 +343,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("npu0", "Primary Edge NPU hardware accelerator capability"),
             ("npu1", "Secondary Edge NPU hardware accelerator capability"),
             ("gpu0", "GPU PTX / SPIR-V compute capability"),
+            ("ffi", "C header FFI interop capability (`import c \"...\"`, requires `@wcet` inside `every:` tasks)"),
             ("radio", "Telemetry radio / wireless transmission capability"),
         ];
         for (c, d) in caps {
@@ -504,6 +508,8 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             if base_ty == "TextBuf" || ty == "Text" {
                 for (meth, sig, doc_s, ins) in [
                     ("push", "push(s: str)", "Append UTF-8 slice to `TextBuf`", "push(${1:s})"),
+                    ("add", "add(s: str) -> i64", "Append UTF-8 slice returning new length", "add(${1:s})"),
+                    ("addInt", "addInt(n: i64) -> i64", "Format integer onto `TextBuf` zero-alloc", "addInt(${1:n})"),
                     ("asStr", "asStr() -> str", "Borrow temporary `str` view (lifetime-checked `[E0302]`)", "asStr()"),
                     ("len", "len() -> i64", "Byte length of text buffer", "len()"),
                     ("isEmpty", "isEmpty() -> bool", "True if empty", "isEmpty()"),
@@ -549,7 +555,8 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             }
             if base_ty == "Atomic" {
                 for (meth, sig, doc_s, ins) in [
-                    ("add", "add(delta: T) -> T", "Lock-free atomic add (traps signed overflow)", "add(${1:1})"),
+                    ("add", "add(delta: T) -> T", "Checked lock-free atomic add (traps signed overflow)", "add(${1:1})"),
+                    ("wrappingAdd", "wrappingAdd(delta: T) -> T", "Explicit two's-complement wraparound atomic add", "wrappingAdd(${1:1})"),
                     ("swap", "swap(val: T) -> T", "Atomic exchange returning prior value", "swap(${1:val})"),
                     ("compareExchange", "compareExchange(expected: T, next: T) -> bool", "CAS update returning true on match", "compareExchange(${1:expected}, ${2:next})"),
                     ("get", "get() -> T", "Atomic acquire load", "get()"),
@@ -833,7 +840,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "dbArrowSumI64", kind: 3, detail: "dbArrowSumI64(a0..a3: i64) -> i64", doc: "Zero-copy Apache Arrow C Data Interface i64 columnar reduction.", insert: None, is_snippet: false },
         CompItem { label: "dbArrowDotF64", kind: 3, detail: "dbArrowDotF64(a0, a1, b0, b1: f64) -> f64", doc: "Zero-copy Apache Arrow columnar vector dot product.", insert: None, is_snippet: false },
         CompItem { label: "dbVectorCosineDist", kind: 3, detail: "dbVectorCosineDist(a0..a3, b0..b3) -> f64", doc: "pgvector `<=>` native cosine distance operator.", insert: None, is_snippet: false },
-        CompItem { label: "vecOpen", kind: 3, detail: "vecOpen(collection: str, dims: i64, metric: str) -> i64", doc: "Open zero-heap VectorDB collection (`cosine`, `l2`, or `dot`, up to 64D).", insert: Some("vecOpen(\"${1:embeddings}\", ${2:8}, \"${3:cosine}\")"), is_snippet: true },
+        CompItem { label: "vecOpen", kind: 3, detail: "vecOpen(collection: str, dims: i64, metric: str) -> i64", doc: "Open zero-heap VectorDB collection (`cosine`, `l2`, or `dot`, up to 4096D HNSW).", insert: Some("vecOpen(\"${1:embeddings}\", ${2:8}, \"${3:cosine}\")"), is_snippet: true },
         CompItem { label: "vecUpsert", kind: 3, detail: "vecUpsert(col: i64, id: str, vectorCsv: str, metaJson: str) -> i64", doc: "Insert or update vector embedding + JSON metadata in VectorDB.", insert: None, is_snippet: false },
         CompItem { label: "vecSearch", kind: 3, detail: "vecSearch(col: i64, queryCsv: str, topK: i64, filterKey: str, filterVal: str) -> str", doc: "Search top-K nearest vectors with optional pre-filtered metadata predicate.", insert: None, is_snippet: false },
         CompItem { label: "vecBestId", kind: 3, detail: "vecBestId(col: i64, queryCsv: str, filterKey: str, filterVal: str) -> str", doc: "Return ID of top-1 matching nearest embedding in VectorDB.", insert: None, is_snippet: false },
@@ -994,6 +1001,22 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "fsMkdirAll", kind: 3, detail: "fsMkdirAll(path: str) -> i64", doc: "Create directory hierarchy recursively (`std.fs.file`, returns 0 on ok).", insert: None, is_snippet: false },
         CompItem { label: "fsRename", kind: 3, detail: "fsRename(srcPath: str, dstPath: str) -> i64", doc: "Atomically rename/move file or directory (`std.fs.file`).", insert: None, is_snippet: false },
         CompItem { label: "fsListDir", kind: 3, detail: "fsListDir(path: str) -> str", doc: "List newline-separated entries inside directory (`std.fs.file`).", insert: None, is_snippet: false },
+        CompItem { label: "rtTicks", kind: 3, detail: "rtTicks() -> i64", doc: "Return 1-based monotonic tick counter inside active `every:` periodic task.", insert: Some("rtTicks()"), is_snippet: true },
+        CompItem { label: "rtP99JitterNs", kind: 3, detail: "rtP99JitterNs() -> i64", doc: "Compute live 99th-percentile wakeup jitter in nanoseconds (zero-heap ring).", insert: Some("rtP99JitterNs()"), is_snippet: true },
+        CompItem { label: "rtElapsedNs", kind: 3, detail: "rtElapsedNs() -> i64", doc: "Return elapsed monotonic nanoseconds since periodic scheduler start.", insert: Some("rtElapsedNs()"), is_snippet: true },
+        CompItem { label: "rtOverruns", kind: 3, detail: "rtOverruns() -> i64", doc: "Return missed-period deadline overrun count for `every:` scheduler.", insert: None, is_snippet: false },
+        CompItem { label: "rtLastJitterNs", kind: 3, detail: "rtLastJitterNs() -> i64", doc: "Return most recent tick wakeup jitter in nanoseconds.", insert: None, is_snippet: false },
+        CompItem { label: "withinOk", kind: 3, detail: "withinOk() -> bool", doc: "True when the enclosing `within:` block finished inside its deadline.", insert: None, is_snippet: false },
+        CompItem { label: "raceWinner", kind: 3, detail: "raceWinner() -> i64", doc: "Zero-based branch index of the winning branch in `race`.", insert: None, is_snippet: false },
+        CompItem { label: "raceCancelled", kind: 3, detail: "raceCancelled() -> bool", doc: "Cooperative cancellation flag observed by losing `race` branches.", insert: None, is_snippet: false },
+        CompItem { label: "superviseRestarts", kind: 3, detail: "superviseRestarts() -> i64", doc: "Number of child restarts performed by enclosing `supervise` block.", insert: None, is_snippet: false },
+        CompItem { label: "lockMemory", kind: 3, detail: "lockMemory() -> i64", doc: "Pin RAM pages (`mlockall` Linux, `VirtualLock` Windows, `-ENOTSUP` macOS; `std.robot.realtime`).", insert: None, is_snippet: false },
+        CompItem { label: "setFifoPriority", kind: 3, detail: "setFifoPriority(prio: i64) -> i64", doc: "Enable RT scheduling (`SCHED_FIFO` Linux, Mach time-constraint macOS, `std.robot.realtime`).", insert: Some("setFifoPriority(${1:80})"), is_snippet: true },
+        CompItem { label: "pinCpu", kind: 3, detail: "pinCpu(cpu: i64) -> i64", doc: "Pin thread to physical core (`sched_setaffinity` Linux, `-ENOTSUP` Apple Silicon).", insert: Some("pinCpu(${1:0})"), is_snippet: true },
+        CompItem { label: "sha3Digest256Hex", kind: 3, detail: "sha3Digest256Hex(msg: str) -> str", doc: "Constant-time zero-heap NIST FIPS 202 SHA3-256 hex digest (`std.crypto.pq`).", insert: Some("sha3Digest256Hex(${1:msg})"), is_snippet: true },
+        CompItem { label: "mlkem768SelfTest", kind: 3, detail: "mlkem768SelfTest() -> bool", doc: "Run NIST FIPS 203 ML-KEM-768 KeyGen/Encaps/Decaps + implicit-rejection KAT (`std.crypto.pq`).", insert: None, is_snippet: false },
+        CompItem { label: "mldsa65SelfTest", kind: 3, detail: "mldsa65SelfTest() -> bool", doc: "Run branchless NIST FIPS 204 ML-DSA-65 signature + tamper-rejection test (`std.crypto.pq`).", insert: None, is_snippet: false },
+        CompItem { label: "mldsa65SignVerify", kind: 3, detail: "mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool", doc: "Sign and verify message under NIST FIPS 204 ML-DSA-65 (`std.crypto.pq`).", insert: None, is_snippet: false },
         CompItem { label: "assertEq", kind: 3, detail: "assertEq(actual, expected)", doc: "Assert equality inside native `test` blocks or tasks.", insert: Some("assertEq(${1:actual}, ${2:expected})"), is_snippet: true },
         CompItem { label: "test (Unit Test)", kind: 15, detail: "test block template", doc: "Declare a native unit test executed by `mulk test`.", insert: Some("test \"${1:test name}\" allow: [] {\n    assertEq(${2:1}, ${3:1})\n}"), is_snippet: true },
         CompItem { label: "task (Zero-Heap)", kind: 15, detail: "task template", doc: "Declare an entrypoint or periodic hard real-time task.", insert: Some("task ${1:main}\n    memory: noHeap\n    allow: [${2:console}]\n{\n    $0\n}"), is_snippet: true },
@@ -1343,6 +1366,11 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "Option" | "Result" | "Some" | "None" | "Ok" | "Err" => Some("**Boxed Generic Sum Types (`Option<T>`, `Result<T, E>`)**\n\nExhaustively pattern-matched with `match`, `if let`, or `latest ... or` (`[E0314]`)."),
         "TempC" | "TempF" | "DeltaC" | "Kelvin" | "degC" | "degF" => Some("**Affine Temperature Units (`RFC 0002`, `P2-7`)**\n\nPrevents mixing absolute temperatures (`TempC` °C, `TempF` °F, `Kelvin` K) with relative differences (`DeltaC` Δ°C, `[E0311]`), and displays formatted units on `console`."),
         "gpu0" => Some("**GPU Accelerator Capability (`allow: [gpu0]`)**\n\nAuthorizes kernel dispatch to `--emit-ptx` CUDA / `--emit-spirv` Vulkan compute targets."),
+        "@wcet" => Some("**`@wcet(ns: N)` Real-Time FFI Bound (`RFC 0003`)**\n\nDeclares the worst-case execution time budget on a user `import c \"header.h\"` called from `every:` real-time tasks (`[E0407]`)."),
+        "rtTicks" | "rtP99JitterNs" | "rtElapsedNs" | "rtOverruns" | "rtLastJitterNs" => Some("**Hard Real-Time Scheduler Telemetry**\n\nZero-heap instrumentation inside `every:` periodic tasks returning monotonic tick counts (`rtTicks`), live p99 wakeup jitter (`rtP99JitterNs`), elapsed ns (`rtElapsedNs`), overrun count (`rtOverruns`), and last tick jitter (`rtLastJitterNs`)."),
+        "withinOk" | "raceWinner" | "raceCancelled" | "superviseRestarts" => Some("**Structured Concurrency Telemetry**\n\nInspect enclosing deadline status (`withinOk`), `race` winner index / cancellation flag (`raceWinner`, `raceCancelled`), and `supervise` restart count (`superviseRestarts`)."),
+        "lockMemory" | "unlockMemory" | "setFifoPriority" | "pinCpu" => Some("**`std.robot.realtime` Deterministic OS Controls**\n\nReturns `0` on success or negative `-errno` (`-ENOTSUP = -45` on macOS for memory locking / Apple Silicon CPU pinning; `THREAD_TIME_CONSTRAINT_POLICY` active on macOS `setFifoPriority`)."),
+        "sha3Digest256Hex" | "fips202SelfTest" | "mlkem768SelfTest" | "mlkem768DeriveShared" | "mldsa65SelfTest" | "mldsa65SignVerify" | "mldsa65SignDigest" => Some("**`std.crypto.pq` Post-Quantum Cryptography (Zero-Heap)**\n\nConstant-time ISO C17 (`-DMULK_NO_HEAP`) implementations of NIST FIPS 202 (SHA3/SHAKE), FIPS 203 `ML-KEM-768`, and branchless FIPS 204 `ML-DSA-65`."),
         _ => None,
     }
 }
@@ -1716,6 +1744,27 @@ pub fn handle_code_actions(doc: &DocState) -> String {
                     }
                 }
             }
+        } else if d.severity == Severity::Error
+            && d.code == "E0407"
+            && (d.message.contains("@wcet")
+                || d.message.contains("FFI")
+                || d.message.contains("import"))
+        {
+            for (line_idx, line) in lines.iter().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("import c \"") && !line.contains("@wcet(") {
+                    let indent = line.len().saturating_sub(t.len());
+                    actions.push(format!(
+                        "{{\"title\":\"Quick Fix: Annotate `import c` with `@wcet(ns: 1000)`\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"@wcet(ns: 1000) \"}}]}}}}}}",
+                        json_escape(&doc.uri),
+                        line_idx,
+                        indent,
+                        line_idx,
+                        indent
+                    ));
+                    break;
+                }
+            }
         }
     }
     format!("[{}]", actions.join(","))
@@ -1883,6 +1932,12 @@ fn builtin_signature(fn_name: &str) -> Option<(&'static str, Vec<&'static str>, 
         "stPackF32Weights4Hex" => Some(("stPackF32Weights4Hex(name: str, w0: f64, w1: f64, w2: f64, w3: f64, rows: i64, cols: i64) -> str", vec!["name: str", "w0: f64", "w1: f64", "w2: f64", "w3: f64", "rows: i64", "cols: i64"], "Pack F32 Safetensors weights.")),
         "colOpen" => Some(("colOpen(name: str, ncols: i64) -> i64", vec!["name: str", "ncols: i64"], "Open zero-heap Apache Arrow columnar table.")),
         "udpSendLocal" => Some(("udpSendLocal(fd: i64, port: i64, msg: str) -> i64", vec!["fd: i64", "port: i64", "msg: str"], "Send non-blocking UDP datagram to loopback port.")),
+        "setFifoPriority" => Some(("setFifoPriority(prio: i64) -> i64", vec!["prio: i64"], "Enable OS RT scheduler (Linux SCHED_FIFO; macOS THREAD_TIME_CONSTRAINT_POLICY).")),
+        "pinCpu" => Some(("pinCpu(cpu: i64) -> i64", vec!["cpu: i64"], "Pin thread to CPU core (Linux sched_setaffinity; -ENOTSUP on Apple Silicon).")),
+        "sha3Digest256Hex" => Some(("sha3Digest256Hex(msg: str) -> str", vec!["msg: str"], "Constant-time NIST FIPS 202 SHA3-256 hex digest.")),
+        "mlkem768DeriveShared" => Some(("mlkem768DeriveShared(secret keySeed: u64, msgSeed: u64) -> u64", vec!["secret keySeed: u64", "msgSeed: u64"], "Derive FIPS 203 ML-KEM-768 shared secret (0 on mismatch).")),
+        "mldsa65SignVerify" => Some(("mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool", vec!["secret keySeed: u64", "msg: str"], "Sign and verify message under NIST FIPS 204 ML-DSA-65.")),
+        "mldsa65SignDigest" => Some(("mldsa65SignDigest(secret keySeed: u64, msg: str) -> u64", vec!["secret keySeed: u64", "msg: str"], "Compute 64-bit digest of NIST FIPS 204 ML-DSA-65 signature.")),
         _ => None,
     }
 }
@@ -2085,6 +2140,10 @@ pub fn handle_code_lens(doc: &DocState) -> String {
                 if t.name == "main" {
                     lenses.push(format!(
                         "{{\"range\":{},\"command\":{{\"title\":\"Audit\",\"command\":\"mulk.auditFile\"}}}}",
+                        r
+                    ));
+                    lenses.push(format!(
+                        "{{\"range\":{},\"command\":{{\"title\":\"Profile\",\"command\":\"mulk.profileFile\"}}}}",
                         r
                     ));
                 }
@@ -2299,9 +2358,18 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
                     "encrypt" => Some("Sealed".to_string()),
                     "tensorOnes" | "tensorZeros" => Some("Tensor".to_string()),
                     "dbOpenSqlite" | "redisConnect" | "queueOpen" | "vecOpen" | "mongoConnect"
-                    | "dynamoOpen" | "pgConnect" | "reactorOpen" | "ringOpen" => {
+                    | "dynamoOpen" | "pgConnect" | "reactorOpen" | "ringOpen"
+                    | "rtTicks" | "rtP99JitterNs" | "rtElapsedNs" | "rtOverruns" | "rtLastJitterNs"
+                    | "raceWinner" | "superviseRestarts" | "lockMemory" | "unlockMemory"
+                    | "setFifoPriority" | "pinCpu" => {
                         Some("i64".to_string())
                     }
+                    "withinOk" | "raceCancelled" | "fips202SelfTest" | "mlkem768SelfTest"
+                    | "mldsa65SelfTest" | "mldsa65SignVerify" => {
+                        Some("bool".to_string())
+                    }
+                    "sha3Digest256Hex" => Some("str".to_string()),
+                    "mlkem768DeriveShared" | "mldsa65SignDigest" => Some("u64".to_string()),
                     other => lookup_func_return_type(&doc.module, other).or_else(|| {
                         doc.imported
                             .iter()

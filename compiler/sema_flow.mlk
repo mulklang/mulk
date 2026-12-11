@@ -1,0 +1,2472 @@
+//! `compiler.sema_flow` — Information-flow secret taint (`[E0510]`) and ownership/borrow/race (`[E0301]`–`[E0304]`) verifier (`Stage-2.3b`).
+//!
+//! Operates over the multi-module normalized `SemaCtx` AST produced by `compiler.sema`:
+//! tracks `secret` scalars, `@encrypted`/`secret` record fields, containers (`List`/`Map`/`Set`/`Text`/`Lock`/`Atomic`),
+//! closures, `@declassifies` trust origins, callee clean-return fixpoints, `Own<T>` use-after-free/double-free,
+//! `TextBuf.asStr()` dangling borrows, `Channel` scope escapes, and `parallel`/`race` data-race isolation.
+module compiler.sema_flow
+
+import compiler.sema.{SemaCtx, appendSidSema, internSema, sidEqStrSema, sidListHasSema, pushSidNodeSema, pushErrorSema, allocSemaNode, resolveCalleeIdsSema}
+import std.core.str.{strLen, strEq, strStartsWith}
+
+/// Per-scope taint state tracking scalar secrets, record field taint, and inferred record types.
+record FlowTaintState {
+    /// Variable SIDs holding scalar/whole secret values.
+    secVars: List<i64>
+    /// Variable SIDs holding records containing at least one secret field.
+    recSecVars: List<i64>
+    /// Parallel `(varSid, fieldSid)` arrays for tainted record fields.
+    fldVars: List<i64>
+    fldNames: List<i64>
+    /// Parallel `(varSid, recTypeSid)` arrays for inferred record types.
+    typeVars: List<i64>
+    typeNames: List<i64>
+    /// Variables declared in or visible to the current lexical scope.
+    declaredVars: List<i64>
+}
+
+/// Shared whole-program taint tables computed before body verification.
+record FlowTaintProg {
+    /// Record name SID -> list node head of secret field SIDs.
+    recNames: List<i64>
+    recSecFieldHeads: List<i64>
+    /// Parallel `(recSid, fldSid) -> fieldTypeSid` lookup arrays.
+    rfRec: List<i64>
+    rfFld: List<i64>
+    rfType: List<i64>
+    /// Table column names annotated `secret` or `@encrypted`.
+    secTableCols: List<i64>
+    /// Callee fnIds verified `@declassifies` inside trusted `std.crypto*` / `std.id`.
+    trustedDeclassFns: List<i64>
+    /// Callee fnIds verified free of un-declassified secret returns across 3 fixpoint passes.
+    cleanRetFns: List<i64>
+    /// Memoized polymorphic taint calls (`"fnId:mask"` -> `0` clean / `1` secret return, or `-1` active).
+    checkedCalls: Map<str, i64>
+    /// Active call recursion guard depth.
+    callDepth: i64
+    /// Set to `1` during body traversal when a tainted `return` is observed.
+    returnsSecret: i64
+}
+
+/// Creates a blank `FlowTaintState`.
+func newFlowTaintState() -> FlowTaintState
+    memory: heap
+    allow: []
+{
+    return FlowTaintState { secVars: List.new(), recSecVars: List.new(), fldVars: List.new(), fldNames: List.new(), typeVars: List.new(), typeNames: List.new(), declaredVars: List.new() }
+}
+
+/// Deep-copies `src` for branch/loop/block scoping.
+func cloneFlowTaintState(read src: FlowTaintState) -> FlowTaintState
+    memory: heap
+    allow: []
+{
+    var dst = newFlowTaintState()
+    var i: i64 = 0
+    while i < src.secVars.len() {
+        let _1 = dst.secVars.add(src.secVars.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < src.recSecVars.len() {
+        let _2 = dst.recSecVars.add(src.recSecVars.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < src.fldVars.len() {
+        let _3a = dst.fldVars.add(src.fldVars.get(i))
+        let _3b = dst.fldNames.add(src.fldNames.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < src.typeVars.len() {
+        let _4a = dst.typeVars.add(src.typeVars.get(i))
+        let _4b = dst.typeNames.add(src.typeNames.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < src.declaredVars.len() {
+        let _5 = dst.declaredVars.add(src.declaredVars.get(i))
+        i = i + 1
+    }
+    return dst
+}
+
+/// Releases heap lists inside `FlowTaintState`.
+func freeFlowTaintState(edit ts: FlowTaintState) -> i64
+    memory: heap
+    allow: []
+{
+    var a1 = ts.secVars
+    let _1 = a1.free()
+    var a2 = ts.recSecVars
+    let _2 = a2.free()
+    var a3 = ts.fldVars
+    let _3 = a3.free()
+    var a4 = ts.fldNames
+    let _4 = a4.free()
+    var a5 = ts.typeVars
+    let _5 = a5.free()
+    var a6 = ts.typeNames
+    let _6 = a6.free()
+    var a7 = ts.declaredVars
+    let _7 = a7.free()
+    return 0
+}
+
+/// Returns `true` if `val` is contained in integer list `xs`.
+func i64ListHasFlow(read xs: List<i64>, val: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < xs.len() {
+        if xs.get(i) == val {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Inserts `val` into `xs` if not already present.
+func i64ListAddUniqueFlow(edit xs: List<i64>, val: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if val >= 0 && !i64ListHasFlow(xs, val) {
+        let _a = xs.add(val)
+    }
+    return 0
+}
+
+/// Removes all taint/type entries bound to `varSid`.
+func clearVarTaintFlow(edit ts: FlowTaintState, varSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let n1 = ts.secVars.len()
+    var w1: i64 = 0
+    var i: i64 = 0
+    while i < n1 {
+        if ts.secVars.get(i) != varSid {
+            let _s = ts.secVars.set(w1, ts.secVars.get(i))
+            w1 = w1 + 1
+        }
+        i = i + 1
+    }
+    while ts.secVars.len() > w1 {
+        let _p = ts.secVars.pop()
+    }
+    let n2 = ts.recSecVars.len()
+    var w2: i64 = 0
+    i = 0
+    while i < n2 {
+        if ts.recSecVars.get(i) != varSid {
+            let _s = ts.recSecVars.set(w2, ts.recSecVars.get(i))
+            w2 = w2 + 1
+        }
+        i = i + 1
+    }
+    while ts.recSecVars.len() > w2 {
+        let _p = ts.recSecVars.pop()
+    }
+    let n3 = ts.fldVars.len()
+    var w3: i64 = 0
+    i = 0
+    while i < n3 {
+        if ts.fldVars.get(i) != varSid {
+            let _sa = ts.fldVars.set(w3, ts.fldVars.get(i))
+            let _sb = ts.fldNames.set(w3, ts.fldNames.get(i))
+            w3 = w3 + 1
+        }
+        i = i + 1
+    }
+    while ts.fldVars.len() > w3 {
+        let _p1 = ts.fldVars.pop()
+        let _p2 = ts.fldNames.pop()
+    }
+    let n4 = ts.typeVars.len()
+    var w4: i64 = 0
+    i = 0
+    while i < n4 {
+        if ts.typeVars.get(i) != varSid {
+            let _sa = ts.typeVars.set(w4, ts.typeVars.get(i))
+            let _sb = ts.typeNames.set(w4, ts.typeNames.get(i))
+            w4 = w4 + 1
+        }
+        i = i + 1
+    }
+    while ts.typeVars.len() > w4 {
+        let _p1 = ts.typeVars.pop()
+        let _p2 = ts.typeNames.pop()
+    }
+    return 0
+}
+
+/// Checks if `(varSid, fldSid)` is recorded tainted inside `ts`.
+func hasVarFieldTaintFlow(read ts: FlowTaintState, varSid: i64, fldSid: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < ts.fldVars.len() {
+        if ts.fldVars.get(i) == varSid && ts.fldNames.get(i) == fldSid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Records `(varSid, fldSid)` taint pair if not already present.
+func addVarFieldTaintFlow(edit ts: FlowTaintState, varSid: i64, fldSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if varSid >= 0 && fldSid >= 0 && !hasVarFieldTaintFlow(ts, varSid, fldSid) {
+        let _1 = ts.fldVars.add(varSid)
+        let _2 = ts.fldNames.add(fldSid)
+    }
+    return 0
+}
+
+/// Removes specific `(varSid, fldSid)` taint entry when overwritten with a clean value.
+func removeVarFieldTaintFlow(edit ts: FlowTaintState, varSid: i64, fldSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var w: i64 = 0
+    var stillHas = false
+    var i: i64 = 0
+    while i < ts.fldVars.len() {
+        if ts.fldVars.get(i) == varSid && ts.fldNames.get(i) == fldSid {
+            i = i + 1
+            continue
+        }
+        if ts.fldVars.get(i) == varSid {
+            stillHas = true
+        }
+        let _1 = ts.fldVars.set(w, ts.fldVars.get(i))
+        let _2 = ts.fldNames.set(w, ts.fldNames.get(i))
+        w = w + 1
+        i = i + 1
+    }
+    while ts.fldVars.len() > w {
+        let _p1 = ts.fldVars.pop()
+        let _p2 = ts.fldNames.pop()
+    }
+    if !stillHas {
+        let n2 = ts.recSecVars.len()
+        var w2: i64 = 0
+        var j: i64 = 0
+        while j < n2 {
+            if ts.recSecVars.get(j) != varSid {
+                let _s = ts.recSecVars.set(w2, ts.recSecVars.get(j))
+                w2 = w2 + 1
+            }
+            j = j + 1
+        }
+        while ts.recSecVars.len() > w2 {
+            let _p = ts.recSecVars.pop()
+        }
+    }
+    return 0
+}
+
+/// Sets inferred record type `recSid` for `varSid`.
+func setVarTypeFlow(edit ts: FlowTaintState, varSid: i64, recSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < ts.typeVars.len() {
+        if ts.typeVars.get(i) == varSid {
+            let _s = ts.typeNames.set(i, recSid)
+            return 0
+        }
+        i = i + 1
+    }
+    let _1 = ts.typeVars.add(varSid)
+    let _2 = ts.typeNames.add(recSid)
+    return 0
+}
+
+/// Returns inferred record type SID for `varSid` or `-1`.
+func getVarTypeFlow(read ts: FlowTaintState, varSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < ts.typeVars.len() {
+        if ts.typeVars.get(i) == varSid {
+            return ts.typeNames.get(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Merges child branch/block taint updates for outer variables back into `dst`.
+func mergeOuterTaintFlow(edit dst: FlowTaintState, read child: FlowTaintState, read outerVars: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < outerVars.len() {
+        let ov = outerVars.get(i)
+        if i64ListHasFlow(child.secVars, ov) {
+            let _1 = i64ListAddUniqueFlow(edit dst.secVars, ov)
+        }
+        if i64ListHasFlow(child.recSecVars, ov) {
+            let _2 = i64ListAddUniqueFlow(edit dst.recSecVars, ov)
+        }
+        let ct = getVarTypeFlow(child, ov)
+        if ct >= 0 {
+            let _3 = setVarTypeFlow(edit dst, ov, ct)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < child.fldVars.len() {
+        let fv = child.fldVars.get(i)
+        if i64ListHasFlow(outerVars, fv) {
+            let _4 = addVarFieldTaintFlow(edit dst, fv, child.fldNames.get(i))
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/// Merges child taint updates for variables listed in `dst.declaredVars`.
+func mergeOuterDeclaredFlow(edit dst: FlowTaintState, read child: FlowTaintState) -> i64
+    memory: heap
+    allow: []
+{
+    var decls: List<i64> = List.new()
+    var i: i64 = 0
+    while i < dst.declaredVars.len() {
+        let _a = decls.add(dst.declaredVars.get(i))
+        i = i + 1
+    }
+    let _r = mergeOuterTaintFlow(edit dst, child, decls)
+    let _f = decls.free()
+    return 0
+}
+
+/// Returns index of `recSid` in `tp.recNames` or `-1`.
+func findRecIdxFlow(read tp: FlowTaintProg, recSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < tp.recNames.len() {
+        if tp.recNames.get(i) == recSid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Looks up declared field type SID for `(recSid, fldSid)` or `-1`.
+func findRecFieldTypeFlow(read tp: FlowTaintProg, recSid: i64, fldSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < tp.rfRec.len() {
+        if tp.rfRec.get(i) == recSid && tp.rfFld.get(i) == fldSid {
+            return tp.rfType.get(i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Returns `true` if record `recSid` has any direct or nested secret field (bounded depth).
+func recordHasAnySecretFlow(read st: SemaCtx, read tp: FlowTaintProg, recSid: i64, depth: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if recSid < 0 || depth > 8 {
+        return false
+    }
+    let ri = findRecIdxFlow(tp, recSid)
+    if ri < 0 {
+        return false
+    }
+    if tp.recSecFieldHeads.get(ri) >= 0 {
+        return true
+    }
+    var i: i64 = 0
+    while i < tp.rfRec.len() {
+        if tp.rfRec.get(i) == recSid {
+            let fty = tp.rfType.get(i)
+            if findRecIdxFlow(tp, fty) >= 0 && recordHasAnySecretFlow(st, tp, fty, depth + 1) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Seeds secret fields and `secret`-annotated params for callable `pNodesHead`.
+func seedParamsTaintFlow(read st: SemaCtx, read tp: FlowTaintProg, pNodesHead: i64, edit ts: FlowTaintState, taintMask: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = pNodesHead
+    var idx: i64 = 0
+    while cur >= 0 {
+        let isSec = st.snB.get(cur)
+        let pSid = st.snC.get(cur)
+        let tyNd = st.snD.get(cur)
+        let _d = i64ListAddUniqueFlow(edit ts.declaredVars, pSid)
+        var tSid: i64 = -1
+        if tyNd >= 0 && st.snKind.get(tyNd) == 10 {
+            tSid = st.snA.get(tyNd)
+        }
+        if tSid >= 0 && findRecIdxFlow(tp, tSid) >= 0 {
+            let _rt = setVarTypeFlow(edit ts, pSid, tSid)
+            if recordHasAnySecretFlow(st, tp, tSid, 0) {
+                let _rs = i64ListAddUniqueFlow(edit ts.recSecVars, pSid)
+            }
+            let ri = findRecIdxFlow(tp, tSid)
+            var fs = tp.recSecFieldHeads.get(ri)
+            while fs >= 0 {
+                let _af = addVarFieldTaintFlow(edit ts, pSid, st.snA.get(fs))
+                fs = st.snNext.get(fs)
+            }
+        }
+        var maskedBit: i64 = 0
+        if idx >= 0 && idx < 30 {
+            var bit: i64 = 1
+            var sh: i64 = 0
+            while sh < idx {
+                bit = bit * 2
+                sh = sh + 1
+            }
+            if ((taintMask / bit) % 2) != 0 {
+                maskedBit = 1
+            }
+        }
+        if isSec != 0 || maskedBit != 0 {
+            let _sv = i64ListAddUniqueFlow(edit ts.secVars, pSid)
+        }
+        idx = idx + 1
+        cur = st.snNext.get(cur)
+    }
+    return 0
+}
+
+/// Extracts root identifier SID from `Ident` / `.field` / `[idx]` / `(e)` expressions, or `-1`.
+func extractRootIdentFlow(read st: SemaCtx, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return -1
+    }
+    let k = st.snKind.get(nd)
+    if k == 60 {
+        return st.snA.get(nd)
+    }
+    if k == 68 || k == 69 || k == 71 || k == 81 {
+        return extractRootIdentFlow(st, st.snA.get(nd))
+    }
+    if k == 73 {
+        return extractRootIdentFlow(st, st.snB.get(nd))
+    }
+    return -1
+}
+
+/// Returns `true` if `calleeName` is an output sink (`log`, `print`, `println`, etc.).
+func isSecretSinkFnFlow(name: str) -> bool
+    memory: heap
+    allow: []
+{
+    return strEq(name, "log") || strEq(name, "print") || strEq(name, "println") || strEq(name, "debug") || strEq(name, "trace") || strEq(name, "warn") || strEq(name, "error") || strEq(name, "write") || strEq(name, "emit")
+}
+
+/// Returns `true` if string literal token `tokText` contains a non-empty content between quotes.
+func isNonEmptyStrLitFlow(tokStr: str) -> bool
+    memory: heap
+    allow: []
+{
+    let n = strLen(tokStr)
+    if n <= 2 {
+        return false
+    }
+    let bs = Bytes.new()
+    bs.addStr(tokStr)
+    var hasNonWs = false
+    var i: i64 = 1
+    while i < n - 1 {
+        let b = bs.get(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 && b != 34 {
+            hasNonWs = true
+            break
+        }
+        i = i + 1
+    }
+    bs.free()
+    return hasNonWs
+}
+
+/// Infers record type SID of expression `nd` inside `modIdx` under `ts`, or `-1`.
+func inferExprRecTypeFlow(edit st: SemaCtx, read tp: FlowTaintProg, modIdx: i64, nd: i64, read ts: FlowTaintState) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return -1
+    }
+    let k = st.snKind.get(nd)
+    if k == 60 {
+        return getVarTypeFlow(ts, st.snA.get(nd))
+    }
+    if k == 65 {
+        let tSid = st.snA.get(nd)
+        if findRecIdxFlow(tp, tSid) >= 0 {
+            return tSid
+        }
+        return -1
+    }
+    if k == 73 {
+        return inferExprRecTypeFlow(edit st, tp, modIdx, st.snB.get(nd), ts)
+    }
+    if k == 74 || k == 81 || k == 75 || k == 76 || k == 70 {
+        return inferExprRecTypeFlow(edit st, tp, modIdx, st.snA.get(nd), ts)
+    }
+    if k == 68 || k == 69 {
+        let r = inferExprRecTypeFlow(edit st, tp, modIdx, st.snA.get(nd), ts)
+        if r >= 0 {
+            let fty = findRecFieldTypeFlow(tp, r, st.snB.get(nd))
+            if fty >= 0 && findRecIdxFlow(tp, fty) >= 0 {
+                return fty
+            }
+        }
+        return -1
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        if callee >= 0 && st.snKind.get(callee) == 60 {
+            let fnSid = st.snA.get(callee)
+            if sidEqStrSema(st, fnSid, "parse") || sidEqStrSema(st, fnSid, "tryParse") {
+                let arg0 = st.snB.get(nd)
+                if arg0 >= 0 {
+                    let av = st.snB.get(arg0)
+                    if av >= 0 && st.snKind.get(av) == 60 {
+                        let rSid = st.snA.get(av)
+                        if findRecIdxFlow(tp, rSid) >= 0 {
+                            return rSid
+                        }
+                    }
+                }
+            }
+            if findRecIdxFlow(tp, fnSid) >= 0 {
+                return fnSid
+            }
+        }
+        let ids = resolveCalleeIdsSema(edit st, modIdx, callee)
+        if ids >= 0 {
+            let cid = st.snA.get(ids)
+            let meta = st.fnMetaNd.get(cid)
+            if meta >= 0 {
+                let retTy = st.snB.get(meta)
+                if retTy >= 0 && st.snKind.get(retTy) == 10 {
+                    let rtSid = st.snA.get(retTy)
+                    if findRecIdxFlow(tp, rtSid) >= 0 {
+                        return rtSid
+                    }
+                }
+            }
+        }
+    }
+    return -1
+}
+
+/// Evaluates whether expression `nd` produces a tainted (`secret`) value, emitting `[E0510]` diagnostics when `emitDiags != 0`.
+func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd: i64, edit ts: FlowTaintState, emitDiags: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return false
+    }
+    let k = st.snKind.get(nd)
+    let ln = st.snLine.get(nd)
+    let cl = st.snCol.get(nd)
+    if k == 60 {
+        let nmSid = st.snA.get(nd)
+        return i64ListHasFlow(ts.secVars, nmSid) || i64ListHasFlow(ts.recSecVars, nmSid)
+    }
+    if k == 74 {
+        let _1 = evalExprTaintFlow(edit st, edit tp, modIdx, st.snA.get(nd), edit ts, emitDiags)
+        return true
+    }
+    if k == 66 || k == 73 {
+        return evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(nd), edit ts, emitDiags)
+    }
+    if k == 81 {
+        return evalExprTaintFlow(edit st, edit tp, modIdx, st.snA.get(nd), edit ts, emitDiags)
+    }
+    if k == 67 {
+        let l = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(nd), edit ts, emitDiags)
+        let r = evalExprTaintFlow(edit st, edit tp, modIdx, st.snC.get(nd), edit ts, emitDiags)
+        return l || r
+    }
+    if k == 70 || k == 75 || k == 76 {
+        let p = evalExprTaintFlow(edit st, edit tp, modIdx, st.snA.get(nd), edit ts, emitDiags)
+        let f = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(nd), edit ts, emitDiags)
+        return p || f
+    }
+    if k == 68 || k == 69 {
+        let tgt = st.snA.get(nd)
+        let memSid = st.snB.get(nd)
+        if i64ListHasFlow(tp.secTableCols, memSid) {
+            return true
+        }
+        let recTy = inferExprRecTypeFlow(edit st, tp, modIdx, tgt, ts)
+        if recTy >= 0 {
+            let ri = findRecIdxFlow(tp, recTy)
+            if ri >= 0 && sidListHasSema(st, tp.recSecFieldHeads.get(ri), memSid) {
+                return true
+            }
+            let fty = findRecFieldTypeFlow(tp, recTy, memSid)
+            if fty >= 0 && recordHasAnySecretFlow(st, tp, fty, 0) {
+                return true
+            }
+            if tgt >= 0 && st.snKind.get(tgt) == 60 {
+                let vSid = st.snA.get(tgt)
+                return i64ListHasFlow(ts.secVars, vSid) || hasVarFieldTaintFlow(ts, vSid, memSid)
+            }
+            return false
+        }
+        if tgt >= 0 && st.snKind.get(tgt) == 60 {
+            let vSid = st.snA.get(tgt)
+            if i64ListHasFlow(ts.secVars, vSid) {
+                return true
+            }
+            return hasVarFieldTaintFlow(ts, vSid, memSid)
+        }
+        return evalExprTaintFlow(edit st, edit tp, modIdx, tgt, edit ts, emitDiags)
+    }
+    if k == 71 {
+        let tgt = evalExprTaintFlow(edit st, edit tp, modIdx, st.snA.get(nd), edit ts, emitDiags)
+        let idxNd = st.snB.get(nd)
+        if evalExprTaintFlow(edit st, edit tp, modIdx, idxNd, edit ts, emitDiags) && emitDiags != 0 {
+            let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(idxNd), st.snCol.get(idxNd), "cannot index array/slice with a `secret` value (cache timing side-channel)")
+        }
+        return tgt
+    }
+    if k == 64 {
+        var any = false
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            if evalExprTaintFlow(edit st, edit tp, modIdx, it, edit ts, emitDiags) {
+                any = true
+            }
+            it = st.snNext.get(it)
+        }
+        return any
+    }
+    if k == 65 {
+        var any = recordHasAnySecretFlow(st, tp, st.snA.get(nd), 0)
+        var rf = st.snB.get(nd)
+        while rf >= 0 {
+            if evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(rf), edit ts, emitDiags) {
+                any = true
+            }
+            rf = st.snNext.get(rf)
+        }
+        return any
+    }
+    if k == 77 {
+        let subj = st.snA.get(nd)
+        if evalExprTaintFlow(edit st, edit tp, modIdx, subj, edit ts, emitDiags) && emitDiags != 0 {
+            let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(subj), st.snCol.get(subj), "cannot `match` on a `secret` value (timing side-channel)")
+        }
+        var any = false
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            var armTs = cloneFlowTaintState(ts)
+            var bd = st.snB.get(arm)
+            while bd >= 0 {
+                let _c = clearVarTaintFlow(edit armTs, st.snA.get(bd))
+                bd = st.snNext.get(bd)
+            }
+            if evalExprTaintFlow(edit st, edit tp, modIdx, st.snC.get(arm), edit armTs, emitDiags) {
+                any = true
+            }
+            let _fa = freeFlowTaintState(edit armTs)
+            arm = st.snNext.get(arm)
+        }
+        return any
+    }
+    if k == 79 {
+        let prevRet = tp.returnsSecret
+        tp.returnsSecret = 0
+        var sub = cloneFlowTaintState(ts)
+        var cp = st.snB.get(nd)
+        while cp >= 0 {
+            let _c = clearVarTaintFlow(edit sub, st.snA.get(cp))
+            cp = st.snNext.get(cp)
+        }
+        let _vb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snC.get(nd), edit sub, emitDiags)
+        var lastStmtRes = false
+        let cBlk = st.snC.get(nd)
+        if cBlk >= 0 {
+            var ls = st.snA.get(cBlk)
+            while ls >= 0 && st.snNext.get(ls) >= 0 {
+                ls = st.snNext.get(ls)
+            }
+            if ls >= 0 && st.snKind.get(ls) == 54 {
+                lastStmtRes = evalExprTaintFlow(edit st, edit tp, modIdx, st.snA.get(ls), edit sub, 0)
+            }
+        }
+        let cloSec = tp.returnsSecret != 0 || lastStmtRes
+        let _fs = freeFlowTaintState(edit sub)
+        tp.returnsSecret = prevRet
+        return cloSec
+    }
+    if k == 80 {
+        var sub = cloneFlowTaintState(ts)
+        let _vb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snA.get(nd), edit sub, emitDiags)
+        let bSec = tp.returnsSecret != 0
+        let _fs = freeFlowTaintState(edit sub)
+        return bSec
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        var cNameSid: i64 = -1
+        if callee >= 0 && st.snKind.get(callee) == 60 {
+            cNameSid = st.snA.get(callee)
+        } else {
+            if callee >= 0 && st.snKind.get(callee) == 68 {
+                cNameSid = st.snB.get(callee)
+            }
+        }
+        var cNameTb = Text.new()
+        always {
+            cNameTb.free()
+        }
+        let _cn = appendSidSema(st, cNameSid, edit cNameTb)
+        let cNameStr = cNameTb.asStr()
+        // Explicit `declassify(expr, "reason")`
+        if callee >= 0 && st.snKind.get(callee) == 60 && strEq(cNameStr, "declassify") {
+            let arg0 = st.snB.get(nd)
+            var arg1: i64 = -1
+            if arg0 >= 0 {
+                arg1 = st.snNext.get(arg0)
+                let _a0 = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(arg0), edit ts, emitDiags)
+            }
+            var validReason = false
+            if arg1 >= 0 && st.snNext.get(arg1) < 0 {
+                let rExpr = st.snB.get(arg1)
+                if rExpr >= 0 && st.snKind.get(rExpr) == 63 {
+                    var rtb = Text.new()
+                    let _rt = appendSidSema(st, st.snA.get(rExpr), edit rtb)
+                    validReason = isNonEmptyStrLitFlow(rtb.asStr())
+                    rtb.free()
+                }
+            }
+            if !validReason && emitDiags != 0 {
+                let _pe = pushErrorSema(edit st, "E0510", modIdx, ln, cl, "`declassify(expr, \"reason\")` requires 2 arguments and a non-empty string literal reason")
+            }
+            return !validReason
+        }
+        let isSink = strLen(cNameStr) > 0 && isSecretSinkFnFlow(cNameStr)
+        var resolvedIds = resolveCalleeIdsSema(edit st, modIdx, callee)
+        if resolvedIds < 0 && callee >= 0 && st.snKind.get(callee) == 68 {
+            let rTy = inferExprRecTypeFlow(edit st, tp, modIdx, st.snA.get(callee), ts)
+            if rTy >= 0 {
+                let mSid = st.snB.get(callee)
+                var mIdx: i64 = 0
+                while mIdx < st.fnKind.len() {
+                    if st.fnKind.get(mIdx) == 2 && st.fnTargetSid.get(mIdx) == rTy && st.fnNameSid.get(mIdx) == mSid {
+                        resolvedIds = allocSemaNode(edit st, 2, 0, 0)
+                        let _rm = st.snA.set(resolvedIds, mIdx)
+                        break
+                    }
+                    mIdx = mIdx + 1
+                }
+            }
+        }
+        var calleeId: i64 = -1
+        if resolvedIds >= 0 {
+            calleeId = st.snA.get(resolvedIds)
+        }
+        let isTrustedDeclass = calleeId >= 0 && i64ListHasFlow(tp.trustedDeclassFns, calleeId)
+        let isKeyMat = strEq(cNameStr, "x25519SharedHex")
+        var userShadow = false
+        var fi: i64 = 0
+        while fi < st.fnKind.len() {
+            if st.fnKind.get(fi) == 1 && st.fnMod.get(fi) == modIdx && st.fnNameSid.get(fi) == cNameSid {
+                userShadow = true
+                break
+            }
+            fi = fi + 1
+        }
+        let isBuiltinSealer = calleeId < 0 && !userShadow && callee >= 0 && st.snKind.get(callee) == 60 && (strEq(cNameStr, "encrypt") || strEq(cNameStr, "aeadSeal"))
+        let isCtSel = calleeId < 0 && !userShadow && callee >= 0 && st.snKind.get(callee) == 60 && strEq(cNameStr, "ctSelect")
+        if isCtSel {
+            let a0 = st.snB.get(nd)
+            var a1: i64 = -1
+            var a2: i64 = -1
+            if a0 >= 0 {
+                a1 = st.snNext.get(a0)
+                let _t0 = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(a0), edit ts, emitDiags)
+            }
+            var t1 = false
+            var t2 = false
+            if a1 >= 0 {
+                t1 = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(a1), edit ts, emitDiags)
+                a2 = st.snNext.get(a1)
+            }
+            if a2 >= 0 {
+                t2 = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(a2), edit ts, emitDiags)
+            }
+            return t1 || t2
+        }
+        var anyArgTainted = false
+        var taintMask: i64 = 0
+        var bit: i64 = 1
+        var argIdx: i64 = 0
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            let aVal = st.snB.get(arg)
+            if evalExprTaintFlow(edit st, edit tp, modIdx, aVal, edit ts, emitDiags) {
+                anyArgTainted = true
+                if argIdx < 30 {
+                    taintMask = taintMask + bit
+                }
+                if isSink && emitDiags != 0 {
+                    let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "cannot pass `secret` value into output sink")
+                }
+            }
+            if argIdx < 29 {
+                bit = bit * 2
+            }
+            argIdx = argIdx + 1
+            arg = st.snNext.get(arg)
+        }
+        // Polymorphic call-site taint check (`n52`, `n53`) & closure arg taint (`n98`)
+        var polyRet: i64 = -1
+        let needSelfCheck = calleeId >= 0 && st.fnKind.get(calleeId) == 2 && callee >= 0 && st.snKind.get(callee) == 68
+        if calleeId >= 0 && (taintMask != 0 || needSelfCheck) && !isTrustedDeclass && !isBuiltinSealer && tp.callDepth < 12 {
+            var effMask = taintMask
+            var rcvTy: i64 = -1
+            if needSelfCheck {
+                rcvTy = inferExprRecTypeFlow(edit st, tp, modIdx, st.snA.get(callee), ts)
+                let cMeta0 = st.fnMetaNd.get(calleeId)
+                var hasSelfP = false
+                if cMeta0 >= 0 && st.snA.get(cMeta0) >= 0 && sidEqStrSema(st, st.snC.get(st.snA.get(cMeta0)), "self") {
+                    hasSelfP = true
+                }
+                let isRcvSec = evalExprTaintFlow(edit st, edit tp, modIdx, st.snA.get(callee), edit ts, emitDiags) || (rcvTy >= 0 && recordHasAnySecretFlow(st, tp, rcvTy, 0))
+                if hasSelfP {
+                    var addBit: i64 = 0
+                    if isRcvSec {
+                        addBit = 1
+                    }
+                    effMask = effMask * 2 + addBit
+                }
+            }
+            var keyTb = Text.new()
+            let _k1 = keyTb.addInt(calleeId)
+            let _k2 = keyTb.add(":")
+            let _k3 = keyTb.addInt(effMask)
+            let _k4 = keyTb.add(":")
+            let _k5 = keyTb.addInt(rcvTy)
+            let keyStr = keyTb.asStr()
+            if tp.checkedCalls.has(keyStr) {
+                let cached = tp.checkedCalls.getOr(keyStr, 0)
+                if cached >= 0 {
+                    polyRet = cached
+                }
+            } else {
+                let _mk = tp.checkedCalls.set(keyStr, -1)
+                let cMod = st.fnMod.get(calleeId)
+                let cMeta = st.fnMetaNd.get(calleeId)
+                var pNodes: i64 = -1
+                if cMeta >= 0 {
+                    pNodes = st.snA.get(cMeta)
+                }
+                var subTs = newFlowTaintState()
+                let _sd = seedParamsTaintFlow(st, tp, pNodes, edit subTs, effMask)
+                if rcvTy >= 0 && pNodes >= 0 && sidEqStrSema(st, st.snC.get(pNodes), "self") {
+                    let sSid = st.snC.get(pNodes)
+                    let _st = setVarTypeFlow(edit subTs, sSid, rcvTy)
+                    let rix = findRecIdxFlow(tp, rcvTy)
+                    if rix >= 0 {
+                        var rfs = tp.recSecFieldHeads.get(rix)
+                        while rfs >= 0 {
+                            let _af = addVarFieldTaintFlow(edit subTs, sSid, st.snA.get(rfs))
+                            rfs = st.snNext.get(rfs)
+                        }
+                    }
+                }
+                let prevRet = tp.returnsSecret
+                tp.returnsSecret = 0
+                tp.callDepth = tp.callDepth + 1
+                let _cb = checkBlockTaintFlow(edit st, edit tp, cMod, st.fnBodyNd.get(calleeId), edit subTs, emitDiags)
+                tp.callDepth = tp.callDepth - 1
+                let rSec = tp.returnsSecret
+                tp.returnsSecret = prevRet
+                let _ft = freeFlowTaintState(edit subTs)
+                let _upd = tp.checkedCalls.set(keyStr, rSec)
+                polyRet = rSec
+            }
+            keyTb.free()
+        }
+        // Container / sync mutator propagates argument taint to receiver (`n69`, `n70`, `n73`, `n74`, `n75`, `n92`)
+        if anyArgTainted && callee >= 0 && st.snKind.get(callee) == 68 {
+            if strEq(cNameStr, "add") || strEq(cNameStr, "set") || strEq(cNameStr, "addLine") || strEq(cNameStr, "addInt") || strEq(cNameStr, "addByte") || strEq(cNameStr, "addStr") || strEq(cNameStr, "swap") || strEq(cNameStr, "compareExchange") {
+                let rootSid = extractRootIdentFlow(st, st.snA.get(callee))
+                let _ta = i64ListAddUniqueFlow(edit ts.secVars, rootSid)
+            }
+        }
+        // Closure argument receiving tainted outer/argument call check (`n98`)
+        if calleeId < 0 && callee >= 0 && st.snKind.get(callee) == 60 {
+            let calTainted = evalExprTaintFlow(edit st, edit tp, modIdx, callee, edit ts, emitDiags)
+            if calTainted {
+                return true
+            }
+        }
+        if isKeyMat {
+            return true
+        }
+        if isTrustedDeclass || isBuiltinSealer || (calleeId >= 0 && i64ListHasFlow(tp.cleanRetFns, calleeId)) {
+            return false
+        }
+        if polyRet >= 0 {
+            return polyRet != 0 || anyArgTainted
+        }
+        return evalExprTaintFlow(edit st, edit tp, modIdx, callee, edit ts, emitDiags) || anyArgTainted
+    }
+    return false
+}
+
+/// Checks statements inside block `blkNd` for taint propagation and `[E0510]` violations.
+func checkBlockTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, blkNd: i64, edit ts: FlowTaintState, emitDiags: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var outerVars: List<i64> = List.new()
+    var i: i64 = 0
+    while i < ts.declaredVars.len() {
+        let _1 = i64ListAddUniqueFlow(edit outerVars, ts.declaredVars.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < ts.secVars.len() {
+        let _2 = i64ListAddUniqueFlow(edit outerVars, ts.secVars.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < ts.recSecVars.len() {
+        let _3 = i64ListAddUniqueFlow(edit outerVars, ts.recSecVars.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < ts.fldVars.len() {
+        let _4 = i64ListAddUniqueFlow(edit outerVars, ts.fldVars.get(i))
+        i = i + 1
+    }
+    var childTs = cloneFlowTaintState(ts)
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let sk = st.snKind.get(s)
+        let sln = st.snLine.get(s)
+        let scl = st.snCol.get(s)
+        if sk == 41 {
+            let nmSid = st.snA.get(s)
+            let isSec = (st.snB.get(s) / 2) % 2
+            let val = st.snD.get(s)
+            let _d = i64ListAddUniqueFlow(edit childTs.declaredVars, nmSid)
+            let _cl = clearVarTaintFlow(edit childTs, nmSid)
+            let recTy = inferExprRecTypeFlow(edit st, tp, modIdx, val, childTs)
+            if val >= 0 && st.snKind.get(val) == 65 {
+                let rlitSid = st.snA.get(val)
+                let riLit = findRecIdxFlow(tp, rlitSid)
+                var anySec = false
+                var rf = st.snB.get(val)
+                while rf >= 0 {
+                    let fSid = st.snA.get(rf)
+                    let fVal = st.snB.get(rf)
+                    if evalExprTaintFlow(edit st, edit tp, modIdx, fVal, edit childTs, emitDiags) || (riLit >= 0 && sidListHasSema(st, tp.recSecFieldHeads.get(riLit), fSid)) {
+                        let _af = addVarFieldTaintFlow(edit childTs, nmSid, fSid)
+                        anySec = true
+                    }
+                    rf = st.snNext.get(rf)
+                }
+                if recTy >= 0 {
+                    let _rt = setVarTypeFlow(edit childTs, nmSid, recTy)
+                    let ri = findRecIdxFlow(tp, recTy)
+                    if ri >= 0 {
+                        var fs = tp.recSecFieldHeads.get(ri)
+                        while fs >= 0 {
+                            let _af2 = addVarFieldTaintFlow(edit childTs, nmSid, st.snA.get(fs))
+                            anySec = true
+                            fs = st.snNext.get(fs)
+                        }
+                    }
+                    if recordHasAnySecretFlow(st, tp, recTy, 0) {
+                        anySec = true
+                    }
+                }
+                if isSec != 0 {
+                    let _sv = i64ListAddUniqueFlow(edit childTs.secVars, nmSid)
+                } else {
+                    if anySec {
+                        let _rv = i64ListAddUniqueFlow(edit childTs.recSecVars, nmSid)
+                    }
+                }
+            } else {
+                let valTainted = evalExprTaintFlow(edit st, edit tp, modIdx, val, edit childTs, emitDiags)
+                if val >= 0 && st.snKind.get(val) == 60 {
+                    let srcSid = st.snA.get(val)
+                    var hasSrcF = i64ListHasFlow(childTs.recSecVars, srcSid)
+                    var fi: i64 = 0
+                    while fi < childTs.fldVars.len() {
+                        if childTs.fldVars.get(fi) == srcSid {
+                            hasSrcF = true
+                            let _cp = addVarFieldTaintFlow(edit childTs, nmSid, childTs.fldNames.get(fi))
+                        }
+                        fi = fi + 1
+                    }
+                    if recTy >= 0 {
+                        let _rt = setVarTypeFlow(edit childTs, nmSid, recTy)
+                    }
+                    if isSec != 0 || (valTainted && !hasSrcF) {
+                        let _sv = i64ListAddUniqueFlow(edit childTs.secVars, nmSid)
+                    }
+                    if hasSrcF {
+                        let _rv = i64ListAddUniqueFlow(edit childTs.recSecVars, nmSid)
+                    }
+                } else {
+                    if recTy >= 0 {
+                        let _rt = setVarTypeFlow(edit childTs, nmSid, recTy)
+                        var anyF = false
+                        let ri = findRecIdxFlow(tp, recTy)
+                        if ri >= 0 {
+                            var fs = tp.recSecFieldHeads.get(ri)
+                            while fs >= 0 {
+                                let _af3 = addVarFieldTaintFlow(edit childTs, nmSid, st.snA.get(fs))
+                                anyF = true
+                                fs = st.snNext.get(fs)
+                            }
+                        }
+                        if recordHasAnySecretFlow(st, tp, recTy, 0) {
+                            anyF = true
+                        }
+                        if isSec != 0 {
+                            let _sv = i64ListAddUniqueFlow(edit childTs.secVars, nmSid)
+                        } else {
+                            if anyF {
+                                let _rv = i64ListAddUniqueFlow(edit childTs.recSecVars, nmSid)
+                            } else {
+                                if valTainted {
+                                    let _sv2 = i64ListAddUniqueFlow(edit childTs.secVars, nmSid)
+                                }
+                            }
+                        }
+                    } else {
+                        if isSec != 0 || valTainted {
+                            let _sv = i64ListAddUniqueFlow(edit childTs.secVars, nmSid)
+                        }
+                    }
+                }
+            }
+        } else {
+            if sk == 42 {
+                let tgt = st.snA.get(s)
+                let val = st.snB.get(s)
+                let valTainted = evalExprTaintFlow(edit st, edit tp, modIdx, val, edit childTs, emitDiags)
+                if tgt >= 0 && st.snKind.get(tgt) == 60 {
+                    let nmSid = st.snA.get(tgt)
+                    let _cl = clearVarTaintFlow(edit childTs, nmSid)
+                    if val >= 0 && st.snKind.get(val) == 65 {
+                        var anyF = false
+                        var rf = st.snB.get(val)
+                        while rf >= 0 {
+                            if evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(rf), edit childTs, emitDiags) {
+                                let _af = addVarFieldTaintFlow(edit childTs, nmSid, st.snA.get(rf))
+                                anyF = true
+                            }
+                            rf = st.snNext.get(rf)
+                        }
+                        if anyF {
+                            let _rv = i64ListAddUniqueFlow(edit childTs.recSecVars, nmSid)
+                        }
+                    } else {
+                        if valTainted {
+                            let _sv = i64ListAddUniqueFlow(edit childTs.secVars, nmSid)
+                        }
+                    }
+                } else {
+                    if tgt >= 0 && st.snKind.get(tgt) == 68 {
+                        let rootSid = extractRootIdentFlow(st, st.snA.get(tgt))
+                        let memSid = st.snB.get(tgt)
+                        if rootSid >= 0 {
+                            if valTainted {
+                                let _af = addVarFieldTaintFlow(edit childTs, rootSid, memSid)
+                                let _rv = i64ListAddUniqueFlow(edit childTs.recSecVars, rootSid)
+                            } else {
+                                let _rf = removeVarFieldTaintFlow(edit childTs, rootSid, memSid)
+                            }
+                        }
+                    } else {
+                        if valTainted {
+                            let rootSid = extractRootIdentFlow(st, tgt)
+                            let _sv = i64ListAddUniqueFlow(edit childTs.secVars, rootSid)
+                        }
+                    }
+                }
+            } else {
+                if sk == 43 {
+                    let val = st.snA.get(s)
+                    let tgt = st.snB.get(s)
+                    let valTainted = evalExprTaintFlow(edit st, edit tp, modIdx, val, edit childTs, emitDiags)
+                    let _tg = evalExprTaintFlow(edit st, edit tp, modIdx, tgt, edit childTs, emitDiags)
+                    if valTainted && emitDiags != 0 {
+                        let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(val), st.snCol.get(val), "cannot send unencrypted `secret` value to an output sink")
+                    }
+                } else {
+                    if sk == 44 {
+                        let val = st.snA.get(s)
+                        if val >= 0 && evalExprTaintFlow(edit st, edit tp, modIdx, val, edit childTs, emitDiags) {
+                            tp.returnsSecret = 1
+                        }
+                    } else {
+                        if sk == 45 {
+                            let bStart = st.snB.get(s)
+                            let bEnd = st.snC.get(s)
+                            if evalExprTaintFlow(edit st, edit tp, modIdx, bStart, edit childTs, emitDiags) && emitDiags != 0 {
+                                let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(bStart), st.snCol.get(bStart), "cannot use a `secret` value as a loop bound (timing side-channel)")
+                            }
+                            if evalExprTaintFlow(edit st, edit tp, modIdx, bEnd, edit childTs, emitDiags) && emitDiags != 0 {
+                                let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(bEnd), st.snCol.get(bEnd), "cannot use a `secret` value as a loop bound (timing side-channel)")
+                            }
+                            var lts = cloneFlowTaintState(childTs)
+                            let _cl = clearVarTaintFlow(edit lts, st.snA.get(s))
+                            let _cb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snD.get(s), edit lts, emitDiags)
+                            let _mg = mergeOuterDeclaredFlow(edit childTs, lts)
+                            let _fl = freeFlowTaintState(edit lts)
+                        } else {
+                            if sk == 46 {
+                                let itT = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(s), edit childTs, emitDiags)
+                                var lts = cloneFlowTaintState(childTs)
+                                let vSid = st.snA.get(s)
+                                let _cl = clearVarTaintFlow(edit lts, vSid)
+                                if itT {
+                                    let _sv = i64ListAddUniqueFlow(edit lts.secVars, vSid)
+                                }
+                                let _cb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snC.get(s), edit lts, emitDiags)
+                                let _mg = mergeOuterDeclaredFlow(edit childTs, lts)
+                                let _fl = freeFlowTaintState(edit lts)
+                            } else {
+                                if sk == 47 {
+                                    let cond = st.snA.get(s)
+                                    if evalExprTaintFlow(edit st, edit tp, modIdx, cond, edit childTs, emitDiags) && emitDiags != 0 {
+                                        let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(cond), st.snCol.get(cond), "cannot branch loop on a `secret` condition (timing side-channel)")
+                                    }
+                                    let _cb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snB.get(s), edit childTs, emitDiags)
+                                } else {
+                                    if sk == 50 {
+                                        let cond = st.snA.get(s)
+                                        if evalExprTaintFlow(edit st, edit tp, modIdx, cond, edit childTs, emitDiags) && emitDiags != 0 {
+                                            let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(cond), st.snCol.get(cond), "cannot branch on a `secret` condition (timing side-channel)")
+                                        }
+                                        let _tb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snB.get(s), edit childTs, emitDiags)
+                                        let _eb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snC.get(s), edit childTs, emitDiags)
+                                    } else {
+                                        if sk == 51 {
+                                            let ex = st.snB.get(s)
+                                            if evalExprTaintFlow(edit st, edit tp, modIdx, ex, edit childTs, emitDiags) && emitDiags != 0 {
+                                                let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(ex), st.snCol.get(ex), "cannot branch on a `secret` optional via `if let` (timing side-channel)")
+                                            }
+                                            var thTs = cloneFlowTaintState(childTs)
+                                            let bSid = st.snA.get(s)
+                                            let _cl = clearVarTaintFlow(edit thTs, bSid)
+                                            let _d = i64ListAddUniqueFlow(edit thTs.declaredVars, bSid)
+                                            let rt = inferExprRecTypeFlow(edit st, tp, modIdx, ex, childTs)
+                                            if rt >= 0 {
+                                                let _st = setVarTypeFlow(edit thTs, bSid, rt)
+                                                let ri = findRecIdxFlow(tp, rt)
+                                                var anyF = false
+                                                if ri >= 0 {
+                                                    var fs = tp.recSecFieldHeads.get(ri)
+                                                    while fs >= 0 {
+                                                        let _af = addVarFieldTaintFlow(edit thTs, bSid, st.snA.get(fs))
+                                                        anyF = true
+                                                        fs = st.snNext.get(fs)
+                                                    }
+                                                }
+                                                if recordHasAnySecretFlow(st, tp, rt, 0) {
+                                                    anyF = true
+                                                }
+                                                if anyF {
+                                                    let _rv = i64ListAddUniqueFlow(edit thTs.recSecVars, bSid)
+                                                }
+                                            }
+                                            let _tb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snC.get(s), edit thTs, emitDiags)
+                                            let _mg = mergeOuterDeclaredFlow(edit childTs, thTs)
+                                            let _ft = freeFlowTaintState(edit thTs)
+                                            let _eb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snD.get(s), edit childTs, emitDiags)
+                                        } else {
+                                            if sk == 52 {
+                                                let _dl = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(s), edit childTs, emitDiags)
+                                                let _cb = checkBlockTaintFlow(edit st, edit tp, modIdx, st.snC.get(s), edit childTs, emitDiags)
+                                            } else {
+                                                if sk == 53 || sk == 40 {
+                                                    let blkTarget = st.snB.get(s)
+                                                    if sk == 40 {
+                                                        let _cb = checkBlockTaintFlow(edit st, edit tp, modIdx, s, edit childTs, emitDiags)
+                                                    } else {
+                                                        let _cb = checkBlockTaintFlow(edit st, edit tp, modIdx, blkTarget, edit childTs, emitDiags)
+                                                    }
+                                                } else {
+                                                    if sk == 54 {
+                                                        let _ex = evalExprTaintFlow(edit st, edit tp, modIdx, st.snA.get(s), edit childTs, emitDiags)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    let _mg = mergeOuterTaintFlow(edit ts, childTs, outerVars)
+    let _fc = freeFlowTaintState(edit childTs)
+    var aov = outerVars
+    let _fov = aov.free()
+    return 0
+}
+
+/// Runs Pass 2 (`[E0510]`) whole-program secret taint & reserved-namespace/declassifier verification across `st`.
+func checkSecretTaintSema(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: []
+{
+    var tp = FlowTaintProg { recNames: List.new(), recSecFieldHeads: List.new(), rfRec: List.new(), rfFld: List.new(), rfType: List.new(), secTableCols: List.new(), trustedDeclassFns: List.new(), cleanRetFns: List.new(), checkedCalls: Map.new(), callDepth: 0, returnsSecret: 0 }
+    always {
+        var r1 = tp.recNames
+        let _1 = r1.free()
+        var r2 = tp.recSecFieldHeads
+        let _2 = r2.free()
+        var r3 = tp.rfRec
+        let _3 = r3.free()
+        var r4 = tp.rfFld
+        let _4 = r4.free()
+        var r5 = tp.rfType
+        let _5 = r5.free()
+        var r6 = tp.secTableCols
+        let _6 = r6.free()
+        var r7 = tp.trustedDeclassFns
+        let _7 = r7.free()
+        var r8 = tp.cleanRetFns
+        let _8 = r8.free()
+        var r9 = tp.checkedCalls
+        let _9 = r9.free()
+    }
+    // Check reserved `std.*` / `mulk.*` namespaces (`n32`, `spoof`)
+    var mi: i64 = 0
+    while mi < st.modNameSid.len() {
+        if st.modExplicit.get(mi) != 0 {
+            var mTb = Text.new()
+            let _1 = appendSidSema(st, st.modNameSid.get(mi), edit mTb)
+            let ms = mTb.asStr()
+            if (strStartsWith(ms, "std.") || strEq(ms, "std") || strStartsWith(ms, "mulk.") || strEq(ms, "mulk")) && st.modIsStd.get(mi) == 0 {
+                let _pe = pushErrorSema(edit st, "E0510", mi, st.modLine.get(mi), st.modCol.get(mi), "module namespace `std.*` / `mulk.*` is reserved for the Mulk toolchain standard library")
+            }
+            mTb.free()
+        }
+        mi = mi + 1
+    }
+    // Index records + secret fields
+    var di: i64 = 0
+    while di < st.declNodes.len() {
+        let dNd = st.declNodes.get(di)
+        if st.snKind.get(dNd) == 22 {
+            let rSid = st.snA.get(dNd)
+            let isTbl = st.snB.get(dNd) % 2
+            let _rn = tp.recNames.add(rSid)
+            var secHead: i64 = -1
+            var fl = st.snC.get(dNd)
+            while fl >= 0 {
+                let fSid = st.snA.get(fl)
+                let ftyNd = st.snB.get(fl)
+                let fFlags = st.snC.get(fl)
+                var ftySid: i64 = -1
+                if ftyNd >= 0 && st.snKind.get(ftyNd) == 10 {
+                    ftySid = st.snA.get(ftyNd)
+                }
+                let _r1 = tp.rfRec.add(rSid)
+                let _r2 = tp.rfFld.add(fSid)
+                let _r3 = tp.rfType.add(ftySid)
+                if (fFlags % 4) != 0 {
+                    secHead = pushSidNodeSema(edit st, secHead, fSid)
+                    if isTbl != 0 {
+                        let _tc = i64ListAddUniqueFlow(edit tp.secTableCols, fSid)
+                    }
+                }
+                fl = st.snNext.get(fl)
+            }
+            let _rs = tp.recSecFieldHeads.add(secHead)
+        }
+        di = di + 1
+    }
+    // Validate `@declassifies` functions (`n03`, `spoof`)
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        let meta = st.fnMetaNd.get(fi)
+        if meta >= 0 {
+            let aux1 = st.snD.get(meta)
+            let flags = st.snC.get(aux1)
+            if ((flags / 4) % 2) != 0 {
+                let midx = st.fnMod.get(fi)
+                var mnTb = Text.new()
+                let _m = appendSidSema(st, st.modNameSid.get(midx), edit mnTb)
+                let ms = mnTb.asStr()
+                let isTrustedCrypto = st.modIsStd.get(midx) != 0 && (strEq(ms, "std.crypto") || strStartsWith(ms, "std.crypto.") || strEq(ms, "std.id"))
+                mnTb.free()
+                if isTrustedCrypto {
+                    let _td = i64ListAddUniqueFlow(edit tp.trustedDeclassFns, fi)
+                } else {
+                    let bNd = st.fnBodyNd.get(fi)
+                    let _pe = pushErrorSema(edit st, "E0510", midx, st.snLine.get(bNd), st.snCol.get(bNd), "`@declassifies` is restricted to trusted toolchain `std.crypto.*` and `std.id` modules")
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    // 3-pass clean-return fixpoint over `func` items
+    var pass: i64 = 0
+    while pass < 3 {
+        var nxtClean: List<i64> = List.new()
+        fi = 0
+        while fi < st.fnKind.len() {
+            if st.fnKind.get(fi) == 1 {
+                let meta = st.fnMetaNd.get(fi)
+                var skipClean = false
+                if meta >= 0 {
+                    let rt = st.snB.get(meta)
+                    if rt >= 0 && st.snKind.get(rt) == 10 {
+                        let rtSid = st.snA.get(rt)
+                        if sidEqStrSema(st, rtSid, "Sealed") || recordHasAnySecretFlow(st, tp, rtSid, 0) {
+                            skipClean = true
+                        }
+                    }
+                }
+                if !skipClean {
+                    var pTs = newFlowTaintState()
+                    if meta >= 0 {
+                        let _sp = seedParamsTaintFlow(st, tp, st.snA.get(meta), edit pTs, 0)
+                        var pm = st.snA.get(meta)
+                        while pm >= 0 {
+                            let _sv = i64ListAddUniqueFlow(edit pTs.secVars, st.snC.get(pm))
+                            pm = st.snNext.get(pm)
+                        }
+                    }
+                    tp.returnsSecret = 0
+                    let _cb = checkBlockTaintFlow(edit st, edit tp, st.fnMod.get(fi), st.fnBodyNd.get(fi), edit pTs, 0)
+                    let _fp = freeFlowTaintState(edit pTs)
+                    if tp.returnsSecret == 0 {
+                        let _ac = nxtClean.add(fi)
+                    }
+                }
+            }
+            fi = fi + 1
+        }
+        let _cl = tp.cleanRetFns.clear()
+        var ci: i64 = 0
+        while ci < nxtClean.len() {
+            let _ad = tp.cleanRetFns.add(nxtClean.get(ci))
+            ci = ci + 1
+        }
+        let _fnc = nxtClean.free()
+        pass = pass + 1
+    }
+    let _ccClr = tp.checkedCalls.clear()
+    // Final diagnostic pass across all callable bodies
+    fi = 0
+    while fi < st.fnKind.len() {
+        var bTs = newFlowTaintState()
+        let meta = st.fnMetaNd.get(fi)
+        if meta >= 0 {
+            let _sp = seedParamsTaintFlow(st, tp, st.snA.get(meta), edit bTs, 0)
+        }
+        tp.returnsSecret = 0
+        let _cb = checkBlockTaintFlow(edit st, edit tp, st.fnMod.get(fi), st.fnBodyNd.get(fi), edit bTs, 1)
+        let _fb = freeFlowTaintState(edit bTs)
+        fi = fi + 1
+    }
+    return st.errCount
+}
+
+/// Per-scope ownership, move/free lifetime, borrow, and race state for Pass 3 (`[E0301]`–`[E0304]`).
+record OwnScopeState {
+    varSid: List<i64>
+    mutable: List<i64>
+    movedLine: List<i64>
+    freed: List<i64>
+    typeSid: List<i64>
+    borrowedFrom: List<i64>
+    danglingFrom: List<i64>
+    danglingLine: List<i64>
+}
+
+/// Creates a blank `OwnScopeState`.
+func newOwnScopeState() -> OwnScopeState
+    memory: heap
+    allow: []
+{
+    return OwnScopeState { varSid: List.new(), mutable: List.new(), movedLine: List.new(), freed: List.new(), typeSid: List.new(), borrowedFrom: List.new(), danglingFrom: List.new(), danglingLine: List.new() }
+}
+
+/// Clones `OwnScopeState` across lexical/loop/branch frames.
+func cloneOwnScopeState(read src: OwnScopeState) -> OwnScopeState
+    memory: heap
+    allow: []
+{
+    var dst = newOwnScopeState()
+    var i: i64 = 0
+    while i < src.varSid.len() {
+        let _1 = dst.varSid.add(src.varSid.get(i))
+        let _2 = dst.mutable.add(src.mutable.get(i))
+        let _3 = dst.movedLine.add(src.movedLine.get(i))
+        let _4 = dst.freed.add(src.freed.get(i))
+        let _5 = dst.typeSid.add(src.typeSid.get(i))
+        let _6 = dst.borrowedFrom.add(src.borrowedFrom.get(i))
+        let _7 = dst.danglingFrom.add(src.danglingFrom.get(i))
+        let _8 = dst.danglingLine.add(src.danglingLine.get(i))
+        i = i + 1
+    }
+    return dst
+}
+
+/// Releases heap lists inside `OwnScopeState`.
+func freeOwnScopeState(edit os: OwnScopeState) -> i64
+    memory: heap
+    allow: []
+{
+    var a1 = os.varSid
+    let _1 = a1.free()
+    var a2 = os.mutable
+    let _2 = a2.free()
+    var a3 = os.movedLine
+    let _3 = a3.free()
+    var a4 = os.freed
+    let _4 = a4.free()
+    var a5 = os.typeSid
+    let _5 = a5.free()
+    var a6 = os.borrowedFrom
+    let _6 = a6.free()
+    var a7 = os.danglingFrom
+    let _7 = a7.free()
+    var a8 = os.danglingLine
+    let _8 = a8.free()
+    return 0
+}
+
+/// Finds index of `nameSid` inside `os.varSid` or `-1`.
+func findOwnVarIdx(read os: OwnScopeState, nameSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i: i64 = 0
+    while i < os.varSid.len() {
+        if os.varSid.get(i) == nameSid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Inserts or overwrites variable state in `os`.
+func setOwnVar(edit os: OwnScopeState, nameSid: i64, mut: i64, tySid: i64, bFrom: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let idx = findOwnVarIdx(os, nameSid)
+    if idx >= 0 {
+        let _2 = os.mutable.set(idx, mut)
+        let _3 = os.movedLine.set(idx, -1)
+        let _4 = os.freed.set(idx, 0)
+        let _5 = os.typeSid.set(idx, tySid)
+        let _6 = os.borrowedFrom.set(idx, bFrom)
+        let _7 = os.danglingFrom.set(idx, -1)
+        let _8 = os.danglingLine.set(idx, -1)
+        return idx
+    }
+    let _1 = os.varSid.add(nameSid)
+    let _2 = os.mutable.add(mut)
+    let _3 = os.movedLine.add(-1)
+    let _4 = os.freed.add(0)
+    let _5 = os.typeSid.add(tySid)
+    let _6 = os.borrowedFrom.add(bFrom)
+    let _7 = os.danglingFrom.add(-1)
+    let _8 = os.danglingLine.add(-1)
+    return os.varSid.len() - 1
+}
+
+/// Marks `nameSid` freed at `(ln, cl)`, reporting double-free/loop-free (`E0301`) and tainting dangling `.asStr()` borrows (`E0302`).
+func markFreedOwn(edit st: SemaCtx, modIdx: i64, nameSid: i64, ln: i64, cl: i64, edit os: OwnScopeState, read loopOuters: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    let idx = findOwnVarIdx(os, nameSid)
+    if idx >= 0 {
+        let mvLn = os.movedLine.get(idx)
+        if mvLn >= 0 {
+            let _pe = pushErrorSema(edit st, "E0301", modIdx, ln, cl, "double free or use after free of moved binding")
+            return 0
+        }
+        if i64ListHasFlow(loopOuters, nameSid) {
+            let _pe2 = pushErrorSema(edit st, "E0301", modIdx, ln, cl, "cannot free/move outer binding inside a loop")
+        }
+        let _m = os.movedLine.set(idx, ln)
+        let _f = os.freed.set(idx, 1)
+    }
+    var i: i64 = 0
+    while i < os.varSid.len() {
+        if os.borrowedFrom.get(i) == nameSid && os.danglingFrom.get(i) < 0 {
+            let _df = os.danglingFrom.set(i, nameSid)
+            let _dl = os.danglingLine.set(i, ln)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/// Infers `Channel` / `List` / `TextBuf` / `Own` / sync initializer type SID from expression `nd`.
+func inferInitTypeOwn(edit st: SemaCtx, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return -1
+    }
+    let k = st.snKind.get(nd)
+    if k == 81 {
+        return inferInitTypeOwn(edit st, st.snA.get(nd))
+    }
+    if k == 73 {
+        return inferInitTypeOwn(edit st, st.snB.get(nd))
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        if callee >= 0 && st.snKind.get(callee) == 68 && sidEqStrSema(st, st.snB.get(callee), "new") {
+            let tgt = st.snA.get(callee)
+            if tgt >= 0 && st.snKind.get(tgt) == 60 {
+                return st.snA.get(tgt)
+            }
+        }
+        if callee >= 0 && st.snKind.get(callee) == 60 && sidEqStrSema(st, st.snA.get(callee), "channel") {
+            return internSema(edit st, "Channel")
+        }
+    }
+    return -1
+}
+
+/// Returns source `TextBuf` variable SID if `nd` is `<tb>.asStr()`, else `-1`.
+func inferAsStrSourceOwn(read st: SemaCtx, nd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd >= 0 && st.snKind.get(nd) == 72 && st.snB.get(nd) < 0 {
+        let callee = st.snA.get(nd)
+        if callee >= 0 && st.snKind.get(callee) == 68 && sidEqStrSema(st, st.snB.get(callee), "asStr") {
+            return extractRootIdentFlow(st, st.snA.get(callee))
+        }
+    }
+    return -1
+}
+
+/// Returns `true` if `mem` is a mutating collection method for `parallel`/`race` race detection (`P0-25`).
+func isMutatingCollectionMethodOwn(mem: str) -> bool
+    memory: heap
+    allow: []
+{
+    return strEq(mem, "add") || strEq(mem, "set") || strEq(mem, "pop") || strEq(mem, "remove") || strEq(mem, "clear") || strEq(mem, "free") || strEq(mem, "addLine") || strEq(mem, "addInt") || strEq(mem, "addByte") || strEq(mem, "addStr")
+}
+
+/// Collects outer-variable reads, writes, and `Channel.send` targets inside expression `nd` for `parallel`/`race`.
+func collectRwExprOwn(read st: SemaCtx, nd: i64, read outers: List<i64>, read syncs: List<i64>, read chs: List<i64>, read locals: List<i64>, edit reads: List<i64>, edit writes: List<i64>, edit chSends: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 60 {
+        let vSid = st.snA.get(nd)
+        if i64ListHasFlow(outers, vSid) && !i64ListHasFlow(locals, vSid) {
+            let _r = i64ListAddUniqueFlow(edit reads, vSid)
+        }
+        return 0
+    }
+    if k == 73 {
+        let md = st.snA.get(nd)
+        let inner = st.snB.get(nd)
+        if md == 2 || md == 3 {
+            let root = extractRootIdentFlow(st, inner)
+            if i64ListHasFlow(outers, root) && !i64ListHasFlow(locals, root) {
+                let _w = i64ListAddUniqueFlow(edit writes, root)
+            }
+        }
+        return collectRwExprOwn(st, inner, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if k == 66 || k == 68 || k == 69 || k == 74 || k == 81 {
+        let tgt = st.snA.get(nd)
+        if k == 66 {
+            return collectRwExprOwn(st, st.snB.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        }
+        return collectRwExprOwn(st, tgt, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if k == 67 {
+        let _1 = collectRwExprOwn(st, st.snB.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        return collectRwExprOwn(st, st.snC.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if k == 70 || k == 71 || k == 75 || k == 76 {
+        let _1 = collectRwExprOwn(st, st.snA.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        return collectRwExprOwn(st, st.snB.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if k == 64 {
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            let _1 = collectRwExprOwn(st, it, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+            it = st.snNext.get(it)
+        }
+        return 0
+    }
+    if k == 65 {
+        var rf = st.snB.get(nd)
+        while rf >= 0 {
+            let _1 = collectRwExprOwn(st, st.snB.get(rf), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+            rf = st.snNext.get(rf)
+        }
+        return 0
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        if callee >= 0 && st.snKind.get(callee) == 68 {
+            let tgt = st.snA.get(callee)
+            let memSid = st.snB.get(callee)
+            if tgt >= 0 && st.snKind.get(tgt) == 60 && sidEqStrSema(st, st.snA.get(tgt), "Own") && sidEqStrSema(st, memSid, "free") {
+                let a0 = st.snB.get(nd)
+                if a0 >= 0 {
+                    let root = extractRootIdentFlow(st, st.snB.get(a0))
+                    if i64ListHasFlow(outers, root) && !i64ListHasFlow(locals, root) {
+                        let _w = i64ListAddUniqueFlow(edit writes, root)
+                    }
+                }
+            } else {
+                var memTb = Text.new()
+                let _mt = appendSidSema(st, memSid, edit memTb)
+                let ms = memTb.asStr()
+                let root = extractRootIdentFlow(st, tgt)
+                if strEq(ms, "send") && i64ListHasFlow(outers, root) && !i64ListHasFlow(locals, root) && i64ListHasFlow(chs, root) {
+                    let _cs = i64ListAddUniqueFlow(edit chSends, root)
+                } else {
+                    if isMutatingCollectionMethodOwn(ms) && i64ListHasFlow(outers, root) && !i64ListHasFlow(locals, root) && !i64ListHasFlow(syncs, root) {
+                        let _w = i64ListAddUniqueFlow(edit writes, root)
+                    }
+                }
+                memTb.free()
+            }
+        }
+        let _ce = collectRwExprOwn(st, callee, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            let aVal = st.snB.get(arg)
+            if aVal >= 0 && st.snKind.get(aVal) == 73 && (st.snA.get(aVal) == 1 || st.snA.get(aVal) == 2) {
+                let eRoot = extractRootIdentFlow(st, st.snB.get(aVal))
+                if eRoot >= 0 && i64ListHasFlow(outers, eRoot) && !i64ListHasFlow(locals, eRoot) {
+                    let _aw = i64ListAddUniqueFlow(edit writes, eRoot)
+                }
+            }
+            let _ae = collectRwExprOwn(st, aVal, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+            arg = st.snNext.get(arg)
+        }
+        return 0
+    }
+    if k == 79 {
+        var subLocs: List<i64> = List.new()
+        var i: i64 = 0
+        while i < locals.len() {
+            let _a = subLocs.add(locals.get(i))
+            i = i + 1
+        }
+        var cp = st.snB.get(nd)
+        while cp >= 0 {
+            let _ap = i64ListAddUniqueFlow(edit subLocs, st.snA.get(cp))
+            cp = st.snNext.get(cp)
+        }
+        let _cb = collectRwBlockOwn(st, st.snC.get(nd), outers, syncs, chs, subLocs, edit reads, edit writes, edit chSends)
+        let _f = subLocs.free()
+        return 0
+    }
+    if k == 80 {
+        return collectRwBlockOwn(st, st.snA.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    return 0
+}
+
+/// Collects outer reads, writes, and `Channel.send` targets inside statement `s`.
+func collectRwStmtOwn(read st: SemaCtx, s: i64, read outers: List<i64>, read syncs: List<i64>, read chs: List<i64>, edit locals: List<i64>, edit reads: List<i64>, edit writes: List<i64>, edit chSends: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if s < 0 {
+        return 0
+    }
+    let sk = st.snKind.get(s)
+    if sk == 41 {
+        let _e = collectRwExprOwn(st, st.snD.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        let _l = i64ListAddUniqueFlow(edit locals, st.snA.get(s))
+        return 0
+    }
+    if sk == 42 {
+        let _e = collectRwExprOwn(st, st.snB.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        let root = extractRootIdentFlow(st, st.snA.get(s))
+        if i64ListHasFlow(outers, root) && !i64ListHasFlow(locals, root) {
+            let _w = i64ListAddUniqueFlow(edit writes, root)
+        }
+        return 0
+    }
+    if sk == 43 {
+        let _v = collectRwExprOwn(st, st.snA.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        let root = extractRootIdentFlow(st, st.snB.get(s))
+        if i64ListHasFlow(outers, root) && !i64ListHasFlow(locals, root) && i64ListHasFlow(chs, root) {
+            let _cs = i64ListAddUniqueFlow(edit chSends, root)
+        }
+        return collectRwExprOwn(st, st.snB.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if sk == 44 || sk == 54 {
+        return collectRwExprOwn(st, st.snA.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if sk == 45 || sk == 46 {
+        let _e1 = collectRwExprOwn(st, st.snB.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        if sk == 45 {
+            let _e2 = collectRwExprOwn(st, st.snC.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        }
+        var cLocs: List<i64> = List.new()
+        var i: i64 = 0
+        while i < locals.len() {
+            let _a = cLocs.add(locals.get(i))
+            i = i + 1
+        }
+        let _al = i64ListAddUniqueFlow(edit cLocs, st.snA.get(s))
+        var blk = st.snD.get(s)
+        if sk == 46 {
+            blk = st.snC.get(s)
+        }
+        let _cb = collectRwBlockOwn(st, blk, outers, syncs, chs, cLocs, edit reads, edit writes, edit chSends)
+        let _fl = cLocs.free()
+        return 0
+    }
+    if sk == 47 {
+        let _c = collectRwExprOwn(st, st.snA.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        return collectRwBlockOwn(st, st.snB.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if sk == 50 || sk == 51 {
+        let cond = st.snA.get(s)
+        var tb = st.snB.get(s)
+        var eb = st.snC.get(s)
+        if sk == 51 {
+            let _ex = collectRwExprOwn(st, st.snB.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+            tb = st.snC.get(s)
+            eb = st.snD.get(s)
+        } else {
+            let _cd = collectRwExprOwn(st, cond, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        }
+        let _t1 = collectRwBlockOwn(st, tb, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        return collectRwBlockOwn(st, eb, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if sk == 52 {
+        return collectRwBlockOwn(st, st.snC.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if sk == 53 {
+        return collectRwBlockOwn(st, st.snB.get(s), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if sk == 40 {
+        return collectRwBlockOwn(st, s, outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    return 0
+}
+
+/// Collects outer reads/writes across every statement in `blkNd`.
+func collectRwBlockOwn(read st: SemaCtx, blkNd: i64, read outers: List<i64>, read syncs: List<i64>, read chs: List<i64>, read locals: List<i64>, edit reads: List<i64>, edit writes: List<i64>, edit chSends: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var curLocs: List<i64> = List.new()
+    var i: i64 = 0
+    while i < locals.len() {
+        let _a = curLocs.add(locals.get(i))
+        i = i + 1
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let _cs = collectRwStmtOwn(st, s, outers, syncs, chs, edit curLocs, edit reads, edit writes, edit chSends)
+        s = st.snNext.get(s)
+    }
+    let _f = curLocs.free()
+    return 0
+}
+
+/// Visits expression `nd` for ownership, move/free (`E0301`), borrow (`E0302`/`E0304`), and call aliasing (`E0303`).
+func visitExprOwn(edit st: SemaCtx, modIdx: i64, nd: i64, edit os: OwnScopeState, read loopOuters: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    let ln = st.snLine.get(nd)
+    let cl = st.snCol.get(nd)
+    if k == 60 {
+        let nmSid = st.snA.get(nd)
+        let idx = findOwnVarIdx(os, nmSid)
+        if idx >= 0 {
+            if os.danglingFrom.get(idx) >= 0 {
+                let _pe = pushErrorSema(edit st, "E0302", modIdx, ln, cl, "use of dangling string view after `.free()`")
+            } else {
+                if os.movedLine.get(idx) >= 0 {
+                    let _pe2 = pushErrorSema(edit st, "E0301", modIdx, ln, cl, "use of moved/freed value")
+                }
+            }
+        }
+        return 0
+    }
+    if k == 73 {
+        let md = st.snA.get(nd)
+        let inner = st.snB.get(nd)
+        if inner >= 0 && st.snKind.get(inner) == 60 {
+            let nmSid = st.snA.get(inner)
+            let idx = findOwnVarIdx(os, nmSid)
+            if idx >= 0 {
+                if os.movedLine.get(idx) >= 0 {
+                    let _pe = pushErrorSema(edit st, "E0301", modIdx, st.snLine.get(inner), st.snCol.get(inner), "use of moved value")
+                    return 0
+                }
+                if md == 1 && os.mutable.get(idx) == 0 {
+                    let _pe2 = pushErrorSema(edit st, "E0304", modIdx, ln, cl, "cannot borrow immutable `let` binding with `edit`")
+                } else {
+                    if md == 2 {
+                        if i64ListHasFlow(loopOuters, nmSid) {
+                            let _pe3 = pushErrorSema(edit st, "E0301", modIdx, ln, cl, "cannot move outer binding via `take` inside a loop")
+                        }
+                        let _mv = os.movedLine.set(idx, ln)
+                    }
+                }
+                return 0
+            }
+        }
+        return visitExprOwn(edit st, modIdx, inner, edit os, loopOuters)
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        if callee >= 0 && st.snKind.get(callee) == 68 {
+            let tgt = st.snA.get(callee)
+            let memSid = st.snB.get(callee)
+            let arg0 = st.snB.get(nd)
+            if tgt >= 0 && st.snKind.get(tgt) == 60 && sidEqStrSema(st, st.snA.get(tgt), "Own") && sidEqStrSema(st, memSid, "free") && arg0 >= 0 && st.snNext.get(arg0) < 0 {
+                let root = extractRootIdentFlow(st, st.snB.get(arg0))
+                if root >= 0 {
+                    let _mf = markFreedOwn(edit st, modIdx, root, ln, cl, edit os, loopOuters)
+                } else {
+                    let _va = visitExprOwn(edit st, modIdx, st.snB.get(arg0), edit os, loopOuters)
+                }
+                return 0
+            }
+            if sidEqStrSema(st, memSid, "free") && arg0 < 0 {
+                let root = extractRootIdentFlow(st, tgt)
+                if root >= 0 {
+                    let _mf = markFreedOwn(edit st, modIdx, root, ln, cl, edit os, loopOuters)
+                } else {
+                    let _vt = visitExprOwn(edit st, modIdx, tgt, edit os, loopOuters)
+                }
+                return 0
+            }
+        }
+        let _vc = visitExprOwn(edit st, modIdx, callee, edit os, loopOuters)
+        let resolved = resolveCalleeIdsSema(edit st, modIdx, callee)
+        var pNode: i64 = -1
+        if resolved >= 0 {
+            let cid = st.snA.get(resolved)
+            let meta = st.fnMetaNd.get(cid)
+            if meta >= 0 {
+                pNode = st.snA.get(meta)
+                if st.fnKind.get(cid) == 2 && pNode >= 0 && sidEqStrSema(st, st.snC.get(pNode), "self") {
+                    pNode = st.snNext.get(pNode)
+                }
+            }
+        }
+        var readBorrows: List<i64> = List.new()
+        var editBorrows: List<i64> = List.new()
+        var arg = st.snB.get(nd)
+        while arg >= 0 {
+            let aVal = st.snB.get(arg)
+            var sigMode: i64 = 0
+            if pNode >= 0 {
+                sigMode = st.snA.get(pNode)
+                pNode = st.snNext.get(pNode)
+            }
+            var effMode = sigMode
+            var tgtExpr = aVal
+            var explicitOwn = false
+            if aVal >= 0 && st.snKind.get(aVal) == 73 {
+                explicitOwn = true
+                effMode = st.snA.get(aVal) + 1
+                tgtExpr = st.snB.get(aVal)
+            }
+            var handledTake = false
+            if effMode != 0 {
+                let rootSid = extractRootIdentFlow(st, tgtExpr)
+                if rootSid >= 0 {
+                    if effMode == 1 {
+                        if i64ListHasFlow(editBorrows, rootSid) {
+                            let _pe = pushErrorSema(edit st, "E0302", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "cannot borrow as `read` while already borrowed as `edit` in the same call")
+                        }
+                        let _ar = i64ListAddUniqueFlow(edit readBorrows, rootSid)
+                    } else {
+                        if effMode == 2 {
+                            if i64ListHasFlow(editBorrows, rootSid) || i64ListHasFlow(readBorrows, rootSid) {
+                                let _pe = pushErrorSema(edit st, "E0303", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "cannot borrow as `edit` because it is already borrowed in the same call")
+                            }
+                            let _ae = i64ListAddUniqueFlow(edit editBorrows, rootSid)
+                            if !explicitOwn {
+                                let vi = findOwnVarIdx(os, rootSid)
+                                if vi >= 0 {
+                                    if os.movedLine.get(vi) >= 0 {
+                                        let _pe = pushErrorSema(edit st, "E0301", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "use of moved value")
+                                    } else {
+                                        if os.mutable.get(vi) == 0 {
+                                            let _pe = pushErrorSema(edit st, "E0304", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "cannot pass immutable `let`/`read` binding to `edit` parameter")
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if effMode == 3 && !explicitOwn {
+                                let vi = findOwnVarIdx(os, rootSid)
+                                if vi >= 0 {
+                                    if os.movedLine.get(vi) >= 0 {
+                                        let _pe = pushErrorSema(edit st, "E0301", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "use of moved value")
+                                    } else {
+                                        if i64ListHasFlow(loopOuters, rootSid) {
+                                            let _pe = pushErrorSema(edit st, "E0301", modIdx, st.snLine.get(aVal), st.snCol.get(aVal), "cannot move outer binding into `take` parameter inside a loop")
+                                        }
+                                        let _mv = os.movedLine.set(vi, st.snLine.get(aVal))
+                                    }
+                                }
+                                handledTake = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !handledTake {
+                let _va = visitExprOwn(edit st, modIdx, aVal, edit os, loopOuters)
+            }
+            arg = st.snNext.get(arg)
+        }
+        let _fr = readBorrows.free()
+        let _fe = editBorrows.free()
+        return 0
+    }
+    if k == 66 || k == 68 || k == 69 || k == 74 || k == 81 {
+        if k == 66 {
+            return visitExprOwn(edit st, modIdx, st.snB.get(nd), edit os, loopOuters)
+        }
+        return visitExprOwn(edit st, modIdx, st.snA.get(nd), edit os, loopOuters)
+    }
+    if k == 67 {
+        let _1 = visitExprOwn(edit st, modIdx, st.snB.get(nd), edit os, loopOuters)
+        return visitExprOwn(edit st, modIdx, st.snC.get(nd), edit os, loopOuters)
+    }
+    if k == 70 || k == 71 || k == 75 || k == 76 {
+        let _1 = visitExprOwn(edit st, modIdx, st.snA.get(nd), edit os, loopOuters)
+        return visitExprOwn(edit st, modIdx, st.snB.get(nd), edit os, loopOuters)
+    }
+    if k == 64 {
+        var it = st.snA.get(nd)
+        while it >= 0 {
+            let _v = visitExprOwn(edit st, modIdx, it, edit os, loopOuters)
+            it = st.snNext.get(it)
+        }
+        return 0
+    }
+    if k == 65 {
+        var rf = st.snB.get(nd)
+        while rf >= 0 {
+            let _v = visitExprOwn(edit st, modIdx, st.snB.get(rf), edit os, loopOuters)
+            rf = st.snNext.get(rf)
+        }
+        return 0
+    }
+    if k == 77 {
+        let _vs = visitExprOwn(edit st, modIdx, st.snA.get(nd), edit os, loopOuters)
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            var aOs = cloneOwnScopeState(os)
+            var bd = st.snB.get(arm)
+            while bd >= 0 {
+                let _s = setOwnVar(edit aOs, st.snA.get(bd), 0, -1, -1)
+                bd = st.snNext.get(bd)
+            }
+            let _ab = visitExprOwn(edit st, modIdx, st.snC.get(arm), edit aOs, loopOuters)
+            let _fa = freeOwnScopeState(edit aOs)
+            arm = st.snNext.get(arm)
+        }
+        return 0
+    }
+    if k == 79 {
+        var cOs = cloneOwnScopeState(os)
+        var cp = st.snB.get(nd)
+        while cp >= 0 {
+            let _s = setOwnVar(edit cOs, st.snA.get(cp), 0, -1, -1)
+            cp = st.snNext.get(cp)
+        }
+        let _cb = visitBlockOwn(edit st, modIdx, st.snC.get(nd), edit cOs, loopOuters, -1)
+        let _fc = freeOwnScopeState(edit cOs)
+        return 0
+    }
+    if k == 80 {
+        return visitBlockOwn(edit st, modIdx, st.snA.get(nd), edit os, loopOuters, -1)
+    }
+    return 0
+}
+
+/// Visits block `blkNd` under `os`, evaluating LIFO `always` / `onFail` cleanups against outer bindings (`P0-24`).
+func visitBlockOwn(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit os: OwnScopeState, read loopOuters: List<i64>, enclosingCleanupsHead: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let _eh = enclosingCleanupsHead
+    if blkNd < 0 {
+        return 0
+    }
+    var outerKeys: List<i64> = List.new()
+    var i: i64 = 0
+    while i < os.varSid.len() {
+        let _1 = outerKeys.add(os.varSid.get(i))
+        i = i + 1
+    }
+    var scoped = cloneOwnScopeState(os)
+    var localCleanups: List<i64> = List.new()
+    var localCleanupKinds: List<i64> = List.new()
+    var sawReturn = false
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let sk = st.snKind.get(s)
+        let sln = st.snLine.get(s)
+        let scl = st.snCol.get(s)
+        if sk == 53 {
+            let _ck = localCleanupKinds.add(st.snA.get(s))
+            let _cb = localCleanups.add(st.snB.get(s))
+        } else {
+            if sk == 41 {
+                let nmSid = st.snA.get(s)
+                let mut = st.snB.get(s) % 2
+                let tyNd = st.snC.get(s)
+                let val = st.snD.get(s)
+                let _ve = visitExprOwn(edit st, modIdx, val, edit scoped, loopOuters)
+                var tySid: i64 = -1
+                if tyNd >= 0 && st.snKind.get(tyNd) == 10 {
+                    tySid = st.snA.get(tyNd)
+                }
+                if tySid < 0 {
+                    tySid = inferInitTypeOwn(edit st, val)
+                }
+                let bFrom = inferAsStrSourceOwn(st, val)
+                let _sv = setOwnVar(edit scoped, nmSid, mut, tySid, bFrom)
+            } else {
+                if sk == 42 {
+                    let tgt = st.snA.get(s)
+                    let val = st.snB.get(s)
+                    let _vv = visitExprOwn(edit st, modIdx, val, edit scoped, loopOuters)
+                    let rSid = extractRootIdentFlow(st, tgt)
+                    if rSid >= 0 {
+                        let vi = findOwnVarIdx(scoped, rSid)
+                        if vi >= 0 {
+                            if scoped.movedLine.get(vi) >= 0 {
+                                if tgt >= 0 && st.snKind.get(tgt) == 60 && scoped.mutable.get(vi) != 0 {
+                                    let _rst = scoped.movedLine.set(vi, -1)
+                                } else {
+                                    let _pe = pushErrorSema(edit st, "E0301", modIdx, st.snLine.get(tgt), st.snCol.get(tgt), "use of moved value")
+                                }
+                            }
+                            if scoped.mutable.get(vi) == 0 {
+                                let _pe = pushErrorSema(edit st, "E0304", modIdx, st.snLine.get(tgt), st.snCol.get(tgt), "cannot mutate immutable `let`/`read` binding")
+                            }
+                        }
+                    }
+                    if tgt >= 0 && st.snKind.get(tgt) != 60 {
+                        let _vt = visitExprOwn(edit st, modIdx, tgt, edit scoped, loopOuters)
+                    }
+                } else {
+                    if sk == 43 {
+                        let _1 = visitExprOwn(edit st, modIdx, st.snA.get(s), edit scoped, loopOuters)
+                        let _2 = visitExprOwn(edit st, modIdx, st.snB.get(s), edit scoped, loopOuters)
+                    } else {
+                        if sk == 44 {
+                            sawReturn = true
+                            let rVal = st.snA.get(s)
+                            if rVal >= 0 {
+                                let _vr = visitExprOwn(edit st, modIdx, rVal, edit scoped, loopOuters)
+                                if st.snKind.get(rVal) == 60 {
+                                    let rSid = st.snA.get(rVal)
+                                    let vi = findOwnVarIdx(scoped, rSid)
+                                    if vi >= 0 {
+                                        if sidEqStrSema(st, scoped.typeSid.get(vi), "Channel") {
+                                            let _pe = pushErrorSema(edit st, "E0302", modIdx, st.snLine.get(rVal), st.snCol.get(rVal), "cannot return local `Channel` from function because it is closed when this scope exits")
+                                        }
+                                        let srcTb = scoped.borrowedFrom.get(vi)
+                                        if srcTb >= 0 {
+                                            let tvi = findOwnVarIdx(scoped, srcTb)
+                                            var tbFreed = false
+                                            if tvi >= 0 && scoped.freed.get(tvi) != 0 {
+                                                tbFreed = true
+                                            }
+                                            var ci: i64 = 0
+                                            while !tbFreed && ci < localCleanups.len() {
+                                                var o1: List<i64> = List.new()
+                                                var sy1: List<i64> = List.new()
+                                                var ch1: List<i64> = List.new()
+                                                var lc1: List<i64> = List.new()
+                                                var rd1: List<i64> = List.new()
+                                                var wr1: List<i64> = List.new()
+                                                var cs1: List<i64> = List.new()
+                                                let _ao = o1.add(srcTb)
+                                                let _crw = collectRwBlockOwn(st, localCleanups.get(ci), o1, sy1, ch1, lc1, edit rd1, edit wr1, edit cs1)
+                                                if i64ListHasFlow(wr1, srcTb) {
+                                                    tbFreed = true
+                                                }
+                                                let _f1 = o1.free()
+                                                let _f2 = sy1.free()
+                                                let _f3 = ch1.free()
+                                                let _f4 = lc1.free()
+                                                let _f5 = rd1.free()
+                                                let _f6 = wr1.free()
+                                                let _f7 = cs1.free()
+                                                ci = ci + 1
+                                            }
+                                            if tbFreed {
+                                                let _pe = pushErrorSema(edit st, "E0302", modIdx, st.snLine.get(rVal), st.snCol.get(rVal), "cannot return borrowed string view across `.free()`")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            var ci = localCleanups.len() - 1
+                            var retScoped = cloneOwnScopeState(scoped)
+                            while ci >= 0 {
+                                if localCleanupKinds.get(ci) == 0 {
+                                    let _vc = visitBlockOwn(edit st, modIdx, localCleanups.get(ci), edit retScoped, loopOuters, -1)
+                                }
+                                ci = ci - 1
+                            }
+                            let _fr = freeOwnScopeState(edit retScoped)
+                        } else {
+                            if sk == 45 || sk == 46 || sk == 47 {
+                                if sk == 45 {
+                                    let _1 = visitExprOwn(edit st, modIdx, st.snB.get(s), edit scoped, loopOuters)
+                                    let _2 = visitExprOwn(edit st, modIdx, st.snC.get(s), edit scoped, loopOuters)
+                                } else {
+                                    if sk == 46 {
+                                        let _1 = visitExprOwn(edit st, modIdx, st.snB.get(s), edit scoped, loopOuters)
+                                    } else {
+                                        let _1 = visitExprOwn(edit st, modIdx, st.snA.get(s), edit scoped, loopOuters)
+                                    }
+                                }
+                                var nextLoopOuters: List<i64> = List.new()
+                                var li: i64 = 0
+                                while li < loopOuters.len() {
+                                    let _a = i64ListAddUniqueFlow(edit nextLoopOuters, loopOuters.get(li))
+                                    li = li + 1
+                                }
+                                li = 0
+                                while li < scoped.varSid.len() {
+                                    let _a = i64ListAddUniqueFlow(edit nextLoopOuters, scoped.varSid.get(li))
+                                    li = li + 1
+                                }
+                                var lOs = cloneOwnScopeState(scoped)
+                                var lBlk = st.snB.get(s)
+                                if sk == 45 {
+                                    let _sv = setOwnVar(edit lOs, st.snA.get(s), 0, -1, -1)
+                                    lBlk = st.snD.get(s)
+                                } else {
+                                    if sk == 46 {
+                                        let _sv = setOwnVar(edit lOs, st.snA.get(s), 0, -1, -1)
+                                        lBlk = st.snC.get(s)
+                                    }
+                                }
+                                let _vl = visitBlockOwn(edit st, modIdx, lBlk, edit lOs, nextLoopOuters, -1)
+                                li = 0
+                                while li < scoped.varSid.len() {
+                                    let vn = scoped.varSid.get(li)
+                                    let lvi = findOwnVarIdx(lOs, vn)
+                                    if lvi >= 0 && lOs.movedLine.get(lvi) >= 0 {
+                                        let _mv = scoped.movedLine.set(li, lOs.movedLine.get(lvi))
+                                    }
+                                    li = li + 1
+                                }
+                                let _fl = freeOwnScopeState(edit lOs)
+                                let _fnl = nextLoopOuters.free()
+                            } else {
+                                if sk == 50 || sk == 51 {
+                                    var tb = st.snB.get(s)
+                                    var eb = st.snC.get(s)
+                                    if sk == 51 {
+                                        let _ve = visitExprOwn(edit st, modIdx, st.snB.get(s), edit scoped, loopOuters)
+                                        tb = st.snC.get(s)
+                                        eb = st.snD.get(s)
+                                    } else {
+                                        let _vc = visitExprOwn(edit st, modIdx, st.snA.get(s), edit scoped, loopOuters)
+                                    }
+                                    var thOs = cloneOwnScopeState(scoped)
+                                    if sk == 51 {
+                                        let _sv = setOwnVar(edit thOs, st.snA.get(s), 0, -1, -1)
+                                    }
+                                    let _vt = visitBlockOwn(edit st, modIdx, tb, edit thOs, loopOuters, -1)
+                                    var elOs = cloneOwnScopeState(scoped)
+                                    let _ve = visitBlockOwn(edit st, modIdx, eb, edit elOs, loopOuters, -1)
+                                    var vi: i64 = 0
+                                    while vi < scoped.varSid.len() {
+                                        let vn = scoped.varSid.get(vi)
+                                        let ti = findOwnVarIdx(thOs, vn)
+                                        if ti >= 0 && thOs.movedLine.get(ti) >= 0 {
+                                            let _mv = scoped.movedLine.set(vi, thOs.movedLine.get(ti))
+                                        } else {
+                                            let ei = findOwnVarIdx(elOs, vn)
+                                            if ei >= 0 && elOs.movedLine.get(ei) >= 0 {
+                                                let _mv = scoped.movedLine.set(vi, elOs.movedLine.get(ei))
+                                            }
+                                        }
+                                        vi = vi + 1
+                                    }
+                                    let _ft = freeOwnScopeState(edit thOs)
+                                    let _fe = freeOwnScopeState(edit elOs)
+                                } else {
+                                    if sk == 52 {
+                                        let ck = st.snA.get(s)
+                                        let dl = st.snB.get(s)
+                                        let sBlk = st.snC.get(s)
+                                        let _vd = visitExprOwn(edit st, modIdx, dl, edit scoped, loopOuters)
+                                        if (ck == 0 || ck == 1) && sBlk >= 0 {
+                                            var bCount: i64 = 0
+                                            var bsIt = st.snA.get(sBlk)
+                                            while bsIt >= 0 {
+                                                bCount = bCount + 1
+                                                bsIt = st.snNext.get(bsIt)
+                                            }
+                                            if bCount > 1 {
+                                                var outers: List<i64> = List.new()
+                                                var syncs: List<i64> = List.new()
+                                                var chs: List<i64> = List.new()
+                                                var vi: i64 = 0
+                                                while vi < scoped.varSid.len() {
+                                                    let vn = scoped.varSid.get(vi)
+                                                    let _o = outers.add(vn)
+                                                    let ts = scoped.typeSid.get(vi)
+                                                    if ts >= 0 && (sidEqStrSema(st, ts, "Atomic") || sidEqStrSema(st, ts, "Lock") || sidEqStrSema(st, ts, "ReadWrite") || sidEqStrSema(st, ts, "Channel")) {
+                                                        let _sy = syncs.add(vn)
+                                                    }
+                                                    if ts >= 0 && sidEqStrSema(st, ts, "Channel") {
+                                                        let _ch = chs.add(vn)
+                                                    }
+                                                    vi = vi + 1
+                                                }
+                                                var brReads: List<i64> = List.new()
+                                                var brWrites: List<i64> = List.new()
+                                                var brChSends: List<i64> = List.new()
+                                                bsIt = st.snA.get(sBlk)
+                                                while bsIt >= 0 {
+                                                    var loc: List<i64> = List.new()
+                                                    var rd: List<i64> = List.new()
+                                                    var wr: List<i64> = List.new()
+                                                    var cs: List<i64> = List.new()
+                                                    let _cs = collectRwStmtOwn(st, bsIt, outers, syncs, chs, edit loc, edit rd, edit wr, edit cs)
+                                                    var rHead: i64 = -1
+                                                    var k0: i64 = 0
+                                                    while k0 < rd.len() {
+                                                        rHead = pushSidNodeSema(edit st, rHead, rd.get(k0))
+                                                        k0 = k0 + 1
+                                                    }
+                                                    var wHead: i64 = -1
+                                                    k0 = 0
+                                                    while k0 < wr.len() {
+                                                        wHead = pushSidNodeSema(edit st, wHead, wr.get(k0))
+                                                        k0 = k0 + 1
+                                                    }
+                                                    var cHead: i64 = -1
+                                                    k0 = 0
+                                                    while k0 < cs.len() {
+                                                        cHead = pushSidNodeSema(edit st, cHead, cs.get(k0))
+                                                        k0 = k0 + 1
+                                                    }
+                                                    let _ar = brReads.add(rHead)
+                                                    let _aw = brWrites.add(wHead)
+                                                    let _ac = brChSends.add(cHead)
+                                                    let _f1 = loc.free()
+                                                    let _f2 = rd.free()
+                                                    let _f3 = wr.free()
+                                                    let _f4 = cs.free()
+                                                    bsIt = st.snNext.get(bsIt)
+                                                }
+                                                var reportedCh: List<i64> = List.new()
+                                                var reportedWr: List<i64> = List.new()
+                                                var bi: i64 = 0
+                                                while bi < bCount {
+                                                    var bj: i64 = 0
+                                                    while bj < bCount {
+                                                        if bi != bj {
+                                                            var cNode = brChSends.get(bi)
+                                                            while cNode >= 0 {
+                                                                let cSid = st.snA.get(cNode)
+                                                                if sidListHasSema(st, brChSends.get(bj), cSid) && !i64ListHasFlow(reportedCh, cSid) {
+                                                                    let _rc = reportedCh.add(cSid)
+                                                                    let _pe = pushErrorSema(edit st, "E0303", modIdx, sln, scl, "SPSC `Channel` cannot have multiple concurrent producer branches")
+                                                                }
+                                                                cNode = st.snNext.get(cNode)
+                                                            }
+                                                            var wNode = brWrites.get(bi)
+                                                            while wNode >= 0 {
+                                                                let wSid = st.snA.get(wNode)
+                                                                if (sidListHasSema(st, brWrites.get(bj), wSid) || sidListHasSema(st, brReads.get(bj), wSid)) && !i64ListHasFlow(reportedWr, wSid) {
+                                                                    let _rw = reportedWr.add(wSid)
+                                                                    let _pe = pushErrorSema(edit st, "E0303", modIdx, sln, scl, "conflicting concurrent access to shared variable across parallel branches")
+                                                                }
+                                                                wNode = st.snNext.get(wNode)
+                                                            }
+                                                        }
+                                                        bj = bj + 1
+                                                    }
+                                                    bi = bi + 1
+                                                }
+                                                let _fr1 = brReads.free()
+                                                let _fr2 = brWrites.free()
+                                                let _fr3 = brChSends.free()
+                                                let _fr4 = reportedCh.free()
+                                                let _fr5 = reportedWr.free()
+                                                let _fo1 = outers.free()
+                                                let _fo2 = syncs.free()
+                                                let _fo3 = chs.free()
+                                            }
+                                        }
+                                        let _vb = visitBlockOwn(edit st, modIdx, sBlk, edit scoped, loopOuters, -1)
+                                    } else {
+                                        if sk == 40 {
+                                            let _vb = visitBlockOwn(edit st, modIdx, s, edit scoped, loopOuters, -1)
+                                        } else {
+                                            if sk == 54 {
+                                                let _ve = visitExprOwn(edit st, modIdx, st.snA.get(s), edit scoped, loopOuters)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    if !sawReturn {
+        var ci = localCleanups.len() - 1
+        while ci >= 0 {
+            if localCleanupKinds.get(ci) == 0 {
+                let _vc = visitBlockOwn(edit st, modIdx, localCleanups.get(ci), edit scoped, loopOuters, -1)
+            }
+            ci = ci - 1
+        }
+        ci = localCleanups.len() - 1
+        while ci >= 0 {
+            if localCleanupKinds.get(ci) != 0 {
+                var failSc = cloneOwnScopeState(scoped)
+                let _vc = visitBlockOwn(edit st, modIdx, localCleanups.get(ci), edit failSc, loopOuters, -1)
+                let _ff = freeOwnScopeState(edit failSc)
+            }
+            ci = ci - 1
+        }
+    }
+    var oi: i64 = 0
+    while oi < outerKeys.len() {
+        let oname = outerKeys.get(oi)
+        let ovi = findOwnVarIdx(os, oname)
+        let svi = findOwnVarIdx(scoped, oname)
+        if ovi >= 0 && svi >= 0 {
+            let _1 = os.movedLine.set(ovi, scoped.movedLine.get(svi))
+            let _2 = os.freed.set(ovi, scoped.freed.get(svi))
+            let _3 = os.danglingFrom.set(ovi, scoped.danglingFrom.get(svi))
+            let _4 = os.danglingLine.set(ovi, scoped.danglingLine.get(svi))
+        }
+        oi = oi + 1
+    }
+    let _f1 = freeOwnScopeState(edit scoped)
+    let _f2 = outerKeys.free()
+    let _f3 = localCleanups.free()
+    let _f4 = localCleanupKinds.free()
+    return 0
+}
+
+/// Runs Pass 3 (`[E0301]`–`[E0304]`) whole-program ownership, move/free lifetime, borrow, and race verification across `st`.
+func checkOwnershipSema(edit st: SemaCtx) -> i64
+    memory: heap
+    allow: []
+{
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        let kind = st.fnKind.get(fi)
+        if kind != 3 {
+            var os = newOwnScopeState()
+            let meta = st.fnMetaNd.get(fi)
+            if meta >= 0 {
+                var pm = st.snA.get(meta)
+                while pm >= 0 {
+                    let md = st.snA.get(pm)
+                    var mut: i64 = 0
+                    if md == 2 || md == 3 {
+                        mut = 1
+                    }
+                    let tyNd = st.snD.get(pm)
+                    var tSid: i64 = -1
+                    if tyNd >= 0 && st.snKind.get(tyNd) == 10 {
+                        tSid = st.snA.get(tyNd)
+                    }
+                    let _sv = setOwnVar(edit os, st.snC.get(pm), mut, tSid, -1)
+                    pm = st.snNext.get(pm)
+                }
+            }
+            var emptyLoops: List<i64> = List.new()
+            let _vb = visitBlockOwn(edit st, st.fnMod.get(fi), st.fnBodyNd.get(fi), edit os, emptyLoops, -1)
+            let _fl = emptyLoops.free()
+            let _fo = freeOwnScopeState(edit os)
+        }
+        fi = fi + 1
+    }
+    return st.errCount
+}

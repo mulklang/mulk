@@ -1,0 +1,600 @@
+//! `compiler.backends.wasm` — Pure-Mulk WASI Preview 3 textual WAT (`wasm32-wasip3`) lowering.
+module compiler.backends.wasm
+
+import compiler.sema
+import std.core.str
+
+/// Tracks detected WASI Preview 1/2/3 host imports required by a module.
+record WasiUsesStage2 {
+    fdWrite: bool
+    clock: bool
+    random: bool
+    args: bool
+    environ: bool
+    http: bool
+    sockets: bool
+}
+
+/// Scans statements in `blkNd` to collect required WASI host imports.
+func scanWasiUsesBlock(read st: SemaCtx, blkNd: i64, edit u: WasiUsesStage2) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let k = st.snKind.get(s)
+        if k == 43 {
+            u.fdWrite = true
+        }
+        if k == 41 || k == 42 || k == 43 || k == 44 || k == 54 {
+            var nd = st.snA.get(s)
+            if k == 41 {
+                nd = st.snD.get(s)
+            } else {
+                if k == 42 {
+                    nd = st.snB.get(s)
+                }
+            }
+            if nd >= 0 && st.snKind.get(nd) == 72 {
+                let cal = st.snA.get(nd)
+                if cal >= 0 && st.snKind.get(cal) == 60 {
+                    var nm = Text.new()
+                    always {
+                        nm.free()
+                    }
+                    let _na = appendSidSema(st, st.snA.get(cal), edit nm)
+                    let f = nm.asStr()
+                    if strEq(f, "monotonicNs") {
+                        u.clock = true
+                    }
+                    if strEq(f, "csprngU64") || strEq(f, "randomU64") {
+                        u.random = true
+                    }
+                    if strEq(f, "osArgCount") || strEq(f, "argsCount") {
+                        u.args = true
+                    }
+                    if strEq(f, "osEnvCount") || strEq(f, "envCount") {
+                        u.environ = true
+                    }
+                    if strEq(f, "httpGet") || strEq(f, "httpPost") {
+                        u.http = true
+                    }
+                    if strEq(f, "tcpConnect") || strEq(f, "tcpListen") {
+                        u.sockets = true
+                    }
+                }
+            }
+        }
+        if k == 50 {
+            let _1 = scanWasiUsesBlock(st, st.snB.get(s), edit u)
+            let _2 = scanWasiUsesBlock(st, st.snC.get(s), edit u)
+        }
+        if k == 47 || k == 53 {
+            let _1 = scanWasiUsesBlock(st, st.snB.get(s), edit u)
+        }
+        if k == 45 {
+            let _1 = scanWasiUsesBlock(st, st.snD.get(s), edit u)
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Emits indented WAT expression instructions onto evaluation stack into `out`.
+func emitWatExprStage2(read st: SemaCtx, nd: i64, read locals: Set<str>, edit out: TextBuf, indent: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        var sp: i64 = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        return out.addLine("i64.const 0")
+    }
+    let k = st.snKind.get(nd)
+    if k == 61 {
+        var raw = Text.new()
+        always {
+            raw.free()
+        }
+        let _ra = appendSidSema(st, st.snA.get(nd), edit raw)
+        var sp: i64 = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _1 = out.add("i64.const ")
+        let bs = Bytes.new()
+        bs.addStr(raw.asStr())
+        var i: i64 = 0
+        var hasDigit = false
+        while i < bs.len() {
+            let c = bs.get(i)
+            if c >= 48 && c <= 57 {
+                let _a = out.addByte(c)
+                hasDigit = true
+            }
+            if c == 46 {
+                break
+            }
+            i = i + 1
+        }
+        bs.free()
+        if !hasDigit {
+            let _z = out.add("0")
+        }
+        return out.addLine("")
+    }
+    if k == 62 {
+        var sp: i64 = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        if st.snA.get(nd) != 0 {
+            return out.addLine("i64.const 1")
+        }
+        return out.addLine("i64.const 0")
+    }
+    if k == 60 {
+        var nm = Text.new()
+        always {
+            nm.free()
+        }
+        let _na = appendSidSema(st, st.snA.get(nd), edit nm)
+        var sp: i64 = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        if locals.has(nm.asStr()) {
+            let _1 = out.add("local.get $")
+            return out.addLine(nm.asStr())
+        }
+        return out.addLine("i64.const 0")
+    }
+    if k == 81 || k == 73 || k == 74 {
+        var inner = st.snA.get(nd)
+        if k == 73 {
+            inner = st.snB.get(nd)
+        }
+        return emitWatExprStage2(st, inner, locals, edit out, indent)
+    }
+    if k == 66 {
+        var sp: i64 = 0
+        if st.snA.get(nd) == 0 {
+            while sp < indent {
+                let _s = out.add(" ")
+                sp = sp + 1
+            }
+            let _z = out.addLine("i64.const 0")
+            let _e = emitWatExprStage2(st, st.snB.get(nd), locals, edit out, indent)
+            sp = 0
+            while sp < indent {
+                let _s = out.add(" ")
+                sp = sp + 1
+            }
+            return out.addLine("i64.sub")
+        }
+        let _e = emitWatExprStage2(st, st.snB.get(nd), locals, edit out, indent)
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _z1 = out.addLine("i64.eqz")
+        sp = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        return out.addLine("i64.extend_i32_u")
+    }
+    if k == 67 {
+        let _l = emitWatExprStage2(st, st.snB.get(nd), locals, edit out, indent)
+        let _r = emitWatExprStage2(st, st.snC.get(nd), locals, edit out, indent)
+        let op = st.snA.get(nd)
+        var instr = "i64.add"
+        var ext = false
+        if op == 2 {
+            instr = "i64.sub"
+        }
+        if op == 3 {
+            instr = "i64.mul"
+        }
+        if op == 4 {
+            instr = "i64.div_s"
+        }
+        if op == 5 {
+            instr = "i64.rem_s"
+        }
+        if op == 6 {
+            instr = "i64.eq"
+            ext = true
+        }
+        if op == 7 {
+            instr = "i64.ne"
+            ext = true
+        }
+        if op == 8 {
+            instr = "i64.lt_s"
+            ext = true
+        }
+        if op == 9 {
+            instr = "i64.le_s"
+            ext = true
+        }
+        if op == 10 {
+            instr = "i64.gt_s"
+            ext = true
+        }
+        if op == 11 {
+            instr = "i64.ge_s"
+            ext = true
+        }
+        if op == 12 {
+            instr = "i64.and"
+        }
+        if op == 13 {
+            instr = "i64.or"
+        }
+        var sp: i64 = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _i1 = out.addLine(instr)
+        if ext {
+            sp = 0
+            while sp < indent {
+                let _s = out.add(" ")
+                sp = sp + 1
+            }
+            let _e = out.addLine("i64.extend_i32_u")
+        }
+        return 0
+    }
+    if k == 72 {
+        let cal = st.snA.get(nd)
+        let argHead = st.snB.get(nd)
+        var fnm = Text.new()
+        always {
+            fnm.free()
+        }
+        if cal >= 0 && st.snKind.get(cal) == 60 {
+            let _ca = appendSidSema(st, st.snA.get(cal), edit fnm)
+        } else {
+            var sp: i64 = 0
+            while sp < indent {
+                let _s = out.add(" ")
+                sp = sp + 1
+            }
+            return out.addLine("i64.const 0")
+        }
+        let fn = fnm.asStr()
+        if strEq(fn, "monotonicNs") {
+            let _1 = out.addLine("    i32.const 1\n    i64.const 0\n    i32.const 16\n    call $wasi_clock_time_get\n    drop\n    i32.const 16\n    i64.load")
+            return 0
+        }
+        if strEq(fn, "csprngU64") || strEq(fn, "randomU64") {
+            let _1 = out.addLine("    i32.const 24\n    i32.const 8\n    call $wasi_random_get\n    drop\n    i32.const 24\n    i64.load")
+            return 0
+        }
+        var a = argHead
+        while a >= 0 {
+            let _ae = emitWatExprStage2(st, st.snB.get(a), locals, edit out, indent)
+            a = st.snNext.get(a)
+        }
+        var sp: i64 = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _1 = out.add("call $")
+        return out.addLine(fn)
+    }
+    var sp: i64 = 0
+    while sp < indent {
+        let _s = out.add(" ")
+        sp = sp + 1
+    }
+    return out.addLine("i64.const 0")
+}
+
+/// Emits indented WAT statement instructions in block `blkNd` into `out` and tracks new local declarations.
+func emitWatBlockStage2(read st: SemaCtx, blkNd: i64, edit locals: Set<str>, edit extraLocals: List<TextBuf>, edit out: TextBuf, indent: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let k = st.snKind.get(s)
+        if k == 41 {
+            var nm = Text.new()
+            always {
+                nm.free()
+            }
+            let _na = appendSidSema(st, st.snA.get(s), edit nm)
+            if !strEq(nm.asStr(), "_") {
+                if !locals.has(nm.asStr()) {
+                    let _la = locals.add(nm.asStr())
+                    var ltb = Text.new()
+                    let _lt = ltb.add(nm.asStr())
+                    let _ea = extraLocals.add(ltb)
+                }
+                let _e = emitWatExprStage2(st, st.snD.get(s), locals, edit out, indent)
+                var sp: i64 = 0
+                while sp < indent {
+                    let _s = out.add(" ")
+                    sp = sp + 1
+                }
+                let _1 = out.add("local.set $")
+                let _2 = out.addLine(nm.asStr())
+            }
+        } else {
+            if k == 42 {
+                let lhs = st.snA.get(s)
+                if lhs >= 0 && st.snKind.get(lhs) == 60 {
+                    var nm = Text.new()
+                    always {
+                        nm.free()
+                    }
+                    let _na = appendSidSema(st, st.snA.get(lhs), edit nm)
+                    if !locals.has(nm.asStr()) {
+                        let _la = locals.add(nm.asStr())
+                        var ltb = Text.new()
+                        let _lt = ltb.add(nm.asStr())
+                        let _ea = extraLocals.add(ltb)
+                    }
+                    let _e = emitWatExprStage2(st, st.snB.get(s), locals, edit out, indent)
+                    var sp: i64 = 0
+                    while sp < indent {
+                        let _s = out.add(" ")
+                        sp = sp + 1
+                    }
+                    let _1 = out.add("local.set $")
+                    let _2 = out.addLine(nm.asStr())
+                }
+            } else {
+                if k == 44 {
+                    if st.snA.get(s) >= 0 {
+                        let _e = emitWatExprStage2(st, st.snA.get(s), locals, edit out, indent)
+                    }
+                    var sp: i64 = 0
+                    while sp < indent {
+                        let _s = out.add(" ")
+                        sp = sp + 1
+                    }
+                    let _1 = out.addLine("return")
+                } else {
+                    if k == 50 {
+                        let _c = emitWatExprStage2(st, st.snA.get(s), locals, edit out, indent)
+                        var sp: i64 = 0
+                        while sp < indent {
+                            let _s = out.add(" ")
+                            sp = sp + 1
+                        }
+                        let _1 = out.addLine("i64.eqz\n    i32.eqz\n    if")
+                        let _tb = emitWatBlockStage2(st, st.snB.get(s), edit locals, edit extraLocals, edit out, indent + 2)
+                        if st.snC.get(s) >= 0 {
+                            sp = 0
+                            while sp < indent {
+                                let _s = out.add(" ")
+                                sp = sp + 1
+                            }
+                            let _el = out.addLine("else")
+                            let _eb = emitWatBlockStage2(st, st.snC.get(s), edit locals, edit extraLocals, edit out, indent + 2)
+                        }
+                        sp = 0
+                        while sp < indent {
+                            let _s = out.add(" ")
+                            sp = sp + 1
+                        }
+                        let _en = out.addLine("end")
+                    } else {
+                        if k == 47 || k == 45 {
+                            var vnm = Text.new()
+                            always {
+                                vnm.free()
+                            }
+                            if k == 45 {
+                                let _va = appendSidSema(st, st.snA.get(s), edit vnm)
+                                if !locals.has(vnm.asStr()) {
+                                    let _la = locals.add(vnm.asStr())
+                                    var ltb = Text.new()
+                                    let _lt = ltb.add(vnm.asStr())
+                                    let _ea = extraLocals.add(ltb)
+                                }
+                                let _se = emitWatExprStage2(st, st.snB.get(s), locals, edit out, indent)
+                                let _ls = out.add("    local.set $")
+                                let _ls2 = out.addLine(vnm.asStr())
+                            }
+                            let _l1 = out.addLine("    block $brk\n      loop $cont")
+                            if k == 45 {
+                                let _g = out.add("        local.get $")
+                                let _g2 = out.addLine(vnm.asStr())
+                                let _ee = emitWatExprStage2(st, st.snC.get(s), locals, edit out, indent + 4)
+                                if st.forIncl.has(s) {
+                                    let _c = out.addLine("        i64.gt_s")
+                                } else {
+                                    let _c = out.addLine("        i64.ge_s")
+                                }
+                                let _b1 = out.addLine("        br_if $brk")
+                                let _bb = emitWatBlockStage2(st, st.snD.get(s), edit locals, edit extraLocals, edit out, indent + 4)
+                                let _n1 = out.add("        local.get $")
+                                let _n2 = out.addLine(vnm.asStr())
+                                let _n3 = out.addLine("        i64.const 1\n        i64.add")
+                                let _n4 = out.add("        local.set $")
+                                let _n5 = out.addLine(vnm.asStr())
+                                let _bc = out.addLine("        br $cont\n      end\n    end")
+                            } else {
+                                let _ce = emitWatExprStage2(st, st.snA.get(s), locals, edit out, indent + 4)
+                                let _b1 = out.addLine("        i64.eqz\n        br_if $brk")
+                                let _bb = emitWatBlockStage2(st, st.snB.get(s), edit locals, edit extraLocals, edit out, indent + 4)
+                                let _bc = out.addLine("        br $cont\n      end\n    end")
+                            }
+                        } else {
+                            if k == 43 {
+                                if st.snA.get(s) >= 0 {
+                                    let _e = emitWatExprStage2(st, st.snA.get(s), locals, edit out, indent)
+                                    let _d = out.addLine("    drop")
+                                }
+                            }
+                            if k == 54 {
+                                let _e = emitWatExprStage2(st, st.snA.get(s), locals, edit out, indent)
+                                var sp: i64 = 0
+                                while sp < indent {
+                                    let _s = out.add(" ")
+                                    sp = sp + 1
+                                }
+                                let _d = out.addLine("drop")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Emits WASI Preview 3 `.wat` text module into `outWat` from `SemaCtx`.
+func emitWatWasip3Stage2(read st: SemaCtx, modName: str, edit outWat: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var u = WasiUsesStage2 { fdWrite: false, clock: false, random: false, args: false, environ: false, http: false, sockets: false }
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnMod.get(fi) == 0 && (st.fnKind.get(fi) == 0 || st.fnKind.get(fi) == 1) {
+            let _sc = scanWasiUsesBlock(st, st.fnBodyNd.get(fi), edit u)
+        }
+        fi = fi + 1
+    }
+    let _h1 = outWat.add(";; Generated by mulkc stage-2.5 (wasm32-wasip3 target)\n(module ;; ")
+    let _h2 = outWat.addLine(modName)
+    if u.fdWrite {
+        let _i = outWat.addLine("  (import \"wasi_snapshot_preview1\" \"fd_write\" (func $wasi_fd_write (param i32 i32 i32 i32) (result i32)))")
+    }
+    if u.clock {
+        let _i = outWat.addLine("  (import \"wasi_snapshot_preview1\" \"clock_time_get\" (func $wasi_clock_time_get (param i32 i64 i32) (result i32)))")
+    }
+    if u.random {
+        let _i = outWat.addLine("  (import \"wasi_snapshot_preview1\" \"random_get\" (func $wasi_random_get (param i32 i32) (result i32)))")
+    }
+    if u.args {
+        let _i = outWat.addLine("  (import \"wasi_snapshot_preview1\" \"args_sizes_get\" (func $wasi_args_sizes_get (param i32 i32) (result i32)))")
+    }
+    if u.environ {
+        let _i = outWat.addLine("  (import \"wasi_snapshot_preview1\" \"environ_sizes_get\" (func $wasi_environ_sizes_get (param i32 i32) (result i32)))")
+    }
+    if u.http {
+        let _i = outWat.addLine("  (import \"wasi:http/outgoing-handler@0.2.0\" \"handle\" (func $wasi_http_handle (param i32 i32) (result i32)))")
+    }
+    if u.sockets {
+        let _i = outWat.addLine("  (import \"wasi:sockets/tcp@0.2.0\" \"start-connect\" (func $wasi_tcp_connect (param i32 i32 i32) (result i32)))")
+    }
+    let _m = outWat.addLine("  (memory (export \"memory\") 1)")
+    var firstExport = Text.new()
+    var hasStart = false
+    fi = 0
+    while fi < st.fnKind.len() {
+        if st.fnMod.get(fi) == 0 {
+            let fk = st.fnKind.get(fi)
+            if fk == 0 || fk == 1 {
+                var nm = Text.new()
+                let _na = appendSidSema(st, st.fnNameSid.get(fi), edit nm)
+                if fk == 0 && firstExport.len() == 0 {
+                    let _fe = firstExport.add(nm.asStr())
+                }
+                if strEq(nm.asStr(), "_start") {
+                    hasStart = true
+                }
+                var locals: Set<str> = Set.new()
+                var extraLocals: List<TextBuf> = List.new()
+                var body = Text.new()
+                let meta = st.fnMetaNd.get(fi)
+                var hasRet = false
+                let _d1 = outWat.add("  (func $")
+                let _d2 = outWat.add(nm.asStr())
+                let _d3 = outWat.add(" (export \"")
+                let _d4 = outWat.add(nm.asStr())
+                let _d5 = outWat.add("\")")
+                if fk == 1 && meta >= 0 {
+                    var pm = st.snA.get(meta)
+                    while pm >= 0 {
+                        var pn = Text.new()
+                        let _pa = appendSidSema(st, st.snC.get(pm), edit pn)
+                        let _ls = locals.add(pn.asStr())
+                        let _p1 = outWat.add(" (param $")
+                        let _p2 = outWat.add(pn.asStr())
+                        let _p3 = outWat.add(" i64)")
+                        pn.free()
+                        pm = st.snNext.get(pm)
+                    }
+                    if st.snB.get(meta) >= 0 {
+                        hasRet = true
+                        let _r = outWat.add(" (result i64)")
+                    }
+                } else {
+                    if fk == 0 {
+                        let _r = outWat.add(" (result i32)")
+                    }
+                }
+                let _nl = outWat.addLine("")
+                let _wb = emitWatBlockStage2(st, st.fnBodyNd.get(fi), edit locals, edit extraLocals, edit body, 4)
+                if extraLocals.len() > 0 {
+                    let _l0 = outWat.add("   ")
+                    var li: i64 = 0
+                    while li < extraLocals.len() {
+                        let ltb = extraLocals.get(li)
+                        let _l1 = outWat.add(" (local $")
+                        let _l2 = outWat.add(ltb.asStr())
+                        let _l3 = outWat.add(" i64)")
+                        li = li + 1
+                    }
+                    let _ln = outWat.addLine("")
+                }
+                let _bd = outWat.add(body.asStr())
+                if fk == 1 && hasRet {
+                    let _z = outWat.addLine("    i64.const 0")
+                }
+                if fk == 0 {
+                    let _z = outWat.addLine("    i32.const 0")
+                }
+                let _cl = outWat.addLine("  )")
+                body.free()
+                var fli: i64 = 0
+                while fli < extraLocals.len() {
+                    var ltb = extraLocals.get(fli)
+                    let _lf = ltb.free()
+                    fli = fli + 1
+                }
+                let _fl = locals.free()
+                let _fe2 = extraLocals.free()
+                nm.free()
+            }
+        }
+        fi = fi + 1
+    }
+    if !hasStart {
+        let _s1 = outWat.addLine("  (func $_start (export \"_start\")")
+        if firstExport.len() > 0 {
+            let _s2 = outWat.add("    (drop (call $")
+            let _s3 = outWat.add(firstExport.asStr())
+            let _s4 = outWat.addLine("))")
+        }
+        let _s5 = outWat.addLine("  )")
+    }
+    firstExport.free()
+    let _end = outWat.addLine(")")
+    return 0
+}

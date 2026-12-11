@@ -1,5 +1,14 @@
-//! `compiler.codegen` — Stage-1 target architecture metadata and code-size estimation helpers.
+//! `compiler.codegen` — Stage-2 multi-backend codegen orchestrator (C23, LLVM IR, WASI Preview 3 WAT, and Native targets).
 module compiler.codegen
+
+import compiler.sema
+import compiler.mulkir.{newMulkIrModule, freeMulkIrModule, buildDfsModOrderIr, lowerToMulkIrStage2, verifyMulkIrStage2}
+import compiler.backends.c_lower
+import compiler.cproto.{collectCHeaderRetTypesStage2}
+import compiler.backends.llvm
+import compiler.backends.wasm
+import std.fs.file
+import std.core.str
 
 /// Supported native compilation targets.
 enum TargetArch {
@@ -39,4 +48,122 @@ func estimateCodeBytes(instrCount: u32) -> u64
     allow: []
 {
     return instrCount * 4
+}
+
+/// Loads `entryPath`, verifies `MulkIR v0.2`, lowers to C23, and writes `.c` to `outPath`; returns error count.
+func emitC23Stage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outC = Text.new()
+    always {
+        outC.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, st.diagsOut.asStr())
+        }
+        return st.errCount
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, ir.errs.asStr())
+        }
+        return irErrs
+    }
+    // P1-41: type `import c` results from their header prototypes, as stage 0 does.
+    var cRet = Text.new()
+    let _cr = collectCHeaderRetTypesStage2(st, entryPath, edit cRet)
+    let _ec = emitProgramC23Stage2(st, modOrder, entryPath, cRet.asStr(), edit outC)
+    cRet.free()
+    if strLen(outPath) > 0 {
+        let _w = writeFileStr(outPath, outC.asStr())
+    }
+    return 0
+}
+
+/// Loads `entryPath`, verifies `MulkIR v0.2`, lowers to LLVM IR for `targetAlias`, and writes `.ll` to `outPath`.
+func emitLlvmStage2(entryPath: str, targetAlias: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outLl = Text.new()
+    always {
+        outLl.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, st.diagsOut.asStr())
+        }
+        return st.errCount
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, ir.errs.asStr())
+        }
+        return irErrs
+    }
+    let _el = emitProgramLlvmStage2(st, modOrder, entryPath, targetAlias, edit outLl)
+    if strLen(outPath) > 0 {
+        let _w = writeFileStr(outPath, outLl.asStr())
+    }
+    return 0
+}
+
+/// Loads `entryPath`, verifies `MulkIR v0.2`, lowers to WASI Preview 3 WAT, and writes `.wat` to `outPath`.
+func emitWatStage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outWat = Text.new()
+    always {
+        outWat.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, st.diagsOut.asStr())
+        }
+        return st.errCount
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, ir.errs.asStr())
+        }
+        return irErrs
+    }
+    let _ew = emitWatWasip3Stage2(st, entryPath, edit outWat)
+    if strLen(outPath) > 0 {
+        let _w = writeFileStr(outPath, outWat.asStr())
+    }
+    return 0
 }

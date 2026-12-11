@@ -102,13 +102,13 @@ typedef struct {
     int64_t conn;
     void* stmt;
     int has_row;
-    char text_cache[16][512];
 } MulkSq3Stmt;
 
 #define MULK_SQ3_MAX_CONNS 16
 #define MULK_SQ3_MAX_STMTS 32
 MULK_SQ3_UNUSED static MulkSq3Conn mulk_sq3_conns[MULK_SQ3_MAX_CONNS];
 MULK_SQ3_UNUSED static MulkSq3Stmt mulk_sq3_stmts[MULK_SQ3_MAX_STMTS];
+MULK_SQ3_UNUSED static char mulk_sq3_text_cache[MULK_SQ3_MAX_STMTS][16][512];
 MULK_SQ3_UNUSED static char mulk_sq3_last_err[256];
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -339,8 +339,8 @@ MULK_SQ3_UNUSED static inline void mulk_sq3_col_copy_str(int64_t st, int64_t col
 MULK_SQ3_UNUSED static inline const char* mulk_sq3_col_str(int64_t st, int64_t col0) {
     if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use || !mulk_sq3_stmts[st].has_row) return "";
     if (col0 < 0 || col0 >= 16) return "";
-    mulk_sq3_col_copy_str(st, col0, mulk_sq3_stmts[st].text_cache[col0], 512u);
-    return mulk_sq3_stmts[st].text_cache[col0];
+    mulk_sq3_col_copy_str(st, col0, mulk_sq3_text_cache[st][col0], 512u);
+    return mulk_sq3_text_cache[st][col0];
 }
 
 MULK_SQ3_UNUSED static inline int64_t mulk_sq3_col_i64(int64_t st, int64_t col0) {
@@ -369,6 +369,50 @@ MULK_SQ3_UNUSED static inline int64_t mulk_sq3_finish(int64_t st) {
     if (mulk_sq3_stmts[st].stmt) mulk_sq3_api.finalize(mulk_sq3_stmts[st].stmt);
     memset(&mulk_sq3_stmts[st], 0, sizeof(MulkSq3Stmt));
     return 0;
+}
+
+MULK_SQ3_UNUSED static inline int64_t mulk_sq3_exec_kv_insert(
+    int64_t st, const char* tbl, const char* key, const char* val, int64_t amount
+) {
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use) return -1;
+    void* s = mulk_sq3_stmts[st].stmt;
+    mulk_sq3_api.bind_text(s, 1, tbl, (int)strlen(tbl), MULK_SQLITE_STATIC);
+    mulk_sq3_api.bind_text(s, 2, key, (int)strlen(key), MULK_SQLITE_STATIC);
+    mulk_sq3_api.bind_text(s, 3, val, (int)strlen(val), MULK_SQLITE_STATIC);
+    mulk_sq3_api.bind_int64(s, 4, amount);
+    int rc = mulk_sq3_api.step(s);
+    if (mulk_sq3_api.reset) mulk_sq3_api.reset(s);
+    if (rc == MULK_SQLITE_DONE || rc == MULK_SQLITE_ROW) return 1;
+    if (mulk_sq3_api.errmsg) {
+        snprintf(mulk_sq3_last_err, 256, "%s", mulk_sq3_api.errmsg(mulk_sq3_conns[mulk_sq3_stmts[st].conn].db));
+    }
+    return -1;
+}
+
+MULK_SQ3_UNUSED static inline void mulk_sq3_exec_kv_find(
+    int64_t st, const char* tbl, const char* key, char* out, size_t cap
+) {
+    out[0] = '\0';
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use) return;
+    void* s = mulk_sq3_stmts[st].stmt;
+    if (tbl) {
+        mulk_sq3_api.bind_text(s, 1, tbl, (int)strlen(tbl), MULK_SQLITE_STATIC);
+        mulk_sq3_api.bind_text(s, 2, key, (int)strlen(key), MULK_SQLITE_STATIC);
+    } else {
+        mulk_sq3_api.bind_text(s, 1, key, (int)strlen(key), MULK_SQLITE_STATIC);
+    }
+    if (mulk_sq3_api.step(s) == MULK_SQLITE_ROW) {
+        const unsigned char* txt = mulk_sq3_api.column_text(s, 0);
+        if (txt) {
+            size_t len = mulk_sq3_api.column_bytes
+                ? (size_t)mulk_sq3_api.column_bytes(s, 0)
+                : strlen((const char*)txt);
+            if (len >= cap) len = cap - 1u;
+            if (len > 0u) memcpy(out, txt, len);
+            out[len] = '\0';
+        }
+    }
+    if (mulk_sq3_api.reset) mulk_sq3_api.reset(s);
 }
 
 MULK_SQ3_UNUSED static inline const char* mulk_sq3_last_error(void) {

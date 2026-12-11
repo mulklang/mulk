@@ -798,4 +798,131 @@ task main
             "expected docstring summary in completion: {comp}"
         );
     }
+
+    #[test]
+    fn lsp_v05_rt_telemetry_pqc_wcet_quickfix_and_profile_codelens() {
+        let src = "\
+module v05.probe
+
+import std.crypto.pq.{mlkem768SelfTest}
+import c \"sensor.h\" as sensor
+
+func readSensor() -> i64
+    allow: [ffi]
+{
+    return 1
+}
+
+task main
+    allow: [console]
+{
+    let a: Atomic<i64> = Atomic.new(0)
+    let b = a.
+    let q = mlkem768SelfTest()
+    let ticks = rtTicks()
+    let p99 = rtP99JitterNs()
+    let ok = withinOk()
+}
+
+task loop_rt
+    every: 500.us
+    memory: noHeap
+    allow: [ffi]
+{
+    let v = readSensor()
+}
+
+@";
+        let doc = build_doc_state("file:///v05_probe.mlk", src);
+        let line_of = |needle: &str| {
+            src.lines()
+                .position(|l| l.contains(needle))
+                .expect(needle)
+        };
+
+        // 1. Attribute completion for @wcet
+        let attr_line = src.lines().position(|l| l == "@").expect("@ line");
+        let attr_comp = handle_completion(&doc, attr_line, 1);
+        assert!(
+            attr_comp.contains("\"label\":\"@wcet\""),
+            "expected @wcet attribute completion: {attr_comp}"
+        );
+
+        // 2. Dot completion on Atomic<i64> includes wrappingAdd
+        let dot_line = line_of("let b = a.");
+        let atomic_comp = handle_completion(&doc, dot_line, 10);
+        assert!(
+            atomic_comp.contains("\"label\":\"wrappingAdd\""),
+            "expected Atomic.wrappingAdd completion: {atomic_comp}"
+        );
+
+        // 3. Stdlib completion includes rtTicks & mlkem768SelfTest
+        let fn_line = line_of("let ticks = rtTicks()");
+        let fn_comp = handle_completion(&doc, fn_line, 19);
+        assert!(
+            fn_comp.contains("\"label\":\"rtTicks\""),
+            "expected rtTicks completion: {fn_comp}"
+        );
+        assert!(
+            fn_comp.contains("\"label\":\"mlkem768SelfTest\""),
+            "expected mlkem768SelfTest completion: {fn_comp}"
+        );
+
+        // 4. Hover docs for rtP99JitterNs and mlkem768SelfTest
+        let p99_line = line_of("let p99 = rtP99JitterNs()");
+        let p99_col = src.lines().nth(p99_line).unwrap().find("rtP99JitterNs").unwrap() + 2;
+        let hover_p99 = handle_hover(&doc, p99_line, p99_col);
+        assert!(
+            hover_p99.contains("Hard Real-Time Scheduler Telemetry"),
+            "expected RT telemetry hover doc: {hover_p99}"
+        );
+        let pqc_line = line_of("let q = mlkem768SelfTest()");
+        let pqc_col = src.lines().nth(pqc_line).unwrap().find("mlkem768SelfTest").unwrap() + 2;
+        let hover_pqc = handle_hover(&doc, pqc_line, pqc_col);
+        assert!(
+            hover_pqc.contains("ML-KEM-768"),
+            "expected FIPS 203 ML-KEM-768 hover doc: {hover_pqc}"
+        );
+
+        // 5. Inlay hints infer : i64 on rtTicks/rtP99JitterNs and : bool on withinOk/mlkem768SelfTest
+        let hints = handle_inlay_hints(&doc);
+        assert!(hints.contains(": i64"), "expected : i64 inlay hint: {hints}");
+        assert!(hints.contains(": bool"), "expected : bool inlay hint: {hints}");
+
+        // 6. CodeLens on task main includes Profile
+        let lenses = handle_code_lens(&doc);
+        assert!(
+            lenses.contains("\"title\":\"Profile\",\"command\":\"mulk.profileFile\""),
+            "expected Profile CodeLens on task main: {lenses}"
+        );
+
+        // 7. Quick Fix for E0407 on import c "..." when unannotated C FFI fails WCET
+        let qf_dir = std::env::temp_dir().join("mulk_lsp_v05_qf_test");
+        let _ = std::fs::create_dir_all(&qf_dir);
+        let hdr_path = qf_dir.join("sensor_bus.h");
+        std::fs::write(&hdr_path, "static inline long long readSample(void) { return 1; }\n")
+            .expect("write temp header");
+        let mlk_path = qf_dir.join("qf.mlk");
+        let e0407_src = "\
+module v05.qf
+
+import c \"sensor_bus.h\"
+
+task tick
+    every: 500.us
+    memory: noHeap
+    allow: [ffi, console]
+{
+    let x = readSample()
+    send x to console
+}";
+        let e0407_uri = format!("file://{}", mlk_path.display());
+        let e0407_doc = build_doc_state(&e0407_uri, e0407_src);
+        let actions = handle_code_actions(&e0407_doc);
+        let _ = std::fs::remove_dir_all(&qf_dir);
+        assert!(
+            actions.contains("@wcet(ns: 1000) "),
+            "expected E0407 @wcet(ns: 1000) quickfix when unannotated import c fails WCET: {actions}"
+        );
+    }
 }
