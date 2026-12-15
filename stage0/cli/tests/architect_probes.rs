@@ -5507,6 +5507,26 @@ task main
                 || stdout.contains(r#""mode":"verified-linked-dry-run""#),
             "unexpected mode in stdout={stdout}"
         );
+        if stdout.contains(r#""mode":"not-linked-dry-run""#) {
+            let live_flash = Command::new(mulk_bin())
+                .current_dir(&dir)
+                .args([
+                    "flash",
+                    &format!("--target={tgt}"),
+                    "--diag=json",
+                    fw_mlk.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            let live_out = String::from_utf8_lossy(&live_flash.stdout);
+            assert!(
+                !live_flash.status.success()
+                    && live_out.contains(r#""ok":false"#)
+                    && live_out.contains(r#""mode":"not-linked-refused""#),
+                "non-dry-run flash without cross-linker must fail closed: status={:?} stdout={live_out}",
+                live_flash.status.code()
+            );
+        }
         // Freestanding cross-target ELF syntax verification for emitted startup C
         let clang_tgt = if tgt == "riscv32" {
             "riscv32-unknown-none-elf"
@@ -6620,7 +6640,17 @@ task main
         );
         let stdout = String::from_utf8_lossy(&run.stdout);
         let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lines, vec!["wasi-live-start", "55", "55", "1", "1", "wasi-live-end"]);
+        assert_eq!(
+            lines,
+            vec![
+                "wasi-live-start",
+                "[console] 55",
+                "[console] 55",
+                "[console] 1",
+                "[console] 1",
+                "wasi-live-end",
+            ]
+        );
     }
 
     // 2. Zero-heap (`-DMULK_NO_HEAP`) NIST FIPS 202 / 203 / 204 ACVP KATs & branchless invariant checks
@@ -7025,9 +7055,10 @@ task control every: 10.ms allow: [console] {
     assert!(!wat.contains("(func $control (export \"control\") (result i32)"), "task control must be void in WAT:\n{wat}");
     assert!(wat.contains("call $wasi_print_i64"), "missing WASI print call in WAT:\n{wat}");
     assert!(
-        wat.contains("(func $_start (export \"_start\")\n    (call $control)"),
+        wat.contains("(func $_start (export \"_start\")") && wat.contains("(call $control)"),
         "_start should call $control instead of $pid:\n{wat}"
     );
+    assert!(wat.contains("wasi_environ_get"), "periodic WASI task must import environ_get for MULK_TICKS:\n{wat}");
     assert!(!wat.contains("(drop (call $pid))"), "invalid 0-arg call to $pid in WAT:\n{wat}");
 
     let wasm_bytes = fs::read(&out_wasm).unwrap();
@@ -7045,20 +7076,35 @@ task control every: 10.ms allow: [console] {
 const fs = require("node:fs");
 const { WASI } = require("node:wasi");
 const bytes = fs.readFileSync(process.argv[1]);
+const ticks = process.argv[2] || "";
 if (!WebAssembly.validate(bytes)) { process.exit(2); }
-const wasi = new WASI({ version: "preview1" });
+const env = ticks ? { A_SHORT: "1", MULK_TICKS_IGNORED: "99", MULK_TICKS: ticks, Z_END: "ok" } : { A_SHORT: "1" };
+const wasi = new WASI({ version: "preview1", env });
 WebAssembly.compile(bytes)
   .then(m => WebAssembly.instantiate(m, wasi.getImportObject()))
   .then(i => { wasi.start(i); });
 "#;
-        let run = Command::new("node")
+        let run1 = Command::new("node")
             .args(["-e", js, out_wasm.to_str().unwrap()])
             .output()
             .unwrap();
-        let r_out = String::from_utf8_lossy(&run.stdout);
-        let r_err = String::from_utf8_lossy(&run.stderr);
-        assert!(run.status.success(), "node WASI execution failed: stderr={r_err}");
-        assert_eq!(r_out, "24\n", "unexpected WASI task output: {r_out}");
+        let r1_out = String::from_utf8_lossy(&run1.stdout);
+        let r1_err = String::from_utf8_lossy(&run1.stderr);
+        assert!(run1.status.success(), "node WASI execution (default 1 tick) failed: stderr={r1_err}");
+        assert_eq!(r1_out, "[console] 24\n", "unexpected WASI default task output: {r1_out}");
+
+        let run3 = Command::new("node")
+            .args(["-e", js, out_wasm.to_str().unwrap(), "3"])
+            .output()
+            .unwrap();
+        let r3_out = String::from_utf8_lossy(&run3.stdout);
+        let r3_err = String::from_utf8_lossy(&run3.stderr);
+        assert!(run3.status.success(), "node WASI execution (MULK_TICKS=3) failed: stderr={r3_err}");
+        assert_eq!(
+            r3_out,
+            "[console] 24\n[console] 24\n[console] 24\n",
+            "unexpected WASI MULK_TICKS=3 task output: {r3_out}"
+        );
     }
 }
 
@@ -7637,6 +7683,149 @@ fn pr78_p135_gpu_mlir_linalg_tiled_ptx_spirv_lowering() {
     assert!(!spv2.contains("%buf_bias"), "unexpected bias binding for pure matmul: {spv2}");
 }
 
+#[test]
+fn pr82_mulkir_ssa_instruction_convergence_across_llvm_wasm_and_c() {
+    let tmp = TempDir::new("pr82_ssa_conv");
+    let root = repo_root();
+    let src = tmp.0.join("ssa_prog.mlk");
+    let mlk_src = r#"module probe.pr79_ssa
+import hal.{console}
+
+func transform(n: i64) -> i64
+    allow: []
+{
+    if n % 2 == 0 {
+        return n * 3
+    } else {
+        return n + 5
+    }
+}
+
+func compute(limit: i64) -> i64
+    allow: []
+{
+    var acc: i64 = 0
+    for i in 0..<limit {
+        if i == 1 {
+            continue
+        }
+        if i == 5 {
+            break
+        }
+        acc = acc + transform(i)
+    }
+    var k: i64 = 2
+    while k > 0 {
+        acc = acc - 1
+        k = k - 1
+    }
+    return acc
+}
+
+task main
+    allow: [console]
+{
+    let res = compute(8)
+    send "SSA_4WAY_OK" to console
+    send res to console
+}
+"#;
+    fs::write(&src, mlk_src).unwrap();
+
+    // 1. C23 Native build + run
+    let c_bin = tmp.0.join("ssa_c23");
+    let b = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "--emit-llvm",
+            "--emit-wasm",
+            src.to_str().unwrap(),
+            "-o",
+            c_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let c_out = Command::new(&c_bin).output().unwrap();
+    assert!(c_out.status.success());
+    let c_stdout = String::from_utf8_lossy(&c_out.stdout).to_string();
+    // i=0:0, i=1:skip, i=2:6, i=3:8, i=4:12, i=5:break => 26; while 2x (-1) => 24
+    assert!(c_stdout.contains("SSA_4WAY_OK"), "c_stdout={c_stdout}");
+    assert!(c_stdout.contains("24"), "c_stdout={c_stdout}");
+
+    // 2. LLVM IR SSA lowered -> compile via clang -x ir -> execute & compare stdout
+    let ll_path = tmp.0.join("ssa_c23.ll");
+    let ll_txt = fs::read_to_string(&ll_path).unwrap();
+    assert!(
+        ll_txt.contains("; MulkIR-SSA v0.3 lowered"),
+        "expected MulkIR-SSA tag in LLVM IR:\n{ll_txt}"
+    );
+    let ll_bin = tmp.0.join("ssa_llvm_bin");
+    let ll_cc = Command::new(test_clang_bin())
+        .args(["-x", "ir", ll_path.to_str().unwrap(), "-o", ll_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ll_cc.status.success(),
+        "clang failed on MulkIR-SSA LLVM IR: {}",
+        String::from_utf8_lossy(&ll_cc.stderr)
+    );
+    let ll_out = Command::new(&ll_bin).output().unwrap();
+    assert!(ll_out.status.success());
+    let ll_stdout = String::from_utf8_lossy(&ll_out.stdout).to_string();
+    assert!(ll_stdout.contains("SSA_4WAY_OK"), "ll_stdout={ll_stdout}");
+    assert!(ll_stdout.contains("[console] 24"), "ll_stdout={ll_stdout}");
+
+    // 3. WASI Preview 3 WAT + live node:wasi execution & compare stdout
+    let wat_txt = fs::read_to_string(tmp.0.join("ssa_c23.wat")).unwrap();
+    assert!(
+        wat_txt.contains(";; MulkIR-SSA v0.3 lowered"),
+        "expected MulkIR-SSA tag in WAT:\n{wat_txt}"
+    );
+    let wasm_path = tmp.0.join("ssa_c23.wasm");
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let runner = tmp.0.join("run_ssa_wasi.mjs");
+        fs::write(
+            &runner,
+            format!(
+                "import fs from 'node:fs'; import {{ WASI }} from 'node:wasi';\n\
+                 const wasi = new WASI({{ version: 'preview1' }});\n\
+                 const mod = await WebAssembly.compile(fs.readFileSync({:?}));\n\
+                 const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n\
+                 wasi.start(inst);\n",
+                wasm_path.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let node_out = Command::new("node").arg(&runner).output().unwrap();
+        assert!(
+            node_out.status.success(),
+            "node:wasi failed: {}",
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let wasm_stdout = String::from_utf8_lossy(&node_out.stdout).to_string();
+        assert!(wasm_stdout.contains("SSA_4WAY_OK"), "wasm_stdout={wasm_stdout}");
+        assert!(wasm_stdout.contains("[console] 24"), "wasm_stdout={wasm_stdout}");
+    }
+
+    // 4. Direct MulkIR-SSA reference evaluator parity
+    let sf = mulk_ast::SourceFile::new(0, "ssa_prog.mlk", mlk_src);
+    let parsed = mulk_parser::parse_tokens(&mulk_lexer::tokenize(&sf).tokens);
+    let ir = mulk_codegen::verify_backend_ir(&parsed.module, &[], None);
+    let ssa = mulk_codegen::lower_and_verify_ssa(&parsed.module, &[], &ir).unwrap();
+    let ssa_stdout = mulk_codegen::eval_ssa_task(&ssa, "main").unwrap();
+    assert_eq!(
+        ssa_stdout,
+        vec!["SSA_4WAY_OK".to_string(), "[console] 24".to_string()]
+    );
+}
+
 /// P0-27: a verified TLS client must check the server's identity (hostname or IP), not only the
 /// certificate chain. Runs fully offline against local `openssl s_server` instances signed by a
 /// throwaway CA. Skips when the host has no `openssl` CLI or no libssl backend.
@@ -7975,6 +8164,40 @@ fn pr80_p141_selfhosted_codegen_typed_c_returns_and_arena_parity() {
         err0.contains("[canBus] simulated jointAngles") && err1.contains("[canBus] simulated jointAngles"),
         "P1-41: simulated-HAL banner missing:\nstage0 stderr={err0}\nselfhosted stderr={err1}"
     );
+
+    // Stage-2 E0308 parity on void / opaque C returns (standalone void statement stays allowed)
+    fs::write(
+        proj.join("extra_c.h"),
+        "typedef struct { int x; } OpaquePr80;\n\
+         static inline void void_proc_pr80(void) {}\n\
+         static inline OpaquePr80* opaque_fn_pr80(void) { return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("void_ok.mlk"),
+        "module pr80_void_ok\nimport c \"extra_c.h\"\ntask main allow: [ffi] {\n    void_proc_pr80()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("bad_void_val.mlk"),
+        "module pr80_bad_void\nimport c \"extra_c.h\"\nimport hal.{console}\ntask main allow: [console, ffi] {\n    send void_proc_pr80() to console\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("bad_opaque_val.mlk"),
+        "module pr80_bad_opaque\nimport c \"extra_c.h\"\ntask main allow: [ffi] {\n    let p = opaque_fn_pr80()\n}\n",
+    )
+    .unwrap();
+    let s1_ok = Command::new(&s1_bin).current_dir(&proj).args(["check", "void_ok.mlk"]).output().unwrap();
+    assert!(s1_ok.status.success(), "stage2 void stmt should pass: {}", String::from_utf8_lossy(&s1_ok.stderr));
+    for bad in ["bad_void_val.mlk", "bad_opaque_val.mlk"] {
+        let chk0 = Command::new(mulk_bin()).current_dir(&proj).args(["check", bad]).output().unwrap();
+        let chk1 = Command::new(&s1_bin).current_dir(&proj).args(["check", bad]).output().unwrap();
+        assert!(!chk0.status.success() && !chk1.status.success(), "{bad} must fail in both compilers");
+        let m0 = format!("{}{}", String::from_utf8_lossy(&chk0.stdout), String::from_utf8_lossy(&chk0.stderr));
+        let m1 = format!("{}{}", String::from_utf8_lossy(&chk1.stdout), String::from_utf8_lossy(&chk1.stderr));
+        assert!(m0.contains("E0308") && m1.contains("E0308"), "{bad} missing E0308:\ns0={m0}\ns1={m1}");
+    }
 }
 
 /// P1-35 (SPIR-V half): `mulk kernel` SPIR-V must be valid SPIR-V 1.5 / Vulkan 1.2+ and compute the right
@@ -8074,5 +8297,321 @@ fn pr81_p135_spirv_vulkan_valid_bounds_guarded_tiled_gemm() {
             String::from_utf8_lossy(&v.stdout),
             String::from_utf8_lossy(&v.stderr)
         );
+    }
+}
+
+#[test]
+fn pr83_p144_pq_bytes_csprng_and_secret_taint() {
+    let tmp = TempDir::new("pr83_pq_bytes");
+    let root = repo_root();
+
+    // 1. Live OS-CSPRNG Bytes-based ML-KEM-768 + ML-DSA-65 roundtrip & tamper rejection
+    let ok_src = tmp.0.join("pq_bytes_ok.mlk");
+    fs::write(
+        &ok_src,
+        r#"module probe.pq_bytes_ok
+import hal.{console}
+import std.crypto.pq.{
+    mlkem768KeyGen, mlkem768Encaps, mlkem768Decaps,
+    mldsa65KeyGen, mldsa65Sign, mldsa65Verify, pqBytesCtEq
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let kp1 = mlkem768KeyGen()
+    let kp2 = mlkem768KeyGen()
+    assert(kp1.publicKey.len() == 1184)
+    assert(kp2.publicKey.len() == 1184)
+    assert(!pqBytesCtEq(kp1.publicKey, kp2.publicKey))
+
+    let enc = mlkem768Encaps(kp1.publicKey)
+    assert(enc.ciphertext.len() == 1088)
+    let ssDec = mlkem768Decaps(kp1.secretKey, enc.ciphertext)
+    assert(pqBytesCtEq(enc.sharedSecret, ssDec))
+
+    let badCt = enc.ciphertext.slice(0, 1088)
+    let b0 = badCt.get(0)
+    let _set = badCt.set(0, (b0 + 1) % 256)
+    let ssBad = mlkem768Decaps(kp1.secretKey, badCt)
+    assert(!pqBytesCtEq(enc.sharedSecret, ssBad))
+
+    let ds = mldsa65KeyGen()
+    assert(ds.publicKey.len() == 1952)
+    var msg = Bytes.new()
+    let _m1 = msg.addStr("mulk-fips204-production-bytes")
+    let sig = mldsa65Sign(ds.secretKey, msg)
+    assert(sig.len() == 3309)
+    assert(mldsa65Verify(ds.publicKey, msg, sig))
+
+    var badMsg = Bytes.new()
+    let _m2 = badMsg.addStr("mulk-fips204-tampered-bytes!!")
+    assert(!mldsa65Verify(ds.publicKey, badMsg, sig))
+
+    let badSig = sig.slice(0, 3309)
+    let s0 = badSig.get(10)
+    let _s = badSig.set(10, (s0 + 1) % 256)
+    assert(!mldsa65Verify(ds.publicKey, msg, badSig))
+
+    send "PQ_BYTES_OK" to console
+}
+"#,
+    )
+    .unwrap();
+    let exe = tmp.0.join("pq_bytes_ok");
+    let build = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", "--release", ok_src.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "P1-44 PQ Bytes build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&exe).output().unwrap();
+    assert!(
+        run.status.success(),
+        "P1-44 PQ Bytes runtime failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("PQ_BYTES_OK"));
+
+    // 2. Compile-time E0510 enforcement: secretKey, sharedSecret, and decapsulated output stay secret
+    let leak_src = tmp.0.join("pq_bytes_leak.mlk");
+    fs::write(
+        &leak_src,
+        r#"module probe.pq_bytes_leak
+import hal.{console}
+import std.crypto.pq.{mlkem768KeyGen, mlkem768Encaps, mlkem768Decaps}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let kp = mlkem768KeyGen()
+    let enc = mlkem768Encaps(kp.publicKey)
+    let ss = mlkem768Decaps(kp.secretKey, enc.ciphertext)
+    send kp.secretKey.len() to console
+    send enc.sharedSecret.get(0) to console
+    send ss.len() to console
+}
+"#,
+    )
+    .unwrap();
+    let chk = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["check", leak_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!chk.status.success(), "expected E0510 failure on PQ secret leaks");
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    assert!(
+        combined.matches("E0510").count() >= 3,
+        "expected >= 3 E0510 errors for secretKey/sharedSecret/decaps leaks, got:\n{combined}"
+    );
+}
+
+#[test]
+fn pr84_mulkir_ssa_phase2_switch_and_c23_convergence() {
+    let tmp = TempDir::new("pr84_ssa_switch");
+    let root = repo_root();
+    let src = tmp.0.join("ssa_switch.mlk");
+    let mlk_src = r#"module probe.pr84_ssa_switch
+import hal.{console}
+
+enum OpMode {
+    Idle,
+    Ramp,
+    Boost,
+    Safe,
+}
+
+func weight(mode: OpMode, step: i64) -> i64
+    allow: []
+{
+    return match mode {
+        .Idle => 1,
+        OpMode.Ramp => step * 2,
+        .Boost => step * 5,
+        _ => 0,
+    }
+}
+
+func runCycle(limit: i64) -> i64
+    allow: []
+{
+    var total: i64 = 0
+    for i in 0..<limit {
+        if i == 1 {
+            continue
+        }
+        if i == 5 {
+            break
+        }
+        var m: OpMode = OpMode.Safe
+        if i == 0 {
+            m = OpMode.Idle
+        } else {
+            if i == 2 {
+                m = OpMode.Ramp
+            } else {
+                if i == 3 {
+                    m = OpMode.Boost
+                } else {
+                    m = OpMode.Safe
+                }
+            }
+        }
+        total = total + weight(m, i)
+    }
+    // i=0: Idle -> 1
+    // i=1: continue
+    // i=2: Ramp(2) -> 4
+    // i=3: Boost(3) -> 15
+    // i=4: Safe -> 0
+    // i=5: break
+    // sum = 20
+    return total
+}
+
+task main
+    allow: [console]
+{
+    let total = runCycle(8)
+    send "SSA_5WAY_OK" to console
+    send total to console
+}
+"#;
+    fs::write(&src, mlk_src).unwrap();
+
+    // 1. AST C23 native build + LLVM + Wasm artifacts
+    let ast_bin = tmp.0.join("ssa_ast_c23");
+    let b = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "build",
+            "--emit-llvm",
+            "--emit-wasm",
+            src.to_str().unwrap(),
+            "-o",
+            ast_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        b.status.success(),
+        "build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let ast_out = Command::new(&ast_bin).output().unwrap();
+    assert!(ast_out.status.success());
+    let ast_stdout = String::from_utf8_lossy(&ast_out.stdout).to_string();
+    assert!(ast_stdout.contains("SSA_5WAY_OK"), "ast_stdout={ast_stdout}");
+    assert!(ast_stdout.contains("20"), "ast_stdout={ast_stdout}");
+
+    // 2. Lower MulkIR-SSA once and check SsaTerm::Switch + reference evaluator + emit_c23_from_ssa
+    let sf = mulk_ast::SourceFile::new(0, "ssa_switch.mlk", mlk_src);
+    let parsed = mulk_parser::parse_tokens(&mulk_lexer::tokenize(&sf).tokens);
+    let ir = mulk_codegen::verify_backend_ir(&parsed.module, &[], None);
+    let ssa = mulk_codegen::lower_and_verify_ssa(&parsed.module, &[], &ir).unwrap();
+    let has_switch = ssa.funcs.iter().chain(ssa.tasks.iter()).any(|(_, f)| {
+        f.blocks
+            .iter()
+            .any(|bb| matches!(bb.term, mulk_codegen::SsaTerm::Switch { .. }))
+    });
+    assert!(has_switch, "expected SsaTerm::Switch in lowered SSA:\n{ssa:#?}");
+
+    let ssa_stdout = mulk_codegen::eval_ssa_task(&ssa, "main").unwrap();
+    assert_eq!(
+        ssa_stdout,
+        vec!["SSA_5WAY_OK".to_string(), "[console] 20".to_string()]
+    );
+
+    let ssa_c_src = mulk_codegen::emit_c23_from_ssa(&ssa);
+    let ssa_c_path = tmp.0.join("ssa_from_ir.c");
+    let ssa_c_bin = tmp.0.join("ssa_from_ir_bin");
+    fs::write(&ssa_c_path, &ssa_c_src).unwrap();
+    let ssa_cc = Command::new(test_clang_bin())
+        .args([
+            "-std=c17",
+            "-fwrapv",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            ssa_c_path.to_str().unwrap(),
+            "-o",
+            ssa_c_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ssa_cc.status.success(),
+        "clang failed on emit_c23_from_ssa:\n{}\n--- C ---\n{}",
+        String::from_utf8_lossy(&ssa_cc.stderr),
+        ssa_c_src
+    );
+    let ssa_c_out = Command::new(&ssa_c_bin).output().unwrap();
+    assert!(ssa_c_out.status.success());
+    let ssa_c_stdout = String::from_utf8_lossy(&ssa_c_out.stdout).to_string();
+    assert!(ssa_c_stdout.contains("SSA_5WAY_OK"), "ssa_c_stdout={ssa_c_stdout}");
+    assert!(ssa_c_stdout.contains("[console] 20"), "ssa_c_stdout={ssa_c_stdout}");
+
+    // 3. LLVM IR SSA lowered (with switch i64) -> clang -x ir -> run
+    let ll_path = tmp.0.join("ssa_ast_c23.ll");
+    let ll_txt = fs::read_to_string(&ll_path).unwrap();
+    assert!(ll_txt.contains("; MulkIR-SSA v0.3 lowered"), "ll_txt={ll_txt}");
+    assert!(ll_txt.contains("switch i64 "), "expected switch i64 in LLVM IR:\n{ll_txt}");
+    let ll_bin = tmp.0.join("ssa_llvm_bin");
+    let ll_cc = Command::new(test_clang_bin())
+        .args(["-Wno-override-module", "-x", "ir", ll_path.to_str().unwrap(), "-o", ll_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ll_cc.status.success(),
+        "clang failed on MulkIR-SSA LLVM IR: {}",
+        String::from_utf8_lossy(&ll_cc.stderr)
+    );
+    let ll_out = Command::new(&ll_bin).output().unwrap();
+    assert!(ll_out.status.success());
+    let ll_stdout = String::from_utf8_lossy(&ll_out.stdout).to_string();
+    assert!(ll_stdout.contains("SSA_5WAY_OK"), "ll_stdout={ll_stdout}");
+    assert!(ll_stdout.contains("[console] 20"), "ll_stdout={ll_stdout}");
+
+    // 4. WASI WAT + Wasm binary via node:wasi
+    let wat_txt = fs::read_to_string(tmp.0.join("ssa_ast_c23.wat")).unwrap();
+    assert!(wat_txt.contains(";; MulkIR-SSA v0.3 lowered"), "wat_txt={wat_txt}");
+    let wasm_path = tmp.0.join("ssa_ast_c23.wasm");
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let runner = tmp.0.join("run_ssa_switch_wasi.mjs");
+        fs::write(
+            &runner,
+            format!(
+                "import fs from 'node:fs'; import {{ WASI }} from 'node:wasi';\n\
+                 const wasi = new WASI({{ version: 'preview1' }});\n\
+                 const mod = await WebAssembly.compile(fs.readFileSync({:?}));\n\
+                 const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n\
+                 wasi.start(inst);\n",
+                wasm_path.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let node_out = Command::new("node").arg(&runner).output().unwrap();
+        assert!(
+            node_out.status.success(),
+            "node:wasi failed: {}",
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let wasm_stdout = String::from_utf8_lossy(&node_out.stdout).to_string();
+        assert!(wasm_stdout.contains("SSA_5WAY_OK"), "wasm_stdout={wasm_stdout}");
+        assert!(wasm_stdout.contains("[console] 20"), "wasm_stdout={wasm_stdout}");
     }
 }

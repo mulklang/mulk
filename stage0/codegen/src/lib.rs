@@ -5,6 +5,7 @@ pub mod mlir;
 pub mod native_obj;
 pub mod ptx;
 pub mod spirv;
+pub mod ssa;
 pub mod wasm;
 
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,10 @@ pub use mlir::emit_mlir;
 pub use native_obj::{emit_native_object, emit_standalone_elf64};
 pub use ptx::emit_ptx;
 pub use spirv::emit_spirv;
+pub use ssa::{
+    eval_ssa_task, format_ssa_module, lower_and_verify_ssa, SsaBinOp, SsaBlock, SsaFunction,
+    SsaInstr, SsaModule, SsaReg, SsaTerm, SsaType, SsaUnaryOp,
+};
 pub use wasm::{emit_wasm_wasip3, emit_wat_wasip3, validate_wasm_module};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -236,11 +241,13 @@ fn scan_fallback_c_protos(
             roots.push(par.to_path_buf());
         }
     }
+    let mut typedefs: HashMap<String, CProtoRetType> = HashMap::new();
     fn scan_file(
         p: &std::path::Path,
         roots: &[std::path::PathBuf],
         depth: usize,
         visited: &mut HashSet<std::path::PathBuf>,
+        typedefs: &mut HashMap<String, CProtoRetType>,
         out: &mut HashMap<String, CType>,
     ) {
         if depth > 16 {
@@ -257,19 +264,19 @@ fn scan_fallback_c_protos(
             for inc in extract_local_c_includes(&src) {
                 let c1 = parent.join(&inc);
                 if c1.is_file() {
-                    scan_file(&c1, roots, depth + 1, visited, out);
+                    scan_file(&c1, roots, depth + 1, visited, typedefs, out);
                 } else {
                     for r in roots {
                         let c2 = r.join(&inc);
                         if c2.is_file() {
-                            scan_file(&c2, roots, depth + 1, visited, out);
+                            scan_file(&c2, roots, depth + 1, visited, typedefs, out);
                             break;
                         }
                     }
                 }
             }
         }
-        for (name, rty_opt) in extract_c_header_prototypes(&src) {
+        for (name, rty_opt) in extract_c_header_prototypes_with_typedefs(&src, typedefs) {
             if let Some(rty) = rty_opt {
                 out.entry(name).or_insert_with(|| map_c_proto_ret(rty));
             }
@@ -282,13 +289,13 @@ fn scan_fallback_c_protos(
             };
             let p = std::path::Path::new(hdr);
             if p.is_file() {
-                scan_file(p, &roots, 0, &mut visited, &mut out);
+                scan_file(p, &roots, 0, &mut visited, &mut typedefs, &mut out);
                 continue;
             }
             for r in &roots {
                 let cand = r.join(hdr);
                 if cand.is_file() {
-                    scan_file(&cand, &roots, 0, &mut visited, &mut out);
+                    scan_file(&cand, &roots, 0, &mut visited, &mut typedefs, &mut out);
                     break;
                 }
             }
@@ -380,6 +387,332 @@ pub fn emit_c23_program_with_options(
         g.out = g.out.replacen("/* __MULK_FN_THUNKS__ */\n", &fn_thunks, 1);
     }
     g.out
+}
+
+fn ssa_c_type(ty: SsaType) -> &'static str {
+    match ty {
+        SsaType::I64 => "int64_t",
+        SsaType::F64 => "double",
+        SsaType::Bool => "bool",
+        SsaType::Str => "const char*",
+        SsaType::Void => "void",
+    }
+}
+
+fn emit_ssa_c23_fn_body(func: &SsaFunction, ssa: &SsaModule, out: &mut String) {
+    use std::fmt::Write as _;
+    for (slot, (_, sty)) in func.locals.iter().enumerate() {
+        if slot >= func.params.len() {
+            let ct = ssa_c_type(*sty);
+            let init = match sty {
+                SsaType::F64 => "0.0",
+                SsaType::Bool => "false",
+                SsaType::Str => "\"\"",
+                _ => "0",
+            };
+            let _ = writeln!(out, "    {ct} ssa_slot_{slot} = {init};");
+        }
+    }
+    let mut reg_tys: HashMap<SsaReg, SsaType> = HashMap::new();
+    for bb in &func.blocks {
+        for ins in &bb.instrs {
+            match ins {
+                SsaInstr::ConstInt { dst, .. } => {
+                    reg_tys.insert(*dst, SsaType::I64);
+                }
+                SsaInstr::ConstFloat { dst, .. } | SsaInstr::IntToFloat { dst, .. } => {
+                    reg_tys.insert(*dst, SsaType::F64);
+                }
+                SsaInstr::ConstBool { dst, .. } => {
+                    reg_tys.insert(*dst, SsaType::Bool);
+                }
+                SsaInstr::ConstStr { dst, .. } => {
+                    reg_tys.insert(*dst, SsaType::Str);
+                }
+                SsaInstr::LoadLocal { dst, ty, .. } => {
+                    reg_tys.insert(*dst, *ty);
+                }
+                SsaInstr::BinOp { dst, op, ty, .. } => {
+                    let rt = if matches!(
+                        op,
+                        SsaBinOp::Eq
+                            | SsaBinOp::Ne
+                            | SsaBinOp::Lt
+                            | SsaBinOp::Le
+                            | SsaBinOp::Gt
+                            | SsaBinOp::Ge
+                            | SsaBinOp::And
+                            | SsaBinOp::Or
+                    ) {
+                        SsaType::Bool
+                    } else {
+                        *ty
+                    };
+                    reg_tys.insert(*dst, rt);
+                }
+                SsaInstr::UnaryOp { dst, ty, .. } => {
+                    reg_tys.insert(*dst, *ty);
+                }
+                SsaInstr::Call {
+                    dst: Some(d),
+                    ret_ty,
+                    ..
+                } => {
+                    reg_tys.insert(*d, *ret_ty);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut reg_ids: Vec<SsaReg> = reg_tys.keys().copied().collect();
+    reg_ids.sort_unstable();
+    for r in reg_ids {
+        let ct = ssa_c_type(reg_tys[&r]);
+        let _ = writeln!(out, "    {ct} ssa_r{r} = ({ct})0;");
+    }
+
+    let slot_expr = |slot: u32| -> String {
+        if (slot as usize) < func.params.len() {
+            format!("ssa_arg_{slot}")
+        } else {
+            format!("ssa_slot_{slot}")
+        }
+    };
+
+    let mut used_labels: HashSet<usize> = HashSet::new();
+    for bb in &func.blocks {
+        match &bb.term {
+            SsaTerm::Jump { target } => {
+                used_labels.insert(*target);
+            }
+            SsaTerm::Branch {
+                then_bb, else_bb, ..
+            } => {
+                used_labels.insert(*then_bb);
+                used_labels.insert(*else_bb);
+            }
+            SsaTerm::Switch {
+                cases, default_bb, ..
+            } => {
+                for (_, tgt) in cases {
+                    used_labels.insert(*tgt);
+                }
+                used_labels.insert(*default_bb);
+            }
+            SsaTerm::Return { .. } | SsaTerm::Unreachable => {}
+        }
+    }
+
+    for bb in &func.blocks {
+        if used_labels.contains(&bb.id) {
+            let _ = writeln!(out, "bb_{}:;", bb.id);
+        }
+        for ins in &bb.instrs {
+            match ins {
+                SsaInstr::ConstInt { dst, val } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = (int64_t){val}LL;");
+                }
+                SsaInstr::ConstFloat { dst, val } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = (double){val:.17};");
+                }
+                SsaInstr::ConstBool { dst, val } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = {};", if *val { "true" } else { "false" });
+                }
+                SsaInstr::ConstStr { dst, val } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = {:?};", val);
+                }
+                SsaInstr::IntToFloat { dst, src } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = (double)ssa_r{src};");
+                }
+                SsaInstr::LoadLocal { dst, slot, .. } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = {};", slot_expr(*slot));
+                }
+                SsaInstr::StoreLocal { slot, val, .. } => {
+                    let _ = writeln!(out, "    {} = ssa_r{val};", slot_expr(*slot));
+                }
+                SsaInstr::BinOp {
+                    dst, op, lhs, rhs, ty,
+                } => {
+                    let line = match (op, ty) {
+                        (SsaBinOp::Add, SsaType::I64) => format!("mulk_ssa_add(ssa_r{lhs}, ssa_r{rhs})"),
+                        (SsaBinOp::Sub, SsaType::I64) => format!("mulk_ssa_sub(ssa_r{lhs}, ssa_r{rhs})"),
+                        (SsaBinOp::Mul, SsaType::I64) => format!("mulk_ssa_mul(ssa_r{lhs}, ssa_r{rhs})"),
+                        (SsaBinOp::Div, SsaType::I64) => format!("mulk_ssa_div(ssa_r{lhs}, ssa_r{rhs})"),
+                        (SsaBinOp::Mod, SsaType::I64) => format!("mulk_ssa_mod(ssa_r{lhs}, ssa_r{rhs})"),
+                        (SsaBinOp::Add, _) => format!("(ssa_r{lhs} + ssa_r{rhs})"),
+                        (SsaBinOp::Sub, _) => format!("(ssa_r{lhs} - ssa_r{rhs})"),
+                        (SsaBinOp::Mul, _) => format!("(ssa_r{lhs} * ssa_r{rhs})"),
+                        (SsaBinOp::Div, _) => format!("mulk_ssa_fdiv(ssa_r{lhs}, ssa_r{rhs})"),
+                        (SsaBinOp::Mod, _) => "0".to_string(),
+                        (SsaBinOp::Eq, _) => format!("(ssa_r{lhs} == ssa_r{rhs})"),
+                        (SsaBinOp::Ne, _) => format!("(ssa_r{lhs} != ssa_r{rhs})"),
+                        (SsaBinOp::Lt, _) => format!("(ssa_r{lhs} < ssa_r{rhs})"),
+                        (SsaBinOp::Le, _) => format!("(ssa_r{lhs} <= ssa_r{rhs})"),
+                        (SsaBinOp::Gt, _) => format!("(ssa_r{lhs} > ssa_r{rhs})"),
+                        (SsaBinOp::Ge, _) => format!("(ssa_r{lhs} >= ssa_r{rhs})"),
+                        (SsaBinOp::And, _) => format!("((ssa_r{lhs} != 0) && (ssa_r{rhs} != 0))"),
+                        (SsaBinOp::Or, _) => format!("((ssa_r{lhs} != 0) || (ssa_r{rhs} != 0))"),
+                    };
+                    let _ = writeln!(out, "    ssa_r{dst} = {line};");
+                }
+                SsaInstr::UnaryOp { dst, op, src, ty } => {
+                    let expr = match (op, ty) {
+                        (SsaUnaryOp::Neg, SsaType::I64) => format!("mulk_ssa_neg(ssa_r{src})"),
+                        (SsaUnaryOp::Neg, _) => format!("(-ssa_r{src})"),
+                        (SsaUnaryOp::Not, _) => format!("(!ssa_r{src})"),
+                    };
+                    let _ = writeln!(out, "    ssa_r{dst} = {expr};");
+                }
+                SsaInstr::Call {
+                    dst, callee, args, ..
+                } => {
+                    let param_tys = ssa.func(callee).map(|f| f.params.clone());
+                    let arg_s: Vec<String> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, r)| {
+                            if let Some(ref ps) = param_tys {
+                                if let Some((_, pt)) = ps.get(idx) {
+                                    return format!("({})ssa_r{r}", ssa_c_type(*pt));
+                                }
+                            }
+                            format!("ssa_r{r}")
+                        })
+                        .collect();
+                    if let Some(d) = dst {
+                        let _ = writeln!(out, "    ssa_r{d} = mulk_ssa_fn_{callee}({});", arg_s.join(", "));
+                    } else {
+                        let _ = writeln!(out, "    mulk_ssa_fn_{callee}({});", arg_s.join(", "));
+                    }
+                }
+                SsaInstr::SendConsole { val, ty } => match ty {
+                    SsaType::Str => {
+                        let _ = writeln!(out, "    printf(\"%s\\n\", ssa_r{val} ? ssa_r{val} : \"\");");
+                    }
+                    SsaType::Bool => {
+                        let _ = writeln!(out, "    printf(\"[console] %s\\n\", ssa_r{val} ? \"true\" : \"false\");");
+                    }
+                    SsaType::F64 => {
+                        let _ = writeln!(out, "    printf(\"[console] %.3f\\n\", (double)ssa_r{val});");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "    printf(\"[console] %lld\\n\", (long long)ssa_r{val});");
+                    }
+                },
+            }
+        }
+        match &bb.term {
+            SsaTerm::Jump { target } => {
+                let _ = writeln!(out, "    goto bb_{target};");
+            }
+            SsaTerm::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let _ = writeln!(out, "    if (ssa_r{cond}) goto bb_{then_bb}; else goto bb_{else_bb};");
+            }
+            SsaTerm::Switch {
+                scrutinee,
+                cases,
+                default_bb,
+            } => {
+                let _ = writeln!(out, "    switch ((int64_t)ssa_r{scrutinee}) {{");
+                for (val, tgt) in cases {
+                    let _ = writeln!(out, "        case {val}LL: goto bb_{tgt};");
+                }
+                let _ = writeln!(out, "        default: goto bb_{default_bb};");
+                out.push_str("    }\n");
+            }
+            SsaTerm::Return { val: Some(r) } => {
+                let ct = ssa_c_type(func.ret_ty);
+                if func.ret_ty == SsaType::Void {
+                    out.push_str("    return;\n");
+                } else {
+                    let _ = writeln!(out, "    return ({ct})ssa_r{r};");
+                }
+            }
+            SsaTerm::Return { val: None } => {
+                if func.ret_ty == SsaType::Void {
+                    out.push_str("    return;\n");
+                } else {
+                    let _ = writeln!(out, "    return ({})0;", ssa_c_type(func.ret_ty));
+                }
+            }
+            SsaTerm::Unreachable => {
+                out.push_str("    abort();\n");
+            }
+        }
+    }
+}
+
+/// Lowers a verified `MulkIR v0.3` `SsaModule` directly into standalone `-std=c17 -Wall -Wextra -Werror` C23 source.
+pub fn emit_c23_from_ssa(ssa: &SsaModule) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "// Generated directly from MulkIR-SSA v0.3\n\
+         #include <stdint.h>\n\
+         #include <stdbool.h>\n\
+         #include <stdio.h>\n\
+         #include <stdlib.h>\n\n\
+         #if defined(__GNUC__) || defined(__clang__)\n\
+         #define MULK_SSA_UNUSED __attribute__((unused))\n\
+         #else\n\
+         #define MULK_SSA_UNUSED\n\
+         #endif\n\
+         MULK_SSA_UNUSED static inline int64_t mulk_ssa_add(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_add_overflow(a, b, &r)) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return r; }\n\
+         MULK_SSA_UNUSED static inline int64_t mulk_ssa_sub(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_sub_overflow(a, b, &r)) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return r; }\n\
+         MULK_SSA_UNUSED static inline int64_t mulk_ssa_mul(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return r; }\n\
+         MULK_SSA_UNUSED static inline int64_t mulk_ssa_neg(int64_t a) { if (a == INT64_MIN) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return -a; }\n\
+         MULK_SSA_UNUSED static inline int64_t mulk_ssa_div(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) { fprintf(stderr, \"panic: div\\n\"); abort(); } return a / b; }\n\
+         MULK_SSA_UNUSED static inline int64_t mulk_ssa_mod(int64_t a, int64_t b) { if (b == 0) { fprintf(stderr, \"panic: div0\\n\"); abort(); } return (a == INT64_MIN && b == -1) ? 0 : (a % b); }\n\
+         MULK_SSA_UNUSED static inline double mulk_ssa_fdiv(double a, double b) { if (b == 0.0) { fprintf(stderr, \"panic: div0\\n\"); abort(); } return a / b; }\n\n",
+    );
+    let mut fn_names: Vec<&String> = ssa.funcs.keys().collect();
+    fn_names.sort();
+    for name in &fn_names {
+        let f = &ssa.funcs[*name];
+        let rt = ssa_c_type(f.ret_ty);
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (_, t))| format!("{} ssa_arg_{i}", ssa_c_type(*t)))
+            .collect();
+        let plist = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+        let _ = writeln!(out, "static {rt} mulk_ssa_fn_{name}({plist});");
+    }
+    out.push('\n');
+    for name in &fn_names {
+        let f = &ssa.funcs[*name];
+        let rt = ssa_c_type(f.ret_ty);
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (_, t))| format!("{} ssa_arg_{i}", ssa_c_type(*t)))
+            .collect();
+        let plist = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+        let _ = writeln!(out, "static {rt} mulk_ssa_fn_{name}({plist}) {{");
+        emit_ssa_c23_fn_body(f, ssa, &mut out);
+        out.push_str("}\n\n");
+    }
+    let mut task_names: Vec<&String> = ssa.tasks.keys().collect();
+    task_names.sort();
+    for name in &task_names {
+        let t = &ssa.tasks[*name];
+        let _ = writeln!(out, "static void mulk_ssa_task_{name}(void) {{");
+        emit_ssa_c23_fn_body(t, ssa, &mut out);
+        out.push_str("}\n\n");
+    }
+    out.push_str("int main(void) {\n");
+    if ssa.tasks.contains_key("main") {
+        out.push_str("    mulk_ssa_task_main();\n");
+    } else if let Some(first) = task_names.first() {
+        let _ = writeln!(out, "    mulk_ssa_task_{first}();");
+    }
+    out.push_str("    return 0;\n}\n");
+    out
 }
 
 /// Generates a CycloneDX 1.5 SBOM JSON document for `--release` builds.
@@ -5467,7 +5800,8 @@ MULK_UNUSED static const int64_t env = 0;
                     "remaining" | "reset" | "raceWinner" | "superviseRestarts"
                     | "rtOverruns" | "rtLastJitterNs" | "rtTicks" | "rtP99JitterNs"
                     | "rtElapsedNs" => CType::I64,
-                    "transform" | "toKelvin" | "toCelsius" | "jointAngles" | "limit" => CType::F64,
+                    "transform" if !self.func_ret_types.contains_key("transform") => CType::F64,
+                    "toKelvin" | "toCelsius" | "jointAngles" | "limit" => CType::F64,
                     "ctSelect" => CType::I64,
                     "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint"
                     | "muidNew" | "muidNewTyped" | "muidNewFor" | "muidNewUuidV7"
@@ -6251,7 +6585,10 @@ MULK_UNUSED static const int64_t env = 0;
                             self.emit_expr(&args[2].value)
                         );
                     }
-                    if fn_name == "transform" && !args.is_empty() {
+                    if fn_name == "transform"
+                        && !args.is_empty()
+                        && !self.func_ret_types.contains_key("transform")
+                    {
                         return self.emit_expr(&args[0].value);
                     }
                     if fn_name == "toJsonSchema" && args.len() == 1 {
@@ -7600,7 +7937,10 @@ impl CGen {
             }
             CType::Bytes => {
                 self.pre_rec_typedef_buf.push_str(
-                    "typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;\n",
+                    "#ifndef MULK_BYTES_DEFINED\n\
+                     #define MULK_BYTES_DEFINED 1\n\
+                     typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;\n\
+                     #endif\n",
                 );
                 self.fn_typedef_buf.push_str(
                     "MULK_UNUSED static inline MulkBytes mulk_bytes_new(void) { return (MulkBytes){ NULL, 0, 0 }; }\n\
@@ -9253,6 +9593,7 @@ mod tests {
         assert!(ptx.contains("bar.sync"));
         assert!(ptx.contains("param_bias"));
         assert!(ptx.contains("mov.u32\t%r3, 16;"));
+        assert!(ptx.contains("mad.lo.s32\t%r8, %r4, %r2, %r5;"));
     }
 
     #[test]
@@ -9573,5 +9914,99 @@ mod tests {
         let bad_m = parse_tokens(&tokenize(&bad_sf).tokens).module;
         let bad_ir = lower_to_mulk_ir(&bad_m, &[], None);
         assert!(verify_mulk_ir(&bad_ir, &bad_m, &[]).is_err());
+    }
+
+    #[test]
+    fn mulkir_v03_ssa_lowers_verifies_evaluates_and_drives_llvm_and_wasm() {
+        let src = r#"
+        module ssa_convergence_demo
+        import hal.{console}
+
+        enum OpMode {
+            Boost
+            Hold
+            Invert
+        }
+
+        func stepScore(m: OpMode, n: i64) -> i64
+            allow: []
+        {
+            return match m {
+                .Boost => n * 2
+                .Hold => n
+                .Invert => -n
+            }
+        }
+
+        func accum(limit: i64) -> i64
+            allow: []
+        {
+            var sum: i64 = 0
+            for i in 0..<limit {
+                if i == 2 {
+                    continue
+                }
+                if i == 6 {
+                    break
+                }
+                sum = sum + stepScore(OpMode.Boost, i)
+            }
+            sum = sum - stepScore(OpMode.Hold, 3)
+            var j: i64 = 3
+            while j > 0 {
+                sum = sum - 1
+                j = j - 1
+            }
+            return -sum
+        }
+
+        task main
+            allow: [console]
+        {
+            let v = accum(10)
+            send "SSA_OK" to console
+            send v to console
+        }
+        "#;
+        let sf = SourceFile::new(0, "ssa_convergence_demo.mlk", src);
+        let m = parse_tokens(&tokenize(&sf).tokens).module;
+        let ir = verify_backend_ir(&m, &[], None);
+        let ssa = lower_and_verify_ssa(&m, &[], &ir).expect("SSA lowering failed");
+
+        let ssa_txt = format_ssa_module(&ssa);
+        assert!(ssa_txt.contains("; MulkIR-SSA v0.3"), "{ssa_txt}");
+        assert!(ssa_txt.contains("ssa.func @stepScore"), "{ssa_txt}");
+        assert!(ssa_txt.contains("switch %r"), "{ssa_txt}");
+        assert!(ssa_txt.contains("ssa.func @accum"), "{ssa_txt}");
+        assert!(ssa_txt.contains("ssa.task @main"), "{ssa_txt}");
+        assert!(ssa_txt.contains("br.cond"), "{ssa_txt}");
+
+        let eval_out = eval_ssa_task(&ssa, "main").expect("SSA eval failed");
+        // i=0:0, i=1:2, i=2:skip, i=3:6, i=4:8, i=5:10, i=6:break -> 26; -Hold(3)=23; while 3x(-1)=20; neg=-20
+        assert_eq!(eval_out, vec!["SSA_OK".to_string(), "[console] -20".to_string()]);
+
+        let ll = emit_llvm_ir(&m, &[], None);
+        assert!(ll.contains("; MulkIR-SSA v0.3 lowered"), "{ll}");
+        assert!(ll.contains("define i64 @accum(i64 %arg_0)"), "{ll}");
+        assert!(ll.contains("switch i64 "), "{ll}");
+
+        let ssa_c23 = emit_c23_from_ssa(&ssa);
+        assert!(ssa_c23.contains("switch ((int64_t)ssa_r"), "{ssa_c23}");
+        assert!(ssa_c23.contains("mulk_ssa_task_main"), "{ssa_c23}");
+
+        let wat = emit_wat_wasip3(&m);
+        assert!(wat.contains(";; MulkIR-SSA v0.3 lowered"), "{wat}");
+        let wasm = emit_wasm_wasip3(&m);
+        assert!(validate_wasm_module(&wasm).is_ok());
+
+        // Negative SSA verifier gate: reject duplicate reg def / undefined reg
+        let mut bad_ssa = ssa.clone();
+        let bad_f = bad_ssa.funcs.get_mut("stepScore").unwrap();
+        bad_f.blocks[0].instrs.push(SsaInstr::LoadLocal {
+            dst: 0,
+            slot: 99,
+            ty: SsaType::I64,
+        });
+        assert!(crate::ssa::verify_ssa_module(&bad_ssa, &ir.funcs).is_err());
     }
 }

@@ -322,6 +322,7 @@ fn collect_c_protos_recursive(
     search_roots: &[PathBuf],
     depth: usize,
     visited_paths: &mut HashSet<PathBuf>,
+    typedefs: &mut HashMap<String, CProtoRetType>,
     out: &mut Vec<(String, Option<CProtoRetType>)>,
 ) {
     if depth > 16 {
@@ -337,10 +338,19 @@ fn collect_c_protos_recursive(
     let parent_dir = header_path.parent().map(Path::to_path_buf);
     for inc in mulk_ast::extract_local_c_includes(&src) {
         if let Some((inc_path, _)) = resolve_c_header_path(parent_dir.as_ref(), search_roots, &inc) {
-            collect_c_protos_recursive(&inc_path, search_roots, depth + 1, visited_paths, out);
+            collect_c_protos_recursive(
+                &inc_path,
+                search_roots,
+                depth + 1,
+                visited_paths,
+                typedefs,
+                out,
+            );
         }
     }
-    out.extend(mulk_ast::extract_c_header_prototypes(&src));
+    out.extend(mulk_ast::extract_c_header_prototypes_with_typedefs(
+        &src, typedefs,
+    ));
 }
 
 fn extract_c_header_wcet_ns(header_src: &str) -> Option<u64> {
@@ -445,7 +455,15 @@ pub fn collect_c_header_info_for_modules(
                     };
                     let mut protos = Vec::new();
                     let mut visited = HashSet::new();
-                    collect_c_protos_recursive(&p, search_roots, 0, &mut visited, &mut protos);
+                    let mut typedefs = HashMap::new();
+                    collect_c_protos_recursive(
+                        &p,
+                        search_roots,
+                        0,
+                        &mut visited,
+                        &mut typedefs,
+                        &mut protos,
+                    );
                     for (s, rty) in protos {
                         if let Some(w) = hdr_wcet {
                             wcets

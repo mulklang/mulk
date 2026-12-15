@@ -164,7 +164,7 @@ def build_lang_artifact(suite_name, lang, src_path, extra_c_flags=None):
         if rc2 != 0:
             return None, 0.0, 0
         return [str(out_bin)], dt_ms + dt_link, out_bin.stat().st_size
-    elif lang == "c":
+    elif lang in ("c", "c_rt"):
         flags = [CLANG_BIN, "-O3", "-march=native", "-std=c17", str(src_path), "-lm", "-lpthread"]
         if extra_c_flags:
             flags.extend(extra_c_flags)
@@ -627,6 +627,7 @@ def main():
             {
                 "mulk_c23": "suites/10_realtime_2khz/bench.mlk",
                 "c": "suites/10_realtime_2khz/bench.c",
+                "c_rt": "suites/10_realtime_2khz/bench_rt.c",
                 "rust": "suites/10_realtime_2khz/bench.rs",
                 "go": "suites/10_realtime_2khz/bench.go",
                 "bun": "suites/10_realtime_2khz/bench.js",
@@ -634,6 +635,10 @@ def main():
                 "python": "suites/10_realtime_2khz/bench.py",
             },
             warmup=1, runs=max(args.runs, 20) if not args.quick else 3, env={"MULK_TICKS": "400"},
+            notes_map={
+                "mulk_c23": "runtime default",
+                "c_rt": "THREAD_TIME_CONSTRAINT_POLICY + spin",
+            },
         ))
 
     if wanted("11"):

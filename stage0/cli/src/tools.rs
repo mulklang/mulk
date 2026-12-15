@@ -1556,7 +1556,10 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
     };
     let fw_sha = mulk_sema::manifest::sha256_hex(&fw_bytes);
 
-    let mode = if !linked_external {
+    let refused_unlinked = !linked_external && !dry_run;
+    let mode = if refused_unlinked {
+        "not-linked-refused"
+    } else if !linked_external {
         "not-linked-dry-run"
     } else if dry_run {
         "verified-linked-dry-run"
@@ -1586,9 +1589,11 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
         "verified-linked-dry-run"
     };
 
+    let flash_ok = !refused_unlinked && !mode.ends_with("-failed");
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"flash\",\"ok\":true,\"linked\":{},\"target\":\"{}\",\"wcet_ns\":{},\"firmware\":\"{}\",\"linker_script\":\"{}\",\"startup_c\":\"{}\",\"app_c\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"mode\":\"{}\"}}",
+            "{{\"tool\":\"mulk\",\"command\":\"flash\",\"ok\":{},\"linked\":{},\"target\":\"{}\",\"wcet_ns\":{},\"firmware\":\"{}\",\"linker_script\":\"{}\",\"startup_c\":\"{}\",\"app_c\":\"{}\",\"bytes\":{},\"sha256\":\"{}\",\"mode\":\"{}\"}}",
+            flash_ok,
             linked_external,
             json_escape_str(target_name),
             wcet_ns.unwrap_or(0),
@@ -1600,6 +1605,11 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
             fw_sha,
             mode
         );
+    } else if refused_unlinked {
+        eprintln!(
+            "error: refusing to flash unlinked placeholder firmware `{}` (no bare-metal cross-linker/builtins found); pass `--linker`/`--sysroot` or `--dry-run` to inspect artifacts",
+            fw_path.display()
+        );
     } else {
         println!("MulkFlash ({}):", mode);
         println!("  Target   : {} (WCET_est={} ns)", target_name, wcet_ns.unwrap_or(0));
@@ -1608,10 +1618,10 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
         println!("  App C    : {}", app_c_path.display());
         println!("  Firmware : {} ({} bytes, linked={}, sha256={})", fw_path.display(), fw_bytes.len(), linked_external, &fw_sha[..16]);
     }
-    if mode.ends_with("-failed") {
-        ExitCode::FAILURE
-    } else {
+    if flash_ok {
         ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

@@ -3,6 +3,10 @@ use std::collections::{HashMap, HashSet};
 use mulk_ast::*;
 
 use crate::ir::{verify_backend_ir, IrModule, IrType};
+use crate::ssa::{
+    lower_and_verify_ssa, SsaBinOp, SsaFunction, SsaInstr, SsaModule, SsaReg, SsaTerm, SsaType,
+    SsaUnaryOp,
+};
 
 pub fn resolve_target_triple(target: Option<&str>) -> &'static str {
     match target {
@@ -167,6 +171,8 @@ pub fn emit_llvm_ir(
     target: Option<&str>,
 ) -> String {
     let ir = verify_backend_ir(main_module, imported_modules, target);
+    let ssa = lower_and_verify_ssa(main_module, imported_modules, &ir)
+        .unwrap_or_else(|errs| panic!("MulkIR-SSA verification failed: {}", errs.join("; ")));
     let mut e = LlvmGen {
         out: String::new(),
         globals: String::new(),
@@ -209,6 +215,7 @@ pub fn emit_llvm_ir(
         needs_race_rt: false,
         target_clock_id: 1,
         is_windows: false,
+        ssa,
     };
     e.emit(&ir, main_module, imported_modules);
     e.out
@@ -256,6 +263,7 @@ struct LlvmGen {
     needs_race_rt: bool,
     target_clock_id: i32,
     is_windows: bool,
+    ssa: SsaModule,
 }
 
 impl LlvmGen {
@@ -1431,6 +1439,10 @@ entry:
     }
 
     fn emit_func(&mut self, f: &FuncDecl, c_name: &str) {
+        if let Some(ssa_fn) = self.ssa.func(c_name).cloned() {
+            self.emit_ssa_function(&ssa_fn);
+            return;
+        }
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_tmp = self.tmp;
         let saved_ret = self.current_ret_ty.clone();
@@ -1494,6 +1506,10 @@ entry:
     }
 
     fn emit_task(&mut self, t: &TaskDecl) {
+        if let Some(ssa_fn) = self.ssa.task(&t.name).cloned() {
+            self.emit_ssa_function(&ssa_fn);
+            return;
+        }
         self.locals.clear();
         self.tmp = 0;
         self.cleanup_frames.clear();
@@ -3707,6 +3723,474 @@ entry:
             arg_strs.join(", ")
         ));
         (r, ret_ty)
+    }
+
+    fn ssa_ll_type(ty: SsaType) -> &'static str {
+        match ty {
+            SsaType::I64 => "i64",
+            SsaType::F64 => "double",
+            SsaType::Bool => "i1",
+            SsaType::Str => "ptr",
+            SsaType::Void => "void",
+        }
+    }
+
+    fn emit_ssa_function(&mut self, func: &SsaFunction) {
+        self.tmp = 0;
+        let ret_ty = Self::ssa_ll_type(func.ret_ty);
+        if func.is_task {
+            self.out.push_str(&format!(
+                "; MulkIR-SSA v0.3 lowered\ndefine internal void @mulk_task_{}() {{\n",
+                func.name
+            ));
+        } else {
+            let p_sig: Vec<String> = func
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, (_, t))| format!("{} %arg_{}", Self::ssa_ll_type(*t), i))
+                .collect();
+            self.out.push_str(&format!(
+                "; MulkIR-SSA v0.3 lowered\ndefine {ret_ty} @{}({}) {{\n",
+                func.name,
+                p_sig.join(", ")
+            ));
+        }
+
+        let mut reg_tys: HashMap<SsaReg, SsaType> = HashMap::new();
+        for (idx, bb) in func.blocks.iter().enumerate() {
+            if idx == 0 {
+                self.out.push_str("entry:\n");
+                for (slot, (_, sty)) in func.locals.iter().enumerate() {
+                    let lt = Self::ssa_ll_type(*sty);
+                    self.out
+                        .push_str(&format!("  %slot_{slot} = alloca {lt}\n"));
+                    if slot < func.params.len() {
+                        self.out.push_str(&format!(
+                            "  store {lt} %arg_{slot}, ptr %slot_{slot}\n"
+                        ));
+                    }
+                }
+            } else {
+                self.out.push_str(&format!("bb_{}_{}:\n", bb.id, bb.label));
+            }
+            for (idx, instr) in bb.instrs.iter().enumerate() {
+                let line = bb.lines.get(idx).copied().unwrap_or(0);
+                self.emit_ssa_instr(instr, line, func, &mut reg_tys);
+            }
+            match &bb.term {
+                SsaTerm::Jump { target } => {
+                    let t_bb = &func.blocks[*target];
+                    let lbl = if *target == 0 {
+                        "entry".to_string()
+                    } else {
+                        format!("bb_{}_{}", t_bb.id, t_bb.label)
+                    };
+                    self.out.push_str(&format!("  br label %{lbl}\n"));
+                }
+                SsaTerm::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let cond_ll = if reg_tys.get(cond) == Some(&SsaType::I64) {
+                        let tmp = self.next_reg();
+                        self.out
+                            .push_str(&format!("  {tmp} = icmp ne i64 %s{cond}, 0\n"));
+                        tmp
+                    } else {
+                        format!("%s{cond}")
+                    };
+                    let tb = &func.blocks[*then_bb];
+                    let eb = &func.blocks[*else_bb];
+                    self.out.push_str(&format!(
+                        "  br i1 {cond_ll}, label %bb_{}_{}, label %bb_{}_{}\n",
+                        tb.id, tb.label, eb.id, eb.label
+                    ));
+                }
+                SsaTerm::Switch {
+                    scrutinee,
+                    cases,
+                    default_bb,
+                } => {
+                    let scr_ll = if reg_tys.get(scrutinee) == Some(&SsaType::Bool) {
+                        let tmp = self.next_reg();
+                        self.out
+                            .push_str(&format!("  {tmp} = zext i1 %s{scrutinee} to i64\n"));
+                        tmp
+                    } else {
+                        format!("%s{scrutinee}")
+                    };
+                    let def_b = &func.blocks[*default_bb];
+                    let def_lbl = if *default_bb == 0 {
+                        "entry".to_string()
+                    } else {
+                        format!("bb_{}_{}", def_b.id, def_b.label)
+                    };
+                    self.out.push_str(&format!(
+                        "  switch i64 {scr_ll}, label %{def_lbl} [\n"
+                    ));
+                    for (val, tgt) in cases {
+                        let tb = &func.blocks[*tgt];
+                        let t_lbl = if *tgt == 0 {
+                            "entry".to_string()
+                        } else {
+                            format!("bb_{}_{}", tb.id, tb.label)
+                        };
+                        self.out
+                            .push_str(&format!("    i64 {val}, label %{t_lbl}\n"));
+                    }
+                    self.out.push_str("  ]\n");
+                }
+                SsaTerm::Return { val: Some(r) } => {
+                    let rty = reg_tys.get(r).copied().unwrap_or(func.ret_ty);
+                    let r_val = self.coerce_ssa_reg(*r, rty, func.ret_ty);
+                    self.out.push_str(&format!("  ret {ret_ty} {r_val}\n"));
+                }
+                SsaTerm::Return { val: None } => {
+                    if func.ret_ty == SsaType::Void {
+                        self.out.push_str("  ret void\n");
+                    } else {
+                        self.out.push_str(&format!("  ret {ret_ty} zeroinitializer\n"));
+                    }
+                }
+                SsaTerm::Unreachable => {
+                    self.out.push_str("  unreachable\n");
+                }
+            }
+        }
+        self.out.push_str("}\n\n");
+    }
+
+    fn coerce_ssa_reg(&mut self, reg: SsaReg, from: SsaType, to: SsaType) -> String {
+        if from == to {
+            return format!("%s{reg}");
+        }
+        let tmp = self.next_reg();
+        match (from, to) {
+            (SsaType::I64, SsaType::F64) => {
+                self.out
+                    .push_str(&format!("  {tmp} = sitofp i64 %s{reg} to double\n"));
+                tmp
+            }
+            (SsaType::Bool, SsaType::I64) => {
+                self.out
+                    .push_str(&format!("  {tmp} = zext i1 %s{reg} to i64\n"));
+                tmp
+            }
+            (SsaType::I64, SsaType::Bool) => {
+                self.out
+                    .push_str(&format!("  {tmp} = icmp ne i64 %s{reg}, 0\n"));
+                tmp
+            }
+            _ => format!("%s{reg}"),
+        }
+    }
+
+    fn emit_ssa_instr(
+        &mut self,
+        instr: &SsaInstr,
+        line: u32,
+        func: &SsaFunction,
+        reg_tys: &mut HashMap<SsaReg, SsaType>,
+    ) {
+        match instr {
+            SsaInstr::ConstInt { dst, val } => {
+                self.out
+                    .push_str(&format!("  %s{dst} = add i64 0, {val}\n"));
+                reg_tys.insert(*dst, SsaType::I64);
+            }
+            SsaInstr::ConstFloat { dst, val } => {
+                self.out
+                    .push_str(&format!("  %s{dst} = fadd double 0.0, {val:.17e}\n"));
+                reg_tys.insert(*dst, SsaType::F64);
+            }
+            SsaInstr::ConstBool { dst, val } => {
+                let b = if *val { "true" } else { "false" };
+                self.out.push_str(&format!("  %s{dst} = or i1 false, {b}\n"));
+                reg_tys.insert(*dst, SsaType::Bool);
+            }
+            SsaInstr::ConstStr { dst, val } => {
+                let (sym, byte_len) = self.add_c_string(val);
+                self.out.push_str(&format!(
+                    "  %s{dst} = getelementptr inbounds [{byte_len} x i8], ptr {sym}, i64 0, i64 0\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Str);
+            }
+            SsaInstr::IntToFloat { dst, src } => {
+                self.out
+                    .push_str(&format!("  %s{dst} = sitofp i64 %s{src} to double\n"));
+                reg_tys.insert(*dst, SsaType::F64);
+            }
+            SsaInstr::LoadLocal { dst, slot, ty } => {
+                let lt = Self::ssa_ll_type(*ty);
+                self.out
+                    .push_str(&format!("  %s{dst} = load {lt}, ptr %slot_{slot}\n"));
+                reg_tys.insert(*dst, *ty);
+            }
+            SsaInstr::StoreLocal { slot, val, ty } => {
+                let lt = Self::ssa_ll_type(*ty);
+                let from = reg_tys.get(val).copied().unwrap_or(*ty);
+                let r_val = self.coerce_ssa_reg(*val, from, *ty);
+                self.out
+                    .push_str(&format!("  store {lt} {r_val}, ptr %slot_{slot}\n"));
+            }
+            SsaInstr::BinOp {
+                dst,
+                op,
+                lhs,
+                rhs,
+                ty,
+            } => {
+                if matches!(op, SsaBinOp::And | SsaBinOp::Or) {
+                    let lf = reg_tys.get(lhs).copied().unwrap_or(SsaType::Bool);
+                    let rf = reg_tys.get(rhs).copied().unwrap_or(SsaType::Bool);
+                    let l_ir = self.coerce_ssa_reg(*lhs, lf, SsaType::Bool);
+                    let r_ir = self.coerce_ssa_reg(*rhs, rf, SsaType::Bool);
+                    let mop = if *op == SsaBinOp::And { "and" } else { "or" };
+                    self.out
+                        .push_str(&format!("  %s{dst} = {mop} i1 {l_ir}, {r_ir}\n"));
+                    reg_tys.insert(*dst, SsaType::Bool);
+                    return;
+                }
+                if *ty == SsaType::Bool && matches!(op, SsaBinOp::Eq | SsaBinOp::Ne) {
+                    let icmp = if *op == SsaBinOp::Eq { "eq" } else { "ne" };
+                    self.out.push_str(&format!(
+                        "  %s{dst} = icmp {icmp} i1 %s{lhs}, %s{rhs}\n"
+                    ));
+                    reg_tys.insert(*dst, SsaType::Bool);
+                    return;
+                }
+                if *ty == SsaType::F64 {
+                    self.emit_ssa_f64_binop(*dst, *op, *lhs, *rhs, reg_tys);
+                } else {
+                    self.emit_ssa_i64_binop(*dst, *op, *lhs, *rhs, line, reg_tys);
+                }
+            }
+            SsaInstr::UnaryOp { dst, op, src, ty } => match op {
+                SsaUnaryOp::Neg if *ty == SsaType::F64 => {
+                    self.out
+                        .push_str(&format!("  %s{dst} = fneg double %s{src}\n"));
+                    reg_tys.insert(*dst, SsaType::F64);
+                }
+                SsaUnaryOp::Neg => {
+                    self.needs_arith_rt = true;
+                    let is_min = self.next_reg();
+                    let trap_lbl = self.next_lbl("ssa_neg_trap");
+                    let ok_lbl = self.next_lbl("ssa_neg_ok");
+                    let trap_ir = self.emit_stderr_trap("@.mulk_neg_fmt", &format!("i32 {line}"));
+                    self.out.push_str(&format!(
+                        "  {is_min} = icmp eq i64 %s{src}, -9223372036854775808\n\
+                         \x20 br i1 {is_min}, label %{trap_lbl}, label %{ok_lbl}\n\
+                         {trap_lbl}:\n{trap_ir}{ok_lbl}:\n\
+                         \x20 %s{dst} = sub i64 0, %s{src}\n"
+                    ));
+                    reg_tys.insert(*dst, SsaType::I64);
+                }
+                SsaUnaryOp::Not => {
+                    let from = reg_tys.get(src).copied().unwrap_or(SsaType::Bool);
+                    let src_b = self.coerce_ssa_reg(*src, from, SsaType::Bool);
+                    self.out
+                        .push_str(&format!("  %s{dst} = xor i1 {src_b}, true\n"));
+                    reg_tys.insert(*dst, SsaType::Bool);
+                }
+            },
+            SsaInstr::Call {
+                dst,
+                callee,
+                args,
+                ret_ty,
+            } => {
+                let param_tys = self.ssa.func(callee).map(|f| f.params.clone());
+                let mut a_ir = Vec::with_capacity(args.len());
+                for (i, &areg) in args.iter().enumerate() {
+                    let expected = param_tys
+                        .as_ref()
+                        .and_then(|ps| ps.get(i))
+                        .map(|(_, t)| *t)
+                        .or_else(|| reg_tys.get(&areg).copied())
+                        .unwrap_or(SsaType::I64);
+                    let from = reg_tys.get(&areg).copied().unwrap_or(expected);
+                    let rv = self.coerce_ssa_reg(areg, from, expected);
+                    a_ir.push(format!("{} {rv}", Self::ssa_ll_type(expected)));
+                }
+                let r_ll = Self::ssa_ll_type(*ret_ty);
+                if let Some(d) = dst {
+                    self.out.push_str(&format!(
+                        "  %s{d} = call {r_ll} @{callee}({})\n",
+                        a_ir.join(", ")
+                    ));
+                    reg_tys.insert(*d, *ret_ty);
+                } else {
+                    let _ = func;
+                    self.out.push_str(&format!(
+                        "  call {r_ll} @{callee}({})\n",
+                        a_ir.join(", ")
+                    ));
+                }
+            }
+            SsaInstr::SendConsole { val, ty } => {
+                self.emit_ssa_send_console(*val, *ty, reg_tys);
+            }
+        }
+    }
+
+    fn emit_ssa_i64_binop(
+        &mut self,
+        dst: SsaReg,
+        op: SsaBinOp,
+        lhs: SsaReg,
+        rhs: SsaReg,
+        line: u32,
+        reg_tys: &mut HashMap<SsaReg, SsaType>,
+    ) {
+        let icmp = match op {
+            SsaBinOp::Eq => Some("eq"),
+            SsaBinOp::Ne => Some("ne"),
+            SsaBinOp::Lt => Some("slt"),
+            SsaBinOp::Le => Some("sle"),
+            SsaBinOp::Gt => Some("sgt"),
+            SsaBinOp::Ge => Some("sge"),
+            _ => None,
+        };
+        if let Some(pred) = icmp {
+            self.out.push_str(&format!(
+                "  %s{dst} = icmp {pred} i64 %s{lhs}, %s{rhs}\n"
+            ));
+            reg_tys.insert(dst, SsaType::Bool);
+            return;
+        }
+        self.needs_arith_rt = true;
+        if let Some((intr, op_sym)) = match op {
+            SsaBinOp::Add => Some(("llvm.sadd.with.overflow.i64", "@.mulk_op_add")),
+            SsaBinOp::Sub => Some(("llvm.ssub.with.overflow.i64", "@.mulk_op_sub")),
+            SsaBinOp::Mul => Some(("llvm.smul.with.overflow.i64", "@.mulk_op_mul")),
+            _ => None,
+        } {
+            let pair = self.next_reg();
+            let flag = self.next_reg();
+            let trap_lbl = self.next_lbl("ssa_ovf_trap");
+            let ok_lbl = self.next_lbl("ssa_ovf_ok");
+            let trap_ir = self.emit_stderr_trap("@.mulk_ovf_fmt", &format!("ptr {op_sym}, i32 {line}"));
+            self.out.push_str(&format!(
+                "  {pair} = call {{ i64, i1 }} @{intr}(i64 %s{lhs}, i64 %s{rhs})\n\
+                 \x20 {flag} = extractvalue {{ i64, i1 }} {pair}, 1\n\
+                 \x20 br i1 {flag}, label %{trap_lbl}, label %{ok_lbl}\n\
+                 {trap_lbl}:\n{trap_ir}{ok_lbl}:\n\
+                 \x20 %s{dst} = extractvalue {{ i64, i1 }} {pair}, 0\n"
+            ));
+            reg_tys.insert(dst, SsaType::I64);
+            return;
+        }
+        let ll_op = if op == SsaBinOp::Div { "sdiv" } else { "srem" };
+        let zcmp = self.next_reg();
+        let trap_lbl = self.next_lbl("ssa_div_trap");
+        let ok_lbl = self.next_lbl("ssa_div_ok");
+        let trap_ir = self.emit_stderr_trap("@.mulk_div_fmt", &format!("i32 {line}"));
+        self.out.push_str(&format!(
+            "  {zcmp} = icmp eq i64 %s{rhs}, 0\n\
+             \x20 br i1 {zcmp}, label %{trap_lbl}, label %{ok_lbl}\n\
+             {trap_lbl}:\n{trap_ir}{ok_lbl}:\n"
+        ));
+        if op == SsaBinOp::Div {
+            let is_min = self.next_reg();
+            let is_neg1 = self.next_reg();
+            let both = self.next_reg();
+            let ov_trap = self.next_lbl("ssa_div_ovf_trap");
+            let ov_ok = self.next_lbl("ssa_div_ovf_ok");
+            let ov_ir = self.emit_stderr_trap(
+                "@.mulk_ovf_fmt",
+                &format!("ptr @.mulk_op_div, i32 {line}"),
+            );
+            self.out.push_str(&format!(
+                "  {is_min} = icmp eq i64 %s{lhs}, -9223372036854775808\n\
+                 \x20 {is_neg1} = icmp eq i64 %s{rhs}, -1\n\
+                 \x20 {both} = and i1 {is_min}, {is_neg1}\n\
+                 \x20 br i1 {both}, label %{ov_trap}, label %{ov_ok}\n\
+                 {ov_trap}:\n{ov_ir}{ov_ok}:\n"
+            ));
+        }
+        self.out.push_str(&format!(
+            "  %s{dst} = {ll_op} i64 %s{lhs}, %s{rhs}\n"
+        ));
+        reg_tys.insert(dst, SsaType::I64);
+    }
+
+    fn emit_ssa_f64_binop(
+        &mut self,
+        dst: SsaReg,
+        op: SsaBinOp,
+        lhs: SsaReg,
+        rhs: SsaReg,
+        reg_tys: &mut HashMap<SsaReg, SsaType>,
+    ) {
+        let fcmp = match op {
+            SsaBinOp::Eq => Some("oeq"),
+            SsaBinOp::Ne => Some("one"),
+            SsaBinOp::Lt => Some("olt"),
+            SsaBinOp::Le => Some("ole"),
+            SsaBinOp::Gt => Some("ogt"),
+            SsaBinOp::Ge => Some("oge"),
+            _ => None,
+        };
+        if let Some(pred) = fcmp {
+            self.out.push_str(&format!(
+                "  %s{dst} = fcmp {pred} double %s{lhs}, %s{rhs}\n"
+            ));
+            reg_tys.insert(dst, SsaType::Bool);
+            return;
+        }
+        let fop = match op {
+            SsaBinOp::Add => "fadd",
+            SsaBinOp::Sub => "fsub",
+            SsaBinOp::Mul => "fmul",
+            SsaBinOp::Div => "fdiv",
+            _ => "fadd",
+        };
+        self.out.push_str(&format!(
+            "  %s{dst} = {fop} double %s{lhs}, %s{rhs}\n"
+        ));
+        reg_tys.insert(dst, SsaType::F64);
+    }
+
+    fn emit_ssa_send_console(
+        &mut self,
+        val: SsaReg,
+        ty: SsaType,
+        reg_tys: &HashMap<SsaReg, SsaType>,
+    ) {
+        let actual_ty = reg_tys.get(&val).copied().unwrap_or(ty);
+        match actual_ty {
+            SsaType::Str => {
+                self.out.push_str(&format!("  call i32 @puts(ptr %s{val})\n"));
+            }
+            SsaType::I64 => {
+                let gep = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {gep} = getelementptr inbounds [16 x i8], ptr @.fmt_i64, i64 0, i64 0\n\
+                     \x20 call i32 (ptr, ...) @printf(ptr {gep}, i64 %s{val})\n"
+                ));
+            }
+            SsaType::F64 => {
+                let gep = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {gep} = getelementptr inbounds [16 x i8], ptr @.fmt_f64, i64 0, i64 0\n\
+                     \x20 call i32 (ptr, ...) @printf(ptr {gep}, double %s{val})\n"
+                ));
+            }
+            SsaType::Bool => {
+                let tp = self.next_reg();
+                let fp = self.next_reg();
+                let sel = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {tp} = getelementptr inbounds [15 x i8], ptr @.str_true, i64 0, i64 0\n\
+                     \x20 {fp} = getelementptr inbounds [16 x i8], ptr @.str_false, i64 0, i64 0\n\
+                     \x20 {sel} = select i1 %s{val}, ptr {tp}, ptr {fp}\n\
+                     \x20 call i32 @puts(ptr {sel})\n"
+                ));
+            }
+            SsaType::Void => {}
+        }
     }
 
     fn add_c_string(&mut self, s: &str) -> (String, usize) {

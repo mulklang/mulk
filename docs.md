@@ -500,7 +500,7 @@ task main
 * **Phase F3 Fast Builds, Real `.mlk` Debugging & LLVM Parity:**
   * **Cached Module Builds (`.mulk-cache/objects/` & `.mulk-cache/mods/`):** `mulk build` and `mulk run` cache content-hashed `.o` objects and per-module `.meta.json` build metadata, skipping C recompilation on unchanged builds (`--no-cache` bypasses the cache when needed).
   * **Real `.mlk` Line Numbers (`#line` / DWARF) & Crash Backtraces:** Generated C23 emits `#line <N> "<file.mlk>"` directives mapping DWARF debug info directly to `.mlk` lines; `--debug` / `-g` (used automatically by `mulk-dap`) compiles with `-g -DMULK_DEBUG=1` for `.mlk` source-line assertion messages and native signal backtraces.
-  * **LLVM IR backend (`--emit-ir` / `--emit-llvm`):** `MulkIR` and [llvm.rs](stage0/codegen/src/llvm.rs) lower records, `edit` parameters, enums, `Own<T>`, `always` deferred cleanups, boxed generic enum payloads (`Page<T>`, `Result<T, E>`), closures, `List<T>`, `Map<K, V>`, `Set<T>`, `Atomic<T>`, `Lock<T>`, `parallel`, checked signed overflow/division traps, and `[console]` sinks. Guarantee Rover differentials (`differential/llvm_core.mlk`, `llvm_phase_f.mlk`, `llvm_traps.mlk`) match C backend output (`verify.sh` 114/114).
+  * **LLVM IR backend (`--emit-ir` / `--emit-llvm`):** `MulkIR` and [llvm.rs](stage0/codegen/src/llvm.rs) lower records, `edit` parameters, enums, `Own<T>`, `always` deferred cleanups, boxed generic enum payloads (`Page<T>`, `Result<T, E>`), closures, `List<T>`, `Map<K, V>`, `Set<T>`, `Atomic<T>`, `Lock<T>`, `parallel`, checked signed overflow/division traps, and `[console]` sinks. Guarantee Rover differentials (`differential/llvm_core.mlk`, `llvm_phase_f.mlk`, `llvm_traps.mlk`) match C backend output (`verify.sh` 114/114). **Coverage is partial:** constructs outside that set can silently become `0` or be dropped. See [Backend support](#52a-backend-support-read-before-shipping-a-non-c-build).
   * **Round 5/6 Soundness Closures (`0.1.0-alpha-4`, `pr56`):**
     * `P0-24` / `P0-25`: Heap lifetimes (`Own.free` UAF/double-free/loop-free `E0301`, dangling `Text.asStr()` `E0302`, parallel `List`/`Own.free` data races `E0303`).
     * `P0-20` / `P1-27`: Polymorphic callee taint, container/closure/trait `self` secret propagation (`E0510`), and pure-by-default closure capability checks (`E0501`).
@@ -766,7 +766,7 @@ Emit compiler IR and GPU shaders directly from `mulk build`:
 ```bash
 mkdir -p /tmp/mulk_ir
 # LLVM IR (.ll), MLIR linalg/tensor (.mlir), NVIDIA PTX (.ptx), SPIR-V compute (.spvasm)
-# LLVM IR parity for core + Phase F guarantees is verified against the C backend in guarantee_rover/verify.sh.
+# LLVM IR is checked against the C backend only for the guarantee_rover differentials; see "Backend support" below.
 ./stage0/target/debug/mulk build std/tensor/tensor.mlk \
   --emit-llvm --emit-mlir --emit-ptx --emit-spirv \
   -o /tmp/mulk_ir/tensor_demo
@@ -775,6 +775,22 @@ rm -rf /tmp/mulk_ir
 ```
 
 The SPIR-V output is a SPIR-V 1.5 compute module for **Vulkan 1.2 or newer** (Vulkan 1.0/1.1 only load SPIR-V ≤ 1.3). Check it with `spirv-as --target-env vulkan1.2 k.spvasm -o k.spv && spirv-val --target-env vulkan1.2 k.spv`. Each kernel binds set 0: `0` = A, `1` = B, `2` = output, `3` = bias (fused `matmul + bias` only), all row-major `f32`. Dispatch GEMM kernels as `ceil(N/16) × ceil(M/16) × 1` workgroups (x = column, y = row) and elementwise kernels as `ceil(M·N/64) × 1 × 1`; invocations outside the tensor write nothing.
+
+### 5.2a Backend support: read before shipping a non-C build
+
+The **C backend** (`mulk build`, `mulk run`, `--release`) is the supported path. The other emitters cover only part of the language, and in `0.1.0-alpha-4` **they do not reject what they cannot lower**: the build succeeds and the program prints `0`, or skips the statement ([`P0-28`](feedback.md#2-p0--release-blockers)).
+
+| Construct | C | `--emit-llvm` | `wasm32-wasip3` |
+| :--- | :---: | :---: | :---: |
+| `i64` arithmetic, loops, `if`, unit enums with `match` | ✅ | ✅ | ✅ |
+| Trap on `i64` overflow | ✅ | ✅ | ❌ wraps |
+| `f64` arithmetic | ✅ | ✅ | ❌ `0` |
+| `[T; N]` indexing and its bounds trap | ✅ | ❌ `0`, no trap | ❌ `0`, no trap |
+| `wrappingAdd` / `wrappingSub` / `wrappingMul` / `saturatingAdd` | ✅ | ❌ `0` | ❌ `0` |
+| `send … to canBus` | ✅ | ❌ dropped | ❌ dropped |
+| `rtTicks()` | ✅ | not tested | ❌ always `0` |
+
+`--emit-standalone-elf` currently produces a program that exits 0 without printing anything, including for `examples/hello.mlk`. Until `P0-28` is fixed, compare the output of any non-C build with `mulk run` on the same program.
 
 ### 5.3 Colorless Structured Concurrency & Target-Calibrated WCET
 
@@ -810,7 +826,7 @@ supervise {
 
 ### 5.4 Hardware Fieldbus (SocketCAN-FD / EtherCAT), `wasm32-wasip3` & Edge CLI Tools
 
-* **Zero-Heap Fieldbus (`std/robot/canfd_ecat_rt.h`, `std/hal/canbus_rt.h`, `examples/alpha4_fieldbus_npu.mlk`):** 64-byte BRS SocketCAN-FD frames (`mulk_canfd_open`, `mulk_canfd_tx_torque_mNm`) and EtherCAT PDO cyclic exchange (`mulk_ecat_pdo_exchange`), with deterministic host loopback/simulation when physical CAN hardware isn't attached (and `MULK_CANBUS_ANGLES="0.1,0.2,..."` env override for SIL sensor sweeps). Post-quantum cryptography (`std.crypto.pq`, `std/crypto/fips203_rt.h`, `std/crypto/fips204_rt.h`) provides constant-time, zero-heap ISO C17 (`-DMULK_NO_HEAP`) NIST FIPS 202 (SHA3/SHAKE + ACVP KATs), FIPS 203 `ML-KEM-768`, and branchless FIPS 204 `ML-DSA-65`.
+* **Zero-Heap Fieldbus (`std/robot/canfd_ecat_rt.h`, `std/hal/canbus_rt.h`, `examples/alpha4_fieldbus_npu.mlk`):** 64-byte BRS SocketCAN-FD frames (`mulk_canfd_open`, `mulk_canfd_tx_torque_mNm`) and EtherCAT PDO cyclic exchange (`mulk_ecat_pdo_exchange`), with deterministic host loopback/simulation when physical CAN hardware isn't attached (and `MULK_CANBUS_ANGLES="0.1,0.2,..."` env override for SIL sensor sweeps). Post-quantum cryptography (`std.crypto.pq`, `std/crypto/fips203_rt.h`, `std/crypto/fips204_rt.h`) provides constant-time, zero-heap ISO C17 (`-DMULK_NO_HEAP`) NIST FIPS 202 (SHA3/SHAKE + ACVP KATs), FIPS 203 `ML-KEM-768`, and branchless FIPS 204 `ML-DSA-65`. See [§5.4a](#54a-post-quantum-keys-and-signatures-stdcryptopq) for the API.
 * **`wasm32-wasip3` & `MulkPlay`:** Compile verified modules into Wasm v1 binary `.wasm` (`\0asm\x01\0\0\0`) + `.wat` or run inside the sandboxed runner:
   ```bash
   ./stage0/target/debug/mulk build --target=wasm32-wasip3 examples/hello.mlk -o /tmp/hello_wasi
@@ -821,6 +837,46 @@ supervise {
   ./stage0/target/debug/mulk monitor --ticks=3 --diag=json examples/alpha4_fieldbus_npu.mlk
   rm -f /tmp/hello_wasi.wasm /tmp/hello_wasi.wat
   ```
+
+* **Firmware status (`mulk flash`, `[preview]`):** `--dry-run` writes the linker script, startup C and app C to `.mulk-cache/`. Without `--dry-run`, an image that could not be linked is refused (`not-linked-refused`, exit 1). Programs that use 64-bit division, `f64` math or `rtTicks()` do not link yet, and the RISC-V startup code is not ready for hardware ([`P1-33`](feedback.md#8-handover-p1-33-firmware-linking-2026-12-15)).
+
+### 5.4a Post-Quantum Keys and Signatures (`std.crypto.pq`)
+
+ML-KEM-768 key exchange and ML-DSA-65 signatures, with keys drawn from the OS random generator. Both were checked against OpenSSL 4.1.1.
+
+```mlk
+module app.pq_demo
+
+import hal.{console}
+import std.crypto.pq.{mlkem768KeyGen, mlkem768Encaps, mlkem768Decaps, mldsa65KeyGen, mldsa65Sign, mldsa65Verify, pqBytesCtEq}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    // Key exchange: the peer sends `kp.publicKey`, we answer with `enc.ciphertext`.
+    let kp = mlkem768KeyGen()
+    let enc = mlkem768Encaps(kp.publicKey)
+    // A bad peer key returns empty values, not an error: always check the length.
+    if enc.ciphertext.len() != 1088 {
+        send "bad peer key" to console
+        return
+    }
+    let shared = mlkem768Decaps(kp.secretKey, enc.ciphertext)
+    send pqBytesCtEq(enc.sharedSecret, shared) to console
+    // Signature
+    var msg = Bytes.new()
+    msg.addStr("firmware-v2")
+    let signer = mldsa65KeyGen()
+    let sig = mldsa65Sign(signer.secretKey, msg)
+    send mldsa65Verify(signer.publicKey, msg, sig) to console
+}
+```
+
+* **Check lengths yourself.** Malformed input returns **empty** `Bytes`, and two empty secrets compare equal in `pqBytesCtEq`. Check `enc.ciphertext.len() == 1088` after `mlkem768Encaps`, and check a received ciphertext is 1088 bytes before `mlkem768Decaps`. You cannot branch on the secret's own length (`E0510`).
+* **The shared secret does not work with `encrypt(v, using:)` yet.** It passes `mulk check`, then fails with `E9000` ([`P1-45`](feedback.md#3-p1--correctness-of-what-already-exists)).
+* Sizes in bytes: ML-KEM public key 1184, secret key 2400, ciphertext 1088, shared secret 32. ML-DSA public key 1952, secret key 4032, signature 3309.
+* `mlkem768DeriveShared`, `sealPostQuantum`, `mldsa65SignVerify` and `mldsa65SignDigest` take 64-bit seeds and are **for tests only**.
 
 ### 5.5 Direct Machine Code & Zero-Linker Standalone Binaries (`ARM64`, `x86_64`, `RISC-V 64`)
 
@@ -862,6 +918,7 @@ task control
 ```
 
 * Calling C needs the `ffi` capability in `allow:` (otherwise `[E0501]`).
+* Return types come from the header's prototypes, including local `#include "..."` files: C integers, floats, `bool`, `const char*`, `enum`s, and `typedef` aliases of these. Using a `void`, struct or other opaque return as a value is `[E0308]`; wrap it in a `static inline` function that returns a scalar.
 * Inside an `every:` call graph, **your own** C header needs a bound on its import: `@wcet(ns: 300) import c "my.h"` (otherwise `[E0407]`: unannotated C FFI call, [RFC 0003](spec/rfcs/0003-ffi-wcet-and-channels.md)). The bound is added to the task's `WCET_est`. Trusted toolchain headers such as `std/robot/shm_ring.h` carry their own `// @mulk-wcet-ns: N`.
 
 ### 5.7 Running & Testing Self-Hosting (`compiler/main.mlk` & `compiler/cli.mlk`)
@@ -1224,7 +1281,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `mulk build <file.mlk>` | Compile native binary (supports `--debug`/`-g`, `--release`, `--sign-key`, `--emit-*`, `--target`) |
 | `mulk debug <file.mlk>` / `mulk dap` | Launch `MulkDbg` zero-trust DAP server (`evaluate`, secret `<REDACTED>` masking) |
 | `mulk sim <file.mlk> [--ticks=N]` | Compile and execute deterministic SIL/HIL simulation ticks |
-| `mulk selfhost [--diag=json]` | Verify triple-stage `Stage-2 == Stage-3` convergence (`template_bootstrap: false`) and lexer/parser/formatter parity (see [ROADMAP.md §4a](ROADMAP.md#4a-deep-breakdown-stage-2-compiler-independence-compiler)) |
+| `mulk selfhost [--diag=json]` | Verify triple-stage `Stage-2 == Stage-3` convergence (`template_bootstrap: false`), lexer/parser/formatter parity, and identical run output for every example and test program (see [ROADMAP.md §4a](ROADMAP.md#4a-deep-breakdown-stage-2-compiler-independence-compiler)) |
 | `mulk ota <file.mlk>` / `mulk otel` | Verify signed OTA bundle or export OpenTelemetry traces |
 | `mulk run <file.mlk>` | Verify, compile, and run immediately |
 | `mulk profile <file.mlk> [--diag=json]` | Profile monotonic min/avg/p95/max execution latency (`MulkProf`) |
@@ -1249,7 +1306,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `mulk docker <file.mlk\|dir> [-o dir] [--port=8080] [--cuda] [--compose] [--systemd]` | Generate multi-stage Ubuntu 24.04 `Dockerfile`, `.dockerignore`, `compose.yml` & hardened `systemd` unit |
 | `mulk otel <file.mlk> [--service=...] [--endpoint=URL] [--diag=json]` | Emit and optionally export vendor-neutral OTLP/HTTP traces & metrics (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `mulk probe [--diag=json]` | Probe host GPU/NPU, SocketCAN-FD, SWD/JTAG (`probe-rs`), and RTT channels |
-| `mulk flash <file.mlk> [--target=...]` | Verify target WCET and flash/verify bare-metal firmware (`--dry-run`, `--diag=json`) |
+| `mulk flash <file.mlk> [--target=...]` | Verify target WCET and flash bare-metal firmware (`--dry-run`, `--diag=json`). `[preview]`: refuses unlinked images; see [§5.4](#54-hardware-fieldbus-socketcan-fd--ethercat-wasm32-wasip3--edge-cli-tools) |
 | `mulk monitor <file.mlk> [--ticks=N]` | Stream real-time fieldbus & RTT ticks (`--diag=json`) |
 | `mulk play <file.mlk> [--diag=json]` | Compile & run in `wasm32-wasip3` sandbox (`MulkPlay`) |
 | `mulk clean` | Remove `target/` and `.mulk-cache/` |

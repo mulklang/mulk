@@ -145,7 +145,8 @@ fn emit_tiled_matmul_kernel(
         ""
     };
     let bias_epilogue = if with_bias {
-        "\tmul.wide.u32\t%rd15, %r4, 4;\n\
+        "\tmad.lo.s32\t%r8, %r4, %r2, %r5;\n\
+         \tmul.wide.u32\t%rd15, %r8, 4;\n\
          \tadd.s64\t%rd15, %rd14, %rd15;\n\
          \tld.global.f32\t%f4, [%rd15];\n\
          \tadd.f32\t%f1, %f1, %f4;\n"

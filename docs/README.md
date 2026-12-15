@@ -22,5 +22,6 @@ Welcome to the central index for **Mulk** (`.mlk`, `mulk 0.1.0-alpha-4`, Edition
 | **[Cross-Language Benchmarks](../benchmarks/lang-suite/RESULTS.md)** | 12-suite statistical benchmark comparison (20 runs, median ± 95% CI) vs C, Rust, Go, Bun, Node.js & Python |
 | **[AI Agent Manual](../SKILLS.md) · [llms.txt](../llms.txt)** | Operating loop, cheat sheet, diagnostic playbook, and machine-readable summary |
 | **[Research: Mulk for Physical AI & Intelligence Systems](research/intelligence-systems.md)** | Market forces (memory and power scarcity, MCU NPUs, CRA, agent attacks), measured results on constrained hardware, the 30 strongest native capabilities, blockers and roadmap |
+| **[Defense-First Cybersecurity Report](../mulk-cybersecurity.md)** | 2025–2035 threat landscape, defense-first protocol, verified native security controls, and 6-pillar security hardening roadmap |
 | **[Architecture Design Notes](architecture/README.md)** | Historical design deep dives (`mulk.db`, `mulk.web`, `mulk.schema`, CLI/LSP architecture) |
 | **[Roadmap](../ROADMAP.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md) · [Security](../SECURITY.md)** | Release progression, shipped changelog, contributor Zero-Drift rules, and vulnerability disclosure |

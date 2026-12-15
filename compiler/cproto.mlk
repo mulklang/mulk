@@ -140,8 +140,8 @@ func mapCScalarCp(t: str, edit out: TextBuf) -> bool
 
 /// Classifies the space-separated return-type tokens `toks` (declaration minus its name) into a Mulk type in `out`.
 ///
-/// Returns `false` for `void`, typedefs, struct/other pointers, and anything else stage 0 also leaves untyped.
-func classifyCRetCp(toks: str, edit out: TextBuf) -> bool
+/// Resolves scalar, `const char*`, `enum <tag>`, and previously recorded scalar/`enum`/`char*` `typedef` aliases.
+func classifyCRetCp(toks: str, read typedefs: Map<str, str>, edit out: TextBuf) -> bool
     memory: heap
     allow: []
 {
@@ -198,7 +198,19 @@ func classifyCRetCp(toks: str, edit out: TextBuf) -> bool
         }
         return false
     }
-    return mapCScalarCp(nonPtr.asStr(), edit out)
+    let np = nonPtr.asStr()
+    if mapCScalarCp(np, edit out) {
+        return true
+    }
+    if words == 2 && strStartsWith(np, "enum ") {
+        let _1 = out.add("i32")
+        return true
+    }
+    if words == 1 && typedefs.has(np) {
+        let _1 = out.add(typedefs.getOr(np, ""))
+        return true
+    }
+    return false
 }
 
 /// Copies bytes `[start, end)` of `src` into `out`.
@@ -230,8 +242,8 @@ func recordCProtoCp(name: str, ty: str, edit seen: Set<str>, edit out: TextBuf) 
     return 0
 }
 
-/// Scans C header text `src` for function declarations/definitions at file scope and records typed ones.
-func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf) -> i64
+/// Scans C header text `src` for function declarations/definitions and `typedef`/`enum` aliases.
+func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit typedefs: Map<str, str>, edit out: TextBuf) -> i64
     memory: heap
     allow: []
 {
@@ -256,7 +268,11 @@ func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf)
     var braceDepth: i64 = 0
     var parenDepth: i64 = 0
     var lastStart: i64 = 0
+    var firstEnd: i64 = 0
     var hasTypedef = false
+    var hasEnum = false
+    var hasStar = false
+    var pendingEnumTypedef = false
     while i < n {
         let b = src.byteAt(i)
         // `// ...` comment
@@ -339,9 +355,15 @@ func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf)
             continue
         }
         if b == 123 {
+            if braceDepth == 0 && parenDepth == 0 && hasTypedef && hasEnum {
+                pendingEnumTypedef = true
+            }
             braceDepth = braceDepth + 1
             toks.clear()
+            firstEnd = 0
             hasTypedef = false
+            hasEnum = false
+            hasStar = false
             i = i + 1
             continue
         }
@@ -350,7 +372,10 @@ func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf)
                 braceDepth = braceDepth - 1
             }
             toks.clear()
+            firstEnd = 0
             hasTypedef = false
+            hasEnum = false
+            hasStar = false
             i = i + 1
             continue
         }
@@ -390,8 +415,13 @@ func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf)
                 if strEq(word.asStr(), "typedef") {
                     hasTypedef = true
                 }
+                if strEq(word.asStr(), "enum") {
+                    hasEnum = true
+                }
                 if toks.len() > 0 {
                     let _sp = toks.add(" ")
+                } else {
+                    firstEnd = word.len()
                 }
                 lastStart = toks.len()
                 let _tw = toks.add(word.asStr())
@@ -399,8 +429,11 @@ func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf)
             continue
         }
         if braceDepth == 0 && parenDepth == 0 && b == 42 {
+            hasStar = true
             if toks.len() > 0 {
                 let _sp = toks.add(" ")
+            } else {
+                firstEnd = 1
             }
             lastStart = toks.len()
             let _ts = toks.add("*")
@@ -419,13 +452,22 @@ func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf)
                             let _cp = copyRangeCp(toks, 0, lastStart - 1, edit prefix)
                         }
                         ty.clear()
-                        if classifyCRetCp(prefix.asStr(), edit ty) {
+                        if classifyCRetCp(prefix.asStr(), read typedefs, edit ty) {
                             let _r = recordCProtoCp(nm, ty.asStr(), edit seen, edit out)
+                        } else {
+                            if !seen.has(nm) {
+                                let _u1 = out.add(nm)
+                                let _u2 = out.add("\tunknown\n")
+                            }
                         }
                     }
                 }
                 toks.clear()
+                firstEnd = 0
                 hasTypedef = false
+                hasEnum = false
+                hasStar = false
+                pendingEnumTypedef = false
             }
             parenDepth = parenDepth + 1
             i = i + 1
@@ -436,19 +478,64 @@ func extractCProtosCp(read src: TextBuf, edit seen: Set<str>, edit out: TextBuf)
                 parenDepth = parenDepth - 1
             }
             toks.clear()
+            firstEnd = 0
             hasTypedef = false
+            hasEnum = false
+            hasStar = false
             i = i + 1
             continue
         }
-        if b == 59 || b == 44 || b == 61 {
-            if parenDepth == 0 {
+        if b == 59 {
+            if braceDepth == 0 && parenDepth == 0 {
+                if pendingEnumTypedef {
+                    if !hasStar && toks.len() > 0 {
+                        name.clear()
+                        let _cn = copyRangeCp(toks, lastStart, toks.len(), edit name)
+                        let nm = name.asStr()
+                        if !isCStmtOrAttrKwCp(nm) && !strEq(nm, "*") {
+                            let _td = typedefs.set(nm, "i32")
+                        }
+                    }
+                    pendingEnumTypedef = false
+                } else {
+                    if hasTypedef && toks.len() > 0 && lastStart > firstEnd + 1 {
+                        name.clear()
+                        prefix.clear()
+                        let _cn = copyRangeCp(toks, lastStart, toks.len(), edit name)
+                        let nm = name.asStr()
+                        if !isCStmtOrAttrKwCp(nm) && !strEq(nm, "*") {
+                            let _cp = copyRangeCp(toks, firstEnd + 1, lastStart - 1, edit prefix)
+                            ty.clear()
+                            if classifyCRetCp(prefix.asStr(), read typedefs, edit ty) {
+                                let _td = typedefs.set(nm, ty.asStr())
+                            }
+                        }
+                    }
+                }
                 toks.clear()
+                firstEnd = 0
                 hasTypedef = false
+                hasEnum = false
+                hasStar = false
             }
         } else {
-            if !isSpaceCp(b) && parenDepth == 0 {
-                toks.clear()
-                hasTypedef = false
+            if b == 44 || b == 61 {
+                if braceDepth == 0 && parenDepth == 0 {
+                    toks.clear()
+                    firstEnd = 0
+                    hasTypedef = false
+                    hasEnum = false
+                    hasStar = false
+                }
+            } else {
+                if !isSpaceCp(b) && braceDepth == 0 && parenDepth == 0 {
+                    toks.clear()
+                    firstEnd = 0
+                    hasTypedef = false
+                    hasEnum = false
+                    hasStar = false
+                    pendingEnumTypedef = false
+                }
             }
         }
         i = i + 1
@@ -541,7 +628,7 @@ func nthLineCp(list: str, idx: i64, edit out: TextBuf) -> bool
 }
 
 /// Reads header `path`, follows its local `#include "..."` files first (depth ≤ 16), then records its prototypes.
-func collectHeaderFileCp(path: str, roots: str, depth: i64, edit visited: Set<str>, edit seen: Set<str>, edit out: TextBuf) -> i64
+func collectHeaderFileCp(path: str, roots: str, depth: i64, edit visited: Set<str>, edit seen: Set<str>, edit typedefs: Map<str, str>, edit out: TextBuf) -> i64
     memory: heap
     allow: [fs]
 {
@@ -569,14 +656,14 @@ func collectHeaderFileCp(path: str, roots: str, depth: i64, edit visited: Set<st
     while nthLineCp(incs.asStr(), k, edit inc) {
         var c1 = joinPathStage2(parent.asStr(), inc.asStr())
         if isFileCp(c1.asStr()) {
-            let _r1 = collectHeaderFileCp(c1.asStr(), roots, depth + 1, edit visited, edit seen, edit out)
+            let _r1 = collectHeaderFileCp(c1.asStr(), roots, depth + 1, edit visited, edit seen, edit typedefs, edit out)
         } else {
             var r: i64 = 0
             while nthLineCp(roots, r, edit root) {
                 var c2 = joinPathStage2(root.asStr(), inc.asStr())
                 let found = isFileCp(c2.asStr())
                 if found {
-                    let _r2 = collectHeaderFileCp(c2.asStr(), roots, depth + 1, edit visited, edit seen, edit out)
+                    let _r2 = collectHeaderFileCp(c2.asStr(), roots, depth + 1, edit visited, edit seen, edit typedefs, edit out)
                 }
                 c2.free()
                 if found {
@@ -588,7 +675,7 @@ func collectHeaderFileCp(path: str, roots: str, depth: i64, edit visited: Set<st
         c1.free()
         k = k + 1
     }
-    let _ex = extractCProtosCp(src, edit seen, edit out)
+    let _ex = extractCProtosCp(src, edit seen, edit typedefs, edit out)
     return 0
 }
 
@@ -606,6 +693,7 @@ func collectCHeaderRetTypesStage2(read st: SemaCtx, entryPath: str, edit out: Te
     var root = Text.new()
     var visited: Set<str> = Set.new()
     var seen: Set<str> = Set.new()
+    var typedefs: Map<str, str> = Map.new()
     var entryDir = pathParentDir(entryPath)
     always {
         roots.free()
@@ -614,6 +702,7 @@ func collectCHeaderRetTypesStage2(read st: SemaCtx, entryPath: str, edit out: Te
         entryDir.free()
         visited.free()
         seen.free()
+        let _tf = typedefs.free()
     }
     let _r1 = roots.add(entryDir.asStr())
     let _r2 = roots.add("\n.\nstd\n")
@@ -633,14 +722,14 @@ func collectCHeaderRetTypesStage2(read st: SemaCtx, entryPath: str, edit out: Te
             hdr.clear()
             let _h = appendSidSema(st, sid, edit hdr)
             if isFileCp(hdr.asStr()) {
-                let _c = collectHeaderFileCp(hdr.asStr(), roots.asStr(), 0, edit visited, edit seen, edit out)
+                let _c = collectHeaderFileCp(hdr.asStr(), roots.asStr(), 0, edit visited, edit seen, edit typedefs, edit out)
             } else {
                 var r: i64 = 0
                 while nthLineCp(roots.asStr(), r, edit root) {
                     var cand = joinPathStage2(root.asStr(), hdr.asStr())
                     let found = isFileCp(cand.asStr())
                     if found {
-                        let _c2 = collectHeaderFileCp(cand.asStr(), roots.asStr(), 0, edit visited, edit seen, edit out)
+                        let _c2 = collectHeaderFileCp(cand.asStr(), roots.asStr(), 0, edit visited, edit seen, edit typedefs, edit out)
                     }
                     cand.free()
                     if found {

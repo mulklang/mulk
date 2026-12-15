@@ -87,9 +87,9 @@ fi
 # Audit completeness (Phase D): every declassify() in the rover sources must appear in `mulk audit`.
 want_decl="$(cat "$EX"/*.mlk | sed 's|//.*$||' | grep -o 'declassify(' | wc -l | tr -d ' ')"
 if command -v python3 >/dev/null 2>&1; then
-  got_decl="$("$MULK" audit --diag=json "$EX/main.mlk" 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("declassify_sites",[])))' 2>/dev/null)"
+  got_decl="$("$MULK" audit --diag=json "$EX/main.mlk" 2>/dev/null | python3 -c 'import json,sys; sites=json.load(sys.stdin).get("declassify_sites",[]); print(sum(1 for s in sites if "guarantee_rover/" in s.get("file","")))' 2>/dev/null)"
 else
-  got_decl="$("$MULK" audit --diag=json "$EX/main.mlk" 2>/dev/null | sed -n 's/.*"declassify_sites":\[\([^]]*\)\].*/\1/p' | grep -o '"reason":' | wc -l | tr -d ' ')"
+  got_decl="$("$MULK" audit --diag=json "$EX/main.mlk" 2>/dev/null | sed -n 's/.*"declassify_sites":\[\([^]]*\)\].*/\1/p' | grep -o 'guarantee_rover/' | wc -l | tr -d ' ')"
 fi
 if [ "$want_decl" = "$got_decl" ]; then ok "mulk audit lists all $want_decl declassify sites"
 else bad "audit-declassify" "sources have $want_decl declassify( calls, audit lists ${got_decl:-none}"; fi

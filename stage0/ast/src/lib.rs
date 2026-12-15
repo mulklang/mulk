@@ -7,7 +7,8 @@ pub mod span;
 use std::fmt as std_fmt;
 
 pub use c_proto::{
-    extract_c_header_prototypes, extract_local_c_includes, CProtoRetType,
+    extract_c_header_prototypes, extract_c_header_prototypes_with_typedefs,
+    extract_local_c_includes, CProtoRetType,
 };
 pub use diag::{Diagnostic, Severity, format_diagnostics_human, format_diagnostics_json};
 pub use doc::{

@@ -797,4 +797,67 @@ MULK_PQ4_UNUSED static inline uint64_t mulk_mldsa65_sign_digest_u64(uint64_t key
     return acc;
 }
 
+typedef struct {
+    uint8_t pk[MULK_MLDSA65_PK_BYTES];
+    uint8_t sk[MULK_MLDSA65_SK_BYTES];
+    uint8_t sig[MULK_MLDSA65_SIG_BYTES];
+} MulkMldsa65Tls;
+
+MULK_PQ4_UNUSED static _Thread_local MulkMldsa65Tls mulk_mldsa65_tls = {{0}, {0}, {0}};
+
+MULK_PQ4_UNUSED static inline int64_t mulk_mldsa65_tls_keygen(void) {
+    uint8_t xi[32];
+    if (mulk_fips_os_entropy(xi, sizeof(xi)) != 0) {
+        mulk_pq_zeroize(xi, sizeof(xi));
+        return -1;
+    }
+    int rc = mulk_mldsa65_keygen(xi, mulk_mldsa65_tls.pk, mulk_mldsa65_tls.sk);
+    mulk_pq_zeroize(xi, sizeof(xi));
+    return rc == 0 ? 0 : -1;
+}
+
+MULK_PQ4_UNUSED static inline int64_t mulk_mldsa65_tls_read_pk(int64_t idx) {
+    if (idx < 0 || idx >= MULK_MLDSA65_PK_BYTES) return 0;
+    return (int64_t)mulk_mldsa65_tls.pk[idx];
+}
+
+MULK_PQ4_UNUSED static inline int64_t mulk_mldsa65_tls_read_sk(int64_t idx) {
+    if (idx < 0 || idx >= MULK_MLDSA65_SK_BYTES) return 0;
+    return (int64_t)mulk_mldsa65_tls.sk[idx];
+}
+
+MULK_PQ4_UNUSED static inline int64_t mulk_mldsa65_tls_sign_bytes(MulkBytes sk, MulkBytes msg) {
+    if (!sk.data || sk.len != MULK_MLDSA65_SK_BYTES || msg.len < 0) return -1;
+    if (msg.len > 0 && !msg.data) return -1;
+    uint8_t rnd[32];
+    if (mulk_fips_os_entropy(rnd, sizeof(rnd)) != 0) {
+        mulk_pq_zeroize(rnd, sizeof(rnd));
+        return -1;
+    }
+    static const uint8_t empty_msg[1] = {0};
+    const uint8_t* mp = msg.len > 0 ? msg.data : empty_msg;
+    int rc = mulk_mldsa65_sign(sk.data, mp, (size_t)msg.len, rnd, mulk_mldsa65_tls.sig);
+    mulk_pq_zeroize(rnd, sizeof(rnd));
+    return rc == 0 ? 0 : -1;
+}
+
+MULK_PQ4_UNUSED static inline int64_t mulk_mldsa65_tls_read_sig(int64_t idx) {
+    if (idx < 0 || idx >= MULK_MLDSA65_SIG_BYTES) return 0;
+    return (int64_t)mulk_mldsa65_tls.sig[idx];
+}
+
+MULK_PQ4_UNUSED static inline void mulk_mldsa65_tls_wipe(void) {
+    mulk_pq_zeroize(&mulk_mldsa65_tls, sizeof(mulk_mldsa65_tls));
+}
+
+MULK_PQ4_UNUSED static inline bool mulk_mldsa65_verify_bytes(MulkBytes pk, MulkBytes msg, MulkBytes sig) {
+    if (!pk.data || pk.len != MULK_MLDSA65_PK_BYTES || !sig.data || sig.len != MULK_MLDSA65_SIG_BYTES || msg.len < 0) {
+        return false;
+    }
+    if (msg.len > 0 && !msg.data) return false;
+    static const uint8_t empty_msg[1] = {0};
+    const uint8_t* mp = msg.len > 0 ? msg.data : empty_msg;
+    return mulk_mldsa65_verify(pk.data, mp, (size_t)msg.len, sig.data);
+}
+
 #endif // MULK_FIPS204_RT_H

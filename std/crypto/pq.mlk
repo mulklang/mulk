@@ -41,15 +41,208 @@ func mlkem768SelfTest() -> bool
     return mulk_mlkem768_roundtrip_selftest()
 }
 
-/// Derives a 64-bit shared-secret fold via full FIPS 203 ML-KEM-768 encapsulation + decapsulation.
-///
-/// # Parameters
-/// - `keySeed`: Secret 64-bit key seed (`secret` tainted).
-/// - `msgSeed`: Message entropy seed.
+/// NIST FIPS 203 ML-KEM-768 keypair (`ek` 1184 bytes, `dk` 2400 bytes).
 ///
 /// # Security
-/// Uses zero-heap, branchless NTT and constant-time FO implicit rejection (`fips203_rt.h`).
-/// Because `keySeed` is `secret`, the returned value stays tainted (`E0510` if sent to a sink).
+/// `secretKey` is marked `secret` and tracked by `[E0510]` information-flow analysis.
+record MlKem768KeyPair {
+    publicKey: Bytes
+    secretKey: secret Bytes
+}
+
+/// Output of FIPS 203 ML-KEM-768 encapsulation (`ct` 1088 bytes, `sharedSecret` 32 bytes).
+///
+/// # Security
+/// `sharedSecret` is marked `secret` and must be sealed or explicitly `declassify`ed before leaving the trust boundary.
+record MlKem768Encapsulation {
+    ciphertext: Bytes
+    sharedSecret: secret Bytes
+}
+
+/// NIST FIPS 204 ML-DSA-65 signing keypair (`pk` 1952 bytes, `sk` 4032 bytes).
+///
+/// # Security
+/// `secretKey` is marked `secret` and tracked by `[E0510]` information-flow analysis.
+record MlDsa65KeyPair {
+    publicKey: Bytes
+    secretKey: secret Bytes
+}
+
+/// Generates a fresh NIST FIPS 203 ML-KEM-768 keypair from 64 bytes of OS CSPRNG entropy.
+///
+/// # Security
+/// Draws `d` (32 bytes) and `z` (32 bytes) from the platform CSPRNG (`arc4random_buf` / `getrandom` / `BCryptGenRandom`)
+/// and wipes transient seeds and thread-local key buffers before returning. `secretKey` stays `secret`.
+///
+/// # Returns
+/// `MlKem768KeyPair` with 1184-byte `publicKey` and 2400-byte `secret secretKey`.
+func mlkem768KeyGen() -> MlKem768KeyPair
+    memory: heap
+    allow: []
+{
+    var pk = Bytes.new()
+    var secret sk = Bytes.new()
+    let rc = mulk_mlkem768_tls_keygen()
+    if rc == 0 {
+        for i in 0..<1184 {
+            let _a = pk.addByte(mulk_mlkem768_tls_read_ek(i))
+        }
+        for i in 0..<2400 {
+            let _b = sk.addByte(mulk_mlkem768_tls_read_dk(i))
+        }
+    }
+    mulk_mlkem768_tls_wipe()
+    return MlKem768KeyPair { publicKey: pk, secretKey: sk }
+}
+
+/// Encapsulates a fresh 32-byte ML-KEM-768 shared secret against `publicKey` using OS CSPRNG entropy.
+///
+/// # Parameters
+/// - `publicKey`: 1184-byte FIPS 203 encapsulation key (`ek`).
+///
+/// # Security
+/// Validates polynomial coefficient range (`q = 3329`), samples fresh `m` (32 bytes) from OS CSPRNG,
+/// and wipes thread-local shared-secret scratch buffers before returning. `sharedSecret` stays `secret`.
+///
+/// # Returns
+/// `MlKem768Encapsulation` (`ciphertext` 1088 bytes, `sharedSecret` 32 bytes; empty on malformed `publicKey`).
+func mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation
+    memory: heap
+    allow: []
+{
+    var ct = Bytes.new()
+    var secret ss = Bytes.new()
+    let rc = mulk_mlkem768_tls_encaps_bytes(publicKey)
+    if rc == 0 {
+        for i in 0..<1088 {
+            let _a = ct.addByte(mulk_mlkem768_tls_read_ct(i))
+        }
+        for i in 0..<32 {
+            let _b = ss.addByte(mulk_mlkem768_tls_read_ss(i))
+        }
+    }
+    mulk_mlkem768_tls_wipe()
+    return MlKem768Encapsulation { ciphertext: ct, sharedSecret: ss }
+}
+
+/// Decapsulates `ciphertext` using `secretKey` with constant-time FO implicit rejection.
+///
+/// # Parameters
+/// - `secretKey`: 2400-byte `secret` FIPS 203 decapsulation key (`dk`).
+/// - `ciphertext`: 1088-byte FIPS 203 ciphertext (`ct`).
+///
+/// # Security
+/// Never branches on secret key material or ciphertext verification; corrupted ciphertexts yield a
+/// pseudorandom rejection secret and the returned `Bytes` stays tainted as `secret` (`E0510`).
+///
+/// # Returns
+/// 32-byte `secret` shared secret (empty on malformed key/ciphertext length).
+func mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Bytes
+    memory: heap
+    allow: []
+{
+    var secret ss = Bytes.new()
+    let rc = declassify(mulk_mlkem768_tls_decaps_bytes(secretKey, ciphertext), "FIPS 203 length check only")
+    if rc == 0 {
+        for i in 0..<32 {
+            let _b = ss.addByte(mulk_mlkem768_tls_read_ss(i))
+        }
+    }
+    mulk_mlkem768_tls_wipe()
+    return ss
+}
+
+/// Generates a fresh NIST FIPS 204 ML-DSA-65 signing keypair from 32 bytes of OS CSPRNG entropy.
+///
+/// # Security
+/// Draws `xi` (32 bytes) from the OS CSPRNG and zeroes thread-local secret key buffers before returning.
+///
+/// # Returns
+/// `MlDsa65KeyPair` with 1952-byte `publicKey` and 4032-byte `secret secretKey`.
+func mldsa65KeyGen() -> MlDsa65KeyPair
+    memory: heap
+    allow: []
+{
+    var pk = Bytes.new()
+    var secret sk = Bytes.new()
+    let rc = mulk_mldsa65_tls_keygen()
+    if rc == 0 {
+        for i in 0..<1952 {
+            let _a = pk.addByte(mulk_mldsa65_tls_read_pk(i))
+        }
+        for i in 0..<4032 {
+            let _b = sk.addByte(mulk_mldsa65_tls_read_sk(i))
+        }
+    }
+    mulk_mldsa65_tls_wipe()
+    return MlDsa65KeyPair { publicKey: pk, secretKey: sk }
+}
+
+/// Signs arbitrary message bytes `msg` under `secretKey` using hedged NIST FIPS 204 ML-DSA-65.
+///
+/// # Parameters
+/// - `secretKey`: 4032-byte `secret` ML-DSA-65 signing key (`sk`).
+/// - `msg`: Message bytes to sign.
+///
+/// # Security
+/// `@declassifies`: returns a public 3309-byte ML-DSA-65 signature (`sig`) while keeping `secretKey` non-leaking
+/// and drawing fresh 32-byte `rnd` hedged randomness from the OS CSPRNG.
+///
+/// # Returns
+/// 3309-byte ML-DSA-65 signature (empty on malformed signing key).
+@declassifies
+func mldsa65Sign(read secret secretKey: Bytes, read msg: Bytes) -> Bytes
+    memory: heap
+    allow: []
+{
+    var sig = Bytes.new()
+    let rc = declassify(mulk_mldsa65_tls_sign_bytes(secretKey, msg), "FIPS 204 key length check only")
+    if rc == 0 {
+        for i in 0..<3309 {
+            let _s = sig.addByte(mulk_mldsa65_tls_read_sig(i))
+        }
+    }
+    mulk_mldsa65_tls_wipe()
+    return sig
+}
+
+/// Verifies a NIST FIPS 204 ML-DSA-65 `sig` over `msg` against `publicKey`.
+///
+/// # Parameters
+/// - `publicKey`: 1952-byte ML-DSA-65 verification key (`pk`).
+/// - `msg`: Signed message bytes.
+/// - `sig`: 3309-byte ML-DSA-65 signature.
+///
+/// # Returns
+/// `true` iff `sig` is a valid FIPS 204 signature over `msg` under `publicKey`.
+func mldsa65Verify(read publicKey: Bytes, read msg: Bytes, read sig: Bytes) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_mldsa65_verify_bytes(publicKey, msg, sig)
+}
+
+/// Compares two byte buffers in constant time without branching on secret contents.
+///
+/// # Security
+/// `@declassifies`: returns only the boolean equality decision (`true` when lengths and all bytes match).
+@declassifies
+func pqBytesCtEq(read secret a: Bytes, read secret b: Bytes) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_pq_bytes_ct_eq(a, b)
+}
+
+/// Test-only helper: derives a 64-bit shared-secret fold via deterministic FIPS 203 ML-KEM-768 seeds.
+///
+/// # Parameters
+/// - `keySeed`: Test-only 64-bit key seed (`secret` tainted; do not use in production — use `mlkem768KeyGen`).
+/// - `msgSeed`: Test-only message seed.
+///
+/// # Security
+/// **Test-only helper** (only 64 bits of seed entropy). Production code MUST use `mlkem768KeyGen`,
+/// `mlkem768Encaps`, and `mlkem768Decaps`, which draw full 256-bit seeds from the OS CSPRNG.
 ///
 /// # Returns
 /// 64-bit fold of the derived ML-KEM-768 shared secret (keeps `secret` taint).
@@ -60,10 +253,10 @@ func mlkem768DeriveShared(secret keySeed: u64, msgSeed: u64) -> u64
     return mulk_mlkem768_derive_shared_u64(keySeed, msgSeed)
 }
 
-/// Seals scalar `msg` using `secret key` and an NTT-mixed `nonce` checksum.
+/// Test-only helper: seals scalar `msg` using `secret key` and an NTT-mixed `nonce` checksum.
 ///
 /// # Security
-/// Scalar demo wrapper over `mulk_aead_chacha_seal`; the result stays `secret` (`E0510` on sinks).
+/// **Test-only helper** (64-bit key). Production code should use `std.crypto.aead` or `mlkem768KeyGen`/`mlkem768Encaps`.
 func sealPostQuantum(secret key: u64, msg: u64, nonce: u64) -> u64
     memory: noHeap
     allow: []
@@ -95,15 +288,14 @@ func mldsa65SelfTest() -> bool
     return mulk_mldsa65_selftest()
 }
 
-/// Derives an ML-DSA-65 keypair from `keySeed`, signs `msg`, and verifies the resulting signature.
+/// Test-only helper: derives an ML-DSA-65 keypair from 64-bit `keySeed`, signs `msg`, and verifies it.
 ///
 /// # Parameters
-/// - `keySeed`: Secret 64-bit signing key seed (`secret` tainted).
+/// - `keySeed`: Test-only 64-bit signing key seed (`secret` tainted; do not use in production — use `mldsa65KeyGen`).
 /// - `msg`: Input UTF-8 message string to sign and verify.
 ///
 /// # Security
-/// Executes zero-heap, constant-time NIST FIPS 204 NTT arithmetic and constant-time challenge-hash comparison in `fips204_rt.h`.
-/// The `secret` seed stays non-leaking; only boolean verification success (`bool`) is returned.
+/// **Test-only helper** (64-bit seed). Production code MUST use `mldsa65KeyGen`, `mldsa65Sign`, and `mldsa65Verify`.
 ///
 /// # Returns
 /// `true` when signing and signature verification succeed.
@@ -114,14 +306,14 @@ func mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool
     return mulk_mldsa65_sign_verify_str(keySeed, msg)
 }
 
-/// Signs `msg` with ML-DSA-65 derived from `keySeed` and returns a 64-bit signature digest fold.
+/// Test-only helper: signs `msg` with ML-DSA-65 derived from 64-bit `keySeed` and returns a 64-bit fold.
 ///
 /// # Parameters
-/// - `keySeed`: Secret 64-bit signing key seed (`secret` tainted).
+/// - `keySeed`: Test-only 64-bit signing key seed (`secret` tainted; production code should use `mldsa65KeyGen` + `mldsa65Sign`).
 /// - `msg`: Input UTF-8 message string to sign.
 ///
 /// # Security
-/// Returns a 64-bit signature fold that retains `secret` taint (`E0510` if sent to a sink without `declassify`).
+/// **Test-only helper** (64-bit seed). Returns a 64-bit signature fold that retains `secret` taint.
 ///
 /// # Returns
 /// Verified 64-bit signature fold derived from `keySeed`.

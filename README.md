@@ -381,6 +381,30 @@ task main
 
 ---
 
+## Benchmarks (`arm64` / Darwin · Updated 2026-12-15)
+
+Measured with [`benchmarks/lang-suite/run_all.py`](benchmarks/lang-suite/run_all.py) on Apple Silicon (`arm64` / Darwin, 12 logical CPUs) using median ± 95% CI over ≥20 runs (`50` startup runs; `5` HTTP loadgen rounds, `err=0`), `-C target-cpu=native` / `-march=native`, and matched memory orderings. Full raw tables live in [`benchmarks/lang-suite/RESULTS.md`](benchmarks/lang-suite/RESULTS.md) and [`results.csv`](benchmarks/lang-suite/results.csv).
+
+| Workload | `mulk_c23` Median | Peak RSS | Throughput / Metric | Comparison Baselines |
+| :--- | ---: | ---: | :--- | :--- |
+| **`01_startup_cli`** (cold CLI, 33.0 KB bin) | **`2.793 ms`** | `1.66 MB` | `2.793 ± 0.196 ms` | `c` `2.684`, `rust` `3.080`, `go` `4.462`, `bun` `10.232`, `node` `63.395 ms` |
+| **`02_compute_math`** (primes + 160x160 matmul) | **`241.637 ms`** | `3.30 MB` | `mulk_llvm`: `245.792 ms` | `go` `204.718`, `c` `241.311`, `rust` `257.909`, `node` `456.492 ms` |
+| **`03_collections_map`** (350x Map + List sum) | **`203.519 ms`** | `5.92 MB` | `mulk_llvm`: `225.741 ms` | `c` `230.478`, `rust` `287.816`, `bun` `310.456`, `go` `394.015 ms` |
+| **`04_json_parse`** (2.5M JSON payloads) | **`207.213 ms`** | `1.83 MB` | **`12.06M ops/s`** | `rust` `213.184`, `c` `261.654`, `bun` `333.098`, `node` `1349.715`, `go` `3765.152 ms` |
+| **`05_crypto_jwt`** (400k HS256 JWT + SHA-256) | **`217.143 ms`** | `1.66 MB` | **`1.84M ops/s`** | `go` `422.235`, `c` `437.356`, `bun` `531.884`, `node` `1466.850`, std `rust` `1652.924 ms` |
+| **`06_sqlite_wal`** (100k inserts + 50k lookups) | **`321.560 ms`** | `7.78 MB` | `466.5k ops/s` | `node` `234.523`, `python` `294.681`, `c` `316.977`, `rust` `319.117 ms` |
+| **`07_http_server`** (keep-alive + open@10k) | **`0.460 ms`** | `3.11 MB` | **`137,839.0 req/s`** (`p99 4.110 ms`) | `c` `137,882.2`, `rust` `136,563.0`, `go` `133,324.0`, `bun` `117,165.3`, `node` `100,040.0 req/s` |
+| **`08_parallel_sync`** (8 workers x 4M relaxed) | **`234.862 ms`** | `1.80 MB` | **`34.06M ops/s`** | `rust` `234.969`, `c` `252.339`, `go` `380.349`, `python` `1810.909 ms` |
+| **`09_vector_ai`** (850k cosine + 4M int8 dot) | **`198.792 ms`** | `1.98 MB` | **`24.40M ops/s`** | `rust` `216.484`, `c` `232.889`, `go` `237.731`, `node` `543.961 ms` |
+| **`10_realtime_2khz`** (400 ticks @ 500 us) | **`199.501 ms`** | `1.66 MB` | **`0.0 us` p99 jitter** (runtime default) | `c_rt` `0.0 us` (`THREAD_TIME_CONSTRAINT_POLICY`), `go` `113.2`, `rust` `131.1`, `c` `191.5 us` |
+| **`11_text_pipeline`** (10M formatted rows) | **`215.976 ms`** | `1.92 MB` | **`46.30M ops/s`** | `c` `212.001`, `rust` `351.119`, `go` `480.866`, `node` `619.902 ms` |
+| **`12_file_io_hash`** (89.6 MB I/O + SHA-256) | **`237.657 ms`** | `2.00 MB` | `11,781.7 ops/s` | `bun` `174.279`, `c` `230.135`, `python` `237.426`, `go` `238.931`, std `rust` `618.410 ms` |
+
+- **Notes:** In `05` and `12`, `rust` uses standard-library scalar SHA-256 without external `sha2`/HW-SHA crates; in `10_realtime_2khz`, `mulk_c23` activates XNU `THREAD_TIME_CONSTRAINT_POLICY` + spin by default (matched by `c_rt`), whereas `c`/`rust`/`go` measure default sleeps.
+- **Built-in Control Loop (`mulk bench --diag=json`, 2,000 ticks @ 500 us):** `mulk` zero-heap wait-free `P50 0 ns | P99 42 ns | Max 42 ns` vs heap+mutex baseline `P50 42 ns | P99 84 ns | Max 4167 ns`.
+
+---
+
 ## Essential Commands
 
 ```bash
@@ -444,8 +468,9 @@ Every pull request and release must pass all of these; the exact results for eac
 - **Release pipeline:** every tagged release runs clippy, the full test suite and the deep CI script on each platform before publishing archives, `.deb` packages and SHA-256 checksums.
 - **Maturity notes:**
   - Simulated host fallbacks (`mulk_canbus_joint_angles`, `mulk_aipolicy_predict`) print explicit `simulated` notices on `stderr`.
-  - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are **`[preview]`** features.
-  - `mulk selfhost` executes triple-stage pure-Mulk self-hosting (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`, with positive & negative differential parity in [`compiler/`](compiler/README.md)); `stage0/` (Rust) remains the primary toolchain.
+  - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are **`[preview]`** features. `mulk flash` refuses images it could not link, and real control programs do not link yet (`P1-33`).
+  - **Ship from the C backend.** The LLVM, WebAssembly and standalone-ELF emitters support part of the language and do not yet reject the rest: an unsupported expression can become `0`, and `send … to canBus` is dropped (`P0-28`). See [Backend support](docs.md#52a-backend-support-read-before-shipping-a-non-c-build).
+  - `mulk selfhost` executes triple-stage pure-Mulk self-hosting (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`, with positive, negative and run-output parity in [`compiler/`](compiler/README.md)); `stage0/` (Rust) remains the primary toolchain.
   - `mulk bench` runs a synthetic C loop harness (`benchmarks/lang-suite/` holds the 12-suite cross-language benchmark harness and [`RESULTS.md`](benchmarks/lang-suite/RESULTS.md)).
 
 The full review ledger, including open issues, is in [feedback.md](feedback.md).
@@ -473,6 +498,7 @@ Browse every checked `.mlk` example in [examples/README.md](examples/README.md):
 | :--- | :--- |
 | **[Documentation Hub](docs/README.md)** | Unified navigation across guides, specifications, generated API docs, and architecture notes |
 | **[Enterprise Trust & Operations](docs/enterprise.md)** | Zero-trust architecture, CycloneDX Multi-BOM provenance, compliance alignment, and cloud deployment |
+| **[Defense-First Cybersecurity Report](mulk-cybersecurity.md)** | 2025–2035 threat landscape, verified native security controls, and 6-pillar defense roadmap |
 | **[Zero-to-Hero Handbook](docs.md)** | Complete walkthrough from basics, ownership, SI units, real-time WCET and AEAD security to `mulk.db`, `mulk.web`, and comparisons with C++, Rust, Go, Python and TypeScript |
 | **[Stdlib API Reference](docs/std-reference.md)** | Auto-generated API, capability, and docstring reference for all `std/` modules via `mulk doc` |
 | **[Mulk Professional Engineer Course](course/README.md)** | Outcome-based curriculum (Associate → Engineer → Professional → Enterprise Architect) aligned to SWEBOK, NIST SSDF and safety-critical engineering practice, with auto-graded [labs](course/labs/README.md) |
@@ -504,7 +530,7 @@ Mulk compiles to C17, so it reaches the same targets, but signed overflow traps 
 No. Memory is managed by ownership (`read` / `edit` / `take`), scoped cleanup (`always` / `onFail`), arenas and explicit `Own<T>` heap handles. Real-time code can forbid heap use entirely with `memory: noHeap`.
 
 **Which platforms does Mulk support?**
-Prebuilt releases for macOS arm64, Linux x86_64 and Linux arm64; source builds elsewhere, including Intel macOS. Windows support is experimental. The compiler can also emit LLVM IR, MLIR, PTX, SPIR-V, WASM and bare-metal ELF/Mach-O objects. See [Platform Support](#platform-support).
+Prebuilt releases for macOS arm64, Linux x86_64 and Linux arm64; source builds elsewhere, including Intel macOS. Windows support is experimental. The compiler can also emit LLVM IR, MLIR, PTX, SPIR-V, WASM and bare-metal ELF/Mach-O objects; these emitters are partial, so ship from the C backend for now. See [Platform Support](#platform-support).
 
 **What do I need to install Mulk?**
 A C compiler (`clang` or `gcc`). The one-line installer downloads a verified prebuilt toolchain; building from source also needs Rust.

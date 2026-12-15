@@ -3,6 +3,9 @@ use std::collections::{HashMap, HashSet};
 use mulk_ast::{BinaryOp, Block, Expr, ExprKind, FuncDecl, Item, Module, Stmt, UnaryOp};
 
 use crate::ir::verify_backend_ir;
+use crate::ssa::{
+    lower_and_verify_ssa, SsaBinOp, SsaFunction, SsaInstr, SsaReg, SsaTerm, SsaType, SsaUnaryOp,
+};
 
 #[derive(Debug, Default, Clone, Copy)]
 struct WasiImports {
@@ -11,13 +14,21 @@ struct WasiImports {
     random: bool,
     args: bool,
     environ: bool,
+    environ_get: bool,
     http: bool,
     sockets: bool,
 }
 
 impl WasiImports {
     fn any_mem(self) -> bool {
-        self.fd_write || self.clock || self.random || self.args || self.environ || self.http || self.sockets
+        self.fd_write
+            || self.clock
+            || self.random
+            || self.args
+            || self.environ
+            || self.environ_get
+            || self.http
+            || self.sockets
     }
 
     fn count(self) -> usize {
@@ -26,6 +37,7 @@ impl WasiImports {
             + usize::from(self.random)
             + usize::from(self.args)
             + usize::from(self.environ)
+            + usize::from(self.environ_get)
             + usize::from(self.http)
             + usize::from(self.sockets)
     }
@@ -37,6 +49,7 @@ struct WasiImportSlots {
     random: Option<u64>,
     args: Option<u64>,
     environ: Option<u64>,
+    environ_get: Option<u64>,
     http: Option<u64>,
     sockets: Option<u64>,
 }
@@ -115,11 +128,28 @@ fn collect_wasi_uses(module: &Module, has_wasi_io: bool) -> WasiImports {
         fd_write: has_wasi_io,
         ..WasiImports::default()
     };
+    let mut has_explicit_start = false;
     for it in &module.items {
         match it {
-            Item::Func(f) => collect_wasi_uses_block(&f.body, &mut uses),
-            Item::Task(t) => collect_wasi_uses_block(&t.body, &mut uses),
+            Item::Func(f) => {
+                if f.name == "_start" {
+                    has_explicit_start = true;
+                }
+                collect_wasi_uses_block(&f.body, &mut uses);
+            }
+            Item::Task(t) => {
+                if t.name == "_start" {
+                    has_explicit_start = true;
+                }
+                collect_wasi_uses_block(&t.body, &mut uses);
+            }
             _ => {}
+        }
+    }
+    if !has_explicit_start {
+        if let Some((_, _, _, true)) = select_wasm_start_target(module) {
+            uses.environ = true;
+            uses.environ_get = true;
         }
     }
     uses
@@ -142,23 +172,24 @@ fn assign_wasi_slots(uses: WasiImports) -> (WasiImportSlots, usize) {
         random: alloc(uses.random),
         args: alloc(uses.args),
         environ: alloc(uses.environ),
+        environ_get: alloc(uses.environ_get),
         http: alloc(uses.http),
         sockets: alloc(uses.sockets),
     };
     (slots, next as usize)
 }
 
-fn select_wasm_start_target(module: &Module) -> Option<(String, usize, bool)> {
+fn select_wasm_start_target(module: &Module) -> Option<(String, usize, bool, bool)> {
     let mut unit_idx = 0usize;
-    let mut main_target: Option<(String, usize, bool)> = None;
-    let mut first_task: Option<(String, usize, bool)> = None;
-    let mut first_zero_arg_fn: Option<(String, usize, bool)> = None;
+    let mut main_target: Option<(String, usize, bool, bool)> = None;
+    let mut first_task: Option<(String, usize, bool, bool)> = None;
+    let mut first_zero_arg_fn: Option<(String, usize, bool, bool)> = None;
 
     for item in &module.items {
         match item {
             Item::Func(f) => {
                 if f.params.is_empty() {
-                    let entry = (f.name.clone(), unit_idx, f.return_type.is_some());
+                    let entry = (f.name.clone(), unit_idx, f.return_type.is_some(), false);
                     if f.name == "main" && main_target.is_none() {
                         main_target = Some(entry.clone());
                     }
@@ -169,7 +200,7 @@ fn select_wasm_start_target(module: &Module) -> Option<(String, usize, bool)> {
                 unit_idx += 1;
             }
             Item::Task(t) => {
-                let entry = (t.name.clone(), unit_idx, false);
+                let entry = (t.name.clone(), unit_idx, false, t.every.is_some());
                 if t.name == "main" && main_target.is_none() {
                     main_target = Some(entry.clone());
                 }
@@ -188,6 +219,8 @@ fn select_wasm_start_target(module: &Module) -> Option<(String, usize, bool)> {
 /// Emits human-readable WAT (`wasm32-wasip3`) text representation for inspection/debugging.
 pub fn emit_wat_wasip3(module: &Module) -> String {
     let ir = verify_backend_ir(module, &[], Some("wasm32-wasip3"));
+    let ssa = lower_and_verify_ssa(module, &[], &ir)
+        .unwrap_or_else(|errs| panic!("MulkIR-SSA verification failed: {}", errs.join("; ")));
     let mod_name = if !ir.name.is_empty() {
         ir.name.clone()
     } else {
@@ -218,6 +251,9 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
     if uses.environ {
         out.push_str("  (import \"wasi_snapshot_preview1\" \"environ_sizes_get\" (func $wasi_environ_sizes_get (param i32 i32) (result i32)))\n");
     }
+    if uses.environ_get {
+        out.push_str("  (import \"wasi_snapshot_preview1\" \"environ_get\" (func $wasi_environ_get (param i32 i32) (result i32)))\n");
+    }
     if uses.http {
         out.push_str("  (import \"wasi:http/outgoing-handler@0.2.0\" \"handle\" (func $wasi_http_handle (param i32 i32) (result i32)))\n");
     }
@@ -239,6 +275,19 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
                 } else {
                     ""
                 };
+                if let Some(ssa_fn) = ssa.func(&f.name).filter(|sf| is_wasm_ssa_eligible(sf)) {
+                    out.push_str("  ;; MulkIR-SSA v0.3 lowered\n");
+                    out.push_str(&format!(
+                        "  (func ${} (export \"{}\") {} {}\n",
+                        f.name,
+                        f.name,
+                        params.join(" "),
+                        res
+                    ));
+                    emit_ssa_wat_body(ssa_fn, &str_map, &mut out);
+                    out.push_str("  )\n");
+                    continue;
+                }
                 let mut wat_fn = Vec::new();
                 let mut wat_ctx = WatEmitCtx {
                     fns: &fn_indices,
@@ -278,6 +327,13 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
             }
             Item::Task(t) => {
                 exports.push(t.name.clone());
+                if let Some(ssa_fn) = ssa.task(&t.name).filter(|sf| is_wasm_ssa_eligible(sf)) {
+                    out.push_str("  ;; MulkIR-SSA v0.3 lowered\n");
+                    out.push_str(&format!("  (func ${} (export \"{}\")\n", t.name, t.name));
+                    emit_ssa_wat_body(ssa_fn, &str_map, &mut out);
+                    out.push_str("  )\n");
+                    continue;
+                }
                 let mut wat_fn = Vec::new();
                 let mut wat_ctx = WatEmitCtx {
                     fns: &fn_indices,
@@ -311,8 +367,8 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
         out.push_str(
             "  (func $wasi_print_i64 (param $val i64)\n\
              \x20   (local $pos i32) (local $neg i32) (local $n i64) (local $d i32) (local $len i32)\n\
-             \x20   (local.set $pos (i32.const 95))\n\
-             \x20   (i32.store8 (i32.const 95) (i32.const 10))\n\
+             \x20   (local.set $pos (i32.const 4128))\n\
+             \x20   (i32.store8 (i32.const 4128) (i32.const 10))\n\
              \x20   (local.set $n (local.get $val))\n\
              \x20   (if (i64.lt_s (local.get $n) (i64.const 0))\n\
              \x20     (then (local.set $neg (i32.const 1)) (local.set $n (i64.sub (i64.const 0) (local.get $n)))))\n\
@@ -329,7 +385,18 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
              \x20   (if (local.get $neg)\n\
              \x20     (then (local.set $pos (i32.sub (local.get $pos) (i32.const 1)))\n\
              \x20           (i32.store8 (local.get $pos) (i32.const 45))))\n\
-             \x20   (local.set $len (i32.sub (i32.const 96) (local.get $pos)))\n\
+             \x20   (local.set $pos (i32.sub (local.get $pos) (i32.const 10)))\n\
+             \x20   (i32.store8 offset=0 (local.get $pos) (i32.const 91))\n\
+             \x20   (i32.store8 offset=1 (local.get $pos) (i32.const 99))\n\
+             \x20   (i32.store8 offset=2 (local.get $pos) (i32.const 111))\n\
+             \x20   (i32.store8 offset=3 (local.get $pos) (i32.const 110))\n\
+             \x20   (i32.store8 offset=4 (local.get $pos) (i32.const 115))\n\
+             \x20   (i32.store8 offset=5 (local.get $pos) (i32.const 111))\n\
+             \x20   (i32.store8 offset=6 (local.get $pos) (i32.const 108))\n\
+             \x20   (i32.store8 offset=7 (local.get $pos) (i32.const 101))\n\
+             \x20   (i32.store8 offset=8 (local.get $pos) (i32.const 93))\n\
+             \x20   (i32.store8 offset=9 (local.get $pos) (i32.const 32))\n\
+             \x20   (local.set $len (i32.sub (i32.const 4129) (local.get $pos)))\n\
              \x20   (i32.store (i32.const 0) (local.get $pos))\n\
              \x20   (i32.store (i32.const 4) (local.get $len))\n\
              \x20   (drop (call $wasi_fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))\n\
@@ -340,8 +407,61 @@ pub fn emit_wat_wasip3(module: &Module) -> String {
     if !exports.iter().any(|n| n == "_start") {
         let start_target = select_wasm_start_target(module);
         out.push_str("  (func $_start (export \"_start\")\n");
-        if let Some((entry, _, has_ret)) = start_target {
-            if has_ret {
+        if let Some((entry, _, has_ret, is_periodic)) = start_target {
+            if is_periodic {
+                out.push_str(
+                    "    (local $ticks i64) (local $count i32) (local $bufsz i32) (local $idx i32) (local $p i32) (local $ch i32) (local $parsed i64) (local $ti i64)\n\
+                     \x20   (local.set $ticks (i64.const 1))\n\
+                     \x20   (if (i32.eqz (call $wasi_environ_sizes_get (i32.const 40) (i32.const 44)))\n\
+                     \x20     (then\n\
+                     \x20       (local.set $count (i32.load (i32.const 40)))\n\
+                     \x20       (local.set $bufsz (i32.load (i32.const 44)))\n\
+                     \x20       (if (i32.and (i32.and (i32.gt_s (local.get $count) (i32.const 0)) (i32.le_s (local.get $count) (i32.const 1024))) (i32.and (i32.ge_s (local.get $bufsz) (i32.const 0)) (i32.le_s (i32.add (i32.add (i32.const 16384) (i32.mul (local.get $count) (i32.const 4))) (local.get $bufsz)) (i32.const 65536))))\n\
+                     \x20         (then\n\
+                     \x20           (if (i32.eqz (call $wasi_environ_get (i32.const 16384) (i32.add (i32.const 16384) (i32.mul (local.get $count) (i32.const 4)))))\n\
+                     \x20             (then\n\
+                     \x20               (local.set $idx (i32.const 0))\n\
+                     \x20               (block $env_done (loop $env_lp\n\
+                     \x20                 (br_if $env_done (i32.ge_s (local.get $idx) (local.get $count)))\n\
+                     \x20                 (local.set $p (i32.load (i32.add (i32.const 16384) (i32.mul (local.get $idx) (i32.const 4)))))\n\
+                     \x20                 (block $next_env\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=0 (local.get $p)) (i32.const 77)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=1 (local.get $p)) (i32.const 85)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=2 (local.get $p)) (i32.const 76)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=3 (local.get $p)) (i32.const 75)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=4 (local.get $p)) (i32.const 95)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=5 (local.get $p)) (i32.const 84)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=6 (local.get $p)) (i32.const 73)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=7 (local.get $p)) (i32.const 67)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=8 (local.get $p)) (i32.const 75)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=9 (local.get $p)) (i32.const 83)))\n\
+                     \x20                   (br_if $next_env (i32.ne (i32.load8_u offset=10 (local.get $p)) (i32.const 61)))\n\
+                     \x20                   (local.set $p (i32.add (local.get $p) (i32.const 11)))\n\
+                     \x20                   (local.set $parsed (i64.const 0))\n\
+                     \x20                   (block $dig_done (loop $dig_lp\n\
+                     \x20                     (local.set $ch (i32.load8_u (local.get $p)))\n\
+                     \x20                     (br_if $dig_done (i32.or (i32.lt_s (local.get $ch) (i32.const 48)) (i32.gt_s (local.get $ch) (i32.const 57))))\n\
+                     \x20                     (local.set $parsed (i64.add (i64.mul (local.get $parsed) (i64.const 10)) (i64.extend_i32_u (i32.sub (local.get $ch) (i32.const 48)))))\n\
+                     \x20                     (local.set $p (i32.add (local.get $p) (i32.const 1)))\n\
+                     \x20                     (br $dig_lp)))\n\
+                     \x20                   (if (i64.gt_s (local.get $parsed) (i64.const 0))\n\
+                     \x20                     (then (local.set $ticks (local.get $parsed)) (br $env_done))))\n\
+                     \x20                 (local.set $idx (i32.add (local.get $idx) (i32.const 1)))\n\
+                     \x20                 (br $env_lp))))))))\n\
+                     \x20   (local.set $ti (i64.const 0))\n\
+                     \x20   (block $run_done (loop $run_lp\n\
+                     \x20     (br_if $run_done (i64.ge_s (local.get $ti) (local.get $ticks)))\n",
+                );
+                if has_ret {
+                    out.push_str(&format!("      (drop (call ${}))\n", entry));
+                } else {
+                    out.push_str(&format!("      (call ${})\n", entry));
+                }
+                out.push_str(
+                    "      (local.set $ti (i64.add (local.get $ti) (i64.const 1)))\n\
+                     \x20     (br $run_lp)))\n",
+                );
+            } else if has_ret {
                 out.push_str(&format!("    (drop (call ${}))\n", entry));
             } else {
                 out.push_str(&format!("    (call ${})\n", entry));
@@ -751,6 +871,8 @@ fn emit_wat_expr(
 /// Compiles functions/tasks (`params`, locals, arithmetic, `if`/`else`, `for`/`while`, `return`, `call`) plus WASI `_start`.
 pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     let ir = verify_backend_ir(module, &[], Some("wasm32-wasip3"));
+    let ssa = lower_and_verify_ssa(module, &[], &ir)
+        .unwrap_or_else(|errs| panic!("MulkIR-SSA verification failed: {}", errs.join("; ")));
     let _ = &ir.tasks;
 
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -829,11 +951,12 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     } else {
         None
     };
-    let sig_i32_i32_to_i32 = if uses.random || uses.args || uses.environ || uses.http {
-        Some(intern_raw_sig(vec![0x7f, 0x7f], vec![0x7f]))
-    } else {
-        None
-    };
+    let sig_i32_i32_to_i32 =
+        if uses.random || uses.args || uses.environ || uses.environ_get || uses.http {
+            Some(intern_raw_sig(vec![0x7f, 0x7f], vec![0x7f]))
+        } else {
+            None
+        };
     let sig_i32_3_to_i32 = if uses.sockets {
         Some(intern_raw_sig(vec![0x7f, 0x7f, 0x7f], vec![0x7f]))
     } else {
@@ -887,6 +1010,13 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
             let sig = sig_i32_i32_to_i32.unwrap();
             push_wasm_str(&mut imp_sec, "wasi_snapshot_preview1");
             push_wasm_str(&mut imp_sec, "environ_sizes_get");
+            imp_sec.push(0x00);
+            push_uleb(&mut imp_sec, sig);
+        }
+        if uses.environ_get {
+            let sig = sig_i32_i32_to_i32.unwrap();
+            push_wasm_str(&mut imp_sec, "wasi_snapshot_preview1");
+            push_wasm_str(&mut imp_sec, "environ_get");
             imp_sec.push(0x00);
             push_uleb(&mut imp_sec, sig);
         }
@@ -956,32 +1086,77 @@ pub fn emit_wasm_wasip3(module: &Module) -> Vec<u8> {
     push_uleb(&mut code_sec, total_fns as u64);
     for u in &units {
         let body = match u {
-            WasmUnit::Func(f) => compile_wasm_body(
-                &f.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-                &f.body,
-                f.return_type.is_some(),
-                &fn_indices,
-                &wasi_strs,
-                &slots,
-                print_i64_fn_idx,
-            ),
-            WasmUnit::Task(t) => compile_wasm_body(&[], &t.body, false, &fn_indices, &wasi_strs, &slots, print_i64_fn_idx),
+            WasmUnit::Func(f) => {
+                if let Some(ssa_fn) = ssa.func(&f.name).filter(|sf| is_wasm_ssa_eligible(sf)) {
+                    compile_ssa_wasm_body(
+                        ssa_fn,
+                        &fn_indices,
+                        &wasi_strs,
+                        &slots,
+                        print_i64_fn_idx,
+                    )
+                } else {
+                    compile_wasm_body(
+                        &f.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+                        &f.body,
+                        f.return_type.is_some(),
+                        &fn_indices,
+                        &wasi_strs,
+                        &slots,
+                        print_i64_fn_idx,
+                    )
+                }
+            }
+            WasmUnit::Task(t) => {
+                if let Some(ssa_fn) = ssa.task(&t.name).filter(|sf| is_wasm_ssa_eligible(sf)) {
+                    compile_ssa_wasm_body(
+                        ssa_fn,
+                        &fn_indices,
+                        &wasi_strs,
+                        &slots,
+                        print_i64_fn_idx,
+                    )
+                } else {
+                    compile_wasm_body(
+                        &[],
+                        &t.body,
+                        false,
+                        &fn_indices,
+                        &wasi_strs,
+                        &slots,
+                        print_i64_fn_idx,
+                    )
+                }
+            }
             WasmUnit::EmptyStart => vec![0x00, 0x0b],
         };
         push_uleb(&mut code_sec, body.len() as u64);
         code_sec.extend_from_slice(&body);
     }
     if !has_explicit_start {
-        let mut start_body = vec![0x00];
-        if let Some((_, start_unit_idx, has_ret)) = select_wasm_start_target(module) {
-            let call_idx = (start_unit_idx + import_offset) as u64;
-            start_body.push(0x10);
-            push_uleb(&mut start_body, call_idx);
-            if has_ret {
-                start_body.push(0x1a); // drop
+        let start_body = match select_wasm_start_target(module) {
+            Some((_, start_unit_idx, has_ret, true)) => {
+                let call_idx = (start_unit_idx + import_offset) as u64;
+                compile_wasi_periodic_start_body(
+                    call_idx,
+                    has_ret,
+                    slots.environ.expect("environ_sizes_get slot required for periodic task"),
+                    slots.environ_get.expect("environ_get slot required for periodic task"),
+                )
             }
-        }
-        start_body.push(0x0b);
+            Some((_, start_unit_idx, has_ret, false)) => {
+                let mut sb = vec![0x00];
+                let call_idx = (start_unit_idx + import_offset) as u64;
+                sb.push(0x10);
+                push_uleb(&mut sb, call_idx);
+                if has_ret {
+                    sb.push(0x1a); // drop
+                }
+                sb.push(0x0b);
+                sb
+            }
+            None => vec![0x00, 0x0b],
+        };
         push_uleb(&mut code_sec, start_body.len() as u64);
         code_sec.extend_from_slice(&start_body);
     }
@@ -1350,6 +1525,84 @@ impl<'a> WasmCodegen<'a> {
     }
 }
 
+fn compile_wasi_periodic_start_body(
+    call_idx: u64,
+    has_ret: bool,
+    env_sizes_slot: u64,
+    env_get_slot: u64,
+) -> Vec<u8> {
+    // locals: 0=count(i32), 1=buf_size(i32), 2=idx(i32), 3=p(i32), 4=ch(i32),
+    //         5=ticks(i64), 6=parsed(i64), 7=tick_i(i64)
+    let mut b = vec![0x02, 0x05, 0x7f, 0x03, 0x7e];
+    // ticks = 1
+    b.extend_from_slice(&[0x42, 0x01, 0x21, 0x05]);
+    // if environ_sizes_get(40, 44) == 0
+    b.extend_from_slice(&[0x41, 0x28, 0x41, 0x2c, 0x10]);
+    push_uleb(&mut b, env_sizes_slot);
+    b.extend_from_slice(&[0x45, 0x04, 0x40]);
+    // count = i32.load(40); buf_size = i32.load(44)
+    b.extend_from_slice(&[0x41, 0x28, 0x28, 0x02, 0x00, 0x21, 0x00]);
+    b.extend_from_slice(&[0x41, 0x2c, 0x28, 0x02, 0x00, 0x21, 0x01]);
+    // count > 0 && count <= 1024 && buf_size >= 0 && 16384 + count * 4 + buf_size <= 65536
+    b.extend_from_slice(&[0x20, 0x00, 0x41, 0x00, 0x4a]);
+    b.extend_from_slice(&[0x20, 0x00, 0x41]);
+    push_sleb(&mut b, 1024);
+    b.extend_from_slice(&[0x4c, 0x71]);
+    b.extend_from_slice(&[0x20, 0x01, 0x41, 0x00, 0x4e]);
+    b.push(0x41);
+    push_sleb(&mut b, 16384);
+    b.extend_from_slice(&[0x20, 0x00, 0x41, 0x04, 0x6c, 0x6a, 0x20, 0x01, 0x6a, 0x41]);
+    push_sleb(&mut b, 65536);
+    b.extend_from_slice(&[0x4c, 0x71, 0x71, 0x04, 0x40]);
+    // if environ_get(16384, 16384 + count * 4) == 0
+    b.push(0x41);
+    push_sleb(&mut b, 16384);
+    b.push(0x41);
+    push_sleb(&mut b, 16384);
+    b.extend_from_slice(&[0x20, 0x00, 0x41, 0x04, 0x6c, 0x6a, 0x10]);
+    push_uleb(&mut b, env_get_slot);
+    b.extend_from_slice(&[0x45, 0x04, 0x40]);
+    // idx = 0; block $env_done { loop $env_lp { ... } }
+    b.extend_from_slice(&[0x41, 0x00, 0x21, 0x02, 0x02, 0x40, 0x03, 0x40]);
+    // br_if 1 if idx >= count
+    b.extend_from_slice(&[0x20, 0x02, 0x20, 0x00, 0x4e, 0x0d, 0x01]);
+    // p = i32.load(16384 + idx * 4)
+    b.push(0x41);
+    push_sleb(&mut b, 16384);
+    b.extend_from_slice(&[0x20, 0x02, 0x41, 0x04, 0x6c, 0x6a, 0x28, 0x02, 0x00, 0x21, 0x03]);
+    // block $next_env
+    b.extend_from_slice(&[0x02, 0x40]);
+    for (k, &ch) in b"MULK_TICKS=".iter().enumerate() {
+        b.extend_from_slice(&[0x20, 0x03, 0x2d, 0x00]);
+        push_uleb(&mut b, k as u64);
+        b.push(0x41);
+        push_sleb(&mut b, ch as i64);
+        b.extend_from_slice(&[0x47, 0x0d, 0x00]);
+    }
+    // p += 11; parsed = 0; block $dig_done { loop $dig_lp { ... } }
+    b.extend_from_slice(&[0x20, 0x03, 0x41, 0x0b, 0x6a, 0x21, 0x03]);
+    b.extend_from_slice(&[0x42, 0x00, 0x21, 0x06, 0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x03, 0x2d, 0x00, 0x00, 0x21, 0x04]);
+    b.extend_from_slice(&[0x20, 0x04, 0x41, 0x30, 0x48, 0x20, 0x04, 0x41, 0x39, 0x4a, 0x72, 0x0d, 0x01]);
+    b.extend_from_slice(&[0x20, 0x06, 0x42, 0x0a, 0x7e, 0x20, 0x04, 0x41, 0x30, 0x6b, 0xad, 0x7c, 0x21, 0x06]);
+    b.extend_from_slice(&[0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03, 0x0c, 0x00, 0x0b, 0x0b]);
+    // if parsed > 0 { ticks = parsed; br 3 ($env_done) }
+    b.extend_from_slice(&[0x20, 0x06, 0x42, 0x00, 0x55, 0x04, 0x40, 0x20, 0x06, 0x21, 0x05, 0x0c, 0x03, 0x0b]);
+    // end $next_env; idx += 1; br $env_lp
+    b.extend_from_slice(&[0x0b, 0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, 0x0c, 0x00, 0x0b, 0x0b]);
+    // end environ_get / bounds / environ_sizes_get
+    b.extend_from_slice(&[0x0b, 0x0b, 0x0b]);
+    // tick_i = 0; block $run_done { loop $run_lp { ... } }
+    b.extend_from_slice(&[0x42, 0x00, 0x21, 0x07, 0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x07, 0x20, 0x05, 0x59, 0x0d, 0x01, 0x10]);
+    push_uleb(&mut b, call_idx);
+    if has_ret {
+        b.push(0x1a);
+    }
+    b.extend_from_slice(&[0x20, 0x07, 0x42, 0x01, 0x7c, 0x21, 0x07, 0x0c, 0x00, 0x0b, 0x0b, 0x0b]);
+    b
+}
+
 fn compile_wasi_print_i64_body(fd_write_slot: u64) -> Vec<u8> {
     // param 0: n (i64); locals: 1=is_neg (i32), 2=pos (i32), 3=mag (i64)
     let mut b = vec![
@@ -1389,6 +1642,14 @@ fn compile_wasi_print_i64_body(fd_write_slot: u64) -> Vec<u8> {
     b.extend_from_slice(&[0x20, 0x02, 0x41, 0x01, 0x6b, 0x21, 0x02]); // pos -= 1
     b.extend_from_slice(&[0x20, 0x02, 0x41, 0x2d, 0x3a, 0x00, 0x00]); // mem[pos] = '-'
     b.push(0x0b); // end if
+    // Prepend "[console] " (10 bytes) at pos - 10 .. pos
+    b.extend_from_slice(&[0x20, 0x02, 0x41, 0x0a, 0x6b, 0x21, 0x02]); // pos -= 10
+    for (off, &ch) in b"[console] ".iter().enumerate() {
+        b.extend_from_slice(&[0x20, 0x02, 0x41]);
+        push_sleb(&mut b, ch as i64);
+        b.extend_from_slice(&[0x3a, 0x00]); // i32.store8 align=0
+        push_uleb(&mut b, off as u64);
+    }
     // iov[0].buf (mem[0]) = pos; iov[0].len (mem[4]) = 4129 - pos
     b.extend_from_slice(&[0x41, 0x00, 0x20, 0x02, 0x36, 0x02, 0x00]);
     b.extend_from_slice(&[0x41, 0x04, 0x41]);
@@ -1643,4 +1904,563 @@ pub fn validate_wasm_module(bytes: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_wasm_ssa_eligible(func: &SsaFunction) -> bool {
+    let ok_ty = |t: SsaType| matches!(t, SsaType::I64 | SsaType::Bool | SsaType::Str | SsaType::Void);
+    if !ok_ty(func.ret_ty)
+        || func.params.iter().any(|(_, t)| !ok_ty(*t))
+        || func.locals.iter().any(|(_, t)| !ok_ty(*t))
+    {
+        return false;
+    }
+    !func.blocks.iter().any(|bb| {
+        bb.instrs.iter().any(|ins| match ins {
+            SsaInstr::ConstFloat { .. } | SsaInstr::IntToFloat { .. } => true,
+            SsaInstr::BinOp { ty, .. } => !ok_ty(*ty) || *ty == SsaType::Str,
+            SsaInstr::UnaryOp { ty, .. } => !ok_ty(*ty) || *ty == SsaType::Str,
+            _ => false,
+        })
+    })
+}
+
+fn ssa_reg_count(func: &SsaFunction) -> u32 {
+    let mut max_reg: Option<u32> = None;
+    let mut bump = |r: u32| {
+        max_reg = Some(max_reg.map_or(r, |m| m.max(r)));
+    };
+    for bb in &func.blocks {
+        for ins in &bb.instrs {
+            match ins {
+                SsaInstr::ConstInt { dst, .. }
+                | SsaInstr::ConstFloat { dst, .. }
+                | SsaInstr::ConstBool { dst, .. }
+                | SsaInstr::ConstStr { dst, .. }
+                | SsaInstr::LoadLocal { dst, .. } => bump(*dst),
+                SsaInstr::IntToFloat { dst, src }
+                | SsaInstr::UnaryOp { dst, src, .. } => {
+                    bump(*dst);
+                    bump(*src);
+                }
+                SsaInstr::StoreLocal { val, .. } | SsaInstr::SendConsole { val, .. } => bump(*val),
+                SsaInstr::BinOp { dst, lhs, rhs, .. } => {
+                    bump(*dst);
+                    bump(*lhs);
+                    bump(*rhs);
+                }
+                SsaInstr::Call { dst, args, .. } => {
+                    if let Some(d) = dst {
+                        bump(*d);
+                    }
+                    for a in args {
+                        bump(*a);
+                    }
+                }
+            }
+        }
+        match &bb.term {
+            SsaTerm::Branch { cond, .. } => bump(*cond),
+            SsaTerm::Switch { scrutinee, .. } => bump(*scrutinee),
+            SsaTerm::Return { val: Some(v) } => bump(*v),
+            _ => {}
+        }
+    }
+    max_reg.map_or(0, |m| m + 1)
+}
+
+fn emit_ssa_wat_body(
+    func: &SsaFunction,
+    wasi_strs: &HashMap<String, (u32, u32)>,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    for (idx, (nm, _)) in func.locals.iter().enumerate() {
+        if idx >= func.params.len() {
+            let _ = writeln!(out, "    (local $slot_{idx}_{nm} i64)");
+        }
+    }
+    let reg_cnt = ssa_reg_count(func);
+    for r in 0..reg_cnt {
+        let _ = writeln!(out, "    (local $r{r} i64)");
+    }
+    out.push_str("    (local $__pc i64)\n");
+    out.push_str("    i64.const 0\n    local.set $__pc\n");
+    out.push_str("    (loop $cont\n");
+
+    let slot_ref = |slot: u32| -> String {
+        if (slot as usize) < func.params.len() {
+            format!("${}", func.params[slot as usize].0)
+        } else {
+            format!("$slot_{slot}_{}", func.locals[slot as usize].0)
+        }
+    };
+
+    for bb in &func.blocks {
+        let _ = writeln!(out, "      local.get $__pc");
+        let _ = writeln!(out, "      i64.const {}", bb.id);
+        out.push_str("      i64.eq\n      if\n");
+        for instr in &bb.instrs {
+            match instr {
+                SsaInstr::ConstInt { dst, val } => {
+                    let _ = writeln!(out, "        i64.const {val}\n        local.set $r{dst}");
+                }
+                SsaInstr::ConstBool { dst, val } => {
+                    let v = if *val { 1 } else { 0 };
+                    let _ = writeln!(out, "        i64.const {v}\n        local.set $r{dst}");
+                }
+                SsaInstr::ConstStr { dst, val } => {
+                    let packed = wasi_strs
+                        .get(val)
+                        .map(|&(off, len)| ((len as i64) << 32) | (off as i64))
+                        .unwrap_or(0);
+                    let _ = writeln!(out, "        i64.const {packed}\n        local.set $r{dst}");
+                }
+                SsaInstr::LoadLocal { dst, slot, .. } => {
+                    let sn = slot_ref(*slot);
+                    let _ = writeln!(out, "        local.get {sn}\n        local.set $r{dst}");
+                }
+                SsaInstr::StoreLocal { slot, val, .. } => {
+                    let sn = slot_ref(*slot);
+                    let _ = writeln!(out, "        local.get $r{val}\n        local.set {sn}");
+                }
+                SsaInstr::BinOp {
+                    dst, op, lhs, rhs, ..
+                } => {
+                    if matches!(op, SsaBinOp::Div | SsaBinOp::Mod) {
+                        let _ = writeln!(out, "        local.get $r{rhs}");
+                        out.push_str("        i64.eqz\n        if\n          unreachable\n        end\n");
+                    }
+                    let _ = writeln!(out, "        local.get $r{lhs}");
+                    match op {
+                        SsaBinOp::And | SsaBinOp::Or => {
+                            out.push_str("        i64.const 0\n        i64.ne\n");
+                            let _ = writeln!(out, "        local.get $r{rhs}");
+                            out.push_str("        i64.const 0\n        i64.ne\n");
+                            out.push_str(if *op == SsaBinOp::And {
+                                "        i32.and\n        i64.extend_i32_u\n"
+                            } else {
+                                "        i32.or\n        i64.extend_i32_u\n"
+                            });
+                        }
+                        SsaBinOp::Add => {
+                            let _ = writeln!(out, "        local.get $r{rhs}\n        i64.add");
+                        }
+                        SsaBinOp::Sub => {
+                            let _ = writeln!(out, "        local.get $r{rhs}\n        i64.sub");
+                        }
+                        SsaBinOp::Mul => {
+                            let _ = writeln!(out, "        local.get $r{rhs}\n        i64.mul");
+                        }
+                        SsaBinOp::Div => {
+                            let _ = writeln!(out, "        local.get $r{rhs}\n        i64.div_s");
+                        }
+                        SsaBinOp::Mod => {
+                            let _ = writeln!(out, "        local.get $r{rhs}\n        i64.rem_s");
+                        }
+                        SsaBinOp::Eq => {
+                            let _ = writeln!(
+                                out,
+                                "        local.get $r{rhs}\n        i64.eq\n        i64.extend_i32_u"
+                            );
+                        }
+                        SsaBinOp::Ne => {
+                            let _ = writeln!(
+                                out,
+                                "        local.get $r{rhs}\n        i64.ne\n        i64.extend_i32_u"
+                            );
+                        }
+                        SsaBinOp::Lt => {
+                            let _ = writeln!(
+                                out,
+                                "        local.get $r{rhs}\n        i64.lt_s\n        i64.extend_i32_u"
+                            );
+                        }
+                        SsaBinOp::Le => {
+                            let _ = writeln!(
+                                out,
+                                "        local.get $r{rhs}\n        i64.le_s\n        i64.extend_i32_u"
+                            );
+                        }
+                        SsaBinOp::Gt => {
+                            let _ = writeln!(
+                                out,
+                                "        local.get $r{rhs}\n        i64.gt_s\n        i64.extend_i32_u"
+                            );
+                        }
+                        SsaBinOp::Ge => {
+                            let _ = writeln!(
+                                out,
+                                "        local.get $r{rhs}\n        i64.ge_s\n        i64.extend_i32_u"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "        local.set $r{dst}");
+                }
+                SsaInstr::UnaryOp { dst, op, src, .. } => {
+                    match op {
+                        SsaUnaryOp::Neg => {
+                            let _ = writeln!(
+                                out,
+                                "        i64.const 0\n        local.get $r{src}\n        i64.sub"
+                            );
+                        }
+                        SsaUnaryOp::Not => {
+                            let _ = writeln!(
+                                out,
+                                "        local.get $r{src}\n        i64.eqz\n        i64.extend_i32_u"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "        local.set $r{dst}");
+                }
+                SsaInstr::Call {
+                    dst,
+                    callee,
+                    args,
+                    ret_ty,
+                } => {
+                    for a in args {
+                        let _ = writeln!(out, "        local.get $r{a}");
+                    }
+                    let _ = writeln!(out, "        call ${callee}");
+                    if let Some(d) = dst {
+                        let _ = writeln!(out, "        local.set $r{d}");
+                    } else if *ret_ty != SsaType::Void {
+                        out.push_str("        drop\n");
+                    }
+                }
+                SsaInstr::SendConsole { val, ty } => {
+                    if *ty == SsaType::Str {
+                        let _ = writeln!(
+                            out,
+                            "        i32.const 0\n        local.get $r{val}\n        i32.wrap_i64\n        i32.store\n\
+                             \x20       i32.const 4\n        local.get $r{val}\n        i64.const 32\n        i64.shr_u\n        i32.wrap_i64\n        i32.store\n\
+                             \x20       i32.const 1\n        i32.const 0\n        i32.const 1\n        i32.const 8\n        call $wasi_fd_write\n        drop"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "        local.get $r{val}\n        call $wasi_print_i64"
+                        );
+                    }
+                }
+                SsaInstr::ConstFloat { .. } | SsaInstr::IntToFloat { .. } => {
+                    out.push_str("        unreachable\n");
+                }
+            }
+        }
+        match &bb.term {
+            SsaTerm::Jump { target } => {
+                let _ = writeln!(
+                    out,
+                    "        i64.const {target}\n        local.set $__pc\n        br $cont"
+                );
+            }
+            SsaTerm::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let _ = writeln!(out, "        local.get $r{cond}");
+                let _ = writeln!(
+                    out,
+                    "        i64.const 0\n        i64.ne\n        if\n          i64.const {then_bb}\n          local.set $__pc\n        else\n          i64.const {else_bb}\n          local.set $__pc\n        end\n        br $cont"
+                );
+            }
+            SsaTerm::Switch {
+                scrutinee,
+                cases,
+                default_bb,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "        i64.const {default_bb}\n        local.set $__pc"
+                );
+                for (val, tgt) in cases {
+                    let _ = writeln!(
+                        out,
+                        "        local.get $r{scrutinee}\n        i64.const {val}\n        i64.eq\n        if\n          i64.const {tgt}\n          local.set $__pc\n          br 2\n        end"
+                    );
+                }
+                out.push_str("        br $cont\n");
+            }
+            SsaTerm::Return { val: Some(r) } => {
+                let _ = writeln!(out, "        local.get $r{r}\n        return");
+            }
+            SsaTerm::Return { val: None } => {
+                out.push_str("        return\n");
+            }
+            SsaTerm::Unreachable => {
+                out.push_str("        unreachable\n");
+            }
+        }
+        out.push_str("      end\n");
+    }
+    out.push_str("    )\n");
+    if func.ret_ty != SsaType::Void {
+        out.push_str("    i64.const 0\n");
+    }
+}
+
+fn compile_ssa_wasm_body(
+    func: &SsaFunction,
+    fns: &HashMap<String, (usize, bool)>,
+    wasi_strs: &HashMap<String, (u32, u32)>,
+    wasi_slots: &WasiImportSlots,
+    print_i64_idx: Option<u64>,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    let extra_slot_cnt = func.locals.len().saturating_sub(func.params.len()) as u32;
+    let reg_cnt = ssa_reg_count(func);
+    let reg_base = func.locals.len() as u32;
+    let pc_local = reg_base + reg_cnt;
+    let total_extra_locals = extra_slot_cnt + reg_cnt + 1;
+
+    push_uleb(&mut body, 1);
+    push_uleb(&mut body, total_extra_locals as u64);
+    body.push(0x7e); // i64 locals
+
+    let mut code = Vec::new();
+    let reg_idx = |r: SsaReg| -> u64 { (reg_base + r) as u64 };
+
+    // pc = 0
+    code.push(0x42);
+    push_sleb(&mut code, 0);
+    code.push(0x21);
+    push_uleb(&mut code, pc_local as u64);
+
+    // loop $cfg_loop
+    code.extend_from_slice(&[0x03, 0x40]);
+    for bb in &func.blocks {
+        // if $__pc == bb.id
+        code.push(0x20);
+        push_uleb(&mut code, pc_local as u64);
+        code.push(0x42);
+        push_sleb(&mut code, bb.id as i64);
+        code.push(0x51); // i64.eq
+        code.extend_from_slice(&[0x04, 0x40]);
+
+        for instr in &bb.instrs {
+            match instr {
+                SsaInstr::ConstInt { dst, val } => {
+                    code.push(0x42);
+                    push_sleb(&mut code, *val);
+                    code.push(0x21);
+                    push_uleb(&mut code, reg_idx(*dst));
+                }
+                SsaInstr::ConstBool { dst, val } => {
+                    code.push(0x42);
+                    push_sleb(&mut code, if *val { 1 } else { 0 });
+                    code.push(0x21);
+                    push_uleb(&mut code, reg_idx(*dst));
+                }
+                SsaInstr::ConstStr { dst, val } => {
+                    let packed = wasi_strs
+                        .get(val)
+                        .map(|&(off, len)| ((len as i64) << 32) | (off as i64))
+                        .unwrap_or(0);
+                    code.push(0x42);
+                    push_sleb(&mut code, packed);
+                    code.push(0x21);
+                    push_uleb(&mut code, reg_idx(*dst));
+                }
+                SsaInstr::LoadLocal { dst, slot, .. } => {
+                    code.push(0x20);
+                    push_uleb(&mut code, *slot as u64);
+                    code.push(0x21);
+                    push_uleb(&mut code, reg_idx(*dst));
+                }
+                SsaInstr::StoreLocal { slot, val, .. } => {
+                    code.push(0x20);
+                    push_uleb(&mut code, reg_idx(*val));
+                    code.push(0x21);
+                    push_uleb(&mut code, *slot as u64);
+                }
+                SsaInstr::BinOp {
+                    dst, op, lhs, rhs, ..
+                } => {
+                    if matches!(op, SsaBinOp::Div | SsaBinOp::Mod) {
+                        code.push(0x20);
+                        push_uleb(&mut code, reg_idx(*rhs));
+                        code.extend_from_slice(&[0x50, 0x04, 0x40, 0x00, 0x0b]); // i64.eqz; if unreachable end
+                    }
+                    code.push(0x20);
+                    push_uleb(&mut code, reg_idx(*lhs));
+                    match op {
+                        SsaBinOp::And | SsaBinOp::Or => {
+                            code.extend_from_slice(&[0x42, 0x00, 0x52]); // lhs != 0
+                            code.push(0x20);
+                            push_uleb(&mut code, reg_idx(*rhs));
+                            code.extend_from_slice(&[0x42, 0x00, 0x52]); // rhs != 0
+                            code.push(if *op == SsaBinOp::And { 0x71 } else { 0x72 });
+                            code.push(0xad); // i64.extend_i32_u
+                        }
+                        _ => {
+                            code.push(0x20);
+                            push_uleb(&mut code, reg_idx(*rhs));
+                            match op {
+                                SsaBinOp::Add => code.push(0x7c),
+                                SsaBinOp::Sub => code.push(0x7d),
+                                SsaBinOp::Mul => code.push(0x7e),
+                                SsaBinOp::Div => code.push(0x7f),
+                                SsaBinOp::Mod => code.push(0x81),
+                                SsaBinOp::Eq => code.extend_from_slice(&[0x51, 0xad]),
+                                SsaBinOp::Ne => code.extend_from_slice(&[0x52, 0xad]),
+                                SsaBinOp::Lt => code.extend_from_slice(&[0x53, 0xad]),
+                                SsaBinOp::Gt => code.extend_from_slice(&[0x55, 0xad]),
+                                SsaBinOp::Le => code.extend_from_slice(&[0x57, 0xad]),
+                                SsaBinOp::Ge => code.extend_from_slice(&[0x59, 0xad]),
+                                _ => {}
+                            }
+                        }
+                    }
+                    code.push(0x21);
+                    push_uleb(&mut code, reg_idx(*dst));
+                }
+                SsaInstr::UnaryOp { dst, op, src, .. } => {
+                    match op {
+                        SsaUnaryOp::Neg => {
+                            code.extend_from_slice(&[0x42, 0x00]); // i64.const 0
+                            code.push(0x20);
+                            push_uleb(&mut code, reg_idx(*src));
+                            code.push(0x7d); // i64.sub
+                        }
+                        SsaUnaryOp::Not => {
+                            code.push(0x20);
+                            push_uleb(&mut code, reg_idx(*src));
+                            code.extend_from_slice(&[0x50, 0xad]); // i64.eqz; i64.extend_i32_u
+                        }
+                    }
+                    code.push(0x21);
+                    push_uleb(&mut code, reg_idx(*dst));
+                }
+                SsaInstr::Call {
+                    dst, callee, args, ..
+                } => {
+                    for a in args {
+                        code.push(0x20);
+                        push_uleb(&mut code, reg_idx(*a));
+                    }
+                    if let Some(&(fn_idx, has_ret)) = fns.get(callee) {
+                        code.push(0x10);
+                        push_uleb(&mut code, fn_idx as u64);
+                        if let Some(d) = dst {
+                            if has_ret {
+                                code.push(0x21);
+                                push_uleb(&mut code, reg_idx(*d));
+                            }
+                        } else if has_ret {
+                            code.push(0x1a); // drop
+                        }
+                    } else if let Some(d) = dst {
+                        code.extend_from_slice(&[0x42, 0x00, 0x21]);
+                        push_uleb(&mut code, reg_idx(*d));
+                    }
+                }
+                SsaInstr::SendConsole { val, ty } => {
+                    if *ty == SsaType::Str {
+                        if let Some(fw_idx) = wasi_slots.fd_write {
+                            // iov[0].buf = low 32 bits of reg
+                            code.extend_from_slice(&[0x41, 0x00, 0x20]);
+                            push_uleb(&mut code, reg_idx(*val));
+                            code.extend_from_slice(&[0xa7, 0x36, 0x02, 0x00]);
+                            // iov[0].len = high 32 bits of reg
+                            code.extend_from_slice(&[0x41, 0x04, 0x20]);
+                            push_uleb(&mut code, reg_idx(*val));
+                            code.push(0x42);
+                            push_sleb(&mut code, 32);
+                            code.extend_from_slice(&[0x88, 0xa7, 0x36, 0x02, 0x00]);
+                            // fd_write(1, 0, 1, 8); drop
+                            code.extend_from_slice(&[0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0x41, 0x08, 0x10]);
+                            push_uleb(&mut code, fw_idx);
+                            code.push(0x1a);
+                        }
+                    } else if let Some(p_idx) = print_i64_idx {
+                        code.push(0x20);
+                        push_uleb(&mut code, reg_idx(*val));
+                        code.push(0x10);
+                        push_uleb(&mut code, p_idx);
+                    }
+                }
+                SsaInstr::ConstFloat { .. } | SsaInstr::IntToFloat { .. } => {
+                    code.push(0x00);
+                }
+            }
+        }
+        match &bb.term {
+            SsaTerm::Jump { target } => {
+                code.push(0x42);
+                push_sleb(&mut code, *target as i64);
+                code.push(0x21);
+                push_uleb(&mut code, pc_local as u64);
+                code.extend_from_slice(&[0x0c, 0x01]); // br 1 (re-enter $cfg_loop)
+            }
+            SsaTerm::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                code.push(0x20);
+                push_uleb(&mut code, reg_idx(*cond));
+                code.extend_from_slice(&[0x42, 0x00, 0x52]); // cond != 0
+                code.extend_from_slice(&[0x04, 0x40]); // if
+                code.push(0x42);
+                push_sleb(&mut code, *then_bb as i64);
+                code.push(0x21);
+                push_uleb(&mut code, pc_local as u64);
+                code.push(0x05); // else
+                code.push(0x42);
+                push_sleb(&mut code, *else_bb as i64);
+                code.push(0x21);
+                push_uleb(&mut code, pc_local as u64);
+                code.push(0x0b); // end if
+                code.extend_from_slice(&[0x0c, 0x01]); // br 1 (re-enter $cfg_loop)
+            }
+            SsaTerm::Switch {
+                scrutinee,
+                cases,
+                default_bb,
+            } => {
+                code.push(0x42);
+                push_sleb(&mut code, *default_bb as i64);
+                code.push(0x21);
+                push_uleb(&mut code, pc_local as u64);
+                for (val, tgt) in cases {
+                    code.push(0x20);
+                    push_uleb(&mut code, reg_idx(*scrutinee));
+                    code.push(0x42);
+                    push_sleb(&mut code, *val);
+                    code.push(0x51); // i64.eq
+                    code.extend_from_slice(&[0x04, 0x40]); // if
+                    code.push(0x42);
+                    push_sleb(&mut code, *tgt as i64);
+                    code.push(0x21);
+                    push_uleb(&mut code, pc_local as u64);
+                    code.extend_from_slice(&[0x0c, 0x02]); // br 2 (re-enter $cfg_loop)
+                    code.push(0x0b); // end if
+                }
+                code.extend_from_slice(&[0x0c, 0x01]); // br 1 (default_bb)
+            }
+            SsaTerm::Return { val: Some(r) } => {
+                code.push(0x20);
+                push_uleb(&mut code, reg_idx(*r));
+                code.push(0x0f); // return
+            }
+            SsaTerm::Return { val: None } => {
+                code.push(0x0f); // return
+            }
+            SsaTerm::Unreachable => {
+                code.push(0x00);
+            }
+        }
+        code.push(0x0b); // end if
+    }
+    code.push(0x0b); // end loop
+    if func.ret_ty != SsaType::Void {
+        code.extend_from_slice(&[0x42, 0x00]); // default i64.const 0 on loop fallthrough
+    }
+    code.push(0x0b); // end func
+
+    body.extend_from_slice(&code);
+    body
 }

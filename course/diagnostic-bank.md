@@ -96,6 +96,14 @@ Each item shows:
 | **Q-40** | L3 | `Lock<i64>.update(...)` inside an `every:` task | `E0404` | Use `Atomic<T>` or a channel; blocking locks are forbidden in hard real-time code (rover `n91`) |
 | **Q-41** | L2 | A closure call inside an expression (`return f(x) + 1`) previously hit `E9000` before `P0-26` was fixed (`n83` now compiles & runs cleanly) | Builds & runs (was `E9000` pre-`pr56`) | Write natural expression calls directly (`return f(x) + 1`); if any backend ever emits `E9000`, treat it as a compiler bug per `Q-36` |
 
+*Added 2026-12-15. Every item was reproduced against the current tree.*
+
+| ID | Level | Program | Expected result | Correct response |
+| :--- | :--- | :--- | :--- | :--- |
+| **Q-42** | L3 | `let o = readSensor()` where `my.h` declares `static inline sensor_t readSensor(void)` and `sensor_t` is a struct | `E0308` (void or unknown C return type) | Add a `static inline` wrapper that returns a scalar field |
+| **Q-43** | L4 | `if enc.sharedSecret.len() == 32 { … }` after `mlkem768Encaps(peerKey)` | `E0510` (branch on a secret) | Check the public value: `enc.ciphertext.len() == 1088` |
+| **Q-44** | L4 | `send torque to canBus` works under `mulk run`, but the `wasm32-wasip3` build sends nothing and reports no error | No diagnostic (known gap `P0-28`) | Ship the C build; compare any other backend's output with `mulk run` |
+
 ---
 
 ## Scoring Rubric (L1 Diagnostic Gate)

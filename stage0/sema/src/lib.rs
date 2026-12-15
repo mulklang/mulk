@@ -2098,8 +2098,9 @@ impl<'a> SecretChecker<'a> {
                     .is_some_and(|k| self.ctx.trusted_declassifiers.contains(k));
                 let is_key_material_output = resolved_fn
                     .as_ref()
-                    .is_some_and(|(_, name)| name == "x25519SharedHex")
-                    || (resolved_fn.is_none() && callee_name.as_deref() == Some("x25519SharedHex"));
+                    .is_some_and(|(_, name)| matches!(name.as_str(), "x25519SharedHex" | "mlkem768Decaps"))
+                    || (resolved_fn.is_none()
+                        && matches!(callee_name.as_deref(), Some("x25519SharedHex" | "mlkem768Decaps")));
 
                 let is_unshadowed_builtin_sealer = resolved_fn.is_none()
                     && match &callee.kind {

@@ -182,7 +182,7 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | Output | `send value to console` / `to radio` / `to canBus` | Sink must be in `allow:`. |
 | Tests | `test "name" \n allow: [] { assert(x) \n assertEq(a, b) }` | Run with `mulk test`. |
 | Doc comments | `//!` file header · `///` one-sentence summary, then `# Parameters` / `# Returns` / `# Errors` / `# Traps` / `# Security` / `# Example` | `throws` needs `# Errors`; `secret` params need `# Security`. `mulk doc --check` and `mulk doc --test` enforce it ([spec/01 §1.1](spec/01-lexical-and-syntax.md#11-doc-comment-standard)). |
-| C FFI | `@wcet(ns: 300) import c "my.h"` · trusted `import c "std/robot/shm_ring.h"` | Needs `ffi` in `allow:` (`E0501`). Your own headers need `@wcet` when called from `every:` code (`E0407`). |
+| C FFI | `@wcet(ns: 300) import c "my.h"` · trusted `import c "std/robot/shm_ring.h"` | Needs `ffi` in `allow:` (`E0501`). Your own headers need `@wcet` when called from `every:` code (`E0407`). Scalar, `enum`, `const char*` and `typedef` returns are typed from the header; using a `void` or struct return as a value → `E0308`. |
 | Memory policy | `memory: noHeap` · `memory: arena` · `memory: heap` (header clause, not on `test`) | Unknown name → `E0408`. Heap work in `noHeap`/`every:` → `E0401`. |
 | Owned heap value | `let p = Own.new(Node { ... })` · `Own.free(p)` · field `next: Own<Node>?` | `Own.free(p)` moves `p`: any later use or a second free → `E0301` (P0-24 fixed). |
 | Cleanup | `always { ... }` (every exit) · `onFail { ... }` (only `or fail` exits) | Put `xs.free()` / `Own.free(p)` in `always` right after creating the value. A runtime trap skips cleanup. |
@@ -216,7 +216,7 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | `E0320` | `break`/`continue` used outside of a loop | Move it inside the loop, or use `return` | |
 | `E0401` | `List.new` / `Own.new` in `noHeap` or `every:` code | Pre-allocate outside the real-time task, or use fixed arrays `[T; N]` | Removing `every:` or `memory: noHeap` |
 | `E0408` | unknown memory policy | Use `noHeap`, `arena` or `heap` | |
-| `E9000` | internal compiler error: C backend failed | **Stop.** Make a minimal repro and report it (compiler bug). Check §6 for known Round 6 triggers first | Editing `.mulk-cache/*.c` |
+| `E9000` | internal compiler error: C backend failed | **Stop.** Make a minimal repro and report it (compiler bug). Check §6 for known triggers first | Editing `.mulk-cache/*.c` |
 
 The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e01xx--e07xx--migration-guardrails-db01db02).
 
@@ -225,7 +225,10 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
 ## 6. Honest-capability notes (don't over-promise to users)
 
 - Host builds of `canBus.jointAngles()` and `aiPolicy.predict(...)` are **simulated**, and they print a `simulated` notice on stderr. Real hardware needs a HAL binding.
-- `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are `[preview]`.
+- **Ship from the C backend only** (`mulk build` / `mulk run`). `--emit-llvm`, `--target=wasm32-wasip3` and `--emit-standalone-elf` build without errors, but silently replace unsupported code with `0` or drop it, including `send … to canBus` (`P0-28`, [docs.md §5.2a](docs.md#52a-backend-support-read-before-shipping-a-non-c-build)). If a user needs one of these targets, diff its output against `mulk run` and tell them about the limit.
+- `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are `[preview]`. `mulk flash` without `--dry-run` refuses an unlinked image. Do not tell users that firmware is ready for hardware: 64-bit division, `f64` math and `rtTicks()` do not link yet (`P1-33`).
+- `std.crypto.pq` returns **empty** `Bytes` on failure, and `pqBytesCtEq` of two empty values is `true`. Always check `enc.ciphertext.len() == 1088`, and check received ciphertext lengths before `mlkem768Decaps`. ML-KEM secrets cannot be passed to `encrypt` yet (`E9000`, `P1-45`). Never use the 64-bit-seed helpers outside tests.
+- `u64` literals of 2^63 or more fail with `E9000` (`P1-46`).
 - `mulk selfhost` executes triple-stage pure-Mulk self-hosting (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`, including `neg_parity: 4/4` and `run_parity`: every `examples/` + `tests/` program built by both compilers must print the same output); `stage0/` (Rust) remains the primary CLI. `mulk bench` is a synthetic loop harness (`benchmarks/lang-suite/` contains the full 12-suite cross-language benchmark).
 - `std.robot.realtime` returns `-ENOTSUP` (`-45`) on macOS for `lockMemory`/`unlockMemory` and Apple Silicon `pinCpu`, activates `THREAD_TIME_CONSTRAINT_POLICY` in `setFifoPriority`, and TLS defaults to TLS 1.3 minimum across OpenSSL & SecureTransport (`TLS 1.2` opt-in).
 - Affine temperature units (`degC`/`TempC`, `degF`/`TempF`, `DeltaC`) follow [RFC 0002](spec/rfcs/0002-affine-units.md): use `toKelvin(t)`/`toCelsius(k)` or `DeltaC` displacements rather than adding two absolute temperatures (`E0311`).
@@ -240,7 +243,7 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
   - Argument labels are validated (`E0318` on unknown/duplicate/misordered labels) and reordered to parameter order (`P0-23`).
   - Secret taint (`E0510`) propagates across helper call sites, `List`/`Map`/`Set`/`TextBuf`/`Atomic`, closures, and trait methods (`P0-20`); closures passed to pure `fn(...)` params reject undeclared capabilities with `E0501` (`P1-27`).
   - Heap lifetimes (`Own.free` UAF/double-free/loop-free `E0301`, dangling `Text.asStr()` `E0302`) and parallel collection races (`E0303`) are checked statically (`P0-24`, `P0-25`).
-  - C23 and LLVM IR backends pass all Guarantee Rover differentials (`llvm_core`, `llvm_phase_f`, `llvm_traps`) with checked overflow traps, closure/record-field lowering, `Bytes.addByte` & `Atomic.add` traps, computed record `limit` traps, preserved enum field names in `mulk fmt`, and affine temperature sink formatting (`P2-7`).
+  - C23 and LLVM IR backends pass all Guarantee Rover differentials (these cover only part of LLVM; see the backend note above) (`llvm_core`, `llvm_phase_f`, `llvm_traps`) with checked overflow traps, closure/record-field lowering, `Bytes.addByte` & `Atomic.add` traps, computed record `limit` traps, preserved enum field names in `mulk fmt`, and affine temperature sink formatting (`P2-7`).
   - Foundation Phase F specs are formalized in [RFC 0004](spec/rfcs/0004-heap-memory-and-own.md), [RFC 0005](spec/rfcs/0005-closures-and-effects.md), and [RFC 0006](spec/rfcs/0006-containers-and-sync.md).
 - Structured concurrency guarantees: `parallel` and `race` reject conflicting cross-branch shared-variable writes (`E0303`); `parallel`/`race`/`supervise` are rejected in hard real-time `every:`/`noHeap` tasks (`E0404`); `race` tracks first finisher atomically (`raceWinner()`, `raceCancelled()`); `within:` *measures* the block and sets atomic `withinOk()` (it does not abort it); `race` losers are not pre-empted (they observe `raceCancelled()` cooperatively); and `supervise` runs process-isolated child supervision (`superviseRestarts()`).
 

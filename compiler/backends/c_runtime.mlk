@@ -1882,7 +1882,7 @@ func ensureContainerDefC(cty: str, edit emittedDefs: Set<str>, edit preRecBuf: T
             return 0
         }
         let _ea = emittedDefs.add(key)
-        let _p = preRecBuf.addLine("typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;")
+        let _p = preRecBuf.addLine("#ifndef MULK_BYTES_DEFINED\n#define MULK_BYTES_DEFINED 1\ntypedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;\n#endif")
         let _f1 = fnTyBuf.addLine("MULK_UNUSED static inline MulkBytes mulk_bytes_new(void) { return (MulkBytes){ NULL, 0, 0 }; }")
         let _f2 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_add_byte(MulkBytes* b, int64_t byte_v) { if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.addByte value %lld out of 0..255 range\\n\", (long long)byte_v); exit(1); } if (b->len >= b->cap) { int64_t nc = b->cap ? b->cap * 2 : 32; b->data = (uint8_t*)mulk_heap_realloc(b->data, (size_t)nc); b->cap = nc; } b->data[b->len++] = (uint8_t)byte_v; return b->len; }")
         let _f3 = fnTyBuf.addLine("MULK_UNUSED static inline int64_t mulk_bytes_add_str(MulkBytes* b, const char* s) { if (!s) s = \"\"; for (const unsigned char* p = (const unsigned char*)s; *p; ++p) mulk_bytes_add_byte(b, *p); return b->len; }")

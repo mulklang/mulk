@@ -78,7 +78,10 @@ fn is_c_qualifier_or_linkage(s: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
 }
 
-fn classify_c_return_tokens(tokens: &[String]) -> Option<CProtoRetType> {
+fn classify_c_return_tokens_with_typedefs(
+    tokens: &[String],
+    typedefs: &std::collections::HashMap<String, CProtoRetType>,
+) -> Option<CProtoRetType> {
     if tokens.is_empty() || tokens.iter().any(|t| t == "typedef") {
         return None;
     }
@@ -104,6 +107,7 @@ fn classify_c_return_tokens(tokens: &[String]) -> Option<CProtoRetType> {
         ["float"] => Some(CProtoRetType::F32),
         ["void"] => Some(CProtoRetType::Void),
         ["MulkSealed"] => Some(CProtoRetType::Sealed),
+        ["enum", _] => Some(CProtoRetType::I32),
         ["int64_t"] | ["int_least64_t"] | ["int_fast64_t"] | ["ssize_t"] | ["ptrdiff_t"]
         | ["intptr_t"] | ["intmax_t"] | ["long"] | ["long", "int"] | ["signed", "long"]
         | ["signed", "long", "int"] | ["long", "long"] | ["long", "long", "int"]
@@ -127,12 +131,22 @@ fn classify_c_return_tokens(tokens: &[String]) -> Option<CProtoRetType> {
         ["uint8_t"] | ["uint_least8_t"] | ["uint_fast8_t"] | ["unsigned", "char"] => {
             Some(CProtoRetType::U8)
         }
+        [alias] => typedefs.get(*alias).copied(),
         _ => None,
     }
 }
 
 /// Extracts C function and function-like macro declarations along with parsed scalar/`const char*`/`void` return types.
 pub fn extract_c_header_prototypes(header_src: &str) -> Vec<(String, Option<CProtoRetType>)> {
+    let mut typedefs = std::collections::HashMap::new();
+    extract_c_header_prototypes_with_typedefs(header_src, &mut typedefs)
+}
+
+/// Extracts C prototypes while sharing discovered scalar/`enum`/`char*` `typedef` aliases across included headers.
+pub fn extract_c_header_prototypes_with_typedefs(
+    header_src: &str,
+    typedefs: &mut std::collections::HashMap<String, CProtoRetType>,
+) -> Vec<(String, Option<CProtoRetType>)> {
     let mut protos: Vec<(String, Option<CProtoRetType>)> = Vec::new();
     let mut seen_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let bytes = header_src.as_bytes();
@@ -142,6 +156,7 @@ pub fn extract_c_header_prototypes(header_src: &str) -> Vec<(String, Option<CPro
     let mut paren_depth = 0usize;
     let mut cond_stack: Vec<(usize, usize)> = Vec::new();
     let mut decl_tokens: Vec<String> = Vec::new();
+    let mut pending_enum_typedef = false;
 
     while i < n {
         let b = bytes[i];
@@ -222,6 +237,13 @@ pub fn extract_c_header_prototypes(header_src: &str) -> Vec<(String, Option<CPro
         }
 
         if b == b'{' {
+            if brace_depth == 0
+                && paren_depth == 0
+                && decl_tokens.iter().any(|t| t == "typedef")
+                && decl_tokens.iter().any(|t| t == "enum")
+            {
+                pending_enum_typedef = true;
+            }
             brace_depth += 1;
             decl_tokens.clear();
             i += 1;
@@ -280,7 +302,10 @@ pub fn extract_c_header_prototypes(header_src: &str) -> Vec<(String, Option<CPro
                 if !is_typedef {
                     if let Some(name) = decl_tokens.last().cloned() {
                         if !is_c_stmt_or_attr_kw(&name) && name != "*" && !name.starts_with("MULK_") {
-                            let ret_ty = classify_c_return_tokens(&decl_tokens[..decl_tokens.len() - 1]);
+                            let ret_ty = classify_c_return_tokens_with_typedefs(
+                                &decl_tokens[..decl_tokens.len() - 1],
+                                typedefs,
+                            );
                             if let Some(&idx) = seen_idx.get(&name) {
                                 if protos[idx].1.is_none() && ret_ty.is_some() {
                                     protos[idx].1 = ret_ty;
@@ -292,6 +317,7 @@ pub fn extract_c_header_prototypes(header_src: &str) -> Vec<(String, Option<CPro
                         }
                     }
                 }
+                pending_enum_typedef = false;
                 decl_tokens.clear();
             }
             paren_depth += 1;
@@ -305,11 +331,35 @@ pub fn extract_c_header_prototypes(header_src: &str) -> Vec<(String, Option<CPro
             continue;
         }
 
-        if b == b';' || b == b',' || b == b'=' {
-            if paren_depth == 0 {
+        if b == b';' {
+            if brace_depth == 0 && paren_depth == 0 {
+                if pending_enum_typedef {
+                    if let Some(alias) = decl_tokens.last() {
+                        if alias != "*"
+                            && !decl_tokens.contains(&"*".to_string())
+                            && !is_c_stmt_or_attr_kw(alias)
+                        {
+                            typedefs.insert(alias.clone(), CProtoRetType::I32);
+                        }
+                    }
+                    pending_enum_typedef = false;
+                } else if decl_tokens.len() >= 3 && decl_tokens[0] == "typedef" {
+                    let alias = decl_tokens.last().unwrap().clone();
+                    if alias != "*" && !is_c_stmt_or_attr_kw(&alias) {
+                        if let Some(rt) = classify_c_return_tokens_with_typedefs(
+                            &decl_tokens[1..decl_tokens.len() - 1],
+                            typedefs,
+                        ) {
+                            typedefs.insert(alias, rt);
+                        }
+                    }
+                }
                 decl_tokens.clear();
             }
-        } else if !b.is_ascii_whitespace() && paren_depth == 0 {
+        } else if (b == b',' || b == b'=') && brace_depth == 0 && paren_depth == 0 {
+            decl_tokens.clear();
+        } else if !b.is_ascii_whitespace() && brace_depth == 0 && paren_depth == 0 {
+            pending_enum_typedef = false;
             decl_tokens.clear();
         }
         i += 1;
@@ -367,5 +417,33 @@ static inline OpaqueThing* make_opaque(void) { return 0; }
         assert_eq!(map.get("ping_c"), Some(&Some(CProtoRetType::Void)));
         assert_eq!(map.get("make_opaque"), Some(&None));
         assert_eq!(map.get("BAD_MACRO"), Some(&None));
+    }
+
+    #[test]
+    fn resolves_typedef_and_enum_return_types() {
+        let hdr = r#"
+typedef uint64_t hal_tick_t;
+typedef hal_tick_t board_tick_t;
+typedef const char* hal_name_t;
+typedef void* hal_opaque_t;
+typedef struct OpaqueRec { int x; } OpaqueRec;
+typedef enum { HAL_OK = 0, HAL_ERR = 1 } hal_status_t;
+enum hal_mode { MODE_IDLE = 0 };
+
+static inline board_tick_t read_board_ticks(void) { return 9007199254740993ULL; }
+static inline hal_status_t poll_hal_status(void) { return HAL_OK; }
+static inline enum hal_mode current_mode(void) { return MODE_IDLE; }
+static inline hal_name_t board_name(void) { return "orb"; }
+static inline hal_opaque_t get_handle(void) { return 0; }
+static inline OpaqueRec make_rec(void) { OpaqueRec r = {0}; return r; }
+"#;
+        let map: std::collections::HashMap<_, _> =
+            extract_c_header_prototypes(hdr).into_iter().collect();
+        assert_eq!(map.get("read_board_ticks"), Some(&Some(CProtoRetType::U64)));
+        assert_eq!(map.get("poll_hal_status"), Some(&Some(CProtoRetType::I32)));
+        assert_eq!(map.get("current_mode"), Some(&Some(CProtoRetType::I32)));
+        assert_eq!(map.get("board_name"), Some(&Some(CProtoRetType::Str)));
+        assert_eq!(map.get("get_handle"), Some(&None));
+        assert_eq!(map.get("make_rec"), Some(&None));
     }
 }

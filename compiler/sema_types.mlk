@@ -8,6 +8,7 @@ module compiler.sema_types
 
 import compiler.sema.{SemaCtx, appendSidSema, internSema, sidEqStrSema, sidListHasSema, pushSidNodeSema, pushErrorSema, resolveCalleeIdsSema, isBuiltinIntrinsicSema}
 import compiler.sema_flow.{i64ListHasFlow, i64ListAddUniqueFlow}
+import compiler.cproto.{collectCHeaderRetTypesStage2}
 import std.core.str.{strLen, strEq, strStartsWith, strContains}
 
 /// Type tags used during `Stage-2.3c` inference and compatibility checks.
@@ -54,6 +55,7 @@ record TypeProg {
     curRetNameSid: i64
     curEnsHead: i64
     suppressUndef: i64
+    cRetTypes: Map<str, str>
 }
 
 /// Creates a blank `TypeEnv`.
@@ -377,6 +379,9 @@ func isTypeCompatibleTypes(a: TypeVal, b: TypeVal) -> bool
     memory: heap
     allow: []
 {
+    if a.kind == 5 || b.kind == 5 || a.kind == 11 || b.kind == 11 {
+        return a.kind == b.kind
+    }
     if a.kind == 0 || b.kind == 0 {
         return true
     }
@@ -738,6 +743,34 @@ func inferExprTypeTypes(edit st: SemaCtx, read tp: TypeProg, modIdx: i64, nd: i6
                 let rt = st.snB.get(meta)
                 if rt >= 0 {
                     return resolveTypeNodeTypes(st, tp, rt)
+                }
+            }
+        } else {
+            if callee >= 0 && st.snKind.get(callee) == 60 {
+                var cfnTb = Text.new()
+                let _cfn = appendSidSema(st, st.snA.get(callee), edit cfnTb)
+                let crTy = tp.cRetTypes.getOr(cfnTb.asStr(), "")
+                cfnTb.free()
+                if strLen(crTy) > 0 {
+                    if strEq(crTy, "void") {
+                        return TypeVal { kind: 5, extraSid: -1, arrLen: -1, fnNode: -1 }
+                    }
+                    if strEq(crTy, "unknown") {
+                        return TypeVal { kind: 11, extraSid: -1, arrLen: -1, fnNode: -1 }
+                    }
+                    if strEq(crTy, "f32") || strEq(crTy, "f64") {
+                        return TypeVal { kind: 2, extraSid: -1, arrLen: -1, fnNode: -1 }
+                    }
+                    if strEq(crTy, "bool") {
+                        return TypeVal { kind: 3, extraSid: -1, arrLen: -1, fnNode: -1 }
+                    }
+                    if strEq(crTy, "str") {
+                        return TypeVal { kind: 4, extraSid: -1, arrLen: -1, fnNode: -1 }
+                    }
+                    if strEq(crTy, "Sealed<f64>") {
+                        return TypeVal { kind: 0, extraSid: -1, arrLen: -1, fnNode: -1 }
+                    }
+                    return TypeVal { kind: 1, extraSid: -1, arrLen: -1, fnNode: -1 }
                 }
             }
         }
@@ -1535,6 +1568,10 @@ func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i6
                         }
                     }
                 }
+            } else {
+                if inferred.kind == 5 || inferred.kind == 11 {
+                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(val), st.snCol.get(val), "cannot infer type from C call with void or unknown return type")
+                }
             }
             if val >= 0 && st.snKind.get(val) == 64 && fixLen < 0 {
                 var lc: i64 = 0
@@ -1587,16 +1624,24 @@ func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i6
                 if sk == 43 {
                     let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snA.get(s), te)
                     let _2 = checkExprTypes(edit st, edit tp, modIdx, st.snB.get(s), te)
+                    let sv = inferExprTypeTypes(edit st, tp, modIdx, st.snA.get(s), te)
+                    if sv.kind == 5 || sv.kind == 11 {
+                        let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(st.snA.get(s)), st.snCol.get(st.snA.get(s)), "cannot send value from C FFI call with void or unknown return type")
+                    }
                 } else {
                     if sk == 44 {
                         let v = st.snA.get(s)
                         if v >= 0 {
                             let _1 = checkExprTypes(edit st, edit tp, modIdx, v, te)
+                            let act = inferExprTypeTypes(edit st, tp, modIdx, v, te)
                             if tp.curRetKind > 0 {
-                                let act = inferExprTypeTypes(edit st, tp, modIdx, v, te)
                                 let exp = TypeVal { kind: tp.curRetKind, extraSid: tp.curRetExtra, arrLen: -1, fnNode: -1 }
                                 if !isTypeCompatibleTypes(exp, act) {
                                     let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(v), st.snCol.get(v), "return type mismatch")
+                                }
+                            } else {
+                                if act.kind == 5 || act.kind == 11 {
+                                    let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(v), st.snCol.get(v), "cannot return value from C FFI call with void or unknown return type")
                                 }
                             }
                             if tp.curRetNameSid >= 0 {
@@ -1763,9 +1808,51 @@ func scanOrderCompareTpTypes(read st: SemaCtx, nd: i64, tpHead: i64, read pMapVa
 /// Runs Pass 4 (`[E0305]`–`[E0309]`, `[E0314]`–`[E0320]`) type, generic/`where`, label, limit, match, and contract checks.
 func checkTypesContractsSema(edit st: SemaCtx) -> i64
     memory: heap
-    allow: []
+    allow: [fs, env]
 {
-    var tp = TypeProg { recSids: List.new(), recNodeIdx: List.new(), enumSids: List.new(), enumNodeIdx: List.new(), traitSids: List.new(), implTraitSids: List.new(), implTargetSids: List.new(), ordFnIds: List.new(), ordTpSids: List.new(), inThrows: 0, loopDepth: 0, curRetKind: 0, curRetExtra: -1, curRetNameSid: -1, curEnsHead: -1, suppressUndef: 0 }
+    var cRetMap: Map<str, str> = Map.new()
+    var cRetBuf = Text.new()
+    if st.modFileSid.len() > 0 {
+        var entryTb = Text.new()
+        let _ep = appendSidSema(st, st.modFileSid.get(0), edit entryTb)
+        let _cr = collectCHeaderRetTypesStage2(st, entryTb.asStr(), edit cRetBuf)
+        entryTb.free()
+    }
+    let crBs = Bytes.new()
+    crBs.addStr(cRetBuf.asStr())
+    var crNm = Text.new()
+    var crTy = Text.new()
+    var inCrTy = false
+    var cri: i64 = 0
+    while cri < crBs.len() {
+        let cb = crBs.get(cri)
+        if cb == 10 {
+            if crNm.len() > 0 && crTy.len() > 0 {
+                if !strEq(crTy.asStr(), "unknown") || !cRetMap.has(crNm.asStr()) {
+                    let _cs = cRetMap.set(crNm.asStr(), crTy.asStr())
+                }
+            }
+            crNm.clear()
+            crTy.clear()
+            inCrTy = false
+        } else {
+            if cb == 9 {
+                inCrTy = true
+            } else {
+                if inCrTy {
+                    let _ct = crTy.addByte(cb)
+                } else {
+                    let _cn = crNm.addByte(cb)
+                }
+            }
+        }
+        cri = cri + 1
+    }
+    crNm.free()
+    crTy.free()
+    crBs.free()
+    cRetBuf.free()
+    var tp = TypeProg { recSids: List.new(), recNodeIdx: List.new(), enumSids: List.new(), enumNodeIdx: List.new(), traitSids: List.new(), implTraitSids: List.new(), implTargetSids: List.new(), ordFnIds: List.new(), ordTpSids: List.new(), inThrows: 0, loopDepth: 0, curRetKind: 0, curRetExtra: -1, curRetNameSid: -1, curEnsHead: -1, suppressUndef: 0, cRetTypes: cRetMap }
     always {
         var r1 = tp.recSids
         let _1 = r1.free()
@@ -1785,6 +1872,8 @@ func checkTypesContractsSema(edit st: SemaCtx) -> i64
         let _8 = r8.free()
         var r9 = tp.ordTpSids
         let _9 = r9.free()
+        var r10 = tp.cRetTypes
+        let _10 = r10.free()
     }
     var di: i64 = 0
     while di < st.declNodes.len() {

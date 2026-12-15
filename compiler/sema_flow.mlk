@@ -800,7 +800,7 @@ func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd
             calleeId = st.snA.get(resolvedIds)
         }
         let isTrustedDeclass = calleeId >= 0 && i64ListHasFlow(tp.trustedDeclassFns, calleeId)
-        let isKeyMat = strEq(cNameStr, "x25519SharedHex")
+        let isKeyMat = strEq(cNameStr, "x25519SharedHex") || strEq(cNameStr, "mlkem768Decaps")
         var userShadow = false
         var fi: i64 = 0
         while fi < st.fnKind.len() {

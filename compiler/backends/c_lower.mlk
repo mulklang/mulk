@@ -8686,7 +8686,7 @@ func seedCRetTypesC(edit g: CGenCtx, cRetTypes: str) -> i64
     while i < bs.len() {
         let b = bs.get(i)
         if b == 10 {
-            if nm.len() > 0 && ty.len() > 0 {
+            if nm.len() > 0 && ty.len() > 0 && !strEq(ty.asStr(), "unknown") {
                 var frt = g.funcRetTypes
                 let _s = frt.set(nm.asStr(), ty.asStr())
                 g.funcRetTypes = frt

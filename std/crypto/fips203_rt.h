@@ -9,12 +9,31 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MULK_PQ3_UNUSED __attribute__((unused))
 #else
 #define MULK_PQ3_UNUSED
+#endif
+
+#ifndef MULK_BYTES_DEFINED
+#define MULK_BYTES_DEFINED 1
+typedef struct MulkBytes {
+    uint8_t* data;
+    int64_t len;
+    int64_t cap;
+} MulkBytes;
 #endif
 
 /* ============================================================================
@@ -763,6 +782,130 @@ MULK_PQ3_UNUSED static inline uint64_t mulk_mlkem768_derive_shared_u64(
     uint64_t acc = 0ULL;
     for (int i = 0; i < 8; ++i) acc |= ((uint64_t)ss_dec[i]) << (i * 8);
     return acc;
+}
+
+MULK_PQ3_UNUSED static inline int mulk_fips_os_entropy(uint8_t* out, size_t n) {
+    if (!out || n == 0u) return 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(out, n);
+    return 0;
+#elif defined(__linux__)
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = getrandom(out + off, n - off, 0);
+        if (r > 0) {
+            off += (size_t)r;
+            continue;
+        }
+        break;
+    }
+    if (off == n) return 0;
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) return -1;
+    size_t rd = fread(out, 1u, n, f);
+    fclose(f);
+    return rd == n ? 0 : -1;
+#elif defined(_WIN32)
+    typedef long (WINAPI *MulkFipsBCryptFn)(void*, unsigned char*, unsigned long, unsigned long);
+    HMODULE h_bc = LoadLibraryA("bcrypt.dll");
+    if (h_bc) {
+        MulkFipsBCryptFn bc_fn = (MulkFipsBCryptFn)(void*)(uintptr_t)GetProcAddress(h_bc, "BCryptGenRandom");
+        long st = bc_fn ? bc_fn(NULL, out, (unsigned long)n, 0x00000002u) : -1;
+        FreeLibrary(h_bc);
+        if (st >= 0) return 0;
+    }
+    return -1;
+#elif defined(_POSIX_VERSION)
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) return -1;
+    size_t rd = fread(out, 1u, n, f);
+    fclose(f);
+    return rd == n ? 0 : -1;
+#elif defined(MULK_HAL_BOOT_NONCE_HOOK)
+    MULK_HAL_BOOT_NONCE_HOOK(out, n);
+    return 0;
+#else
+    memset(out, 0, n);
+    return -1;
+#endif
+}
+
+typedef struct {
+    uint8_t ek[MULK_MLKEM768_EK_BYTES];
+    uint8_t dk[MULK_MLKEM768_DK_BYTES];
+    uint8_t ct[MULK_MLKEM768_CT_BYTES];
+    uint8_t ss[MULK_MLKEM768_SS_BYTES];
+} MulkMlKem768Tls;
+
+MULK_PQ3_UNUSED static _Thread_local MulkMlKem768Tls mulk_mlkem768_tls = {{0}, {0}, {0}, {0}};
+
+MULK_PQ3_UNUSED static inline int64_t mulk_mlkem768_tls_keygen(void) {
+    uint8_t d[32], z[32];
+    if (mulk_fips_os_entropy(d, sizeof(d)) != 0 || mulk_fips_os_entropy(z, sizeof(z)) != 0) {
+        mulk_pq_zeroize(d, sizeof(d));
+        mulk_pq_zeroize(z, sizeof(z));
+        return -1;
+    }
+    int rc = mulk_mlkem768_keygen(d, z, mulk_mlkem768_tls.ek, mulk_mlkem768_tls.dk);
+    mulk_pq_zeroize(d, sizeof(d));
+    mulk_pq_zeroize(z, sizeof(z));
+    return rc == 0 ? 0 : -1;
+}
+
+MULK_PQ3_UNUSED static inline int64_t mulk_mlkem768_tls_encaps_bytes(MulkBytes ek) {
+    if (!ek.data || ek.len != MULK_MLKEM768_EK_BYTES) return -1;
+    uint8_t m[32];
+    if (mulk_fips_os_entropy(m, sizeof(m)) != 0) {
+        mulk_pq_zeroize(m, sizeof(m));
+        return -1;
+    }
+    int rc = mulk_mlkem768_encaps(ek.data, m, mulk_mlkem768_tls.ct, mulk_mlkem768_tls.ss);
+    mulk_pq_zeroize(m, sizeof(m));
+    return rc == 0 ? 0 : -1;
+}
+
+MULK_PQ3_UNUSED static inline int64_t mulk_mlkem768_tls_decaps_bytes(MulkBytes dk, MulkBytes ct) {
+    if (!dk.data || dk.len != MULK_MLKEM768_DK_BYTES || !ct.data || ct.len != MULK_MLKEM768_CT_BYTES) {
+        return -1;
+    }
+    int rc = mulk_mlkem768_decaps(dk.data, ct.data, mulk_mlkem768_tls.ss);
+    return rc == 0 ? 0 : -1;
+}
+
+MULK_PQ3_UNUSED static inline int64_t mulk_mlkem768_tls_read_ek(int64_t idx) {
+    if (idx < 0 || idx >= MULK_MLKEM768_EK_BYTES) return 0;
+    return (int64_t)mulk_mlkem768_tls.ek[idx];
+}
+
+MULK_PQ3_UNUSED static inline int64_t mulk_mlkem768_tls_read_dk(int64_t idx) {
+    if (idx < 0 || idx >= MULK_MLKEM768_DK_BYTES) return 0;
+    return (int64_t)mulk_mlkem768_tls.dk[idx];
+}
+
+MULK_PQ3_UNUSED static inline int64_t mulk_mlkem768_tls_read_ct(int64_t idx) {
+    if (idx < 0 || idx >= MULK_MLKEM768_CT_BYTES) return 0;
+    return (int64_t)mulk_mlkem768_tls.ct[idx];
+}
+
+MULK_PQ3_UNUSED static inline int64_t mulk_mlkem768_tls_read_ss(int64_t idx) {
+    if (idx < 0 || idx >= MULK_MLKEM768_SS_BYTES) return 0;
+    return (int64_t)mulk_mlkem768_tls.ss[idx];
+}
+
+MULK_PQ3_UNUSED static inline void mulk_mlkem768_tls_wipe(void) {
+    mulk_pq_zeroize(&mulk_mlkem768_tls, sizeof(mulk_mlkem768_tls));
+}
+
+MULK_PQ3_UNUSED static inline bool mulk_pq_bytes_ct_eq(MulkBytes a, MulkBytes b) {
+    if (a.len < 0 || b.len < 0) return false;
+    uint8_t diff = (a.len == b.len) ? 0u : 1u;
+    int64_t n = (a.len < b.len) ? a.len : b.len;
+    for (int64_t i = 0; i < n; ++i) {
+        uint8_t ab = a.data ? a.data[i] : 0u;
+        uint8_t bb = b.data ? b.data[i] : 0u;
+        diff |= (uint8_t)(ab ^ bb);
+    }
+    return diff == 0u;
 }
 
 #endif // MULK_FIPS203_RT_H

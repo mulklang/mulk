@@ -1,8 +1,10 @@
 //! `std.net.http` — Cloud-agnostic HTTP/HTTPS client, chunked/SSE stream reader & local HTTP/3/TCP server helpers.
 //!
-//! **TLS Policy (`P1-39`):** All TLS backends (OpenSSL/LibreSSL and macOS SecureTransport fallback)
-//! enforce **TLS 1.3 minimum by default** and fail closed on custom `MULK_TLS_CA` parse errors.
-//! TLS 1.2 is strictly opt-in via `MULK_TLS_MIN_VERSION=1.2` or `MULK_TLS_ALLOW_TLS12=1`.
+//! **TLS Policy (`P1-39`):** OpenSSL/LibreSSL enforces **TLS 1.3 minimum by default** and fails
+//! closed on custom `MULK_TLS_CA` parse errors. TLS 1.2 is strictly opt-in via
+//! `MULK_TLS_MIN_VERSION=1.2` or `MULK_TLS_ALLOW_TLS12=1`. On macOS hosts falling back to
+//! `Security.framework` SecureTransport (which does not support TLS 1.3), connections fail closed
+//! unless `MULK_TLS_ALLOW_TLS12=1` or `MULK_TLS_MIN_VERSION=1.2` is set.
 module std.net.http
 
 import c "std/net/http3_uring_rt.h"

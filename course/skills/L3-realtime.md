@@ -19,6 +19,7 @@ Use this guide for `every:` real-time control loops, bounded SPSC `Channel`, `@w
    - Avoid static traps (`E0406`) and keep total `WCET_est <= every:` period (`E0407`).
 2. **C FFI WCET Bounds ([RFC 0003](../../spec/rfcs/0003-ffi-wcet-and-channels.md)):**
    - Every user `import c "..."` reachable from an `every:` task requires `@wcet(ns: N)`. Measure honestly rather than guessing a tiny value.
+   - Return types are read from the header (scalars, `enum`, `const char*`, `typedef` aliases). Using a `void` or struct return as a value is `E0308`.
 3. **Wait-Free Channels (`Channel`):**
    - `send val to ch` traps cleanly on full/closed rings so telemetry isn't silently lost.
    - Inside non-blocking `every:` loops that must count or drop gracefully, call `ch.send(val) -> bool` and read with `latest ch.tryRecv() or fallback`.

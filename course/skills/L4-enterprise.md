@@ -24,7 +24,10 @@ Use this guide for multi-tenant `mulk.db` schemas, HTTP/WebSocket security (`mul
    - Never widen a dependency's `allow = [...]` to resolve an advisory; upgrade the dependency cleanly and update `Mulk.lock` via `mulk approve --lock`.
    - Ship with `mulk build --release --sign-key=...` and verify deliverables using `mulk verify <bin> --pub-key=...` and `mulk audit --diag=json`.
 4. **Cross-Target Builds (`--target=`, `--linker=`, `--sysroot=`):**
-   - Cross-link Darwin arch targets natively via `mulk build --target=x86_64-macos` (or `--target=aarch64-macos`), or supply `--linker=<tool> --sysroot=<dir>` / `-o <name>.o` / `--emit-standalone-elf` for Linux & bare-metal targets.
+   - Cross-link Darwin arch targets natively via `mulk build --target=x86_64-macos` (or `--target=aarch64-macos`), or supply `--linker=<tool> --sysroot=<dir>` / `-o <name>.o` for Linux targets.
+   - Do not ship `--emit-llvm`, `wasm32-wasip3` or `--emit-standalone-elf` output yet: unsupported code silently becomes `0` or is dropped (`P0-28`, [docs.md §5.2a](../../docs.md#52a-backend-support-read-before-shipping-a-non-c-build)). Compare any such build with `mulk run` first.
+5. **Post-Quantum Crypto (`std.crypto.pq`):**
+   - Failures return empty `Bytes`. Check the public lengths (`enc.ciphertext.len() == 1088`) before using a shared secret ([docs.md §5.4a](../../docs.md#54a-post-quantum-keys-and-signatures-stdcryptopq)).
 
 ## Minimal Reference Program
 

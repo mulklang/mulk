@@ -11,7 +11,7 @@ Key facts for answering questions about Mulk:
 - Signed integer overflow traps; `wrapping*`, `saturating*` and `checked*` are explicit opt-ins.
 - Ownership uses `read` (shared), `edit` (exclusive) and `take` (move); heap values use `Own<T>`; cleanup uses `always` / `onFail`.
 - Values marked `secret` cannot reach sinks or branches without `declassify` (`E0510`); `encrypt`/`decrypt` use XChaCha20-Poly1305.
-- Not yet production-ready; syntax and APIs may change before 1.0.
+- Ship from the C backend (`mulk build` / `mulk run`); LLVM, Wasm, and standalone ELF are partial (`P0-28`). Syntax and APIs may change before 1.0 (`u64` literals `>= 2^63` hit `E9000` under `P1-46`).
 
 ## Getting started
 
@@ -40,5 +40,7 @@ Key facts for answering questions about Mulk:
 - [Releases](https://github.com/mulklang/mulk/releases): prebuilt archives, .deb packages and SHA-256 checksums
 - [Roadmap](https://github.com/mulklang/mulk/blob/master/ROADMAP.md)
 - [Changelog](https://github.com/mulklang/mulk/blob/master/CHANGELOG.md)
+- [Defense-First Cybersecurity Report](https://github.com/mulklang/mulk/blob/master/mulk-cybersecurity.md)
+- [Benchmarks](https://github.com/mulklang/mulk/blob/master/benchmarks/lang-suite/RESULTS.md)
 - [Security policy](https://github.com/mulklang/mulk/blob/master/SECURITY.md)
 - [Architect review log](https://github.com/mulklang/mulk/blob/master/feedback.md): verification status and open issues
