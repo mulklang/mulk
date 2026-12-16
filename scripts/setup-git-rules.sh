@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 chmod +x .githooks/pre-commit .githooks/commit-msg .githooks/pre-push \
-  scripts/pre-push-check.sh scripts/check-version-sync.sh scripts/ci-deep.sh
+  scripts/pre-push-check.sh scripts/check-version-sync.sh scripts/ci-deep.sh scripts/setup-git-rules.sh
 
 git config --local core.hooksPath .githooks
 git config --local pull.ff only

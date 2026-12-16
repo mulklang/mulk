@@ -110,6 +110,14 @@ fi
 if [ "${#sh_staged[@]}" -gt 0 ]; then
   for sf in "${sh_staged[@]}"; do
     bash -n "$sf"
+    case "$sf" in
+      scripts/*.sh|.githooks/*)
+        if [ ! -x "$sf" ]; then
+          echo "error[git-policy]: '$sf' is missing executable permission (run: chmod +x '$sf')." >&2
+          exit 1
+        fi
+        ;;
+    esac
   done
 fi
 
