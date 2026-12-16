@@ -4,25 +4,52 @@ Thank you for helping build **Mulk** (`.mlk`). Because Mulk enforces compile-tim
 
 ---
 
-## 1. Branch & Commit Standards
+## 1. Strict Branch, Pull, Commit & Push Rules
 
-### Branch Naming
-Use short, descriptive prefixes from `master`:
-- `feat/<topic>` — new language feature, stdlib API, CLI flag, or backend capability
-- `fix/<topic>` — compiler, runtime, portability, or soundness bug fix
-- `docs/<topic>` — handbook, spec/RFC, docstring, or example updates
-- `rfc/<number>-<topic>` — new language design RFC in `spec/rfcs/`
-- `ci/<topic>` or `release/<version>` — CI hardening, packaging, or release preparation
+Enable the local repository guardrails once per clone (required before making commits):
 
-### Commit Messages (Conventional Commits)
-Format commit titles as `<type>(<scope>): <imperative summary>` (`<= 72` chars):
+```bash
+bash scripts/setup-git-rules.sh
+```
+
+### Branch Rules
+- Never work directly on `master` or `main`. Always branch from an up-to-date `master` with lowercase slugs:
+  - `feat/<topic>` — new language feature, stdlib API, CLI flag, or backend capability
+  - `fix/<topic>` — compiler, runtime, portability, or soundness bug fix
+  - `docs/<topic>` — handbook, spec/RFC, docstring, or example updates
+  - `test/<topic>` — standalone test or harness hardening
+  - `refactor/<topic>` / `perf/<topic>` — internal cleanup or verified speedup
+  - `rfc/<number>-<topic>` — new language design RFC in `spec/rfcs/`
+  - `ci/<topic>`, `build/<topic>`, `chore/<topic>`, or `release/<version>` — CI, packaging, maintenance, or release cut
+- Detached `HEAD`, bare names (`wip`, `tmp`, `test`), and direct commits on `master`/`main` are blocked by `.githooks/pre-commit`.
+
+### Pull & Sync Rules
+- **Fast-forward only (`pull.ff = only`):** Never create accidental merge-bubble commits on `git pull`. `scripts/setup-git-rules.sh` configures `pull.ff=only` and `fetch.prune=true`.
+- Keep your branch linear on top of `master`:
+  ```bash
+  git fetch origin --prune
+  git rebase origin/master
+  ```
+- If `git pull` stops because your local branch diverged, inspect `git status` and explicitly rebase (`git pull --rebase`) rather than merging.
+
+### Commit Rules (Conventional Commits + Clean Diffs)
+Format commit titles as `<type>(<scope>): <imperative summary>` (`<= 72` chars total; enforced by `.githooks/commit-msg` and `.github/workflows/pr-title.yml`):
 - `feat(sema): enforce effect rows on closure parameters`
 - `fix(std/db): sanitize savepoint identifiers in sqlite driver`
 - `docs(spec): define //! and /// docstring rules in spec/01`
 - `test(rover): add negative proof n103 for moved channel`
 - `ci(deep): validate relative markdown links and snippets`
 
-Allowed types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `ci`, `build`, `chore`.
+Allowed types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `ci`, `build`, `chore`, `rfc`, `revert`.
+- Placeholder titles (`wip`, `tmp`, `fixup!`, `squash!`, `amend!`), empty messages, merge conflict markers, `.mulk-cache/` / `stage0/target/` / build artifacts, files `> 2 MiB`, and private-key/secret patterns are rejected automatically on commit by `.githooks/pre-commit`.
+- Staged `.mlk` files must pass `mulk fmt --check`, staged `std/*/*.h` headers must compile under `-std=c17 -Wall -Wextra -Werror` (`+ -DMULK_NO_HEAP`), and version bumps must pass `scripts/check-version-sync.sh`.
+
+### Push & Tag Rules
+- Push **only** from a clean working tree on a valid feature/fix/docs/ci/release branch (`.githooks/pre-push` blocks pushes with uncommitted tracked edits).
+- **No direct pushes to `master`/`main`, no branch deletions on protected refs, and no non-fast-forward (`--force`) pushes** on `master`, `main`, `release/*`, `docs/*`, or existing branches.
+- **Immutable release tags:** Never move, overwrite, or delete an existing `v*` tag (`RELEASING.md`). Release tags must point to commits already reachable from `origin/master`.
+- `.githooks/pre-push` automatically runs `bash scripts/pre-push-check.sh` before any commit leaves your machine.
+- GitHub Rulesets for `master` and `v*` tags live in [`.github/rulesets/master-protection.json`](.github/rulesets/master-protection.json) and [`.github/rulesets/tag-protection.json`](.github/rulesets/tag-protection.json), enforced alongside [`.github/workflows/git-policy.yml`](.github/workflows/git-policy.yml).
 
 ---
 
@@ -70,9 +97,9 @@ bash scripts/pre-push-check.sh
 ```
 This checks `cargo clippy --all-targets -- -D warnings`, `mulk approve --check`, `mulk fmt --check` across `std/`/`examples/`/`compiler/`, `mulk doc --check std compiler`, `course/check_snippets.sh`, and Markdown link integrity.
 
-Contributors may also opt in to automatic pre-push enforcement:
+Enable automatic pre-commit, commit-msg, pre-push, and safe pull rules once per clone:
 ```bash
-git config core.hooksPath .githooks
+bash scripts/setup-git-rules.sh
 ```
 
 ### Full Deep CI Gate (Required for Compiler, Runtime & Release Changes)

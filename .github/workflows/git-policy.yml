@@ -1,0 +1,83 @@
+name: Git Policy
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+jobs:
+  branch-and-commit-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce branch naming convention on PRs
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$HEAD_REF" = "master" ] || [ "$HEAD_REF" = "main" ]; then
+            echo "PR source branch must not be '$HEAD_REF'." >&2
+            exit 1
+          fi
+          branch_re='^(feat|fix|docs|test|refactor|perf|ci|build|chore|rfc|release)/[a-z0-9._-]+(/[a-z0-9._-]+)?$'
+          if ! printf '%s' "$HEAD_REF" | grep -Eq "$branch_re"; then
+            echo "Branch '$HEAD_REF' violates naming rules (CONTRIBUTING.md)." >&2
+            echo "Allowed prefixes: feat/ fix/ docs/ test/ refactor/ perf/ ci/ build/ chore/ rfc/ release/" >&2
+            exit 1
+          fi
+          echo "Branch OK: $HEAD_REF"
+
+      - name: Enforce Conventional Commits across PR commit history
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pattern='^(feat|fix|docs|test|refactor|perf|ci|build|chore|rfc|revert)(\([a-z0-9/._-]+\))?!?: [^ ].{0,70}$'
+          fail=0
+          while IFS= read -r sha; do
+            [ -z "$sha" ] && continue
+            subject="$(git log -1 --format=%s "$sha")"
+            if printf '%s' "$subject" | grep -Eq '^(Merge (branch|pull request|remote-tracking branch) |Revert ")'; then
+              continue
+            fi
+            if ! printf '%s' "$subject" | grep -Eq "$pattern"; then
+              echo "Commit $sha violates Conventional Commits: '$subject'" >&2
+              fail=1
+            fi
+          done < <(git rev-list "${BASE_SHA}..${HEAD_SHA}")
+          exit "$fail"
+
+      - name: Reject forbidden artifacts, oversized blobs, and secret patterns
+        run: |
+          fail=0
+          while IFS= read -r path; do
+            case "$path" in
+              .mulk-cache/*|*/.mulk-cache/*|stage0/target/*|target/*|dist/*|node_modules/*|*/node_modules/*|\
+              *.o|*.a|*.so|*.dylib|*.dll|*.exe|*.vsix|*.tar.gz|*.zip|*.db|*.sqlite*|*.log|*.tmp|*.bak|\
+              .DS_Store|*/.DS_Store|.env|.env.local|.env.*.local|*.pem|*.key|*.p12|*id_rsa*|*id_ed25519*)
+                echo "Forbidden tracked file: $path" >&2
+                fail=1
+                ;;
+            esac
+            if [ -f "$path" ]; then
+              sz="$(wc -c < "$path" | tr -d ' ')"
+              if [ "$sz" -gt 2097152 ]; then
+                echo "File exceeds 2 MiB limit ($sz bytes): $path" >&2
+                fail=1
+              fi
+            fi
+          done < <(git ls-files)
+          bash scripts/check-version-sync.sh
+          for h in .githooks/pre-commit .githooks/commit-msg .githooks/pre-push scripts/setup-git-rules.sh; do
+            test -x "$h" || { echo "Hook/script missing executable bit: $h" >&2; fail=1; }
+            bash -n "$h" || fail=1
+          done
+          exit "$fail"
