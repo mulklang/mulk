@@ -1,6 +1,95 @@
 #!/usr/bin/env bash
-# Optional Mulk pre-push Git hook.
-# Enable once per clone with: git config core.hooksPath .githooks
+# Mulk strict pre-push hook: protects master/main and release tags, blocks
+# non-fast-forward force pushes and dirty working trees, and runs pre-push-check.sh.
 set -euo pipefail
+
 ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+zero_sha="0000000000000000000000000000000000000000"
+branch_re='^refs/heads/(feat|fix|docs|test|refactor|perf|ci|build|chore|rfc|release)/[a-z0-9._-]+(/[a-z0-9._-]+)?$'
+
+if [ "${MULK_ALLOW_DIRTY_PUSH:-0}" != "1" ]; then
+  dirty="$(git status --porcelain --untracked-files=no)"
+  if [ -n "$dirty" ]; then
+    echo "error[git-policy]: refusing push with uncommitted changes in tracked files:" >&2
+    printf '%s\n' "$dirty" >&2
+    echo "Commit or stash your changes first so only verified commits are pushed." >&2
+    exit 1
+  fi
+fi
+
+# Read refspec updates supplied by Git on stdin:
+#   <local_ref> <local_sha> <remote_ref> <remote_sha>
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_ref:-}" ] && continue
+
+  # Never delete protected branches or any release tag.
+  if [ "$local_sha" = "$zero_sha" ]; then
+    case "$remote_ref" in
+      refs/heads/master|refs/heads/main|refs/heads/release/*|refs/tags/v*)
+        echo "error[git-policy]: deleting protected ref '$remote_ref' is forbidden." >&2
+        exit 1
+        ;;
+    esac
+    continue
+  fi
+
+  # Release tags are immutable (RELEASING.md): never overwrite an existing v* tag.
+  case "$remote_ref" in
+    refs/tags/v*)
+      if [ "$remote_sha" != "$zero_sha" ]; then
+        echo "error[git-policy]: moving or overwriting release tag '$remote_ref' is forbidden (RELEASING.md)." >&2
+        exit 1
+      fi
+      # Ensure tag points to a commit reachable from master (when origin/master exists locally).
+      if git show-ref --verify --quiet refs/remotes/origin/master; then
+        if ! git merge-base --is-ancestor "$local_sha" refs/remotes/origin/master; then
+          echo "error[git-policy]: release tag '$remote_ref' must point to a commit on origin/master." >&2
+          exit 1
+        fi
+      fi
+      continue
+      ;;
+  esac
+
+  # Block direct pushes to master / main unless explicitly authorized by maintainer.
+  if [ "$remote_ref" = "refs/heads/master" ] || [ "$remote_ref" = "refs/heads/main" ]; then
+    if [ "${MULK_ALLOW_MASTER_PUSH:-0}" != "1" ]; then
+      echo "error[git-policy]: direct push to '$remote_ref' is forbidden." >&2
+      echo "Push to a feature branch and open a Pull Request to master instead." >&2
+      echo "Maintainer override (FF only): MULK_ALLOW_MASTER_PUSH=1 git push ..." >&2
+      exit 1
+    fi
+  else
+    case "$remote_ref" in
+      refs/heads/*)
+        if ! printf '%s' "$remote_ref" | grep -Eq "$branch_re"; then
+          echo "error[git-policy]: remote branch '$remote_ref' violates naming rules." >&2
+          echo "Allowed: feat/* fix/* docs/* test/* refactor/* perf/* ci/* build/* chore/* rfc/* release/*" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  fi
+
+  # Block non-fast-forward force pushes on shared/protected refs.
+  if [ "$remote_sha" != "$zero_sha" ]; then
+    if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+      case "$remote_ref" in
+        refs/heads/master|refs/heads/main|refs/heads/release/*|refs/heads/docs/*)
+          echo "error[git-policy]: non-fast-forward force push to protected ref '$remote_ref' is forbidden." >&2
+          exit 1
+          ;;
+        *)
+          if [ "${MULK_ALLOW_FORCE_PUSH:-0}" != "1" ]; then
+            echo "error[git-policy]: non-fast-forward push to '$remote_ref' blocked (set MULK_ALLOW_FORCE_PUSH=1 only on private PR branches)." >&2
+            exit 1
+          fi
+          ;;
+      esac
+    fi
+  fi
+done
+
 exec bash "$ROOT/scripts/pre-push-check.sh"

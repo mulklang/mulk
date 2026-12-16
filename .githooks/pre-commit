@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Mulk strict pre-commit hook: blocks master commits, bad branch names,
+# forbidden artifacts, large blobs, secrets, conflict markers, and unformatted code.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+branch="$(git symbolic-ref --quiet --short HEAD || true)"
+if [ -z "$branch" ]; then
+  echo "error[git-policy]: detached HEAD commits are blocked." >&2
+  echo "Create a named branch first: git switch -c feat/<topic>" >&2
+  exit 1
+fi
+
+is_merge_or_cherry=0
+if git rev-parse --verify --quiet MERGE_HEAD >/dev/null || git rev-parse --verify --quiet CHERRY_PICK_HEAD >/dev/null; then
+  is_merge_or_cherry=1
+fi
+
+if [ "$branch" = "master" ] || [ "$branch" = "main" ]; then
+  if [ "${MULK_ALLOW_MASTER_COMMIT:-0}" != "1" ] && [ "$is_merge_or_cherry" -eq 0 ]; then
+    echo "error[git-policy]: direct commits on '$branch' are forbidden." >&2
+    echo "Branch from master first: git switch -c feat/<topic>   (or fix/<topic>, docs/<topic>)" >&2
+    echo "Emergency maintainer override: MULK_ALLOW_MASTER_COMMIT=1 git commit ..." >&2
+    exit 1
+  fi
+else
+  branch_re='^(feat|fix|docs|test|refactor|perf|ci|build|chore|rfc|release)/[a-z0-9._-]+(/[a-z0-9._-]+)?$'
+  if ! printf '%s' "$branch" | grep -Eq "$branch_re"; then
+    echo "error[git-policy]: branch name '$branch' violates naming convention." >&2
+    echo "Allowed: feat/* fix/* docs/* test/* refactor/* perf/* ci/* build/* chore/* rfc/* release/*" >&2
+    echo "Characters allowed in slug: lowercase a-z, 0-9, '.', '_', '-', single optional '/'." >&2
+    exit 1
+  fi
+fi
+
+staged_files=()
+while IFS= read -r -d '' f; do
+  staged_files+=("$f")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if [ "${#staged_files[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+max_bytes=$((2 * 1024 * 1024))
+bad_paths=0
+version_touched=0
+mlk_staged=()
+sh_staged=()
+h_staged=()
+
+for path in "${staged_files[@]}"; do
+  case "$path" in
+    .mulk-cache/*|*/.mulk-cache/*|stage0/target/*|target/*|dist/*|node_modules/*|*/node_modules/*|\
+    *.o|*.a|*.so|*.dylib|*.dll|*.exe|*.vsix|*.tar.gz|*.zip|*.db|*.db-shm|*.db-wal|*.sqlite*|*.log|*.tmp|*.bak|\
+    .DS_Store|*/.DS_Store|.env|.env.local|.env.*.local|*.pem|*.key|*.p12|*id_rsa*|*id_ed25519*)
+      echo "error[git-policy]: forbidden artifact or sensitive file staged: '$path'" >&2
+      bad_paths=1
+      ;;
+  esac
+
+  if [ -f "$path" ]; then
+    size="$(wc -c < "$path" | tr -d ' ')"
+    if [ "$size" -gt "$max_bytes" ]; then
+      echo "error[git-policy]: '$path' is ${size} bytes (limit: ${max_bytes} bytes)" >&2
+      bad_paths=1
+    fi
+  fi
+
+  case "$path" in
+    stage0/Cargo.toml|stage0/Cargo.lock|CITATION.cff|packaging/homebrew/mulk.rb|README.md|llms.txt|SECURITY.md|ROADMAP.md|CHANGELOG.md)
+      version_touched=1
+      ;;
+  esac
+
+  case "$path" in
+    std/*.mlk|compiler/*.mlk|examples/*.mlk|tests/*.mlk)
+      case "$path" in
+        *guarantee_rover/negative/*) ;;
+        *) [ -f "$path" ] && mlk_staged+=("$path") ;;
+      esac
+      ;;
+    *.sh|.githooks/*)
+      [ -f "$path" ] && sh_staged+=("$path")
+      ;;
+    std/*.h)
+      [ -f "$path" ] && h_staged+=("$path")
+      ;;
+  esac
+done
+
+if [ "$bad_paths" -ne 0 ]; then
+  echo "Unstage forbidden files with: git reset HEAD -- <path>" >&2
+  exit 1
+fi
+
+# Scan newly added lines in staged diff for conflict markers or leaked credentials
+added_diff="$(git diff --cached -U0 --no-color || true)"
+if printf '%s\n' "$added_diff" | grep -Eq '^\+<<<<<<< |^\+=======$|^\+>>>>>>> '; then
+  echo "error[git-policy]: unresolved merge conflict markers detected in staged changes." >&2
+  exit 1
+fi
+if printf '%s\n' "$added_diff" | grep -Eq '^\+.*(-----BEGIN (RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,}|xox[baprs]-[0-9A-Za-z-]{10,})'; then
+  echo "error[git-policy]: potential secret or private key detected in staged diff." >&2
+  exit 1
+fi
+
+if [ "${#sh_staged[@]}" -gt 0 ]; then
+  for sf in "${sh_staged[@]}"; do
+    bash -n "$sf"
+  done
+fi
+
+if [ "${#h_staged[@]}" -gt 0 ] && command -v clang >/dev/null 2>&1; then
+  for hf in "${h_staged[@]}"; do
+    clang -std=c17 -fwrapv -Wall -Wextra -Werror -I. -Istd -x c-header -fsyntax-only "$hf"
+    clang -std=c17 -fwrapv -Wall -Wextra -Werror -DMULK_NO_HEAP -I. -Istd -x c-header -fsyntax-only "$hf"
+  done
+fi
+
+MULK_BIN="$ROOT/stage0/target/release/mulk"
+if [ "${#mlk_staged[@]}" -gt 0 ] && [ -x "$MULK_BIN" ]; then
+  for mf in "${mlk_staged[@]}"; do
+    "$MULK_BIN" fmt --check "$mf" >/dev/null || {
+      echo "error[git-policy]: '$mf' is not canonically formatted. Run: $MULK_BIN fmt '$mf'" >&2
+      exit 1
+    }
+  done
+fi
+
+if [ "$version_touched" -eq 1 ]; then
+  bash "$ROOT/scripts/check-version-sync.sh" >/dev/null
+fi

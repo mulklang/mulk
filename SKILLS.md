@@ -260,3 +260,4 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
 5. `mulk ci examples` passes and `verify.sh` reports 0 failed.
 6. No new `declassify`, `allow:` widening or `Mulk.toml` policy change goes in without a stated reason the human can review.
 7. Docs are updated if behaviour changed. The PR or commit cites the test that proves the change.
+8. Strict Git rules apply ([CONTRIBUTING.md §1](CONTRIBUTING.md#1-strict-branch-pull-commit--push-rules)): run `bash scripts/setup-git-rules.sh`, work on a properly prefixed branch (`feat/`, `fix/`, `docs/`, `ci/`, etc. — never commit or push directly on `master`), sync with `git pull --ff-only` / `git rebase origin/master`, use Conventional Commits, keep working tree clean before pushing, and pass `bash scripts/pre-push-check.sh`.

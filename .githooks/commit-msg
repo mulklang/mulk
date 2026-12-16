@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Mulk strict commit-msg hook: enforces Conventional Commits aligned with
+# .github/workflows/pr-title.yml and CONTRIBUTING.md.
+set -euo pipefail
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  echo "error[git-policy]: commit message file missing." >&2
+  exit 1
+fi
+
+subject=""
+while IFS= read -r line; do
+  case "$line" in
+    \#*) continue ;;
+    "")
+      if [ -n "$subject" ]; then
+        break
+      fi
+      ;;
+    *)
+      if [ -z "$subject" ]; then
+        subject="$line"
+        break
+      fi
+      ;;
+  esac
+done < "$msg_file"
+
+if [ -z "$subject" ]; then
+  echo "error[git-policy]: empty commit message is forbidden." >&2
+  exit 1
+fi
+
+# Allow standard Git-generated merge/revert commit titles.
+if printf '%s' "$subject" | grep -Eq '^(Merge (branch|pull request|remote-tracking branch) |Revert ")'; then
+  exit 0
+fi
+
+# Block placeholder WIP/fixup commits from landing on branches.
+if printf '%s' "$subject" | grep -Eiq '^(wip|tmp|fixup!|squash!|amend!)([: ]|$)'; then
+  echo "error[git-policy]: placeholder commit title '$subject' is forbidden." >&2
+  echo "Write a clean Conventional Commit title before committing." >&2
+  exit 1
+fi
+
+pattern='^(feat|fix|docs|test|refactor|perf|ci|build|chore|rfc|revert)(\([a-z0-9/._-]+\))?!?: [^ ].{0,70}$'
+if ! printf '%s' "$subject" | grep -Eq "$pattern"; then
+  echo "error[git-policy]: invalid commit title: '$subject'" >&2
+  echo "Expected: <type>(<scope>): <imperative summary>  (<= 72 chars total)" >&2
+  echo "Example : fix(std/db): sanitize savepoint identifiers in sqlite driver" >&2
+  echo "Allowed types: feat fix docs test refactor perf ci build chore rfc revert" >&2
+  exit 1
+fi
