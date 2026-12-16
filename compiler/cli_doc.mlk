@@ -1,0 +1,1403 @@
+//! `compiler.cli_doc` — Pure-Mulk API Markdown renderer, docstring hygiene checker (`--check`), and `# Example` verifier (`--test`).
+module compiler.cli_doc
+
+import compiler.cli_extra.{appendJsonEscCli, runFullSemaPassesOnCtxCli}
+import compiler.loader.{readSourceUnbounded}
+import compiler.sema.{SemaCtx, newSemaCtx, freeSemaCtx}
+import std.core.str.{strLen, strEq, strContains}
+import std.fs.file.{writeFileStr, deleteFile, fsMkdirAll}
+import std.os.os.{osPid}
+import c "std/core/io_rt.h"
+import hal.{console, fs, env, ffi}
+
+/// Appends slice `bs[start..stop)` into `out`.
+func appendSliceDoc(read bs: Bytes, start: i64, stop: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var i = start
+    while i < stop {
+        let _b = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    return 0
+}
+
+/// Returns `true` when ASCII byte `c` is space, horizontal tab, or CR.
+func isWsDoc(c: u8) -> bool
+    memory: noHeap
+    allow: []
+{
+    return c == 32 || c == 9 || c == 13
+}
+
+/// Returns trimmed start index in `bs[start..stop)`.
+func trimStartIdxDoc(read bs: Bytes, start: i64, stop: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i = start
+    while i < stop && isWsDoc(bs.get(i)) {
+        i = i + 1
+    }
+    return i
+}
+
+/// Returns trimmed end index in `bs[start..stop)`.
+func trimEndIdxDoc(read bs: Bytes, start: i64, stop: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i = stop
+    while i > start && isWsDoc(bs.get(i - 1)) {
+        i = i - 1
+    }
+    return i
+}
+
+/// Returns `true` when `bs[lo..hi)` starts with ASCII string `pfx`.
+func sliceStartsDoc(read bs: Bytes, lo: i64, hi: i64, pfx: str) -> bool
+    memory: heap
+    allow: []
+{
+    let pb = Bytes.new()
+    pb.addStr(pfx)
+    var ok = hi - lo >= pb.len()
+    var i: i64 = 0
+    while ok && i < pb.len() {
+        if bs.get(lo + i) != pb.get(i) {
+            ok = false
+        }
+        i = i + 1
+    }
+    pb.free()
+    return ok
+}
+
+/// Returns `true` when ASCII lowercase `a` equals `b`.
+func eqAsciiLowerDoc(a: str, b: str) -> bool
+    memory: heap
+    allow: []
+{
+    let ba = Bytes.new()
+    let bb = Bytes.new()
+    ba.addStr(a)
+    bb.addStr(b)
+    var ok = ba.len() == bb.len()
+    var i: i64 = 0
+    while ok && i < ba.len() {
+        var ca = ba.get(i)
+        var cb = bb.get(i)
+        if ca >= 65 && ca <= 90 {
+            ca = ca + 32
+        }
+        if cb >= 65 && cb <= 90 {
+            cb = cb + 32
+        }
+        if ca != cb {
+            ok = false
+        }
+        i = i + 1
+    }
+    bb.free()
+    ba.free()
+    return ok
+}
+
+/// Checks if docstring `doc` contains a `# <heading>` section outside fenced code blocks (`heading` or `<heading>s`).
+func hasDocSectionCli(doc: str, heading: str) -> bool
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(doc)
+    var pos: i64 = 0
+    var inFence = false
+    var found = false
+    while pos < bs.len() && !found {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        let le = trimEndIdxDoc(bs, ls, pos)
+        pos = pos + 1
+        let lo = trimStartIdxDoc(bs, ls, le)
+        if sliceStartsDoc(bs, lo, le, "```") {
+            inFence = !inFence
+        } else {
+            if !inFence && sliceStartsDoc(bs, ls, le, "# ") {
+                let hLo = trimStartIdxDoc(bs, ls + 2, le)
+                var hTb = Text.new()
+                let _ha = appendSliceDoc(bs, hLo, le, edit hTb)
+                var hPlural = Text.new()
+                let _p1 = hPlural.add(heading)
+                let _p2 = hPlural.add("s")
+                if eqAsciiLowerDoc(hTb.asStr(), heading) || eqAsciiLowerDoc(hTb.asStr(), hPlural.asStr()) {
+                    found = true
+                }
+                hPlural.free()
+                hTb.free()
+            }
+        }
+    }
+    bs.free()
+    return found
+}
+
+/// Appends the first non-empty non-heading summary line of `doc` into `out`.
+func appendFirstSummaryLineDoc(doc: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(doc)
+    var pos: i64 = 0
+    var done = false
+    while pos < bs.len() && !done {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        let le = trimEndIdxDoc(bs, ls, pos)
+        pos = pos + 1
+        let lo = trimStartIdxDoc(bs, ls, le)
+        if lo < le && bs.get(lo) != 35 {
+            let _a = appendSliceDoc(bs, lo, le, edit out)
+            done = true
+        }
+    }
+    bs.free()
+    return 0
+}
+
+/// Appends blockquote-formatted docstring `doc` into `md` (matching Stage-0 `push_md_doc`).
+func pushMdDocCli(doc: str, edit md: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strLen(doc) == 0 {
+        return 0
+    }
+    let bs = Bytes.new()
+    bs.addStr(doc)
+    var pos: i64 = 0
+    var inFence = false
+    while pos < bs.len() {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        var le = pos
+        if le > ls && bs.get(le - 1) == 13 {
+            le = le - 1
+        }
+        pos = pos + 1
+        let lo = trimStartIdxDoc(bs, ls, le)
+        if sliceStartsDoc(bs, lo, le, "```") {
+            inFence = !inFence
+        }
+        if ls == le {
+            let _a = md.addLine("  >")
+        } else {
+            if !inFence && sliceStartsDoc(bs, ls, le, "# ") {
+                let hLo = trimStartIdxDoc(bs, ls + 2, le)
+                let hHi = trimEndIdxDoc(bs, hLo, le)
+                let _1 = md.add("  > **")
+                let _2 = appendSliceDoc(bs, hLo, hHi, edit md)
+                let _3 = md.addLine("**")
+            } else {
+                let _1 = md.add("  > ")
+                let _2 = appendSliceDoc(bs, ls, le, edit md)
+                let _3 = md.addByte(10)
+            }
+        }
+    }
+    bs.free()
+    return 0
+}
+
+/// Extracts runnable fenced blocks under `# Example` sections in `doc`.
+func collectExampleBlocksDoc(doc: str, label: str, edit outLabels: List<TextBuf>, edit outCodes: List<TextBuf>) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(doc)
+    var pos: i64 = 0
+    var inFence = false
+    var inExample = false
+    var collecting = false
+    var runnable = false
+    var curCode = Text.new()
+    var exIdx: i64 = 0
+    while pos < bs.len() {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        var le = pos
+        if le > ls && bs.get(le - 1) == 13 {
+            le = le - 1
+        }
+        pos = pos + 1
+        let lo = trimStartIdxDoc(bs, ls, le)
+        if inExample && sliceStartsDoc(bs, lo, le, "```") {
+            if collecting {
+                if runnable {
+                    exIdx = exIdx + 1
+                    var lb = Text.new()
+                    let _l1 = lb.add(label)
+                    let _l2 = lb.add(" example ")
+                    let _l3 = lb.addInt(exIdx)
+                    let _la = outLabels.add(lb)
+                    var cb = Text.new()
+                    let _ca = cb.add(curCode.asStr())
+                    let _lc = outCodes.add(cb)
+                }
+                curCode.clear()
+                collecting = false
+                inFence = false
+            } else {
+                let iLo = trimStartIdxDoc(bs, lo + 3, le)
+                let iHi = trimEndIdxDoc(bs, iLo, le)
+                var info = Text.new()
+                let _ia = appendSliceDoc(bs, iLo, iHi, edit info)
+                let is = info.asStr()
+                runnable = strLen(is) == 0 || strEq(is, "mulk") || strEq(is, "mlk")
+                info.free()
+                curCode.clear()
+                collecting = true
+                inFence = true
+            }
+        } else {
+            if collecting {
+                let _c1 = appendSliceDoc(bs, ls, le, edit curCode)
+                let _c2 = curCode.addByte(10)
+            } else {
+                if sliceStartsDoc(bs, lo, le, "```") {
+                    inFence = !inFence
+                } else {
+                    if !inFence && sliceStartsDoc(bs, ls, le, "# ") {
+                        let hLo = trimStartIdxDoc(bs, ls + 2, le)
+                        let hHi = trimEndIdxDoc(bs, hLo, le)
+                        var hTb = Text.new()
+                        let _ha = appendSliceDoc(bs, hLo, hHi, edit hTb)
+                        inExample = eqAsciiLowerDoc(hTb.asStr(), "example") || eqAsciiLowerDoc(hTb.asStr(), "examples")
+                        hTb.free()
+                    }
+                }
+            }
+        }
+    }
+    curCode.free()
+    bs.free()
+    return 0
+}
+
+/// Strips `///` or `//!` prefix plus at most one leading space onto `out`, preserving lines.
+func appendStrippedCommentDoc(read bs: Bytes, lo: i64, le: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var s = lo + 3
+    if s < le && bs.get(s) == 32 {
+        s = s + 1
+    }
+    if out.len() > 0 {
+        let _nl = out.addByte(10)
+    }
+    let _a = appendSliceDoc(bs, s, le, edit out)
+    return 0
+}
+
+/// Appends identifier at `bs[start..stop)` into `out`, returning end byte offset.
+func readIdentTokenDoc(read bs: Bytes, start: i64, stop: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var i = trimStartIdxDoc(bs, start, stop)
+    while i < stop {
+        let c = bs.get(i)
+        let isId = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+        if !isId {
+            break
+        }
+        let _a = out.addByte(c)
+        i = i + 1
+    }
+    return i
+}
+
+/// Finds balanced closing `)` matching `(` at `openIdx` inside `bs`.
+func findMatchingParenDoc(read bs: Bytes, openIdx: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var depth: i64 = 0
+    var i = openIdx
+    var inStr = false
+    var res = bs.len()
+    while i < bs.len() {
+        let c = bs.get(i)
+        if c == 34 {
+            inStr = !inStr
+        } else {
+            if !inStr {
+                if c == 40 {
+                    depth = depth + 1
+                } else {
+                    if c == 41 {
+                        depth = depth - 1
+                        if depth == 0 {
+                            res = i
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return res
+}
+
+/// Finds opening `{` starting at byte offset `fromIdx` in `bs`.
+func findBodyOpenBraceDoc(read bs: Bytes, fromIdx: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var i = fromIdx
+    var inStr = false
+    var brDepth: i64 = 0
+    var res = bs.len()
+    while i < bs.len() {
+        let c = bs.get(i)
+        if c == 34 {
+            inStr = !inStr
+        } else {
+            if !inStr {
+                if c == 91 {
+                    brDepth = brDepth + 1
+                }
+                if c == 93 && brDepth > 0 {
+                    brDepth = brDepth - 1
+                }
+                if c == 123 && brDepth == 0 {
+                    res = i
+                    break
+                }
+            }
+        }
+        i = i + 1
+    }
+    return res
+}
+
+/// Finds matching `}` for `{` at `openIdx` in `bs`.
+func findMatchingBraceDoc(read bs: Bytes, openIdx: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var depth: i64 = 0
+    var i = openIdx
+    var inStr = false
+    var res = bs.len() - 1
+    while i < bs.len() {
+        let c = bs.get(i)
+        if c == 34 {
+            inStr = !inStr
+        } else {
+            if !inStr {
+                if c == 123 {
+                    depth = depth + 1
+                } else {
+                    if c == 125 {
+                        depth = depth - 1
+                        if depth == 0 {
+                            res = i
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return res
+}
+
+/// Extracts `allow: [ ... ]` contents from `bs[lo..hi)` into `out` (`defaultVal` if absent).
+func extractAllowClauseDoc(read bs: Bytes, lo: i64, hi: i64, defaultVal: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let needle = Bytes.new()
+    needle.addStr("allow:")
+    var i = lo
+    var matched = false
+    while i + needle.len() <= hi && !matched {
+        var ok = true
+        var j: i64 = 0
+        while j < needle.len() {
+            if bs.get(i + j) != needle.get(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            var p = i + needle.len()
+            while p < hi && bs.get(p) != 91 {
+                p = p + 1
+            }
+            if p < hi {
+                p = p + 1
+                var endB = p
+                while endB < hi && bs.get(endB) != 93 {
+                    endB = endB + 1
+                }
+                var first = true
+                var k = p
+                while k < endB {
+                    while k < endB && (isWsDoc(bs.get(k)) || bs.get(k) == 44 || bs.get(k) == 10) {
+                        k = k + 1
+                    }
+                    let ts = k
+                    while k < endB && !isWsDoc(bs.get(k)) && bs.get(k) != 44 && bs.get(k) != 10 {
+                        k = k + 1
+                    }
+                    if k > ts {
+                        if !first {
+                            let _cm = out.add(", ")
+                        }
+                        let _ap = appendSliceDoc(bs, ts, k, edit out)
+                        first = false
+                    }
+                }
+                matched = true
+            }
+        }
+        i = i + 1
+    }
+    needle.free()
+    if !matched {
+        let _df = out.add(defaultVal)
+    }
+    return 0
+}
+
+/// Extracts `memory: <val>` from `bs[lo..hi)` into `out` (`"default"` if absent).
+func extractMemoryClauseDoc(read bs: Bytes, lo: i64, hi: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let needle = Bytes.new()
+    needle.addStr("memory:")
+    var i = lo
+    var matched = false
+    while i + needle.len() <= hi && !matched {
+        var ok = true
+        var j: i64 = 0
+        while j < needle.len() {
+            if bs.get(i + j) != needle.get(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            var p = trimStartIdxDoc(bs, i + needle.len(), hi)
+            var e = p
+            while e < hi && !isWsDoc(bs.get(e)) && bs.get(e) != 10 {
+                e = e + 1
+            }
+            if e > p {
+                let _a = appendSliceDoc(bs, p, e, edit out)
+                matched = true
+            }
+        }
+        i = i + 1
+    }
+    needle.free()
+    if !matched {
+        let _df = out.add("default")
+    }
+    return 0
+}
+
+/// Compacts multiline whitespace in `bs[lo..hi)` (after stripping comments) into single-line text onto `out`.
+func appendCompactedSliceDoc(read bs: Bytes, lo: i64, hi: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var i = lo
+    var prevSpace = true
+    var inStr = false
+    while i < hi {
+        let c = bs.get(i)
+        if !inStr && c == 47 && i + 1 < hi && bs.get(i + 1) == 47 {
+            while i < hi && bs.get(i) != 10 {
+                i = i + 1
+            }
+        } else {
+            if c == 34 {
+                inStr = !inStr
+                let _q = out.addByte(c)
+                prevSpace = false
+                i = i + 1
+            } else {
+                if !inStr && (c == 32 || c == 9 || c == 10 || c == 13) {
+                    if !prevSpace {
+                        let _sp = out.addByte(32)
+                        prevSpace = true
+                    }
+                    i = i + 1
+                } else {
+                    let _ch = out.addByte(c)
+                    prevSpace = false
+                    i = i + 1
+                }
+            }
+        }
+    }
+    if out.len() > 0 && out.byteAt(out.len() - 1) == 32 {
+        var trimmed = Text.new()
+        let bsOut = Bytes.new()
+        bsOut.addStr(out.asStr())
+        let _cp = appendSliceDoc(bsOut, 0, bsOut.len() - 1, edit trimmed)
+        out.clear()
+        let _rs = out.add(trimmed.asStr())
+        trimmed.free()
+        bsOut.free()
+    }
+    return 0
+}
+
+/// Appends a cleaned record field (`name: Type`, stripping `secret ` and trailing ` limit ...`) into `out`.
+func appendCleanFieldDoc(read bs: Bytes, slo: i64, sle: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var colIdx: i64 = -1
+    var k = slo
+    while k < sle {
+        if bs.get(k) == 58 {
+            colIdx = k
+            break
+        }
+        k = k + 1
+    }
+    if colIdx < 0 {
+        let _a = appendSliceDoc(bs, slo, sle, edit out)
+        return 0
+    }
+    let _pre = appendSliceDoc(bs, slo, colIdx + 1, edit out)
+    let _sp = out.addByte(32)
+    var tyLo = trimStartIdxDoc(bs, colIdx + 1, sle)
+    if sliceStartsDoc(bs, tyLo, sle, "secret ") {
+        tyLo = trimStartIdxDoc(bs, tyLo + 7, sle)
+    }
+    var tyHi = sle
+    var li = tyLo
+    while li + 7 <= sle {
+        if sliceStartsDoc(bs, li, sle, " limit ") {
+            tyHi = trimEndIdxDoc(bs, tyLo, li)
+            break
+        }
+        li = li + 1
+    }
+    let _ty = appendSliceDoc(bs, tyLo, tyHi, edit out)
+    return 0
+}
+
+/// Parses one module `path` for API docs, missing-docstring errors, JSON item records, and `# Example` blocks.
+func processSingleDocModuleCli(path: str, fileIdx: i64, checkMode: bool, testMode: bool, edit md: TextBuf, edit jsonMods: TextBuf, edit missingMsgs: List<TextBuf>, edit exLabels: List<TextBuf>, edit exCodes: List<TextBuf>) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    if checkMode {
+        var st = newSemaCtx()
+        let errs = runFullSemaPassesOnCtxCli(path, edit st)
+        if errs > 0 {
+            let _ep = mulk_io_eprintln(st.diagsOut.asStr())
+            let _fs = freeSemaCtx(edit st)
+            return 1
+        }
+        let _fs = freeSemaCtx(edit st)
+    }
+    var src = readSourceUnbounded(path)
+    let bs = Bytes.new()
+    bs.addStr(src.asStr())
+    var modDoc = Text.new()
+    var modName = Text.new()
+    var importsMd = Text.new()
+    var itemsMd = Text.new()
+    var jsonItems = Text.new()
+    var pendingDoc = Text.new()
+    var itemCount: i64 = 0
+    var hasModDoc = false
+    var hasPendingDoc = false
+    var pos: i64 = 0
+    var lineNum: i64 = 0
+    while pos < bs.len() {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        var le = pos
+        if le > ls && bs.get(le - 1) == 13 {
+            le = le - 1
+        }
+        pos = pos + 1
+        lineNum = lineNum + 1
+        let lo = trimStartIdxDoc(bs, ls, le)
+        if lo >= le {
+            hasPendingDoc = false
+            pendingDoc.clear()
+        } else {
+            if sliceStartsDoc(bs, lo, le, "//!") {
+                hasModDoc = true
+                let _ap = appendStrippedCommentDoc(bs, lo, le, edit modDoc)
+            } else {
+                if sliceStartsDoc(bs, lo, le, "///") {
+                    hasPendingDoc = true
+                    let _ap = appendStrippedCommentDoc(bs, lo, le, edit pendingDoc)
+                } else {
+                    if lo == ls && sliceStartsDoc(bs, lo, le, "module ") {
+                        let mnLo = trimStartIdxDoc(bs, lo + 7, le)
+                        let mnHi = trimEndIdxDoc(bs, mnLo, le)
+                        modName.clear()
+                        let _mn = appendSliceDoc(bs, mnLo, mnHi, edit modName)
+                        hasPendingDoc = false
+                        pendingDoc.clear()
+                    } else {
+                        if lo == ls && sliceStartsDoc(bs, lo, le, "import ") {
+                            let impLo = trimStartIdxDoc(bs, lo, le)
+                            let impHi = trimEndIdxDoc(bs, impLo, le)
+                            let _i1 = importsMd.add("- `")
+                            let _i2 = appendSliceDoc(bs, impLo, impHi, edit importsMd)
+                            let _i3 = importsMd.addLine("`")
+                            hasPendingDoc = false
+                            pendingDoc.clear()
+                        } else {
+                            if lo == ls && sliceStartsDoc(bs, lo, le, "func ") {
+                                var fnName = Text.new()
+                                let nameEnd = readIdentTokenDoc(bs, lo + 5, le, edit fnName)
+                                let docStr = pendingDoc.asStr()
+                                if checkMode && !hasPendingDoc {
+                                    var mm = Text.new()
+                                    let _m1 = mm.add(path)
+                                    let _m2 = mm.add(":")
+                                    let _m3 = mm.addInt(lineNum)
+                                    let _m4 = mm.add(": `func ")
+                                    let _m5 = mm.add(fnName.asStr())
+                                    let _m6 = mm.add("` missing `///` docstring")
+                                    let _ma = missingMsgs.add(mm)
+                                }
+                                var openP = nameEnd
+                                while openP < bs.len() && bs.get(openP) != 40 {
+                                    openP = openP + 1
+                                }
+                                var closeP = openP
+                                if openP < bs.len() {
+                                    closeP = findMatchingParenDoc(bs, openP)
+                                }
+                                let bodyBrace = findBodyOpenBraceDoc(bs, closeP + 1)
+                                var rawSig = Text.new()
+                                let _rs = appendCompactedSliceDoc(bs, lo, bodyBrace, edit rawSig)
+                                var sigOnly = Text.new()
+                                var sigEnd = closeP + 1
+                                if sigEnd > bs.len() {
+                                    sigEnd = le
+                                }
+                                let _sg1 = appendCompactedSliceDoc(bs, lo, sigEnd, edit sigOnly)
+                                var tailHdr = Text.new()
+                                let _tl = appendCompactedSliceDoc(bs, sigEnd, bodyBrace, edit tailHdr)
+                                let tailBs = Bytes.new()
+                                tailBs.addStr(tailHdr.asStr())
+                                var arrowIdx: i64 = -1
+                                var ti: i64 = 0
+                                while ti + 1 < tailBs.len() {
+                                    if tailBs.get(ti) == 45 && tailBs.get(ti + 1) == 62 {
+                                        arrowIdx = ti
+                                        break
+                                    }
+                                    ti = ti + 1
+                                }
+                                if arrowIdx >= 0 {
+                                    var rtEnd = arrowIdx + 2
+                                    while rtEnd < tailBs.len() && isWsDoc(tailBs.get(rtEnd)) {
+                                        rtEnd = rtEnd + 1
+                                    }
+                                    var bDepth: i64 = 0
+                                    var pDepth: i64 = 0
+                                    while rtEnd < tailBs.len() {
+                                        let rc = tailBs.get(rtEnd)
+                                        if rc == 91 || rc == 60 {
+                                            bDepth = bDepth + 1
+                                        }
+                                        if (rc == 93 || rc == 62) && bDepth > 0 {
+                                            bDepth = bDepth - 1
+                                        }
+                                        if rc == 40 {
+                                            pDepth = pDepth + 1
+                                        }
+                                        if rc == 41 && pDepth > 0 {
+                                            pDepth = pDepth - 1
+                                        }
+                                        if bDepth == 0 && pDepth == 0 && rc == 32 {
+                                            if !sliceStartsDoc(tailBs, rtEnd + 1, tailBs.len(), "throws") {
+                                                break
+                                            }
+                                        }
+                                        rtEnd = rtEnd + 1
+                                    }
+                                    let _sga = sigOnly.add(" ")
+                                    let _sgb = appendSliceDoc(tailBs, arrowIdx, rtEnd, edit sigOnly)
+                                } else {
+                                    var thIdx: i64 = 0
+                                    while thIdx + 6 < tailBs.len() {
+                                        if sliceStartsDoc(tailBs, thIdx, tailBs.len(), "throws(") {
+                                            let thClose = findMatchingParenDoc(tailBs, thIdx + 6)
+                                            let _sga = sigOnly.add(" ")
+                                            let _sgb = appendSliceDoc(tailBs, thIdx, thClose + 1, edit sigOnly)
+                                            break
+                                        }
+                                        thIdx = thIdx + 1
+                                    }
+                                }
+                                if checkMode && hasPendingDoc {
+                                    if strContains(rawSig.asStr(), "throws(") && !hasDocSectionCli(docStr, "Errors") {
+                                        var mm = Text.new()
+                                        let _m1 = mm.add(path)
+                                        let _m2 = mm.add(":")
+                                        let _m3 = mm.addInt(lineNum)
+                                        let _m4 = mm.add(": `func ")
+                                        let _m5 = mm.add(fnName.asStr())
+                                        let _m6 = mm.add("` throws but its docstring has no `# Errors` section")
+                                        let _ma = missingMsgs.add(mm)
+                                    }
+                                    if strContains(rawSig.asStr(), "secret ") && !hasDocSectionCli(docStr, "Security") {
+                                        var mm = Text.new()
+                                        let _m1 = mm.add(path)
+                                        let _m2 = mm.add(":")
+                                        let _m3 = mm.addInt(lineNum)
+                                        let _m4 = mm.add(": `func ")
+                                        let _m5 = mm.add(fnName.asStr())
+                                        let _m6 = mm.add("` takes a `secret` parameter but its docstring has no `# Security` section")
+                                        let _ma = missingMsgs.add(mm)
+                                    }
+                                }
+                                var allowTxt = Text.new()
+                                let _ea = extractAllowClauseDoc(bs, sigEnd, bodyBrace, "", edit allowTxt)
+                                let _md1 = itemsMd.add("- **`")
+                                let _md2 = itemsMd.add(sigOnly.asStr())
+                                let _md3 = itemsMd.add("`** — `allow: [")
+                                let _md4 = itemsMd.add(allowTxt.asStr())
+                                let _md5 = itemsMd.addLine("]`")
+                                if hasPendingDoc {
+                                    let _pd = pushMdDocCli(docStr, edit itemsMd)
+                                    if testMode {
+                                        var lbl = Text.new()
+                                        let _l1 = lbl.add(path)
+                                        let _l2 = lbl.add(": `func ")
+                                        let _l3 = lbl.add(fnName.asStr())
+                                        let _l4 = lbl.add("`")
+                                        let _ce = collectExampleBlocksDoc(docStr, lbl.asStr(), edit exLabels, edit exCodes)
+                                        lbl.free()
+                                    }
+                                }
+                                if itemCount > 0 {
+                                    let _jc = jsonItems.add(",")
+                                }
+                                itemCount = itemCount + 1
+                                let _j1 = jsonItems.add("{\"kind\":\"func\",\"name\":\"")
+                                let _j2 = appendJsonEscCli(fnName.asStr(), edit jsonItems)
+                                let _j3 = jsonItems.add("\",\"signature\":\"")
+                                let _j4 = appendJsonEscCli(sigOnly.asStr(), edit jsonItems)
+                                let _j5 = jsonItems.add("\",\"allow\":\"")
+                                let _j6 = appendJsonEscCli(allowTxt.asStr(), edit jsonItems)
+                                let _j7 = jsonItems.add("\",\"doc\":\"")
+                                let _j8 = appendJsonEscCli(docStr, edit jsonItems)
+                                let _j9 = jsonItems.add("\"}")
+                                allowTxt.free()
+                                tailBs.free()
+                                tailHdr.free()
+                                sigOnly.free()
+                                rawSig.free()
+                                fnName.free()
+                                let endBrace = findMatchingBraceDoc(bs, bodyBrace)
+                                while pos <= endBrace && pos < bs.len() {
+                                    if bs.get(pos) == 10 {
+                                        lineNum = lineNum + 1
+                                    }
+                                    pos = pos + 1
+                                }
+                                if pos < bs.len() && bs.get(pos) == 10 {
+                                    pos = pos + 1
+                                    lineNum = lineNum + 1
+                                }
+                                hasPendingDoc = false
+                                pendingDoc.clear()
+                            } else {
+                                if lo == ls && sliceStartsDoc(bs, lo, le, "task ") {
+                                    var tkName = Text.new()
+                                    let _ne = readIdentTokenDoc(bs, lo + 5, le, edit tkName)
+                                    let bodyBrace = findBodyOpenBraceDoc(bs, lo + 5)
+                                    let docStr = pendingDoc.asStr()
+                                    if checkMode && !hasPendingDoc {
+                                        var mm = Text.new()
+                                        let _m1 = mm.add(path)
+                                        let _m2 = mm.add(":")
+                                        let _m3 = mm.addInt(lineNum)
+                                        let _m4 = mm.add(": `task ")
+                                        let _m5 = mm.add(tkName.asStr())
+                                        let _m6 = mm.add("` missing `///` docstring")
+                                        let _ma = missingMsgs.add(mm)
+                                    }
+                                    var allowTxt = Text.new()
+                                    var memTxt = Text.new()
+                                    let _ea = extractAllowClauseDoc(bs, lo + 5, bodyBrace, "none", edit allowTxt)
+                                    let _em = extractMemoryClauseDoc(bs, lo + 5, bodyBrace, edit memTxt)
+                                    let _md1 = itemsMd.add("- **`task ")
+                                    let _md2 = itemsMd.add(tkName.asStr())
+                                    let _md3 = itemsMd.add("`** — `memory: ")
+                                    let _md4 = itemsMd.add(memTxt.asStr())
+                                    let _md5 = itemsMd.add("`, `allow: [")
+                                    let _md6 = itemsMd.add(allowTxt.asStr())
+                                    let _md7 = itemsMd.addLine("]`")
+                                    if hasPendingDoc {
+                                        let _pd = pushMdDocCli(docStr, edit itemsMd)
+                                    }
+                                    if itemCount > 0 {
+                                        let _jc = jsonItems.add(",")
+                                    }
+                                    itemCount = itemCount + 1
+                                    let _j1 = jsonItems.add("{\"kind\":\"task\",\"name\":\"")
+                                    let _j2 = appendJsonEscCli(tkName.asStr(), edit jsonItems)
+                                    let _j3 = jsonItems.add("\",\"memory\":\"")
+                                    let _j4 = appendJsonEscCli(memTxt.asStr(), edit jsonItems)
+                                    let _j5 = jsonItems.add("\",\"allow\":\"")
+                                    let _j6 = appendJsonEscCli(allowTxt.asStr(), edit jsonItems)
+                                    let _j7 = jsonItems.add("\",\"doc\":\"")
+                                    let _j8 = appendJsonEscCli(docStr, edit jsonItems)
+                                    let _j9 = jsonItems.add("\"}")
+                                    memTxt.free()
+                                    allowTxt.free()
+                                    tkName.free()
+                                    let endBrace = findMatchingBraceDoc(bs, bodyBrace)
+                                    while pos <= endBrace && pos < bs.len() {
+                                        if bs.get(pos) == 10 {
+                                            lineNum = lineNum + 1
+                                        }
+                                        pos = pos + 1
+                                    }
+                                    if pos < bs.len() && bs.get(pos) == 10 {
+                                        pos = pos + 1
+                                        lineNum = lineNum + 1
+                                    }
+                                    hasPendingDoc = false
+                                    pendingDoc.clear()
+                                } else {
+                                    if lo == ls && (sliceStartsDoc(bs, lo, le, "record ") || sliceStartsDoc(bs, lo, le, "table record ") || sliceStartsDoc(bs, lo, le, "enum ") || sliceStartsDoc(bs, lo, le, "trait ") || sliceStartsDoc(bs, lo, le, "impl ") || sliceStartsDoc(bs, lo, le, "route ") || sliceStartsDoc(bs, lo, le, "durable ") || sliceStartsDoc(bs, lo, le, "test ")) {
+                                        let isRec = sliceStartsDoc(bs, lo, le, "record ")
+                                        let isTbl = sliceStartsDoc(bs, lo, le, "table record ")
+                                        let isEnum = sliceStartsDoc(bs, lo, le, "enum ")
+                                        let isTrait = sliceStartsDoc(bs, lo, le, "trait ")
+                                        let isImpl = sliceStartsDoc(bs, lo, le, "impl ")
+                                        let isTest = sliceStartsDoc(bs, lo, le, "test ")
+                                        var hdrOff = lo
+                                        var kwName = "record"
+                                        if isTbl {
+                                            hdrOff = lo + 13
+                                            kwName = "table record"
+                                        } else {
+                                            if isRec {
+                                                hdrOff = lo + 7
+                                            } else {
+                                                if isEnum {
+                                                    hdrOff = lo + 5
+                                                    kwName = "enum"
+                                                } else {
+                                                    if isTrait {
+                                                        hdrOff = lo + 6
+                                                        kwName = "trait"
+                                                    } else {
+                                                        if isImpl {
+                                                            hdrOff = lo + 5
+                                                            kwName = "impl"
+                                                        } else {
+                                                            if isTest {
+                                                                hdrOff = lo + 5
+                                                                kwName = "test"
+                                                            } else {
+                                                                kwName = "route"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        var itemName = Text.new()
+                                        let _in = readIdentTokenDoc(bs, hdrOff, le, edit itemName)
+                                        let docStr = pendingDoc.asStr()
+                                        if checkMode && !hasPendingDoc && !isImpl && !isTest {
+                                            var mm = Text.new()
+                                            let _m1 = mm.add(path)
+                                            let _m2 = mm.add(":")
+                                            let _m3 = mm.addInt(lineNum)
+                                            let _m4 = mm.add(": `")
+                                            let _m5 = mm.add(kwName)
+                                            let _m6 = mm.add(" ")
+                                            let _m7 = mm.add(itemName.asStr())
+                                            let _m8 = mm.add("` missing `///` docstring")
+                                            let _ma = missingMsgs.add(mm)
+                                        }
+                                        let bodyBrace = findBodyOpenBraceDoc(bs, lo)
+                                        let endBrace = findMatchingBraceDoc(bs, bodyBrace)
+                                        var hdrFull = Text.new()
+                                        let _hf = appendCompactedSliceDoc(bs, hdrOff, bodyBrace, edit hdrFull)
+                                        var memberLines = Text.new()
+                                        var memSummaries = Text.new()
+                                        var curP = bodyBrace + 1
+                                        var subDoc = Text.new()
+                                        var hasSubDoc = false
+                                        var subFirst = true
+                                        while curP < endBrace {
+                                            let sls = curP
+                                            while curP < endBrace && bs.get(curP) != 10 {
+                                                curP = curP + 1
+                                            }
+                                            var sle = curP
+                                            if sle > sls && bs.get(sle - 1) == 13 {
+                                                sle = sle - 1
+                                            }
+                                            curP = curP + 1
+                                            let slo = trimStartIdxDoc(bs, sls, sle)
+                                            if slo < sle {
+                                                if sliceStartsDoc(bs, slo, sle, "///") {
+                                                    hasSubDoc = true
+                                                    let _sa = appendStrippedCommentDoc(bs, slo, sle, edit subDoc)
+                                                } else {
+                                                    if !sliceStartsDoc(bs, slo, sle, "//") {
+                                                        if (isRec || isTbl) && !sliceStartsDoc(bs, slo, sle, "}") {
+                                                            var cleanFld = Text.new()
+                                                            let _cf = appendCleanFieldDoc(bs, slo, sle, edit cleanFld)
+                                                            if !subFirst {
+                                                                let _mc = memSummaries.add(", ")
+                                                            }
+                                                            let _ma = memSummaries.add(cleanFld.asStr())
+                                                            subFirst = false
+                                                            if hasSubDoc {
+                                                                let _m1 = memberLines.add("  - `")
+                                                                let _m2 = memberLines.add(cleanFld.asStr())
+                                                                let _m3 = memberLines.add("` — ")
+                                                                let _m4 = appendFirstSummaryLineDoc(subDoc.asStr(), edit memberLines)
+                                                                let _m5 = memberLines.addByte(10)
+                                                            }
+                                                            cleanFld.free()
+                                                        } else {
+                                                            if isEnum && !sliceStartsDoc(bs, slo, sle, "}") {
+                                                                var vNm = Text.new()
+                                                                let _vn = readIdentTokenDoc(bs, slo, sle, edit vNm)
+                                                                if !subFirst {
+                                                                    let _mc = memSummaries.add(" | ")
+                                                                }
+                                                                let _ma = memSummaries.add(vNm.asStr())
+                                                                subFirst = false
+                                                                if hasSubDoc {
+                                                                    let _m1 = memberLines.add("  - `")
+                                                                    let _m2 = memberLines.add(vNm.asStr())
+                                                                    let _m3 = memberLines.add("` — ")
+                                                                    let _m4 = appendFirstSummaryLineDoc(subDoc.asStr(), edit memberLines)
+                                                                    let _m5 = memberLines.addByte(10)
+                                                                }
+                                                                vNm.free()
+                                                            } else {
+                                                                if (isTrait || isImpl) && sliceStartsDoc(bs, slo, sle, "func ") {
+                                                                    var mNm = Text.new()
+                                                                    let _mn = readIdentTokenDoc(bs, slo + 5, sle, edit mNm)
+                                                                    if !subFirst {
+                                                                        let _mc = memSummaries.add(", ")
+                                                                    }
+                                                                    let _ma = memSummaries.add(mNm.asStr())
+                                                                    subFirst = false
+                                                                    if hasSubDoc {
+                                                                        let _m1 = memberLines.add("  - `func ")
+                                                                        let _m2 = memberLines.add(mNm.asStr())
+                                                                        let _m3 = memberLines.add("` — ")
+                                                                        let _m4 = appendFirstSummaryLineDoc(subDoc.asStr(), edit memberLines)
+                                                                        let _m5 = memberLines.addByte(10)
+                                                                    }
+                                                                    mNm.free()
+                                                                }
+                                                            }
+                                                        }
+                                                        hasSubDoc = false
+                                                        subDoc.clear()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        subDoc.free()
+                                        if isTest {
+                                            let tHi = trimEndIdxDoc(bs, hdrOff, bodyBrace)
+                                            let _md1 = itemsMd.add("- **`test ")
+                                            let _md2 = appendSliceDoc(bs, hdrOff, tHi, edit itemsMd)
+                                            let _md3 = itemsMd.addLine("`**")
+                                        } else {
+                                            let _md1 = itemsMd.add("- **`")
+                                            let _md2 = itemsMd.add(kwName)
+                                            let _md3 = itemsMd.add(" ")
+                                            if isImpl {
+                                                let _mdi = itemsMd.add(hdrFull.asStr())
+                                            } else {
+                                                let _mdn = itemsMd.add(itemName.asStr())
+                                            }
+                                            let _md4 = itemsMd.add("`** — `{ ")
+                                            let _md5 = itemsMd.add(memSummaries.asStr())
+                                            let _md6 = itemsMd.addLine(" }`")
+                                            if hasPendingDoc {
+                                                let _pd = pushMdDocCli(docStr, edit itemsMd)
+                                            }
+                                            let _ml = itemsMd.add(memberLines.asStr())
+                                        }
+                                        if !isImpl && !isTest {
+                                            if itemCount > 0 {
+                                                let _jc = jsonItems.add(",")
+                                            }
+                                            itemCount = itemCount + 1
+                                            let _j1 = jsonItems.add("{\"kind\":\"")
+                                            let _j2 = jsonItems.add(kwName)
+                                            let _j3 = jsonItems.add("\",\"name\":\"")
+                                            let _j4 = appendJsonEscCli(itemName.asStr(), edit jsonItems)
+                                            let _j5 = jsonItems.add("\",\"doc\":\"")
+                                            let _j6 = appendJsonEscCli(docStr, edit jsonItems)
+                                            let _j7 = jsonItems.add("\"}")
+                                        }
+                                        memSummaries.free()
+                                        memberLines.free()
+                                        hdrFull.free()
+                                        itemName.free()
+                                        while pos <= endBrace && pos < bs.len() {
+                                            if bs.get(pos) == 10 {
+                                                lineNum = lineNum + 1
+                                            }
+                                            pos = pos + 1
+                                        }
+                                        if pos < bs.len() && bs.get(pos) == 10 {
+                                            pos = pos + 1
+                                            lineNum = lineNum + 1
+                                        }
+                                        hasPendingDoc = false
+                                        pendingDoc.clear()
+                                    } else {
+                                        if !sliceStartsDoc(bs, lo, le, "@") && !sliceStartsDoc(bs, lo, le, "//") {
+                                            hasPendingDoc = false
+                                            pendingDoc.clear()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pendingDoc.free()
+    if modName.len() == 0 {
+        let _mn = modName.add(path)
+    }
+    if checkMode && !hasModDoc {
+        var mm = Text.new()
+        let _m1 = mm.add(path)
+        let _m2 = mm.add(": missing module `//!` docstring")
+        let _ma = missingMsgs.add(mm)
+    }
+    if testMode && hasModDoc {
+        var lbl = Text.new()
+        let _l1 = lbl.add(path)
+        let _l2 = lbl.add(": module `")
+        let _l3 = lbl.add(modName.asStr())
+        let _l4 = lbl.add("`")
+        let _ce = collectExampleBlocksDoc(modDoc.asStr(), lbl.asStr(), edit exLabels, edit exCodes)
+        lbl.free()
+    }
+    let _h1 = md.add("## Module `")
+    let _h2 = md.add(modName.asStr())
+    let _h3 = md.add("` (`")
+    let _h4 = md.add(path)
+    let _h5 = md.addLine("`)\n")
+    if modDoc.len() > 0 {
+        let _m1 = md.add(modDoc.asStr())
+        let _m2 = md.add("\n\n")
+    }
+    if importsMd.len() > 0 {
+        let _im1 = md.addLine("**Imports:**")
+        let _im2 = md.add(importsMd.asStr())
+        let _im3 = md.addByte(10)
+    }
+    if itemsMd.len() > 0 {
+        let _it1 = md.add(itemsMd.asStr())
+    }
+    let _endNl = md.addByte(10)
+    if fileIdx > 0 {
+        let _jc = jsonMods.add(",")
+    }
+    let _jm1 = jsonMods.add("{\"module\":\"")
+    let _jm2 = appendJsonEscCli(modName.asStr(), edit jsonMods)
+    let _jm3 = jsonMods.add("\",\"path\":\"")
+    let _jm4 = appendJsonEscCli(path, edit jsonMods)
+    let _jm5 = jsonMods.add("\",\"doc\":\"")
+    let _jm6 = appendJsonEscCli(modDoc.asStr(), edit jsonMods)
+    let _jm7 = jsonMods.add("\",\"items\":[")
+    let _jm8 = jsonMods.add(jsonItems.asStr())
+    let _jm9 = jsonMods.add("]}")
+    jsonItems.free()
+    itemsMd.free()
+    importsMd.free()
+    modName.free()
+    modDoc.free()
+    bs.free()
+    src.free()
+    return 0
+}
+
+/// Type-checks collected `# Example` doc snippets (`mulk doc --test`).
+func runDocTestsStage2Cli(read exLabels: List<TextBuf>, read exCodes: List<TextBuf>, asJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    let _mk = fsMkdirAll(".mulk-cache")
+    var failMsgs: List<TextBuf> = List.new()
+    var ti: i64 = 0
+    while ti < exCodes.len() {
+        var tmpEx = Text.new()
+        let _t1 = tmpEx.add(".mulk-cache/s2_doctest_")
+        let _t2 = tmpEx.addInt(osPid())
+        let _t3 = tmpEx.add("_")
+        let _t4 = tmpEx.addInt(ti + 1)
+        let _t5 = tmpEx.add(".mlk")
+        let cItem = exCodes.get(ti)
+        let lItem = exLabels.get(ti)
+        let _wr = writeFileStr(tmpEx.asStr(), cItem.asStr())
+        var stEx = newSemaCtx()
+        let errs = runFullSemaPassesOnCtxCli(tmpEx.asStr(), edit stEx)
+        if errs > 0 {
+            var fm = Text.new()
+            let _f1 = fm.add(lItem.asStr())
+            let _f2 = fm.add(": ")
+            let _f3 = fm.add(stEx.diagsOut.asStr())
+            let _fa = failMsgs.add(fm)
+        }
+        let _fs = freeSemaCtx(edit stEx)
+        let _dl = deleteFile(tmpEx.asStr())
+        tmpEx.free()
+        ti = ti + 1
+    }
+    if asJson {
+        var jb = Text.new()
+        let _j1 = jb.add("{\"schema\":\"mulk.doc.test.v1\",\"ok\":")
+        if failMsgs.len() == 0 {
+            let _jt = jb.add("true")
+        } else {
+            let _jf = jb.add("false")
+        }
+        let _j2 = jb.add(",\"examples\":")
+        let _j3 = jb.addInt(exCodes.len())
+        let _j4 = jb.add(",\"failed_count\":")
+        let _j5 = jb.addInt(failMsgs.len())
+        let _j6 = jb.add(",\"failed\":[")
+        var fk: i64 = 0
+        while fk < failMsgs.len() {
+            if fk > 0 {
+                let _jc = jb.add(",")
+            }
+            let fmsg = failMsgs.get(fk)
+            let _jq1 = jb.add("\"")
+            let _jq2 = appendJsonEscCli(fmsg.asStr(), edit jb)
+            let _jq3 = jb.add("\"")
+            fk = fk + 1
+        }
+        let _j7 = jb.add("]}")
+        send jb.asStr() to console
+        jb.free()
+    } else {
+        var fk: i64 = 0
+        while fk < failMsgs.len() {
+            let fmsg = failMsgs.get(fk)
+            var fm2 = Text.new()
+            let _1 = fm2.add("doc-test: FAIL ")
+            let _2 = fm2.add(fmsg.asStr())
+            let _ep = mulk_io_eprintln(fm2.asStr())
+            fm2.free()
+            fk = fk + 1
+        }
+        if failMsgs.len() == 0 {
+            var okm = Text.new()
+            let _1 = okm.add("mulk doc --test: ok (")
+            let _2 = okm.addInt(exCodes.len())
+            let _3 = okm.add(" example(s) checked)")
+            send okm.asStr() to console
+            okm.free()
+        } else {
+            var erm = Text.new()
+            let _1 = erm.add("mulk doc --test: ")
+            let _2 = erm.addInt(failMsgs.len())
+            let _3 = erm.add(" of ")
+            let _4 = erm.addInt(exCodes.len())
+            let _5 = erm.add(" example(s) failed")
+            let _ep = mulk_io_eprintln(erm.asStr())
+            erm.free()
+        }
+    }
+    var fRet: i64 = 0
+    if failMsgs.len() > 0 {
+        fRet = 1
+    }
+    var fdi: i64 = 0
+    while fdi < failMsgs.len() {
+        var fm3 = failMsgs.get(fdi)
+        let _fm = fm3.free()
+        fdi = fdi + 1
+    }
+    let _ffm = failMsgs.free()
+    return fRet
+}
+
+/// Extracts docstrings, renders Markdown/JSON API docs, checks docstring hygiene (`--check`), and verifies examples (`--test`).
+func runDocCommandStage2(read files: List<TextBuf>, checkMode: bool, testMode: bool, asJson: bool, outPathArg: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var md = Text.new()
+    let _mh = md.add("# Mulk API & Capability Reference\n\n")
+    var jsonMods = Text.new()
+    var missingMsgs: List<TextBuf> = List.new()
+    var exLabels: List<TextBuf> = List.new()
+    var exCodes: List<TextBuf> = List.new()
+    var modCheckErr: i64 = 0
+    var fi: i64 = 0
+    while fi < files.len() {
+        let fp = files.get(fi)
+        let rc = processSingleDocModuleCli(fp.asStr(), fi, checkMode, testMode, edit md, edit jsonMods, edit missingMsgs, edit exLabels, edit exCodes)
+        if rc != 0 {
+            modCheckErr = 1
+            break
+        }
+        fi = fi + 1
+    }
+    var ret: i64 = 0
+    if modCheckErr != 0 {
+        ret = 1
+    } else {
+        if testMode {
+            ret = runDocTestsStage2Cli(exLabels, exCodes, asJson)
+        } else {
+            if checkMode {
+                if asJson {
+                    var jb = Text.new()
+                    let _j1 = jb.add("{\"schema\":\"mulk.doc.check.v1\",\"ok\":")
+                    if missingMsgs.len() == 0 {
+                        let _jt = jb.add("true")
+                    } else {
+                        let _jf = jb.add("false")
+                    }
+                    let _j2 = jb.add(",\"checked_files\":")
+                    let _j3 = jb.addInt(files.len())
+                    let _j4 = jb.add(",\"missing_count\":")
+                    let _j5 = jb.addInt(missingMsgs.len())
+                    let _j6 = jb.add(",\"missing\":[")
+                    var mk: i64 = 0
+                    while mk < missingMsgs.len() {
+                        if mk > 0 {
+                            let _jc = jb.add(",")
+                        }
+                        let mm = missingMsgs.get(mk)
+                        let _jq1 = jb.add("\"")
+                        let _jq2 = appendJsonEscCli(mm.asStr(), edit jb)
+                        let _jq3 = jb.add("\"")
+                        mk = mk + 1
+                    }
+                    let _j7 = jb.add("]}")
+                    send jb.asStr() to console
+                    jb.free()
+                } else {
+                    if missingMsgs.len() > 0 {
+                        var mk: i64 = 0
+                        while mk < missingMsgs.len() {
+                            let mm = missingMsgs.get(mk)
+                            var dcm = Text.new()
+                            let _1 = dcm.add("doc-check: ")
+                            let _2 = dcm.add(mm.asStr())
+                            let _ep = mulk_io_eprintln(dcm.asStr())
+                            dcm.free()
+                            mk = mk + 1
+                        }
+                        var sum = Text.new()
+                        let _1 = sum.add("mulk doc --check: ")
+                        let _2 = sum.addInt(missingMsgs.len())
+                        let _3 = sum.add(" missing docstring(s) across ")
+                        let _4 = sum.addInt(files.len())
+                        let _5 = sum.add(" file(s)")
+                        let _ep = mulk_io_eprintln(sum.asStr())
+                        sum.free()
+                    } else {
+                        var okm = Text.new()
+                        let _1 = okm.add("mulk doc --check: ok (")
+                        let _2 = okm.addInt(files.len())
+                        let _3 = okm.add(" file(s) documented)")
+                        send okm.asStr() to console
+                        okm.free()
+                    }
+                }
+                if missingMsgs.len() > 0 {
+                    ret = 1
+                }
+            } else {
+                var rendered = Text.new()
+                if asJson {
+                    let _1 = rendered.add("{\"schema\":\"mulk.doc.v1\",\"module_count\":")
+                    let _2 = rendered.addInt(files.len())
+                    let _3 = rendered.add(",\"modules\":[")
+                    let _4 = rendered.add(jsonMods.asStr())
+                    let _5 = rendered.addLine("]}")
+                } else {
+                    let _1 = rendered.add(md.asStr())
+                }
+                if strLen(outPathArg) > 0 {
+                    let _wr = writeFileStr(outPathArg, rendered.asStr())
+                    var gm = Text.new()
+                    let _g1 = gm.add("generated docs -> ")
+                    let _g2 = gm.add(outPathArg)
+                    send gm.asStr() to console
+                    gm.free()
+                } else {
+                    send rendered.asStr() to console
+                }
+                rendered.free()
+            }
+        }
+    }
+    var ei: i64 = 0
+    while ei < exLabels.len() {
+        var lb = exLabels.get(ei)
+        var cb = exCodes.get(ei)
+        let _fl = lb.free()
+        let _fc = cb.free()
+        ei = ei + 1
+    }
+    let _fel = exLabels.free()
+    let _fec = exCodes.free()
+    var mi: i64 = 0
+    while mi < missingMsgs.len() {
+        var mm = missingMsgs.get(mi)
+        let _fm = mm.free()
+        mi = mi + 1
+    }
+    let _fmm = missingMsgs.free()
+    jsonMods.free()
+    md.free()
+    return ret
+}

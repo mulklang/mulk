@@ -458,5 +458,48 @@
       "let digest = sha3Digest256Hex(\"${1:payload}\")"
     ],
     "description": "Constant-time NIST FIPS 202 SHA3, FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65 check"
+  },
+  "Production Bytes ML-KEM-768 + ML-DSA-65": {
+    "prefix": "pqcbytes",
+    "body": [
+      "import std.crypto.pq.{mlkem768KeyGen, mlkem768Encaps, mlkem768Decaps, mldsa65KeyGen, mldsa65Sign, mldsa65Verify, pqBytesCtEq}",
+      "",
+      "let kem = mlkem768KeyGen() or fail \"keygen failed\"",
+      "let enc = mlkem768Encaps(kem.publicKey) or fail \"encaps failed\"",
+      "let shared = mlkem768Decaps(kem.secretKey, enc.ciphertext) or fail \"decaps failed\"",
+      "let ok = pqBytesCtEq(enc.sharedSecret, shared)"
+    ],
+    "description": "OS-CSPRNG FIPS 203 ML-KEM-768 key exchange with throws(str) & constant-time pqBytesCtEq"
+  },
+  "Tiled GPU / NPU Matmul Kernel": {
+    "prefix": "kernelgemm",
+    "body": [
+      "func ${1:fusedLayer}(read w: Tensor<[${2:16}, ${3:16}], f16>, read x: Tensor<[${3:16}, ${4:16}], f16>) -> Tensor<[${2:16}, ${4:16}], f16>",
+      "    memory: noHeap",
+      "    allow: []",
+      "{",
+      "    return matmul(w, x)",
+      "}"
+    ],
+    "description": "Shape-verified tensor GEMM lowered to tiled MLIR linalg, CUDA PTX & Vulkan SPIR-V 1.5"
+  },
+  "Fallible Function (throws)": {
+    "prefix": "throwsfn",
+    "body": [
+      "/// ${1:Brief summary}.",
+      "///",
+      "/// # Errors",
+      "/// Returns an error if ${2:validation fails}.",
+      "func ${3:validateInput}(${4:val}: i64) -> i64 throws(str)",
+      "    memory: noHeap",
+      "    allow: []",
+      "{",
+      "    if ${4:val} < 0 {",
+      "        fail \"invalid input\"",
+      "    }",
+      "    return ${4:val}",
+      "}"
+    ],
+    "description": "Documented fallible function with throws(str) and # Errors docstring"
   }
 }

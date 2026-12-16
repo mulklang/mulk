@@ -1,8 +1,8 @@
 {
   "name": "mulk-lang",
   "displayName": "Mulk Programming Language",
-  "description": "Official super-intelligent Mulk (.mlk) IDE support: mulk-lsp (context-aware completions, signatureHelp, inlay hints, codeLens, hover, references, rename, quick fixes, folding, semantic tokens, workspace symbols), Real-Time WCET & @mmio, Own<T>/containers/temps, PQ TLS 1.3 mulk serve, LLVM/WASI-P3/Freestanding builds, Docker & MulkDbg DAP",
-  "version": "0.5.0",
+  "description": "Official super-intelligent & predictive Mulk (.mlk) IDE support: mulk-lsp (predictive inline ghost-text completions, context-aware completions, signatureHelp, inlay hints, codeLens, hover, references, rename, E0510/E0402/E0407/E0314/E0311 quick fixes, folding, semantic tokens, workspace symbols), Pure-Mulk Stage-2 CLI/MCU Flash/Monitor/GPU Kernels/PQC/MulkDbg DAP",
+  "version": "0.6.0",
   "publisher": "mulklang",
   "license": "Apache-2.0 OR MIT",
   "icon": "icon.png",
@@ -80,9 +80,23 @@
     "onCommand:mulk.buildRelease",
     "onCommand:mulk.buildFreestanding",
     "onCommand:mulk.buildWasi",
+    "onCommand:mulk.buildMlir",
+    "onCommand:mulk.buildPtx",
+    "onCommand:mulk.buildSpirv",
+    "onCommand:mulk.buildStandaloneElf",
+    "onCommand:mulk.flashDryRun",
+    "onCommand:mulk.monitorFile",
+    "onCommand:mulk.kernelInspect",
+    "onCommand:mulk.playWasi",
+    "onCommand:mulk.quantFile",
+    "onCommand:mulk.probeHardware",
+    "onCommand:mulk.bindgenFile",
+    "onCommand:mulk.simFile",
     "onCommand:mulk.profileFile",
+    "onCommand:mulk.benchFile",
     "onCommand:mulk.docPreview",
     "onCommand:mulk.docCheck",
+    "onCommand:mulk.docTest",
     "onCommand:mulk.dockerGen",
     "onCommand:mulk.fmtCheckFile",
     "onCommand:mulk.auditFile",
@@ -183,6 +197,58 @@
         "title": "Mulk: Build WASI Preview 3 Module (--emit-wasm --target=wasm32-wasip3)"
       },
       {
+        "command": "mulk.buildMlir",
+        "title": "Mulk: Emit MLIR GPU/NPU Kernel Dialect (--emit-mlir)"
+      },
+      {
+        "command": "mulk.buildPtx",
+        "title": "Mulk: Emit CUDA PTX GPU Kernel (--emit-ptx)"
+      },
+      {
+        "command": "mulk.buildSpirv",
+        "title": "Mulk: Emit Vulkan SPIR-V 1.5 Kernel (--emit-spirv)"
+      },
+      {
+        "command": "mulk.buildStandaloneElf",
+        "title": "Mulk: Build Standalone ELF64 Executable (--emit-standalone-elf)"
+      },
+      {
+        "command": "mulk.flashDryRun",
+        "title": "Mulk: Flash Firmware Dry-Run (mulk flash --dry-run)"
+      },
+      {
+        "command": "mulk.monitorFile",
+        "title": "Mulk: Live Real-Time Jitter Monitor (mulk monitor)"
+      },
+      {
+        "command": "mulk.kernelInspect",
+        "title": "Mulk: Inspect GPU/NPU Kernel Plans (mulk kernel --diag=json)"
+      },
+      {
+        "command": "mulk.playWasi",
+        "title": "Mulk: Verify WASI Playground Module (mulk play --diag=json)"
+      },
+      {
+        "command": "mulk.quantFile",
+        "title": "Mulk: Quantize Tensor Weights Int8 (mulk quant)"
+      },
+      {
+        "command": "mulk.probeHardware",
+        "title": "Mulk: Probe Host CPU/GPU/NPU/RT Targets (mulk probe)"
+      },
+      {
+        "command": "mulk.bindgenFile",
+        "title": "Mulk: Generate C, Python & TypeScript Bindings (mulk bindgen)"
+      },
+      {
+        "command": "mulk.simFile",
+        "title": "Mulk: Run Digital Twin Simulation (mulk sim)"
+      },
+      {
+        "command": "mulk.benchFile",
+        "title": "Mulk: Run Real-Time Latency Benchmark (mulk bench)"
+      },
+      {
         "command": "mulk.profileFile",
         "title": "Mulk: Profile WCET & Latency (mulk profile)",
         "icon": "$(dashboard)"
@@ -193,7 +259,11 @@
       },
       {
         "command": "mulk.docCheck",
-        "title": "Mulk: Verify Docstrings & Examples (mulk doc --check)"
+        "title": "Mulk: Verify Docstrings (mulk doc --check)"
+      },
+      {
+        "command": "mulk.docTest",
+        "title": "Mulk: Compile-Check Docstring Examples (mulk doc --test)"
       },
       {
         "command": "mulk.dockerGen",
@@ -270,6 +340,23 @@
           "type": "boolean",
           "default": true,
           "description": "Enable semantic highlighting for secret-tainted bindings, SI/temperature units, attributes, and AST symbols"
+        },
+        "mulk.lsp.inlinePredictions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable predictive ghost-text inline completions (match arms, always cleanup free(), encrypt keys, @wcet & taint fixes)"
+        },
+        "mulk.compiler": {
+          "type": "string",
+          "enum": ["auto", "stage2", "stage0"],
+          "default": "auto",
+          "description": "Compiler execution mode passed by IDE commands (auto uses Pure-Mulk Stage-2 default)"
+        },
+        "mulk.flash.board": {
+          "type": "string",
+          "enum": ["stm32u575", "stm32f4", "netduinoplus2", "rp2350", "nrf5340", "esp32c3", "sifive_e"],
+          "default": "stm32u575",
+          "description": "Default MCU board preset for `mulk flash --dry-run --board=...`"
         },
         "mulk.serve.workers": {
           "type": "number",

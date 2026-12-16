@@ -1,0 +1,2283 @@
+//! `compiler.backends.gpu` — Stage-2 MLIR (`linalg` + `MulkIR-SSA` CFG), NVIDIA PTX (`sm_87`), and Vulkan SPIR-V 1.5 compute shader backend.
+module compiler.backends.gpu
+
+import compiler.sema.{SemaCtx, appendSidSema, sidEqStrSema}
+import compiler.mulkir.{MulkIrModule, SsaCfgModule, appendSidIr, appendSsaStr}
+import std.core.str.{strLen, strEq, strContains}
+import std.os.os.{osPlatform, osArch}
+
+/// Returns default host target triple string for MLIR module attributes.
+func defaultGpuTargetTripleStage2() -> str
+    memory: heap
+    allow: [env]
+{
+    let arch = osArch()
+    let plat = osPlatform()
+    if strEq(plat, "macos") {
+        if strEq(arch, "arm64") {
+            return "arm64-apple-macos"
+        }
+        return "x86_64-apple-macos"
+    }
+    if strEq(arch, "arm64") || strEq(arch, "aarch64") {
+        return "aarch64-unknown-linux-gnu"
+    }
+    if strEq(arch, "riscv64") {
+        return "riscv64gc-unknown-linux-gnu"
+    }
+    return "x86_64-unknown-linux-gnu"
+}
+
+/// Parses a decimal integer from string `s`, returning `-1` if invalid.
+func parsePosDecGpu(s: str) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    var ok = bs.len() > 0
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < bs.len() {
+        let c = bs.get(i)
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48)
+        } else {
+            ok = false
+        }
+        i = i + 1
+    }
+    bs.free()
+    if !ok {
+        return -1
+    }
+    return acc
+}
+
+/// Extracts `(m, n, elem)` if `TypeExpr` AST node `tyNd` is `Tensor[...]`, returning `1` on match.
+func parseTensor2dGpu(read st: SemaCtx, tyNd: i64, edit mOut: i64, edit nOut: i64, edit elemOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 || st.snKind.get(tyNd) != 10 || !sidEqStrSema(st, st.snA.get(tyNd), "Tensor") {
+        return 0
+    }
+    mOut = 4
+    nOut = 4
+    let _cl = elemOut.clear()
+    let _el = elemOut.add("f32")
+    var ga = st.snB.get(tyNd)
+    while ga >= 0 {
+        if st.snKind.get(ga) == 15 {
+            let dm0 = st.snA.get(ga)
+            if dm0 >= 0 {
+                var d0tb = Text.new()
+                let _a0 = appendSidSema(st, st.snA.get(dm0), edit d0tb)
+                let v0 = parsePosDecGpu(d0tb.asStr())
+                d0tb.free()
+                if v0 > 0 {
+                    mOut = v0
+                }
+                let dm1 = st.snNext.get(dm0)
+                if dm1 >= 0 {
+                    var d1tb = Text.new()
+                    let _a1 = appendSidSema(st, st.snA.get(dm1), edit d1tb)
+                    let v1 = parsePosDecGpu(d1tb.asStr())
+                    d1tb.free()
+                    if v1 > 0 {
+                        nOut = v1
+                    }
+                }
+            }
+        } else {
+            if st.snKind.get(ga) == 10 {
+                let _cl2 = elemOut.clear()
+                let _ae = appendSidSema(st, st.snA.get(ga), edit elemOut)
+            }
+        }
+        ga = st.snNext.get(ga)
+    }
+    return 1
+}
+
+/// Checks recursively whether `MulkIrModule` op list `head` touches Tensor intrinsics or operations.
+func scanIrOpsTensorGpu(read ir: MulkIrModule, head: i64, edit hasMatmul: i64, edit hasAdd: i64, edit hasSub: i64, edit hasMul: i64, edit hasArith: i64, edit hasTensorCall: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = head
+    while cur >= 0 {
+        let k = ir.opKind.get(cur)
+        if k == 3 {
+            var ctb = Text.new()
+            let _ac = appendSidIr(ir, ir.opA.get(cur), edit ctb)
+            let cs = ctb.asStr()
+            if strEq(cs, "matmul") {
+                hasMatmul = 1
+                hasTensorCall = 1
+            } else {
+                if strEq(cs, "tensorZeros") || strEq(cs, "tensorOnes") || strEq(cs, "tensorScale") {
+                    hasTensorCall = 1
+                }
+            }
+            ctb.free()
+        } else {
+            if k == 12 {
+                hasArith = 1
+                var otb = Text.new()
+                let _ao = appendSidIr(ir, ir.opA.get(cur), edit otb)
+                let os = otb.asStr()
+                if strEq(os, "+") || strEq(os, "add") {
+                    hasAdd = 1
+                } else {
+                    if strEq(os, "-") || strEq(os, "sub") {
+                        hasSub = 1
+                    } else {
+                        if strEq(os, "*") || strEq(os, "mul") {
+                            hasMul = 1
+                        }
+                    }
+                }
+                otb.free()
+            } else {
+                if k == 6 {
+                    let _r1 = scanIrOpsTensorGpu(ir, ir.opSub.get(cur), edit hasMatmul, edit hasAdd, edit hasSub, edit hasMul, edit hasArith, edit hasTensorCall)
+                    let _r2 = scanIrOpsTensorGpu(ir, ir.opC.get(cur), edit hasMatmul, edit hasAdd, edit hasSub, edit hasMul, edit hasArith, edit hasTensorCall)
+                } else {
+                    if k == 7 || k == 8 || k == 9 {
+                        let _r3 = scanIrOpsTensorGpu(ir, ir.opSub.get(cur), edit hasMatmul, edit hasAdd, edit hasSub, edit hasMul, edit hasArith, edit hasTensorCall)
+                    } else {
+                        if k == 10 {
+                            var arm = ir.opSub.get(cur)
+                            while arm >= 0 {
+                                if ir.opSub.get(arm) >= 0 {
+                                    let _r4 = scanIrOpsTensorGpu(ir, ir.opSub.get(arm), edit hasMatmul, edit hasAdd, edit hasSub, edit hasMul, edit hasArith, edit hasTensorCall)
+                                }
+                                arm = ir.opNext.get(arm)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = ir.opNext.get(cur)
+    }
+    return 0
+}
+
+/// Returns dominant `IrTensorOpKind` (`0=Add, 1=Sub, 2=Mul, 3=Matmul, 4=MatmulAdd`) for op list `head`.
+func detectTensorOpKindGpu(read ir: MulkIrModule, head: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var hm: i64 = 0
+    var ha: i64 = 0
+    var hs: i64 = 0
+    var hmul: i64 = 0
+    var har: i64 = 0
+    var htc: i64 = 0
+    let _sc = scanIrOpsTensorGpu(ir, head, edit hm, edit ha, edit hs, edit hmul, edit har, edit htc)
+    if hm != 0 {
+        if ha != 0 {
+            return 4
+        }
+        return 3
+    }
+    if hs != 0 {
+        return 1
+    }
+    if hmul != 0 {
+        return 2
+    }
+    return 0
+}
+
+/// Checks whether callable index `si` in `SemaCtx` and `ir` uses `Tensor` types or intrinsics.
+func funcUsesTensorGpu(read st: SemaCtx, read ir: MulkIrModule, fi: i64) -> bool
+    memory: heap
+    allow: []
+{
+    let si = ir.fnSemaIdx.get(fi)
+    if si < 0 || si >= st.fnKind.len() {
+        return false
+    }
+    var dummyM: i64 = 0
+    var dummyN: i64 = 0
+    var dummyEl = Text.new()
+    var found = false
+    let meta = st.fnMetaNd.get(si)
+    if meta >= 0 {
+        if parseTensor2dGpu(st, st.snB.get(meta), edit dummyM, edit dummyN, edit dummyEl) != 0 {
+            found = true
+        }
+        var pm = st.snA.get(meta)
+        while pm >= 0 && !found {
+            let pt = st.snD.get(pm)
+            if parseTensor2dGpu(st, pt, edit dummyM, edit dummyN, edit dummyEl) != 0 {
+                found = true
+            }
+            pm = st.snNext.get(pm)
+        }
+    }
+    dummyEl.free()
+    if found {
+        return true
+    }
+    var hm: i64 = 0
+    var ha: i64 = 0
+    var hs: i64 = 0
+    var hmul: i64 = 0
+    var har: i64 = 0
+    var htc: i64 = 0
+    let _sc = scanIrOpsTensorGpu(ir, ir.fnBodyHeads.get(fi), edit hm, edit ha, edit hs, edit hmul, edit har, edit htc)
+    return htc != 0
+}
+
+/// Checks if any function or task across `st`/`ir` references a `Tensor` type or tensor op.
+func moduleHasTensorGpu(read st: SemaCtx, read ir: MulkIrModule) -> bool
+    memory: heap
+    allow: []
+{
+    var fi: i64 = 0
+    while fi < ir.fnNames.len() {
+        if funcUsesTensorGpu(st, ir, fi) {
+            return true
+        }
+        fi = fi + 1
+    }
+    var si: i64 = 0
+    while si < st.snKind.len() {
+        if st.snKind.get(si) == 10 && sidEqStrSema(st, st.snA.get(si), "Tensor") {
+            return true
+        }
+        si = si + 1
+    }
+    return false
+}
+
+/// Collects GPU kernel plans (`name`, `opKind`, `m`, `n`, `k`, `elem`) from verified `SemaCtx` + `MulkIrModule`.
+func collectTensorPlansGpu(read st: SemaCtx, read ir: MulkIrModule, edit pNames: List<TextBuf>, edit pOps: List<i64>, edit pMs: List<i64>, edit pNs: List<i64>, edit pKs: List<i64>, edit pElems: List<TextBuf>) -> i64
+    memory: heap
+    allow: []
+{
+    var fi: i64 = 0
+    while fi < ir.fnNames.len() {
+        if funcUsesTensorGpu(st, ir, fi) {
+            let si = ir.fnSemaIdx.get(fi)
+            let opK = detectTensorOpKindGpu(ir, ir.fnBodyHeads.get(fi))
+            var tMs: List<i64> = List.new()
+            var tNs: List<i64> = List.new()
+            var firstElem = Text.new()
+            let _fe = firstElem.add("f32")
+            var tmpEl = Text.new()
+            let meta = st.fnMetaNd.get(si)
+            var pm: i64 = -1
+            var retTyNd: i64 = -1
+            if meta >= 0 {
+                pm = st.snA.get(meta)
+                retTyNd = st.snB.get(meta)
+            }
+            while pm >= 0 {
+                var dm: i64 = 0
+                var dn: i64 = 0
+                if parseTensor2dGpu(st, st.snD.get(pm), edit dm, edit dn, edit tmpEl) != 0 {
+                    if tMs.len() == 0 {
+                        let _cl = firstElem.clear()
+                        let _ad = firstElem.add(tmpEl.asStr())
+                    }
+                    let _am = tMs.add(dm)
+                    let _an = tNs.add(dn)
+                }
+                pm = st.snNext.get(pm)
+            }
+            var rm: i64 = 0
+            var rn: i64 = 0
+            let hasRet = parseTensor2dGpu(st, retTyNd, edit rm, edit rn, edit tmpEl) != 0
+            var mOut: i64 = 4
+            var nOut: i64 = 4
+            var kOut: i64 = 4
+            if tMs.len() == 0 {
+                if hasRet {
+                    mOut = rm
+                    nOut = rn
+                    kOut = rn
+                    let _cl2 = firstElem.clear()
+                    let _ad2 = firstElem.add(tmpEl.asStr())
+                }
+            } else {
+                if tMs.len() >= 2 && tNs.get(0) == tMs.get(1) && tMs.get(0) != tNs.get(1) {
+                    mOut = tMs.get(0)
+                    nOut = tNs.get(1)
+                    kOut = tNs.get(0)
+                } else {
+                    if tMs.len() >= 2 && tNs.get(0) == tMs.get(1) && hasRet && rm == tMs.get(0) && rn == tNs.get(1) {
+                        mOut = tMs.get(0)
+                        nOut = tNs.get(1)
+                        kOut = tNs.get(0)
+                    } else {
+                        mOut = tMs.get(0)
+                        nOut = tNs.get(0)
+                        kOut = tNs.get(0)
+                    }
+                }
+            }
+            tmpEl.free()
+            tMs.free()
+            tNs.free()
+            var nmCopy = Text.new()
+            let fnTb = ir.fnNames.get(fi)
+            let _nc = nmCopy.add(fnTb.asStr())
+            let _p1 = pNames.add(nmCopy)
+            let _p2 = pOps.add(opK)
+            let _p3 = pMs.add(mOut)
+            let _p4 = pNs.add(nOut)
+            let _p5 = pKs.add(kOut)
+            let _p6 = pElems.add(firstElem)
+        }
+        fi = fi + 1
+    }
+    return pNames.len()
+}
+
+/// Maps `SsaType` string (`i64`, `f64`, `bool`, `str`, `void`) to MLIR scalar type string.
+func ssaTyToMlirGpu(ty: str) -> str
+    memory: noHeap
+    allow: []
+{
+    if strEq(ty, "f64") {
+        return "f64"
+    }
+    if strEq(ty, "bool") {
+        return "i1"
+    }
+    if strEq(ty, "str") {
+        return "!llvm.ptr"
+    }
+    return "i64"
+}
+
+/// Sanitizes module name for `@...` MLIR symbol identifiers.
+func sanitizeMlirSymGpu(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        let isAlnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        if isAlnum {
+            let _a = out.addByte(ch)
+        } else {
+            let _u = out.addByte(95)
+        }
+        i = i + 1
+    }
+    bs.free()
+    if out.len() == 0 {
+        let _d = out.add("mulk_mod")
+    }
+    return 0
+}
+
+/// Formats IEEE-754 float literal string for MLIR `arith.constant : f64`.
+func appendMlirFloatLitGpu(raw: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strContains(raw, ".") || strContains(raw, "e") || strContains(raw, "E") {
+        let _a = out.add(raw)
+        return 0
+    }
+    let _a = out.add(raw)
+    let _b = out.add(".0")
+    return 0
+}
+
+/// Emits one `SsaCfgModule` function into MLIR (`func.func`, `memref.alloca`, `arith.*`, `cf.*`).
+func emitSsaFuncMlirGpu(read ssa: SsaCfgModule, fi: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var fNameTb = Text.new()
+    let _fn = appendSsaStr(ssa, ssa.fnName.get(fi), edit fNameTb)
+    var retTyTb = Text.new()
+    let _rt = appendSsaStr(ssa, ssa.fnRetTy.get(fi), edit retTyTb)
+    let retTy = retTyTb.asStr()
+    let isTask = ssa.fnIsTask.get(fi) != 0
+    let pStart = ssa.fnParamStart.get(fi)
+    let pCnt = ssa.fnParamCnt.get(fi)
+    let bbStart = ssa.fnBbStart.get(fi)
+    let bbCnt = ssa.fnBbCnt.get(fi)
+    let locCnt = ssa.fnLocalCnt.get(fi)
+    let _cm = out.add("  // MulkIR-SSA v0.3 lowered CFG\n  func.func @")
+    if isTask {
+        let _tk = out.add("mulk_task_")
+    }
+    let _nm = out.add(fNameTb.asStr())
+    let _lp = out.add("(")
+    var pi: i64 = 0
+    while pi < pCnt {
+        if pi > 0 {
+            let _cm2 = out.add(", ")
+        }
+        var ptTb = Text.new()
+        let _pt = appendSsaStr(ssa, ssa.pmTy.get(pStart + pi), edit ptTb)
+        let _ag = out.add("%arg_")
+        let _ai = out.addInt(pi)
+        let _cl = out.add(": ")
+        let _mt = out.add(ssaTyToMlirGpu(ptTb.asStr()))
+        ptTb.free()
+        pi = pi + 1
+    }
+    let _rp = out.add(")")
+    if !strEq(retTy, "void") && strLen(retTy) > 0 {
+        let _ar = out.add(" -> ")
+        let _rmt = out.add(ssaTyToMlirGpu(retTy))
+    }
+    let _ob = out.addLine(" {")
+    var bi: i64 = 0
+    while bi < bbCnt {
+        let bIdx = bbStart + bi
+        if bi == 0 {
+            let _en = out.addLine("  ^entry:")
+            var sl: i64 = 0
+            while sl < locCnt {
+                var slotTy = "i64"
+                if sl < pCnt {
+                    var ptTb2 = Text.new()
+                    let _pt2 = appendSsaStr(ssa, ssa.pmTy.get(pStart + sl), edit ptTb2)
+                    slotTy = ssaTyToMlirGpu(ptTb2.asStr())
+                    ptTb2.free()
+                }
+                let _al1 = out.add("    %slot_")
+                let _al2 = out.addInt(sl)
+                let _al3 = out.add(" = memref.alloca() : memref<")
+                let _al4 = out.add(slotTy)
+                let _al5 = out.addLine(">")
+                if sl < pCnt {
+                    let _st1 = out.add("    memref.store %arg_")
+                    let _st2 = out.addInt(sl)
+                    let _st3 = out.add(", %slot_")
+                    let _st4 = out.addInt(sl)
+                    let _st5 = out.add("[] : memref<")
+                    let _st6 = out.add(slotTy)
+                    let _st7 = out.addLine(">")
+                }
+                sl = sl + 1
+            }
+        } else {
+            var lblTb = Text.new()
+            let _lb = appendSsaStr(ssa, ssa.bbLabel.get(bIdx), edit lblTb)
+            let _b1 = out.add("  ^bb_")
+            let _b2 = out.addInt(bi)
+            let _b3 = out.add("_")
+            let _b4 = out.add(lblTb.asStr())
+            let _b5 = out.addLine(":")
+            lblTb.free()
+        }
+        var inIdx = ssa.bbInHead.get(bIdx)
+        while inIdx >= 0 {
+            let ik = ssa.inKind.get(inIdx)
+            let dst = ssa.inDst.get(inIdx)
+            let opA = ssa.inA.get(inIdx)
+            let opB = ssa.inB.get(inIdx)
+            let opC = ssa.inC.get(inIdx)
+            if ik == 1 {
+                let _o1 = out.add("    %r")
+                let _o2 = out.addInt(dst)
+                let _o3 = out.add(" = arith.constant ")
+                let _o4 = out.addInt(opA)
+                let _o5 = out.addLine(" : i64")
+            } else {
+                if ik == 2 {
+                    let _o1 = out.add("    %r")
+                    let _o2 = out.addInt(dst)
+                    var bsTxt = "false"
+                    if opA != 0 {
+                        bsTxt = "true"
+                    }
+                    let _o3 = out.add(" = arith.constant ")
+                    let _o4 = out.add(bsTxt)
+                    let _o5 = out.addLine(" : i1")
+                } else {
+                    if ik == 10 {
+                        var flTb = Text.new()
+                        let _fl = appendSsaStr(ssa, opA, edit flTb)
+                        let _o1 = out.add("    %r")
+                        let _o2 = out.addInt(dst)
+                        let _o3 = out.add(" = arith.constant ")
+                        let _o4 = appendMlirFloatLitGpu(flTb.asStr(), edit out)
+                        let _o5 = out.addLine(" : f64")
+                        flTb.free()
+                    } else {
+                        if ik == 4 {
+                            var tyTb = Text.new()
+                            let _ty = appendSsaStr(ssa, opB, edit tyTb)
+                            let mt = ssaTyToMlirGpu(tyTb.asStr())
+                            let _o1 = out.add("    %r")
+                            let _o2 = out.addInt(dst)
+                            let _o3 = out.add(" = memref.load %slot_")
+                            let _o4 = out.addInt(opA)
+                            let _o5 = out.add("[] : memref<")
+                            let _o6 = out.add(mt)
+                            let _o7 = out.addLine(">")
+                            tyTb.free()
+                        } else {
+                            if ik == 5 {
+                                var tyTb = Text.new()
+                                let _ty = appendSsaStr(ssa, opC, edit tyTb)
+                                let mt = ssaTyToMlirGpu(tyTb.asStr())
+                                let _o1 = out.add("    memref.store %r")
+                                let _o2 = out.addInt(opB)
+                                let _o3 = out.add(", %slot_")
+                                let _o4 = out.addInt(opA)
+                                let _o5 = out.add("[] : memref<")
+                                let _o6 = out.add(mt)
+                                let _o7 = out.addLine(">")
+                                tyTb.free()
+                            } else {
+                                if ik == 6 {
+                                    var tyTb = Text.new()
+                                    var isFlt = false
+                                    if opA >= 100 {
+                                        isFlt = true
+                                    }
+                                    let normOp = opA % 100
+                                    var mop = "arith.addi"
+                                    var mty = "i64"
+                                    if isFlt {
+                                        mty = "f64"
+                                        if normOp == 1 {
+                                            mop = "arith.addf"
+                                        }
+                                        if normOp == 2 {
+                                            mop = "arith.subf"
+                                        }
+                                        if normOp == 3 {
+                                            mop = "arith.mulf"
+                                        }
+                                        if normOp == 4 {
+                                            mop = "arith.divf"
+                                        }
+                                        if normOp == 6 {
+                                            mop = "arith.cmpf oeq,"
+                                        }
+                                        if normOp == 7 {
+                                            mop = "arith.cmpf one,"
+                                        }
+                                        if normOp == 8 {
+                                            mop = "arith.cmpf olt,"
+                                        }
+                                        if normOp == 9 {
+                                            mop = "arith.cmpf ole,"
+                                        }
+                                        if normOp == 10 {
+                                            mop = "arith.cmpf ogt,"
+                                        }
+                                        if normOp == 11 {
+                                            mop = "arith.cmpf oge,"
+                                        }
+                                    } else {
+                                        if normOp == 2 {
+                                            mop = "arith.subi"
+                                        }
+                                        if normOp == 3 {
+                                            mop = "arith.muli"
+                                        }
+                                        if normOp == 4 {
+                                            mop = "arith.divsi"
+                                        }
+                                        if normOp == 5 {
+                                            mop = "arith.remsi"
+                                        }
+                                        if normOp == 6 {
+                                            mop = "arith.cmpi eq,"
+                                        }
+                                        if normOp == 7 {
+                                            mop = "arith.cmpi ne,"
+                                        }
+                                        if normOp == 8 {
+                                            mop = "arith.cmpi slt,"
+                                        }
+                                        if normOp == 9 {
+                                            mop = "arith.cmpi sle,"
+                                        }
+                                        if normOp == 10 {
+                                            mop = "arith.cmpi sgt,"
+                                        }
+                                        if normOp == 11 {
+                                            mop = "arith.cmpi sge,"
+                                        }
+                                        if normOp == 12 {
+                                            mop = "arith.andi"
+                                            mty = "i1"
+                                        }
+                                        if normOp == 13 {
+                                            mop = "arith.ori"
+                                            mty = "i1"
+                                        }
+                                    }
+                                    let _o1 = out.add("    %r")
+                                    let _o2 = out.addInt(dst)
+                                    let _o3 = out.add(" = ")
+                                    let _o4 = out.add(mop)
+                                    let _o5 = out.add(" %r")
+                                    let _o6 = out.addInt(opB)
+                                    let _o7 = out.add(", %r")
+                                    let _o8 = out.addInt(opC)
+                                    let _o9 = out.add(" : ")
+                                    let _oa = out.addLine(mty)
+                                    tyTb.free()
+                                } else {
+                                    if ik == 8 {
+                                        var calTb = Text.new()
+                                        let _cl = appendSsaStr(ssa, opA, edit calTb)
+                                        var ctyTb = Text.new()
+                                        let _ct = appendSsaStr(ssa, opC, edit ctyTb)
+                                        let hasRes = dst >= 0 && !strEq(ctyTb.asStr(), "void")
+                                        let _i = out.add("    ")
+                                        if hasRes {
+                                            let _r1 = out.add("%r")
+                                            let _r2 = out.addInt(dst)
+                                            let _r3 = out.add(" = ")
+                                        }
+                                        let _c1 = out.add("func.call @")
+                                        let _c2 = out.add(calTb.asStr())
+                                        let _c3 = out.add("(")
+                                        var aIdx = opB
+                                        var firstA = true
+                                        while aIdx >= 0 {
+                                            if !firstA {
+                                                let _ac = out.add(", ")
+                                            }
+                                            let _ar1 = out.add("%r")
+                                            let _ar2 = out.addInt(ssa.argReg.get(aIdx))
+                                            firstA = false
+                                            aIdx = ssa.argNext.get(aIdx)
+                                        }
+                                        let _c4 = out.add(") : (")
+                                        aIdx = opB
+                                        firstA = true
+                                        while aIdx >= 0 {
+                                            if !firstA {
+                                                let _tc = out.add(", ")
+                                            }
+                                            let _ti = out.add("i64")
+                                            firstA = false
+                                            aIdx = ssa.argNext.get(aIdx)
+                                        }
+                                        let _c5 = out.add(") -> (")
+                                        if hasRes {
+                                            let _rt2 = out.add(ssaTyToMlirGpu(ctyTb.asStr()))
+                                        }
+                                        let _c6 = out.addLine(")")
+                                        ctyTb.free()
+                                        calTb.free()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            inIdx = ssa.inNext.get(inIdx)
+        }
+        let tk = ssa.bbTermKind.get(bIdx)
+        let tA = ssa.bbTermA.get(bIdx)
+        let tB = ssa.bbTermB.get(bIdx)
+        let tC = ssa.bbTermC.get(bIdx)
+        if tk == 1 {
+            let tgt = bbStart + tA
+            var tLbl = Text.new()
+            let _tl = appendSsaStr(ssa, ssa.bbLabel.get(tgt), edit tLbl)
+            let _j1 = out.add("    cf.br ^bb_")
+            let _j2 = out.addInt(tA)
+            let _j3 = out.add("_")
+            let _j4 = out.addLine(tLbl.asStr())
+            tLbl.free()
+        } else {
+            if tk == 2 {
+                var thLbl = Text.new()
+                let _tl1 = appendSsaStr(ssa, ssa.bbLabel.get(bbStart + tB), edit thLbl)
+                var elLbl = Text.new()
+                let _tl2 = appendSsaStr(ssa, ssa.bbLabel.get(bbStart + tC), edit elLbl)
+                let _b1 = out.add("    cf.cond_br %r")
+                let _b2 = out.addInt(tA)
+                let _b3 = out.add(", ^bb_")
+                let _b4 = out.addInt(tB)
+                let _b5 = out.add("_")
+                let _b6 = out.add(thLbl.asStr())
+                let _b7 = out.add(", ^bb_")
+                let _b8 = out.addInt(tC)
+                let _b9 = out.add("_")
+                let _ba = out.addLine(elLbl.asStr())
+                thLbl.free()
+                elLbl.free()
+            } else {
+                if tk == 4 {
+                    if tB != 0 && tA >= 0 && !strEq(retTy, "void") {
+                        let _r1 = out.add("    func.return %r")
+                        let _r2 = out.addInt(tA)
+                        let _r3 = out.add(" : ")
+                        let _r4 = out.addLine(ssaTyToMlirGpu(retTy))
+                    } else {
+                        let _r0 = out.addLine("    func.return")
+                    }
+                } else {
+                    let _r0 = out.addLine("    func.return")
+                }
+            }
+        }
+        bi = bi + 1
+    }
+    let _cb = out.addLine("  }")
+    fNameTb.free()
+    retTyTb.free()
+    return 0
+}
+
+/// Returns true if AST block/statement `nd` contains a structured `for` range loop (`snKind == 45`).
+func astHasForGpu(read st: SemaCtx, nd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return false
+    }
+    let k = st.snKind.get(nd)
+    if k == 45 {
+        return true
+    }
+    if k == 40 {
+        var s = st.snA.get(nd)
+        while s >= 0 {
+            if astHasForGpu(st, s) {
+                return true
+            }
+            s = st.snNext.get(s)
+        }
+        return false
+    }
+    if k == 50 {
+        return astHasForGpu(st, st.snB.get(nd)) || astHasForGpu(st, st.snC.get(nd))
+    }
+    if k == 47 {
+        return astHasForGpu(st, st.snB.get(nd))
+    }
+    return false
+}
+
+/// Lowers scalar AST expression `nd` into structured MLIR ops, returning SSA register index (`%vN`).
+func emitAstExprMlirGpu(read st: SemaCtx, nd: i64, read vars: Map<str, i64>, edit regCounter: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        let r = regCounter
+        regCounter = regCounter + 1
+        let _1 = out.add("    %v")
+        let _2 = out.addInt(r)
+        let _3 = out.addLine(" = arith.constant 0 : i64")
+        return r
+    }
+    let k = st.snKind.get(nd)
+    if k == 81 {
+        return emitAstExprMlirGpu(st, st.snA.get(nd), vars, edit regCounter, edit out)
+    }
+    if k == 61 {
+        var tb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit tb)
+        let r = regCounter
+        regCounter = regCounter + 1
+        let _1 = out.add("    %v")
+        let _2 = out.addInt(r)
+        let _3 = out.add(" = arith.constant ")
+        let _4 = out.add(tb.asStr())
+        let _5 = out.addLine(" : i64")
+        tb.free()
+        return r
+    }
+    if k == 60 {
+        var tb = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit tb)
+        let nm = tb.asStr()
+        var foundSlot: i64 = -1
+        if let sr = vars.get(nm) {
+            foundSlot = sr
+        }
+        tb.free()
+        if foundSlot >= 0 {
+            if foundSlot >= 100000 {
+                let r = regCounter
+                regCounter = regCounter + 1
+                let _1 = out.add("    %v")
+                let _2 = out.addInt(r)
+                let _3 = out.add(" = memref.load %vslot_")
+                let _4 = out.addInt(foundSlot - 100000)
+                let _5 = out.addLine("[] : memref<i64>")
+                return r
+            }
+            return foundSlot
+        }
+        let r0 = regCounter
+        regCounter = regCounter + 1
+        let _1 = out.add("    %v")
+        let _2 = out.addInt(r0)
+        let _3 = out.addLine(" = arith.constant 0 : i64")
+        return r0
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        let lr = emitAstExprMlirGpu(st, st.snB.get(nd), vars, edit regCounter, edit out)
+        let rr = emitAstExprMlirGpu(st, st.snC.get(nd), vars, edit regCounter, edit out)
+        let r = regCounter
+        regCounter = regCounter + 1
+        var mop = "arith.addi"
+        if op == 2 {
+            mop = "arith.subi"
+        }
+        if op == 3 {
+            mop = "arith.muli"
+        }
+        if op == 4 {
+            mop = "arith.divsi"
+        }
+        if op == 5 {
+            mop = "arith.remsi"
+        }
+        if op == 6 {
+            mop = "arith.cmpi eq,"
+        }
+        if op == 7 {
+            mop = "arith.cmpi ne,"
+        }
+        if op == 8 {
+            mop = "arith.cmpi slt,"
+        }
+        if op == 9 {
+            mop = "arith.cmpi sle,"
+        }
+        if op == 10 {
+            mop = "arith.cmpi sgt,"
+        }
+        if op == 11 {
+            mop = "arith.cmpi sge,"
+        }
+        let _1 = out.add("    %v")
+        let _2 = out.addInt(r)
+        let _3 = out.add(" = ")
+        let _4 = out.add(mop)
+        let _5 = out.add(" %v")
+        let _6 = out.addInt(lr)
+        let _7 = out.add(", %v")
+        let _8 = out.addInt(rr)
+        let _9 = out.addLine(" : i64")
+        return r
+    }
+    let rf = regCounter
+    regCounter = regCounter + 1
+    let _1 = out.add("    %v")
+    let _2 = out.addInt(rf)
+    let _3 = out.addLine(" = arith.constant 0 : i64")
+    return rf
+}
+
+/// Lowers structured AST block `blkNd` into MLIR `scf.for` / `scf.if` / `arith.addi` statements.
+func emitAstBlockMlirGpu(read st: SemaCtx, blkNd: i64, edit vars: Map<str, i64>, edit regCounter: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        let sk = st.snKind.get(s)
+        if sk == 41 {
+            var nmTb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(s), edit nmTb)
+            let vr = emitAstExprMlirGpu(st, st.snD.get(s), vars, edit regCounter, edit out)
+            let slId = regCounter
+            regCounter = regCounter + 1
+            let _1 = out.add("    %vslot_")
+            let _2 = out.addInt(slId)
+            let _3 = out.addLine(" = memref.alloca() : memref<i64>")
+            let _4 = out.add("    memref.store %v")
+            let _5 = out.addInt(vr)
+            let _6 = out.add(", %vslot_")
+            let _7 = out.addInt(slId)
+            let _8 = out.addLine("[] : memref<i64>")
+            let _vs = vars.set(nmTb.asStr(), 100000 + slId)
+            nmTb.free()
+        } else {
+            if sk == 42 {
+                let lhs = st.snA.get(s)
+                let vr = emitAstExprMlirGpu(st, st.snB.get(s), vars, edit regCounter, edit out)
+                if lhs >= 0 && st.snKind.get(lhs) == 60 {
+                    var nmTb = Text.new()
+                    let _a = appendSidSema(st, st.snA.get(lhs), edit nmTb)
+                    if let slId = vars.get(nmTb.asStr()) {
+                        if slId >= 100000 {
+                            let _4 = out.add("    memref.store %v")
+                            let _5 = out.addInt(vr)
+                            let _6 = out.add(", %vslot_")
+                            let _7 = out.addInt(slId - 100000)
+                            let _8 = out.addLine("[] : memref<i64>")
+                        }
+                    }
+                    nmTb.free()
+                }
+            } else {
+                if sk == 45 {
+                    let vSid = st.snA.get(s)
+                    let fblk = st.snD.get(s)
+                    var vTb = Text.new()
+                    let _va = appendSidSema(st, vSid, edit vTb)
+                    let sr = emitAstExprMlirGpu(st, st.snB.get(s), vars, edit regCounter, edit out)
+                    let er = emitAstExprMlirGpu(st, st.snC.get(s), vars, edit regCounter, edit out)
+                    let si = regCounter
+                    regCounter = regCounter + 1
+                    let ei = regCounter
+                    regCounter = regCounter + 1
+                    let stp = regCounter
+                    regCounter = regCounter + 1
+                    let _s1 = out.add("    %v")
+                    let _s2 = out.addInt(si)
+                    let _s3 = out.add(" = arith.index_cast %v")
+                    let _s4 = out.addInt(sr)
+                    let _s5 = out.addLine(" : i64 to index")
+                    let _e1 = out.add("    %v")
+                    let _e2 = out.addInt(ei)
+                    let _e3 = out.add(" = arith.index_cast %v")
+                    let _e4 = out.addInt(er)
+                    let _e5 = out.addLine(" : i64 to index")
+                    let _p1 = out.add("    %v")
+                    let _p2 = out.addInt(stp)
+                    let _p3 = out.addLine(" = arith.constant 1 : index")
+                    let _f1 = out.add("    scf.for %iv_")
+                    let _f2 = out.add(vTb.asStr())
+                    let _f3 = out.add(" = %v")
+                    let _f4 = out.addInt(si)
+                    let _f5 = out.add(" to %v")
+                    let _f6 = out.addInt(ei)
+                    let _f7 = out.add(" step %v")
+                    let _f8 = out.addInt(stp)
+                    let _f9 = out.addLine(" {")
+                    let ivR = regCounter
+                    regCounter = regCounter + 1
+                    let _i1 = out.add("      %v")
+                    let _i2 = out.addInt(ivR)
+                    let _i3 = out.add(" = arith.index_cast %iv_")
+                    let _i4 = out.add(vTb.asStr())
+                    let _i5 = out.addLine(" : index to i64")
+                    let _vs = vars.set(vTb.asStr(), ivR)
+                    vTb.free()
+                    let _eb = emitAstBlockMlirGpu(st, fblk, edit vars, edit regCounter, edit out)
+                    let _fy = out.addLine("      scf.yield\n    }")
+                } else {
+                    if sk == 50 {
+                        let cr = emitAstExprMlirGpu(st, st.snA.get(s), vars, edit regCounter, edit out)
+                        let _i1 = out.add("    scf.if %v")
+                        let _i2 = out.addInt(cr)
+                        let _i3 = out.addLine(" {")
+                        let _t1 = emitAstBlockMlirGpu(st, st.snB.get(s), edit vars, edit regCounter, edit out)
+                        if st.snC.get(s) >= 0 {
+                            let _el = out.addLine("    } else {")
+                            let _e1 = emitAstBlockMlirGpu(st, st.snC.get(s), edit vars, edit regCounter, edit out)
+                        }
+                        let _i4 = out.addLine("    }")
+                    } else {
+                        if sk == 44 {
+                            let rv = st.snA.get(s)
+                            if rv >= 0 {
+                                let rr = emitAstExprMlirGpu(st, rv, vars, edit regCounter, edit out)
+                                let _r1 = out.add("    func.return %v")
+                                let _r2 = out.addInt(rr)
+                                let _r3 = out.addLine(" : i64")
+                            } else {
+                                let _r0 = out.addLine("    func.return")
+                            }
+                        } else {
+                            if sk == 40 {
+                                let _sb = emitAstBlockMlirGpu(st, s, edit vars, edit regCounter, edit out)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = st.snNext.get(s)
+    }
+    return 0
+}
+
+/// Emits structured MLIR (`scf.for`, `scf.if`, `arith.addi`) for AST function `sfnIdx`.
+func emitAstLoopFuncMlirGpu(read st: SemaCtx, sfnIdx: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var fnTb = Text.new()
+    let _fa = appendSidSema(st, st.fnNameSid.get(sfnIdx), edit fnTb)
+    let _1 = out.add("  // MulkIR structured loop lowering\n  func.func @")
+    let _2 = out.add(fnTb.asStr())
+    let _3 = out.add("(")
+    fnTb.free()
+    var vars: Map<str, i64> = Map.new()
+    var pIdx: i64 = 0
+    var pN = st.fnParamsHead.get(sfnIdx)
+    while pN >= 0 {
+        if pIdx > 0 {
+            let _cm = out.add(", ")
+        }
+        var pTb = Text.new()
+        let _pa = appendSidSema(st, st.snA.get(pN), edit pTb)
+        let _ag1 = out.add("%v")
+        let _ag2 = out.addInt(pIdx)
+        let _ag3 = out.add(": i64")
+        let _vs = vars.set(pTb.asStr(), pIdx)
+        pTb.free()
+        pIdx = pIdx + 1
+        pN = st.snNext.get(pN)
+    }
+    var regCounter = pIdx + 1
+    let _4 = out.addLine(") -> i64 {")
+    let _eb = emitAstBlockMlirGpu(st, st.fnBodyNd.get(sfnIdx), edit vars, edit regCounter, edit out)
+    let _5 = out.addLine("  }")
+    let _fv = vars.free()
+    return 0
+}
+
+/// Emits MLIR (`linalg.matmul` + `MulkIR-SSA v0.3` lowered CFG) into `out`.
+func emitMlirStage2(read st: SemaCtx, read ir: MulkIrModule, read ssa: SsaCfgModule, targetTriple: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: [env]
+{
+    var effTriple = targetTriple
+    if strLen(effTriple) == 0 {
+        effTriple = defaultGpuTargetTripleStage2()
+    }
+    let _h0 = out.addLine("// Generated by mulkc stage2 (MLIR dialect via MulkIR-SSA)")
+    let _h1 = out.addLine("#map_id = affine_map<(d0, d1) -> (d0, d1)>")
+    var modSym = Text.new()
+    let _ms = sanitizeMlirSymGpu(ssa.modName.asStr(), edit modSym)
+    let _m1 = out.add("module @")
+    let _m2 = out.add(modSym.asStr())
+    let _m3 = out.add(" attributes {mulk.target = \"")
+    let _m4 = out.add(effTriple)
+    let _m5 = out.addLine("\", mulk.schedule = \"gpu_shared_16x16\"} {")
+    modSym.free()
+    var pNames: List<TextBuf> = List.new()
+    var pOps: List<i64> = List.new()
+    var pMs: List<i64> = List.new()
+    var pNs: List<i64> = List.new()
+    var pKs: List<i64> = List.new()
+    var pElems: List<TextBuf> = List.new()
+    let nPlans = collectTensorPlansGpu(st, ir, edit pNames, edit pOps, edit pMs, edit pNs, edit pKs, edit pElems)
+    var planNamesSet: Set<str> = Set.new()
+    var psi: i64 = 0
+    while psi < nPlans {
+        let pnt = pNames.get(psi)
+        let _pa = planNamesSet.add(pnt.asStr())
+        psi = psi + 1
+    }
+    var ssaEmitted: Set<str> = Set.new()
+    var fi: i64 = 0
+    while fi < ssa.fnName.len() {
+        var fntb = Text.new()
+        let _fn = appendSsaStr(ssa, ssa.fnName.get(fi), edit fntb)
+        if !planNamesSet.has(fntb.asStr()) && !ssaEmitted.has(fntb.asStr()) {
+            let _ad = ssaEmitted.add(fntb.asStr())
+            var astFnIdx: i64 = -1
+            var sfi: i64 = 0
+            while sfi < st.fnKind.len() {
+                if st.modIsStd.get(st.fnMod.get(sfi)) == 0 && sidEqStrSema(st, st.fnNameSid.get(sfi), fntb.asStr()) {
+                    astFnIdx = sfi
+                    break
+                }
+                sfi = sfi + 1
+            }
+            if astFnIdx >= 0 && astHasForGpu(st, st.fnBodyNd.get(astFnIdx)) {
+                let _el = emitAstLoopFuncMlirGpu(st, astFnIdx, edit out)
+            } else {
+                let _ef = emitSsaFuncMlirGpu(ssa, fi, edit out)
+            }
+        }
+        fntb.free()
+        fi = fi + 1
+    }
+    let _fp = planNamesSet.free()
+    var pi: i64 = 0
+    while pi < nPlans {
+        let pntb = pNames.get(pi)
+        let pname = pntb.asStr()
+        if !ssaEmitted.has(pname) {
+            let _ad2 = ssaEmitted.add(pname)
+            let opK = pOps.get(pi)
+            let mv = pMs.get(pi)
+            let nv = pNs.get(pi)
+            let kv = pKs.get(pi)
+            let eltb = pElems.get(pi)
+            let elem = eltb.asStr()
+            let _tf1 = out.add("  func.func @")
+            let _tf2 = out.add(pname)
+            let _tf3 = out.add("(%arg0: tensor<")
+            let _tf4 = out.addInt(mv)
+            let _tf5 = out.add("x")
+            if opK == 3 || opK == 4 {
+                let _tk1 = out.addInt(kv)
+                let _tk2 = out.add("x")
+                let _tk3 = out.add(elem)
+                let _tk4 = out.add(">, %arg1: tensor<")
+                let _tk5 = out.addInt(kv)
+                let _tk6 = out.add("x")
+                let _tk7 = out.addInt(nv)
+                let _tk8 = out.add("x")
+                let _tk9 = out.add(elem)
+                if opK == 4 {
+                    let _tkb0 = out.add(">, %arg2: tensor<")
+                    let _tkb1 = out.addInt(mv)
+                    let _tkb2 = out.add("x")
+                    let _tkb3 = out.addInt(nv)
+                    let _tkb4 = out.add("x")
+                    let _tkb5 = out.add(elem)
+                }
+                let _tka = out.add(">) -> tensor<")
+                let _tkb = out.addInt(mv)
+                let _tkc = out.add("x")
+                let _tkd = out.addInt(nv)
+                let _tke = out.add("x")
+                let _tkf = out.add(elem)
+                let _tkg = out.addLine("> attributes {mulk.schedule = \"gpu_shared_16x16\"} {")
+                let _in1 = out.add("    %0 = tensor.empty() : tensor<")
+                let _in2 = out.addInt(mv)
+                let _in3 = out.add("x")
+                let _in4 = out.addInt(nv)
+                let _in5 = out.add("x")
+                let _in6 = out.add(elem)
+                let _in7 = out.addLine(">")
+                let _mm1 = out.add("    %1 = linalg.matmul {mulk.tile_sizes = [16, 16, 16], mulk.shared_memory = true} ins(%arg0, %arg1 : tensor<")
+                let _mm2 = out.addInt(mv)
+                let _mm3 = out.add("x")
+                let _mm4 = out.addInt(kv)
+                let _mm5 = out.add("x")
+                let _mm6 = out.add(elem)
+                let _mm7 = out.add(">, tensor<")
+                let _mm8 = out.addInt(kv)
+                let _mm9 = out.add("x")
+                let _mma = out.addInt(nv)
+                let _mmb = out.add("x")
+                let _mmc = out.add(elem)
+                let _mmd = out.add(">) outs(%0 : tensor<")
+                let _mme = out.addInt(mv)
+                let _mmf = out.add("x")
+                let _mmg = out.addInt(nv)
+                let _mmh = out.add("x")
+                let _mmi = out.add(elem)
+                let _mmj = out.add(">) -> tensor<")
+                let _mmk = out.addInt(mv)
+                let _mml = out.add("x")
+                let _mmm = out.addInt(nv)
+                let _mmn = out.add("x")
+                let _mmo = out.add(elem)
+                let _mmp = out.addLine(">")
+                if opK == 4 {
+                    let _gn0 = out.add("    %2 = tensor.empty() : tensor<")
+                    let _gn0b = out.addInt(mv)
+                    let _gn0c = out.add("x")
+                    let _gn0d = out.addInt(nv)
+                    let _gn0e = out.add("x")
+                    let _gn0f = out.add(elem)
+                    let _gn0g = out.addLine(">")
+                    let _gn1 = out.add("    %3 = linalg.generic {indexing_maps = [#map_id, #map_id, #map_id], iterator_types = [\"parallel\", \"parallel\"]} ins(%1, %arg2 : tensor<")
+                    let _gn2 = out.addInt(mv)
+                    let _gn3 = out.add("x")
+                    let _gn4 = out.addInt(nv)
+                    let _gn5 = out.add("x")
+                    let _gn6 = out.add(elem)
+                    let _gn7 = out.add(">, tensor<")
+                    let _gn8 = out.addInt(mv)
+                    let _gn9 = out.add("x")
+                    let _gna = out.addInt(nv)
+                    let _gnb = out.add("x")
+                    let _gnc = out.add(elem)
+                    let _gnd = out.add(">) outs(%2 : tensor<")
+                    let _gne = out.addInt(mv)
+                    let _gnf = out.add("x")
+                    let _gng = out.addInt(nv)
+                    let _gnh = out.add("x")
+                    let _gni = out.add(elem)
+                    let _gnj = out.addLine(">) {\n    ^bb0(%in0: f32, %in1: f32, %out_v: f32):\n      %sum = arith.addf %in0, %in1 : f32\n      linalg.yield %sum : f32\n    } -> tensor<")
+                    let _gnk = out.addInt(mv)
+                    let _gnl = out.add("x")
+                    let _gnm = out.addInt(nv)
+                    let _gnn = out.add("x")
+                    let _gno = out.add(elem)
+                    let _gnp = out.addLine(">")
+                    let _ret = out.add("    func.return %3 : tensor<")
+                } else {
+                    let _ret = out.add("    func.return %1 : tensor<")
+                }
+                let _r2 = out.addInt(mv)
+                let _r3 = out.add("x")
+                let _r4 = out.addInt(nv)
+                let _r5 = out.add("x")
+                let _r6 = out.add(elem)
+                let _r7 = out.addLine(">\n  }")
+            } else {
+                let _te1 = out.addInt(nv)
+                let _te2 = out.add("x")
+                let _te3 = out.add(elem)
+                let _te4 = out.add(">, %arg1: tensor<")
+                let _te5 = out.addInt(mv)
+                let _te6 = out.add("x")
+                let _te7 = out.addInt(nv)
+                let _te8 = out.add("x")
+                let _te9 = out.add(elem)
+                let _tea = out.add(">) -> tensor<")
+                let _teb = out.addInt(mv)
+                let _tec = out.add("x")
+                let _ted = out.addInt(nv)
+                let _tee = out.add("x")
+                let _tef = out.add(elem)
+                let _teg = out.addLine("> {")
+                let _el0 = out.add("    %0 = tensor.empty() : tensor<")
+                let _el1 = out.addInt(mv)
+                let _el2 = out.add("x")
+                let _el3 = out.addInt(nv)
+                let _el4 = out.add("x")
+                let _el5 = out.add(elem)
+                let _el6 = out.addLine(">")
+                var cop = "arith.addf"
+                if opK == 1 {
+                    cop = "arith.subf"
+                }
+                if opK == 2 {
+                    cop = "arith.mulf"
+                }
+                let _gn1 = out.add("    %1 = linalg.generic {indexing_maps = [#map_id, #map_id, #map_id], iterator_types = [\"parallel\", \"parallel\"]} ins(%arg0, %arg1 : tensor<")
+                let _gn2 = out.addInt(mv)
+                let _gn3 = out.add("x")
+                let _gn4 = out.addInt(nv)
+                let _gn5 = out.add("x")
+                let _gn6 = out.add(elem)
+                let _gn7 = out.add(">, tensor<")
+                let _gn8 = out.addInt(mv)
+                let _gn9 = out.add("x")
+                let _gna = out.addInt(nv)
+                let _gnb = out.add("x")
+                let _gnc = out.add(elem)
+                let _gnd = out.add(">) outs(%0 : tensor<")
+                let _gne = out.addInt(mv)
+                let _gnf = out.add("x")
+                let _gng = out.addInt(nv)
+                let _gnh = out.add("x")
+                let _gni = out.add(elem)
+                let _gnj = out.addLine(">) {")
+                let _gnk = out.add("    ^bb0(%a: ")
+                let _gnl = out.add(elem)
+                let _gnm = out.add(", %b: ")
+                let _gnn = out.add(elem)
+                let _gno = out.add(", %c: ")
+                let _gnp = out.add(elem)
+                let _gnq = out.addLine("):")
+                let _gnr = out.add("      %r = ")
+                let _gns = out.add(cop)
+                let _gnt = out.add(" %a, %b : ")
+                let _gnu = out.addLine(elem)
+                let _gnv = out.add("      linalg.yield %r : ")
+                let _gnw = out.addLine(elem)
+                let _gnx = out.add("    } -> tensor<")
+                let _gny = out.addInt(mv)
+                let _gnz = out.add("x")
+                let _go1 = out.addInt(nv)
+                let _go2 = out.add("x")
+                let _go3 = out.add(elem)
+                let _go4 = out.addLine(">")
+                let _ret = out.add("    func.return %1 : tensor<")
+                let _r2 = out.addInt(mv)
+                let _r3 = out.add("x")
+                let _r4 = out.addInt(nv)
+                let _r5 = out.add("x")
+                let _r6 = out.add(elem)
+                let _r7 = out.addLine(">\n  }")
+            }
+        }
+        pi = pi + 1
+    }
+    let _end = out.addLine("}")
+    let _fs = ssaEmitted.free()
+    pi = 0
+    while pi < pNames.len() {
+        let tn = pNames.get(pi)
+        tn.free()
+        let te = pElems.get(pi)
+        te.free()
+        pi = pi + 1
+    }
+    pNames.free()
+    pOps.free()
+    pMs.free()
+    pNs.free()
+    pKs.free()
+    pElems.free()
+    return 0
+}
+
+/// Emits one elementwise PTX 8.0 (`sm_87`) kernel over `m x n` elements.
+func emitPtxElemwiseGpu(name: str, ptxOp: str, mv: i64, nv: i64, elem: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var staticLen = mv * nv
+    if staticLen < 1 {
+        staticLen = 1
+    }
+    let _k0 = out.add("// Kernel `")
+    let _k1 = out.add(name)
+    let _k2 = out.add("`: elemwise `")
+    let _k3 = out.add(ptxOp)
+    let _k4 = out.add("` over static shape [")
+    let _k5 = out.addInt(mv)
+    let _k6 = out.add("x")
+    let _k7 = out.addInt(nv)
+    let _k8 = out.add("] (")
+    let _k9 = out.add(elem)
+    let _ka = out.addLine(")")
+    let _e0 = out.add(".visible .entry ")
+    let _e1 = out.add(name)
+    let _e2 = out.addLine("(\n\t.param .u64 param_a,\n\t.param .u64 param_b,\n\t.param .u64 param_out,\n\t.param .u32 param_len\n)\n.maxntid 256, 1, 1\n{\n\t.reg .pred\t%p<3>;\n\t.reg .b32\t%r<6>;\n\t.reg .f32\t%f<4>;\n\t.reg .b64\t%rd<8>;\n")
+    let _b0 = out.addLine("\tld.param.u64\t%rd1, [param_a];\n\tld.param.u64\t%rd2, [param_b];\n\tld.param.u64\t%rd3, [param_out];\n\tld.param.u32\t%r1, [param_len];\n\tsetp.eq.u32\t%p2, %r1, 0;")
+    let _b1 = out.add("\t@%p2 mov.u32\t%r1, ")
+    let _b2 = out.addInt(staticLen)
+    let _b3 = out.addLine(";\n\tmov.u32\t%r2, %ctaid.x;\n\tmov.u32\t%r3, %ntid.x;\n\tmov.u32\t%r4, %tid.x;\n\tmad.lo.s32\t%r2, %r2, %r3, %r4;\n\tsetp.ge.u32\t%p1, %r2, %r1;\n\t@%p1 bra\tL_EXIT_")
+    let _b4 = out.add(name)
+    let _b5 = out.addLine(";\n\n\tmul.wide.u32\t%rd4, %r2, 4;\n\tadd.s64\t%rd5, %rd1, %rd4;\n\tadd.s64\t%rd6, %rd2, %rd4;\n\tadd.s64\t%rd7, %rd3, %rd4;\n\tld.global.f32\t%f1, [%rd5];\n\tld.global.f32\t%f2, [%rd6];")
+    let _b6 = out.add("\t")
+    let _b7 = out.add(ptxOp)
+    let _b8 = out.addLine("\t%f3, %f1, %f2;\n\tst.global.f32\t[%rd7], %f3;\n")
+    let _b9 = out.add("L_EXIT_")
+    let _ba = out.add(name)
+    let _bb = out.addLine(":\n\tret;\n}\n")
+    return 0
+}
+
+/// Emits 16x16 shared-memory tiled PTX 8.0 (`sm_87`) GEMM kernel with optional fused Bias (`MatmulAdd`).
+func emitPtxTiledMatmulGpu(name: str, mv: i64, nv: i64, kv: i64, elem: str, withBias: bool, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var kindLabel = "GEMM (Matmul)"
+    if withBias {
+        kindLabel = "fused GEMM+Bias (MatmulAdd)"
+    }
+    let _c0 = out.add("// Kernel `")
+    let _c1 = out.add(name)
+    let _c2 = out.add("`: 16x16 shared-memory tiled ")
+    let _c3 = out.add(kindLabel)
+    let _c4 = out.add(" [")
+    let _c5 = out.addInt(mv)
+    let _c6 = out.add("x")
+    let _c7 = out.addInt(kv)
+    let _c8 = out.add("] * [")
+    let _c9 = out.addInt(kv)
+    let _ca = out.add("x")
+    let _cb = out.addInt(nv)
+    let _cc = out.add("] (")
+    let _cd = out.add(elem)
+    let _ce = out.addLine(")")
+    let _e0 = out.add(".visible .entry ")
+    let _e1 = out.add(name)
+    let _e2 = out.add("(\n\t.param .u64 param_a,\n\t.param .u64 param_b,\n\t.param .u64 param_out")
+    if withBias {
+        let _bp = out.add(",\n\t.param .u64 param_bias")
+    }
+    let _e3 = out.addLine(",\n\t.param .u32 param_m,\n\t.param .u32 param_n,\n\t.param .u32 param_k\n)\n.maxntid 16, 16, 1\n{\n\t.shared .align 4 .f32 smem_a[256];\n\t.shared .align 4 .f32 smem_b[256];\n\t.reg .pred\t%p<8>;\n\t.reg .b32\t%r<20>;\n\t.reg .f32\t%f<5>;\n\t.reg .b64\t%rd<16>;\n")
+    let _p1 = out.addLine("\tld.param.u64\t%rd1, [param_a];\n\tld.param.u64\t%rd2, [param_b];\n\tld.param.u64\t%rd3, [param_out];")
+    if withBias {
+        let _bl = out.addLine("\tld.param.u64\t%rd14, [param_bias];")
+    }
+    let _p2 = out.add("\tld.param.u32\t%r1, [param_m];\n\tld.param.u32\t%r2, [param_n];\n\tld.param.u32\t%r3, [param_k];\n\tsetp.eq.u32\t%p4, %r1, 0;\n\t@%p4 mov.u32\t%r1, ")
+    let _pm = out.addInt(mv)
+    let _p3 = out.add(";\n\tsetp.eq.u32\t%p5, %r2, 0;\n\t@%p5 mov.u32\t%r2, ")
+    let _pn = out.addInt(nv)
+    let _p4 = out.add(";\n\tsetp.eq.u32\t%p6, %r3, 0;\n\t@%p6 mov.u32\t%r3, ")
+    let _pk = out.addInt(kv)
+    let _p5 = out.addLine(";\n")
+    let _t0 = out.addLine("\tmov.u32\t%r10, %tid.x;\n\tmov.u32\t%r11, %tid.y;\n\tmov.u32\t%r12, %ctaid.x;\n\tmov.u32\t%r13, %ctaid.y;\n\tshl.b32\t%r4, %r13, 4;\n\tadd.u32\t%r4, %r4, %r11;\n\tshl.b32\t%r5, %r12, 4;\n\tadd.u32\t%r5, %r5, %r10;\n\tshl.b32\t%r14, %r11, 4;\n\tadd.u32\t%r14, %r14, %r10;\n\tmov.f32\t%f1, 0f00000000;\n\tmov.u32\t%r7, 0;")
+    let _t1 = out.add("L_TILE_")
+    let _t2 = out.add(name)
+    let _t3 = out.add(":\n\tsetp.ge.u32\t%p1, %r7, %r3;\n\t@%p1 bra\tL_STORE_")
+    let _t4 = out.add(name)
+    let _t5 = out.addLine(";\n\tadd.u32\t%r15, %r7, %r10;\n\tsetp.lt.u32\t%p2, %r4, %r1;\n\tsetp.lt.u32\t%p3, %r15, %r3;\n\tand.pred\t%p2, %p2, %p3;\n\tmov.f32\t%f2, 0f00000000;\n\t@!%p2 bra\tL_SKIP_A_")
+    let _t6 = out.add(name)
+    let _t7 = out.addLine(";\n\tmad.lo.s32\t%r8, %r4, %r3, %r15;\n\tmul.wide.u32\t%rd4, %r8, 4;\n\tadd.s64\t%rd6, %rd1, %rd4;\n\tld.global.f32\t%f2, [%rd6];")
+    let _t8 = out.add("L_SKIP_A_")
+    let _t9 = out.add(name)
+    let _ta = out.add(":\n\tmul.wide.u32\t%rd8, %r14, 4;\n\tmov.u64\t%rd10, smem_a;\n\tadd.s64\t%rd10, %rd10, %rd8;\n\tst.shared.f32\t[%rd10], %f2;\n\tadd.u32\t%r16, %r7, %r11;\n\tsetp.lt.u32\t%p2, %r16, %r3;\n\tsetp.lt.u32\t%p3, %r5, %r2;\n\tand.pred\t%p2, %p2, %p3;\n\tmov.f32\t%f3, 0f00000000;\n\t@!%p2 bra\tL_SKIP_B_")
+    let _tb = out.add(name)
+    let _tc = out.addLine(";\n\tmad.lo.s32\t%r9, %r16, %r2, %r5;\n\tmul.wide.u32\t%rd5, %r9, 4;\n\tadd.s64\t%rd7, %rd2, %rd5;\n\tld.global.f32\t%f3, [%rd7];")
+    let _td = out.add("L_SKIP_B_")
+    let _te = out.add(name)
+    let _tf = out.addLine(":\n\tmov.u64\t%rd11, smem_b;\n\tadd.s64\t%rd11, %rd11, %rd8;\n\tst.shared.f32\t[%rd11], %f3;\n\tbar.sync\t0;\n\tmov.u32\t%r17, 0;")
+    let _k0 = out.add("L_KSTEP_")
+    let _k1 = out.add(name)
+    let _k2 = out.add(":\n\tsetp.ge.u32\t%p7, %r17, 16;\n\t@%p7 bra\tL_KEND_")
+    let _k3 = out.add(name)
+    let _k4 = out.addLine(";\n\tshl.b32\t%r18, %r11, 4;\n\tadd.u32\t%r18, %r18, %r17;\n\tmul.wide.u32\t%rd12, %r18, 4;\n\tmov.u64\t%rd10, smem_a;\n\tadd.s64\t%rd10, %rd10, %rd12;\n\tld.shared.f32\t%f2, [%rd10];\n\tshl.b32\t%r19, %r17, 4;\n\tadd.u32\t%r19, %r19, %r10;\n\tmul.wide.u32\t%rd13, %r19, 4;\n\tmov.u64\t%rd11, smem_b;\n\tadd.s64\t%rd11, %rd11, %rd13;\n\tld.shared.f32\t%f3, [%rd11];\n\tfma.rn.f32\t%f1, %f2, %f3, %f1;\n\tadd.u32\t%r17, %r17, 1;\n\tbra\tL_KSTEP_")
+    let _k5 = out.add(name)
+    let _k6 = out.addLine(";")
+    let _kd0 = out.add("L_KEND_")
+    let _kd1 = out.add(name)
+    let _kd2 = out.add(":\n\tbar.sync\t0;\n\tadd.u32\t%r7, %r7, 16;\n\tbra\tL_TILE_")
+    let _kd3 = out.add(name)
+    let _kd4 = out.addLine(";\n")
+    let _s0 = out.add("L_STORE_")
+    let _s1 = out.add(name)
+    let _s2 = out.add(":\n\tsetp.ge.u32\t%p1, %r4, %r1;\n\tsetp.ge.u32\t%p2, %r5, %r2;\n\tor.pred\t%p3, %p1, %p2;\n\t@%p3 bra\tL_EXIT_")
+    let _s3 = out.add(name)
+    let _s4 = out.addLine(";")
+    if withBias {
+        let _bs = out.addLine("\tmad.lo.s32\t%r8, %r4, %r2, %r5;\n\tmul.wide.u32\t%rd15, %r8, 4;\n\tadd.s64\t%rd15, %rd14, %rd15;\n\tld.global.f32\t%f4, [%rd15];\n\tadd.f32\t%f1, %f1, %f4;")
+    }
+    let _st0 = out.addLine("\tmad.lo.s32\t%r8, %r4, %r2, %r5;\n\tmul.wide.u32\t%rd8, %r8, 4;\n\tadd.s64\t%rd8, %rd3, %rd8;\n\tst.global.f32\t[%rd8], %f1;")
+    let _ex0 = out.add("L_EXIT_")
+    let _ex1 = out.add(name)
+    let _ex2 = out.addLine(":\n\tret;\n}\n")
+    return 0
+}
+
+/// Emits complete NVIDIA PTX 8.0 (`sm_87`) assembly module from verified `SemaCtx` + `MulkIrModule`.
+func emitPtxStage2(read st: SemaCtx, read ir: MulkIrModule, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _h = out.addLine("// Generated by mulkc stage2 (PTX open GPU backend via MulkIR)\n// Schedule: MLIR linalg -> 16x16 Shared-Memory Tiled SM_87 PTX\n.version 8.0\n.target sm_87\n.address_size 64\n")
+    var pNames: List<TextBuf> = List.new()
+    var pOps: List<i64> = List.new()
+    var pMs: List<i64> = List.new()
+    var pNs: List<i64> = List.new()
+    var pKs: List<i64> = List.new()
+    var pElems: List<TextBuf> = List.new()
+    let nPlans = collectTensorPlansGpu(st, ir, edit pNames, edit pOps, edit pMs, edit pNs, edit pKs, edit pElems)
+    if nPlans > 0 {
+        var pi: i64 = 0
+        while pi < nPlans {
+            let ntb = pNames.get(pi)
+            let etb = pElems.get(pi)
+            let opK = pOps.get(pi)
+            if opK == 3 {
+                let _tm = emitPtxTiledMatmulGpu(ntb.asStr(), pMs.get(pi), pNs.get(pi), pKs.get(pi), etb.asStr(), false, edit out)
+            } else {
+                if opK == 4 {
+                    let _tm = emitPtxTiledMatmulGpu(ntb.asStr(), pMs.get(pi), pNs.get(pi), pKs.get(pi), etb.asStr(), true, edit out)
+                } else {
+                    var pop = "add.f32"
+                    if opK == 1 {
+                        pop = "sub.f32"
+                    }
+                    if opK == 2 {
+                        pop = "mul.f32"
+                    }
+                    let _el = emitPtxElemwiseGpu(ntb.asStr(), pop, pMs.get(pi), pNs.get(pi), etb.asStr(), edit out)
+                }
+            }
+            pi = pi + 1
+        }
+    } else {
+        var emittedScalar = false
+        var fi: i64 = 0
+        while fi < ir.fnNames.len() {
+            var hm: i64 = 0
+            var ha: i64 = 0
+            var hs: i64 = 0
+            var hmul: i64 = 0
+            var har: i64 = 0
+            var htc: i64 = 0
+            let _sc = scanIrOpsTensorGpu(ir, ir.fnBodyHeads.get(fi), edit hm, edit ha, edit hs, edit hmul, edit har, edit htc)
+            if har != 0 {
+                let ntb = ir.fnNames.get(fi)
+                let opK = detectTensorOpKindGpu(ir, ir.fnBodyHeads.get(fi))
+                var pop = "add.f32"
+                if opK == 1 {
+                    pop = "sub.f32"
+                }
+                if opK == 2 || opK == 3 || opK == 4 {
+                    pop = "mul.f32"
+                }
+                let _el = emitPtxElemwiseGpu(ntb.asStr(), pop, 1, 256, "f32", edit out)
+                emittedScalar = true
+            }
+            fi = fi + 1
+        }
+        if !emittedScalar {
+            let _def = emitPtxElemwiseGpu("mulk_policy_kernel", "add.f32", 1, 256, "f32", edit out)
+        }
+    }
+    var pi2: i64 = 0
+    while pi2 < pNames.len() {
+        let tn = pNames.get(pi2)
+        tn.free()
+        let te = pElems.get(pi2)
+        te.free()
+        pi2 = pi2 + 1
+    }
+    pNames.free()
+    pOps.free()
+    pMs.free()
+    pNs.free()
+    pKs.free()
+    pElems.free()
+    return 0
+}
+
+/// Appends SPIR-V `u32` constant symbol name for non-negative constant `k` into `out`.
+func appendSpvConstRefGpu(k: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if k == 0 || k == 1 || k == 2 || k == 16 || k == 256 || k == 264 {
+        let _1 = out.add("%u32_")
+        let _2 = out.addInt(k)
+        return 0
+    }
+    let _1 = out.add("%u32_k_")
+    let _2 = out.addInt(k)
+    return 0
+}
+
+/// Emits one SPIR-V 1.5 16x16 Workgroup tiled GEMM function matching `stage0/codegen/src/spirv.rs`.
+func emitSpirvTiledMatmulGpu(fnId: str, pfx: str, name: str, opK: i64, mv: i64, nv: i64, kv: i64, elem: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var mSafe = mv
+    var nSafe = nv
+    var kSafe = kv
+    if mSafe < 1 {
+        mSafe = 1
+    }
+    if nSafe < 1 {
+        nSafe = 1
+    }
+    if kSafe < 1 {
+        kSafe = 1
+    }
+    let _cm = out.add("; Tiled 16x16 Workgroup GEMM `")
+    let _cm2 = out.add(name)
+    let _cm3 = out.add("` [")
+    let _cm4 = out.addInt(mv)
+    let _cm5 = out.add("x")
+    let _cm6 = out.addInt(kv)
+    let _cm7 = out.add("] * [")
+    let _cm8 = out.addInt(kv)
+    let _cm9 = out.add("x")
+    let _cma = out.addInt(nv)
+    let _cmb = out.add("] (")
+    let _cmc = out.add(elem)
+    let _cmd = out.addLine("; f32 storage)")
+    let _f0 = out.add(fnId)
+    let _f1 = out.add("       = OpFunction %void None %fn_t\n%")
+    let _f2 = out.add(pfx)
+    let _f3 = out.add("_entry = OpLabel\n%")
+    let _f4 = out.add(pfx)
+    let _f5 = out.add("_acc   = OpVariable %ptr_fn_f32 Function\n%")
+    let _f6 = out.add(pfx)
+    let _f7 = out.add("_t     = OpVariable %ptr_fn_u32 Function\n%")
+    let _f8 = out.add(pfx)
+    let _f9 = out.add("_kk    = OpVariable %ptr_fn_u32 Function\n%")
+    let _fa = out.add(pfx)
+    let _fb = out.add("_va    = OpVariable %ptr_fn_f32 Function\n%")
+    let _fc = out.add(pfx)
+    let _fd = out.add("_vb    = OpVariable %ptr_fn_f32 Function\n              OpStore %")
+    let _fe = out.add(pfx)
+    let _ff = out.add("_acc %f32_0\n              OpStore %")
+    let _fg = out.add(pfx)
+    let _fh = out.add("_t %u32_0\n%")
+    let _fi = out.add(pfx)
+    let _fj = out.add("_gid   = OpLoad %v3u32 %gl_GlobalInvocationID\n%")
+    let _fk = out.add(pfx)
+    let _fl = out.add("_lid   = OpLoad %v3u32 %gl_LocalInvocationID\n%")
+    let _fm = out.add(pfx)
+    let _fn = out.add("_col   = OpCompositeExtract %u32 %")
+    let _fo = out.add(pfx)
+    let _fp = out.add("_gid 0\n%")
+    let _fq = out.add(pfx)
+    let _fr = out.add("_row   = OpCompositeExtract %u32 %")
+    let _fs = out.add(pfx)
+    let _ft = out.add("_gid 1\n%")
+    let _fu = out.add(pfx)
+    let _fv = out.add("_lx    = OpCompositeExtract %u32 %")
+    let _fw = out.add(pfx)
+    let _fx = out.add("_lid 0\n%")
+    let _fy = out.add(pfx)
+    let _fz = out.add("_ly    = OpCompositeExtract %u32 %")
+    let _g0 = out.add(pfx)
+    let _g1 = out.add("_lid 1\n%")
+    let _g2 = out.add(pfx)
+    let _g3 = out.add("_lrow  = OpIMul %u32 %")
+    let _g4 = out.add(pfx)
+    let _g5 = out.add("_ly %u32_16\n%")
+    let _g6 = out.add(pfx)
+    let _g7 = out.add("_lidx  = OpIAdd %u32 %")
+    let _g8 = out.add(pfx)
+    let _g9 = out.add("_lrow %")
+    let _ga = out.add(pfx)
+    let _gb = out.add("_lx\n%")
+    let _gc = out.add(pfx)
+    let _gd = out.add("_rowok = OpULessThan %bool %")
+    let _ge = out.add(pfx)
+    let _gf = out.add("_row ")
+    let _gg = appendSpvConstRefGpu(mSafe, edit out)
+    let _gh = out.add("\n%")
+    let _gi = out.add(pfx)
+    let _gj = out.add("_colok = OpULessThan %bool %")
+    let _gk = out.add(pfx)
+    let _gl = out.add("_col ")
+    let _gm = appendSpvConstRefGpu(nSafe, edit out)
+    let _gn = out.add("\n              OpBranch %")
+    let _go = out.add(pfx)
+    let _gp = out.addLine("_thdr")
+    // Outer K-tile loop
+    let _t0 = out.add("%")
+    let _t1 = out.add(pfx)
+    let _t2 = out.add("_thdr  = OpLabel\n%")
+    let _t3 = out.add(pfx)
+    let _t4 = out.add("_tv    = OpLoad %u32 %")
+    let _t5 = out.add(pfx)
+    let _t6 = out.add("_t\n%")
+    let _t7 = out.add(pfx)
+    let _t8 = out.add("_tcond = OpULessThan %bool %")
+    let _t9 = out.add(pfx)
+    let _ta = out.add("_tv ")
+    let _tb = appendSpvConstRefGpu(kSafe, edit out)
+    let _tc = out.add("\n              OpLoopMerge %")
+    let _td = out.add(pfx)
+    let _te = out.add("_tend %")
+    let _tf = out.add(pfx)
+    let _tg = out.add("_tcont None\n              OpBranchConditional %")
+    let _th = out.add(pfx)
+    let _ti = out.add("_tcond %")
+    let _tj = out.add(pfx)
+    let _tk = out.add("_tbody %")
+    let _tl = out.add(pfx)
+    let _tm = out.addLine("_tend")
+    // Tile load A
+    let _a0 = out.add("%")
+    let _a1 = out.add(pfx)
+    let _a2 = out.add("_tbody = OpLabel\n%")
+    let _a3 = out.add(pfx)
+    let _a4 = out.add("_ak    = OpIAdd %u32 %")
+    let _a5 = out.add(pfx)
+    let _a6 = out.add("_tv %")
+    let _a7 = out.add(pfx)
+    let _a8 = out.add("_lx\n%")
+    let _a9 = out.add(pfx)
+    let _aa = out.add("_akok  = OpULessThan %bool %")
+    let _ab = out.add(pfx)
+    let _ac = out.add("_ak ")
+    let _ad = appendSpvConstRefGpu(kSafe, edit out)
+    let _ae = out.add("\n%")
+    let _af = out.add(pfx)
+    let _ag = out.add("_aok   = OpLogicalAnd %bool %")
+    let _ah = out.add(pfx)
+    let _ai = out.add("_rowok %")
+    let _aj = out.add(pfx)
+    let _ak = out.add("_akok\n              OpStore %")
+    let _al = out.add(pfx)
+    let _am = out.add("_va %f32_0\n              OpSelectionMerge %")
+    let _an = out.add(pfx)
+    let _ao = out.add("_amrg None\n              OpBranchConditional %")
+    let _ap = out.add(pfx)
+    let _aq = out.add("_aok %")
+    let _ar = out.add(pfx)
+    let _as = out.add("_ald %")
+    let _at = out.add(pfx)
+    let _au = out.addLine("_amrg")
+    let _al0 = out.add("%")
+    let _al1 = out.add(pfx)
+    let _al2 = out.add("_ald   = OpLabel\n%")
+    let _al3 = out.add(pfx)
+    let _al4 = out.add("_arow  = OpIMul %u32 %")
+    let _al5 = out.add(pfx)
+    let _al6 = out.add("_row ")
+    let _al7 = appendSpvConstRefGpu(kSafe, edit out)
+    let _al8 = out.add("\n%")
+    let _al9 = out.add(pfx)
+    let _ala = out.add("_aidx  = OpIAdd %u32 %")
+    let _alb = out.add(pfx)
+    let _alc = out.add("_arow %")
+    let _ald = out.add(pfx)
+    let _ale = out.add("_ak\n%")
+    let _alf = out.add(pfx)
+    let _alg = out.add("_pa    = OpAccessChain %ptr_f32 %buf_a %u32_0 %")
+    let _alh = out.add(pfx)
+    let _ali = out.add("_aidx\n%")
+    let _alj = out.add(pfx)
+    let _alk = out.add("_ga    = OpLoad %f32 %")
+    let _all = out.add(pfx)
+    let _alm = out.add("_pa\n              OpStore %")
+    let _aln = out.add(pfx)
+    let _alo = out.add("_va %")
+    let _alp = out.add(pfx)
+    let _alq = out.add("_ga\n              OpBranch %")
+    let _alr = out.add(pfx)
+    let _als = out.addLine("_amrg")
+    // Workgroup store A & Tile load B
+    let _b0 = out.add("%")
+    let _b1 = out.add(pfx)
+    let _b2 = out.add("_amrg  = OpLabel\n%")
+    let _b3 = out.add(pfx)
+    let _b4 = out.add("_wga   = OpAccessChain %ptr_wg_f32 %wg_a %")
+    let _b5 = out.add(pfx)
+    let _b6 = out.add("_lidx\n%")
+    let _b7 = out.add(pfx)
+    let _b8 = out.add("_sva   = OpLoad %f32 %")
+    let _b9 = out.add(pfx)
+    let _ba = out.add("_va\n              OpStore %")
+    let _bb = out.add(pfx)
+    let _bc = out.add("_wga %")
+    let _bd = out.add(pfx)
+    let _be = out.add("_sva\n%")
+    let _bf = out.add(pfx)
+    let _bg = out.add("_bk    = OpIAdd %u32 %")
+    let _bh = out.add(pfx)
+    let _bi = out.add("_tv %")
+    let _bj = out.add(pfx)
+    let _bk = out.add("_ly\n%")
+    let _bl = out.add(pfx)
+    let _bm = out.add("_bkok  = OpULessThan %bool %")
+    let _bn = out.add(pfx)
+    let _bo = out.add("_bk ")
+    let _bp = appendSpvConstRefGpu(kSafe, edit out)
+    let _bq = out.add("\n%")
+    let _br = out.add(pfx)
+    let _bs = out.add("_bok   = OpLogicalAnd %bool %")
+    let _bt = out.add(pfx)
+    let _bu = out.add("_bkok %")
+    let _bv = out.add(pfx)
+    let _bw = out.add("_colok\n              OpStore %")
+    let _bx = out.add(pfx)
+    let _by = out.add("_vb %f32_0\n              OpSelectionMerge %")
+    let _bz = out.add(pfx)
+    let _c0 = out.add("_bmrg None\n              OpBranchConditional %")
+    let _c1 = out.add(pfx)
+    let _c2 = out.add("_bok %")
+    let _c3 = out.add(pfx)
+    let _c4 = out.add("_bld %")
+    let _c5 = out.add(pfx)
+    let _c6 = out.addLine("_bmrg")
+    let _bl0 = out.add("%")
+    let _bl1 = out.add(pfx)
+    let _bl2 = out.add("_bld   = OpLabel\n%")
+    let _bl3 = out.add(pfx)
+    let _bl4 = out.add("_brow  = OpIMul %u32 %")
+    let _bl5 = out.add(pfx)
+    let _bl6 = out.add("_bk ")
+    let _bl7 = appendSpvConstRefGpu(nSafe, edit out)
+    let _bl8 = out.add("\n%")
+    let _bl9 = out.add(pfx)
+    let _bla = out.add("_bidx  = OpIAdd %u32 %")
+    let _blb = out.add(pfx)
+    let _blc = out.add("_brow %")
+    let _bld = out.add(pfx)
+    let _ble = out.add("_col\n%")
+    let _blf = out.add(pfx)
+    let _blg = out.add("_pb    = OpAccessChain %ptr_f32 %buf_b %u32_0 %")
+    let _blh = out.add(pfx)
+    let _bli = out.add("_bidx\n%")
+    let _blj = out.add(pfx)
+    let _blk = out.add("_gb    = OpLoad %f32 %")
+    let _bll = out.add(pfx)
+    let _blm = out.add("_pb\n              OpStore %")
+    let _bln = out.add(pfx)
+    let _blo = out.add("_vb %")
+    let _blp = out.add(pfx)
+    let _blq = out.add("_gb\n              OpBranch %")
+    let _blr = out.add(pfx)
+    let _bls = out.addLine("_bmrg")
+    // Workgroup store B + barrier + inner K-step loop
+    let _k0 = out.add("%")
+    let _k1 = out.add(pfx)
+    let _k2 = out.add("_bmrg  = OpLabel\n%")
+    let _k3 = out.add(pfx)
+    let _k4 = out.add("_wgb   = OpAccessChain %ptr_wg_f32 %wg_b %")
+    let _k5 = out.add(pfx)
+    let _k6 = out.add("_lidx\n%")
+    let _k7 = out.add(pfx)
+    let _k8 = out.add("_svb   = OpLoad %f32 %")
+    let _k9 = out.add(pfx)
+    let _ka = out.add("_vb\n              OpStore %")
+    let _kb = out.add(pfx)
+    let _kc = out.add("_wgb %")
+    let _kd = out.add(pfx)
+    let _ke = out.add("_svb\n              OpControlBarrier %u32_2 %u32_2 %u32_264\n              OpStore %")
+    let _kf = out.add(pfx)
+    let _kg = out.add("_kk %u32_0\n              OpBranch %")
+    let _kh = out.add(pfx)
+    let _ki = out.addLine("_khdr")
+    let _kh0 = out.add("%")
+    let _kh1 = out.add(pfx)
+    let _kh2 = out.add("_khdr  = OpLabel\n%")
+    let _kh3 = out.add(pfx)
+    let _kh4 = out.add("_kv    = OpLoad %u32 %")
+    let _kh5 = out.add(pfx)
+    let _kh6 = out.add("_kk\n%")
+    let _kh7 = out.add(pfx)
+    let _kh8 = out.add("_kcond = OpULessThan %bool %")
+    let _kh9 = out.add(pfx)
+    let _kha = out.add("_kv %u32_16\n              OpLoopMerge %")
+    let _khb = out.add(pfx)
+    let _khc = out.add("_kend %")
+    let _khd = out.add(pfx)
+    let _khe = out.add("_kcont None\n              OpBranchConditional %")
+    let _khf = out.add(pfx)
+    let _khg = out.add("_kcond %")
+    let _khh = out.add(pfx)
+    let _khi = out.add("_kbody %")
+    let _khj = out.add(pfx)
+    let _khk = out.addLine("_kend")
+    let _kb0 = out.add("%")
+    let _kb1 = out.add(pfx)
+    let _kb2 = out.add("_kbody = OpLabel\n%")
+    let _kb3 = out.add(pfx)
+    let _kb4 = out.add("_ai    = OpIAdd %u32 %")
+    let _kb5 = out.add(pfx)
+    let _kb6 = out.add("_lrow %")
+    let _kb7 = out.add(pfx)
+    let _kb8 = out.add("_kv\n%")
+    let _kb9 = out.add(pfx)
+    let _kba = out.add("_bkr   = OpIMul %u32 %")
+    let _kbb = out.add(pfx)
+    let _kbc = out.add("_kv %u32_16\n%")
+    let _kbd = out.add(pfx)
+    let _kbe = out.add("_bi    = OpIAdd %u32 %")
+    let _kbf = out.add(pfx)
+    let _kbg = out.add("_bkr %")
+    let _kbh = out.add(pfx)
+    let _kbi = out.add("_lx\n%")
+    let _kbj = out.add(pfx)
+    let _kbk = out.add("_psa   = OpAccessChain %ptr_wg_f32 %wg_a %")
+    let _kbl = out.add(pfx)
+    let _kbm = out.add("_ai\n%")
+    let _kbn = out.add(pfx)
+    let _kbo = out.add("_psb   = OpAccessChain %ptr_wg_f32 %wg_b %")
+    let _kbp = out.add(pfx)
+    let _kbq = out.add("_bi\n%")
+    let _kbr = out.add(pfx)
+    let _kbs = out.add("_sa    = OpLoad %f32 %")
+    let _kbt = out.add(pfx)
+    let _kbu = out.add("_psa\n%")
+    let _kbv = out.add(pfx)
+    let _kbw = out.add("_sb    = OpLoad %f32 %")
+    let _kbx = out.add(pfx)
+    let _kby = out.add("_psb\n%")
+    let _kbz = out.add(pfx)
+    let _kc0 = out.add("_prod  = OpFMul %f32 %")
+    let _kc1 = out.add(pfx)
+    let _kc2 = out.add("_sa %")
+    let _kc3 = out.add(pfx)
+    let _kc4 = out.add("_sb\n%")
+    let _kc5 = out.add(pfx)
+    let _kc6 = out.add("_prev  = OpLoad %f32 %")
+    let _kc7 = out.add(pfx)
+    let _kc8 = out.add("_acc\n%")
+    let _kc9 = out.add(pfx)
+    let _kca = out.add("_next  = OpFAdd %f32 %")
+    let _kcb = out.add(pfx)
+    let _kcc = out.add("_prev %")
+    let _kcd = out.add(pfx)
+    let _kce = out.add("_prod\n              OpStore %")
+    let _kcf = out.add(pfx)
+    let _kcg = out.add("_acc %")
+    let _kch = out.add(pfx)
+    let _kci = out.add("_next\n              OpBranch %")
+    let _kcj = out.add(pfx)
+    let _kck = out.addLine("_kcont")
+    // Loop closes & epilogue store
+    let _e0 = out.add("%")
+    let _e1 = out.add(pfx)
+    let _e2 = out.add("_kcont = OpLabel\n%")
+    let _e3 = out.add(pfx)
+    let _e4 = out.add("_knext = OpIAdd %u32 %")
+    let _e5 = out.add(pfx)
+    let _e6 = out.add("_kv %u32_1\n              OpStore %")
+    let _e7 = out.add(pfx)
+    let _e8 = out.add("_kk %")
+    let _e9 = out.add(pfx)
+    let _ea = out.add("_knext\n              OpBranch %")
+    let _eb = out.add(pfx)
+    let _ec = out.add("_khdr\n%")
+    let _ed = out.add(pfx)
+    let _ee = out.add("_kend  = OpLabel\n              OpControlBarrier %u32_2 %u32_2 %u32_264\n              OpBranch %")
+    let _ef = out.add(pfx)
+    let _eg = out.add("_tcont\n%")
+    let _eh = out.add(pfx)
+    let _ei = out.add("_tcont = OpLabel\n%")
+    let _ej = out.add(pfx)
+    let _ek = out.add("_tnext = OpIAdd %u32 %")
+    let _el = out.add(pfx)
+    let _em = out.add("_tv %u32_16\n              OpStore %")
+    let _en = out.add(pfx)
+    let _eo = out.add("_t %")
+    let _ep = out.add(pfx)
+    let _eq = out.add("_tnext\n              OpBranch %")
+    let _er = out.add(pfx)
+    let _es = out.add("_thdr\n%")
+    let _et = out.add(pfx)
+    let _eu = out.add("_tend  = OpLabel\n%")
+    let _ev = out.add(pfx)
+    let _ew = out.add("_inok  = OpLogicalAnd %bool %")
+    let _ex = out.add(pfx)
+    let _ey = out.add("_rowok %")
+    let _ez = out.add(pfx)
+    let _f0b = out.add("_colok\n              OpSelectionMerge %")
+    let _f1b = out.add(pfx)
+    let _f2b = out.add("_smrg None\n              OpBranchConditional %")
+    let _f3b = out.add(pfx)
+    let _f4b = out.add("_inok %")
+    let _f5b = out.add(pfx)
+    let _f6b = out.add("_sdo %")
+    let _f7b = out.add(pfx)
+    let _f8b = out.addLine("_smrg")
+    let _s0 = out.add("%")
+    let _s1 = out.add(pfx)
+    let _s2 = out.add("_sdo   = OpLabel\n%")
+    let _s3 = out.add(pfx)
+    let _s4 = out.add("_orow  = OpIMul %u32 %")
+    let _s5 = out.add(pfx)
+    let _s6 = out.add("_row ")
+    let _s7 = appendSpvConstRefGpu(nSafe, edit out)
+    let _s8 = out.add("\n%")
+    let _s9 = out.add(pfx)
+    let _sa = out.add("_oidx  = OpIAdd %u32 %")
+    let _sb = out.add(pfx)
+    let _sc = out.add("_orow %")
+    let _sd = out.add(pfx)
+    let _se = out.add("_col\n%")
+    let _sf = out.add(pfx)
+    let _sg = out.add("_fin   = OpLoad %f32 %")
+    let _sh = out.add(pfx)
+    let _si = out.addLine("_acc")
+    var storedSuffix = "_fin"
+    if opK == 4 {
+        let _b0b = out.add("%")
+        let _b1b = out.add(pfx)
+        let _b2b = out.add("_pbias = OpAccessChain %ptr_f32 %buf_bias %u32_0 %")
+        let _b3b = out.add(pfx)
+        let _b4b = out.add("_oidx\n%")
+        let _b5b = out.add(pfx)
+        let _b6b = out.add("_vbias = OpLoad %f32 %")
+        let _b7b = out.add(pfx)
+        let _b8b = out.add("_pbias\n%")
+        let _b9b = out.add(pfx)
+        let _bab = out.add("_outv  = OpFAdd %f32 %")
+        let _bbb = out.add(pfx)
+        let _bcb = out.add("_fin %")
+        let _bdb = out.add(pfx)
+        let _beb = out.addLine("_vbias")
+        storedSuffix = "_outv"
+    }
+    let _w0 = out.add("%")
+    let _w1 = out.add(pfx)
+    let _w2 = out.add("_pc    = OpAccessChain %ptr_f32 %buf_out %u32_0 %")
+    let _w3 = out.add(pfx)
+    let _w4 = out.add("_oidx\n              OpStore %")
+    let _w5 = out.add(pfx)
+    let _w6 = out.add("_pc %")
+    let _w7 = out.add(pfx)
+    let _w8 = out.add(storedSuffix)
+    let _w9 = out.add("\n              OpBranch %")
+    let _wa = out.add(pfx)
+    let _wb = out.add("_smrg\n%")
+    let _wc = out.add(pfx)
+    let _wd = out.addLine("_smrg  = OpLabel\n              OpReturn\n              OpFunctionEnd")
+    return 0
+}
+
+/// Emits one SPIR-V 1.5 elementwise compute kernel over `m * n` elements.
+func emitSpirvElemwiseGpu(fnId: str, pfx: str, name: str, opK: i64, mv: i64, nv: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var mSafe = mv
+    var nSafe = nv
+    if mSafe < 1 {
+        mSafe = 1
+    }
+    if nSafe < 1 {
+        nSafe = 1
+    }
+    let lenTotal = mSafe * nSafe
+    var spvOp = "OpFAdd %f32"
+    if opK == 1 {
+        spvOp = "OpFSub %f32"
+    }
+    if opK == 2 || opK == 3 || opK == 4 {
+        spvOp = "OpFMul %f32"
+    }
+    let _c0 = out.add("; Elementwise kernel `")
+    let _c1 = out.add(name)
+    let _c2 = out.add("` (")
+    let _c3 = out.addInt(lenTotal)
+    let _c4 = out.addLine(" elements)")
+    let _e0 = out.add(fnId)
+    let _e1 = out.add("       = OpFunction %void None %fn_t\n%")
+    let _e2 = out.add(pfx)
+    let _e3 = out.add("_entry = OpLabel\n%")
+    let _e4 = out.add(pfx)
+    let _e5 = out.add("_gid   = OpLoad %v3u32 %gl_GlobalInvocationID\n%")
+    let _e6 = out.add(pfx)
+    let _e7 = out.add("_idx   = OpCompositeExtract %u32 %")
+    let _e8 = out.add(pfx)
+    let _e9 = out.add("_gid 0\n%")
+    let _ea = out.add(pfx)
+    let _eb = out.add("_inok  = OpULessThan %bool %")
+    let _ec = out.add(pfx)
+    let _ed = out.add("_idx ")
+    let _ee = appendSpvConstRefGpu(lenTotal, edit out)
+    let _ef = out.add("\n              OpSelectionMerge %")
+    let _eg = out.add(pfx)
+    let _eh = out.add("_smrg None\n              OpBranchConditional %")
+    let _ei = out.add(pfx)
+    let _ej = out.add("_inok %")
+    let _ek = out.add(pfx)
+    let _el = out.add("_sdo %")
+    let _em = out.add(pfx)
+    let _en = out.addLine("_smrg")
+    let _s0 = out.add("%")
+    let _s1 = out.add(pfx)
+    let _s2 = out.add("_sdo   = OpLabel\n%")
+    let _s3 = out.add(pfx)
+    let _s4 = out.add("_pa    = OpAccessChain %ptr_f32 %buf_a %u32_0 %")
+    let _s5 = out.add(pfx)
+    let _s6 = out.add("_idx\n%")
+    let _s7 = out.add(pfx)
+    let _s8 = out.add("_pb    = OpAccessChain %ptr_f32 %buf_b %u32_0 %")
+    let _s9 = out.add(pfx)
+    let _sa = out.add("_idx\n%")
+    let _sb = out.add(pfx)
+    let _sc = out.add("_pc    = OpAccessChain %ptr_f32 %buf_out %u32_0 %")
+    let _sd = out.add(pfx)
+    let _se = out.add("_idx\n%")
+    let _sf = out.add(pfx)
+    let _sg = out.add("_va    = OpLoad %f32 %")
+    let _sh = out.add(pfx)
+    let _si = out.add("_pa\n%")
+    let _sj = out.add(pfx)
+    let _sk = out.add("_vb    = OpLoad %f32 %")
+    let _sl = out.add(pfx)
+    let _sm = out.add("_pb\n%")
+    let _sn = out.add(pfx)
+    let _so = out.add("_res   = ")
+    let _sp = out.add(spvOp)
+    let _sq = out.add(" %")
+    let _sr = out.add(pfx)
+    let _ss = out.add("_va %")
+    let _st = out.add(pfx)
+    let _su = out.add("_vb\n              OpStore %")
+    let _sv = out.add(pfx)
+    let _sw = out.add("_pc %")
+    let _sx = out.add(pfx)
+    let _sy = out.add("_res\n              OpBranch %")
+    let _sz = out.add(pfx)
+    let _t0 = out.add("_smrg\n%")
+    let _t1 = out.add(pfx)
+    let _t2 = out.addLine("_smrg  = OpLabel\n              OpReturn\n              OpFunctionEnd")
+    return 0
+}
+
+/// Inserts distinct positive `u32` constant `val` into sorted `consts` list if not already built-in.
+func addSpvConstGpu(val: i64, edit consts: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    if val == 0 || val == 1 || val == 2 || val == 16 || val == 256 || val == 264 {
+        return 0
+    }
+    var i: i64 = 0
+    while i < consts.len() {
+        if consts.get(i) == val {
+            return 0
+        }
+        i = i + 1
+    }
+    let _c = consts.add(val)
+    return 0
+}
+
+/// Emits SPIR-V 1.5 compute shader assembly (Vulkan 1.2+ / GLSL450) from verified `SemaCtx` + `MulkIrModule`.
+func emitSpirvStage2(read st: SemaCtx, read ir: MulkIrModule, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var pNames: List<TextBuf> = List.new()
+    var pOps: List<i64> = List.new()
+    var pMs: List<i64> = List.new()
+    var pNs: List<i64> = List.new()
+    var pKs: List<i64> = List.new()
+    var pElems: List<TextBuf> = List.new()
+    let nPlans = collectTensorPlansGpu(st, ir, edit pNames, edit pOps, edit pMs, edit pNs, edit pKs, edit pElems)
+    if nPlans == 0 {
+        var dn = Text.new()
+        let _dn = dn.add("mulk_policy_kernel")
+        var de = Text.new()
+        let _de = de.add("f32")
+        let _p1 = pNames.add(dn)
+        let _p2 = pOps.add(0)
+        let _p3 = pMs.add(4)
+        let _p4 = pNs.add(4)
+        let _p5 = pKs.add(4)
+        let _p6 = pElems.add(de)
+    }
+    var anyMatmul = false
+    var anyBias = false
+    var consts: List<i64> = List.new()
+    var i: i64 = 0
+    while i < pOps.len() {
+        let ok = pOps.get(i)
+        var mv = pMs.get(i)
+        var nv = pNs.get(i)
+        var kv = pKs.get(i)
+        if mv < 1 {
+            mv = 1
+        }
+        if nv < 1 {
+            nv = 1
+        }
+        if kv < 1 {
+            kv = 1
+        }
+        if ok == 3 || ok == 4 {
+            anyMatmul = true
+            let _c1 = addSpvConstGpu(mv, edit consts)
+            let _c2 = addSpvConstGpu(nv, edit consts)
+            let _c3 = addSpvConstGpu(kv, edit consts)
+        } else {
+            let _c4 = addSpvConstGpu(mv * nv, edit consts)
+        }
+        if ok == 4 {
+            anyBias = true
+        }
+        i = i + 1
+    }
+    let _h0 = out.addLine("; SPIR-V\n; Version: 1.5\n; Generator: mulkc stage2 (MLIR linalg -> Workgroup Tiled SPIR-V via MulkIR)\n; Bound: 256\n; Schema: 0\n              OpCapability Shader\n              OpMemoryModel Logical GLSL450")
+    i = 0
+    while i < pNames.len() {
+        let ok = pOps.get(i)
+        let ntb = pNames.get(i)
+        let _e0 = out.add("              OpEntryPoint GLCompute ")
+        if i == 0 {
+            let _ei = out.add("%main")
+        } else {
+            let _ei1 = out.add("%fn_")
+            let _ei2 = out.addInt(i)
+        }
+        let _e1 = out.add(" \"")
+        let _e2 = out.add(ntb.asStr())
+        let _e3 = out.add("\" %gl_GlobalInvocationID %buf_a %buf_b %buf_out")
+        if ok == 3 || ok == 4 {
+            let _e4 = out.add(" %gl_LocalInvocationID %wg_a %wg_b")
+        }
+        if ok == 4 {
+            let _e5 = out.add(" %buf_bias")
+        }
+        let _e6 = out.addByte(10)
+        i = i + 1
+    }
+    i = 0
+    while i < pOps.len() {
+        let ok = pOps.get(i)
+        let _x0 = out.add("              OpExecutionMode ")
+        if i == 0 {
+            let _xi = out.add("%main")
+        } else {
+            let _xi1 = out.add("%fn_")
+            let _xi2 = out.addInt(i)
+        }
+        if ok == 3 || ok == 4 {
+            let _x1 = out.addLine(" LocalSize 16 16 1")
+        } else {
+            let _x2 = out.addLine(" LocalSize 64 1 1")
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < pNames.len() {
+        let ntb = pNames.get(i)
+        let _n0 = out.add("              OpName ")
+        if i == 0 {
+            let _ni = out.add("%main")
+        } else {
+            let _ni1 = out.add("%fn_")
+            let _ni2 = out.addInt(i)
+        }
+        let _n1 = out.add(" \"")
+        let _n2 = out.add(ntb.asStr())
+        let _n3 = out.addLine("\"")
+        i = i + 1
+    }
+    let _dc = out.addLine("              OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId\n              OpDecorate %gl_LocalInvocationID BuiltIn LocalInvocationId\n              OpDecorate %r_arr_f32 ArrayStride 4\n              OpMemberDecorate %ssbo 0 Offset 0\n              OpDecorate %ssbo Block\n              OpDecorate %buf_a DescriptorSet 0\n              OpDecorate %buf_a Binding 0\n              OpDecorate %buf_b DescriptorSet 0\n              OpDecorate %buf_b Binding 1\n              OpDecorate %buf_out DescriptorSet 0\n              OpDecorate %buf_out Binding 2")
+    if anyBias {
+        let _db = out.addLine("              OpDecorate %buf_bias DescriptorSet 0\n              OpDecorate %buf_bias Binding 3")
+    }
+    let _tp = out.addLine("%void       = OpTypeVoid\n%fn_t       = OpTypeFunction %void\n%u32        = OpTypeInt 32 0\n%f32        = OpTypeFloat 32\n%bool       = OpTypeBool\n%v3u32      = OpTypeVector %u32 3\n%ptr_in_v3  = OpTypePointer Input %v3u32\n%r_arr_f32  = OpTypeRuntimeArray %f32\n%ssbo       = OpTypeStruct %r_arr_f32\n%ptr_ssbo   = OpTypePointer StorageBuffer %ssbo\n%ptr_f32    = OpTypePointer StorageBuffer %f32\n%ptr_fn_f32 = OpTypePointer Function %f32\n%ptr_fn_u32 = OpTypePointer Function %u32\n%u32_0      = OpConstant %u32 0\n%u32_1      = OpConstant %u32 1\n%u32_2      = OpConstant %u32 2\n%u32_16     = OpConstant %u32 16\n%u32_256    = OpConstant %u32 256\n%u32_264    = OpConstant %u32 264\n%f32_0      = OpConstant %f32 0.0")
+    i = 0
+    while i < consts.len() {
+        let kv = consts.get(i)
+        let _k1 = out.add("%u32_k_")
+        let _k2 = out.addInt(kv)
+        let _k3 = out.add(" = OpConstant %u32 ")
+        let _k4 = out.addInt(kv)
+        let _k5 = out.addByte(10)
+        i = i + 1
+    }
+    if anyMatmul {
+        let _wg = out.addLine("%wg_arr     = OpTypeArray %f32 %u32_256\n%ptr_wg_arr = OpTypePointer Workgroup %wg_arr\n%ptr_wg_f32 = OpTypePointer Workgroup %f32\n%wg_a       = OpVariable %ptr_wg_arr Workgroup\n%wg_b       = OpVariable %ptr_wg_arr Workgroup")
+    }
+    let _vars = out.addLine("%gl_GlobalInvocationID = OpVariable %ptr_in_v3 Input\n%gl_LocalInvocationID  = OpVariable %ptr_in_v3 Input\n%buf_a      = OpVariable %ptr_ssbo StorageBuffer\n%buf_b      = OpVariable %ptr_ssbo StorageBuffer\n%buf_out    = OpVariable %ptr_ssbo StorageBuffer")
+    if anyBias {
+        let _bv = out.addLine("%buf_bias   = OpVariable %ptr_ssbo StorageBuffer")
+    }
+    i = 0
+    while i < pNames.len() {
+        var fidTb = Text.new()
+        if i == 0 {
+            let _f0 = fidTb.add("%main")
+        } else {
+            let _f1 = fidTb.add("%fn_")
+            let _f2 = fidTb.addInt(i)
+        }
+        var pfxTb = Text.new()
+        let _p1 = pfxTb.add("k")
+        let _p2 = pfxTb.addInt(i)
+        let ntb = pNames.get(i)
+        let etb = pElems.get(i)
+        let ok = pOps.get(i)
+        if ok == 3 || ok == 4 {
+            let _mm = emitSpirvTiledMatmulGpu(fidTb.asStr(), pfxTb.asStr(), ntb.asStr(), ok, pMs.get(i), pNs.get(i), pKs.get(i), etb.asStr(), edit out)
+        } else {
+            let _el = emitSpirvElemwiseGpu(fidTb.asStr(), pfxTb.asStr(), ntb.asStr(), ok, pMs.get(i), pNs.get(i), edit out)
+        }
+        fidTb.free()
+        pfxTb.free()
+        i = i + 1
+    }
+    consts.free()
+    i = 0
+    while i < pNames.len() {
+        let tn = pNames.get(i)
+        tn.free()
+        let te = pElems.get(i)
+        te.free()
+        i = i + 1
+    }
+    pNames.free()
+    pOps.free()
+    pMs.free()
+    pNs.free()
+    pKs.free()
+    pElems.free()
+    return 0
+}

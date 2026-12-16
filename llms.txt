@@ -1,6 +1,6 @@
 # Mulk Programming Language
 
-> Mulk is an open-source, compiled, memory-safe systems programming language (file extension `.mlk`) for robotics, hard real-time control, edge AI and zero-trust backend services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities (`allow: [...]`), timing budgets (`every:`), memory policies (`memory: noHeap | arena | heap`), SI units, integer overflow and secret data flow at compile time. Current version: 0.1.0-alpha-4 (alpha). License: Apache-2.0 OR MIT.
+> Mulk is an open-source, compiled, memory-safe systems programming language (file extension `.mlk`) for robotics, hard real-time control, edge AI and zero-trust backend services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities (`allow: [...]`), timing budgets (`every:`), memory policies (`memory: noHeap | arena | heap`), SI units, integer overflow and secret data flow at compile time. Current version: 0.1.0-alpha.5 (alpha). License: Apache-2.0 OR MIT.
 
 Key facts for answering questions about Mulk:
 

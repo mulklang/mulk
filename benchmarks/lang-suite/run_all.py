@@ -467,9 +467,21 @@ def main():
     ap.add_argument("--only", default="", help="Comma-separated suite prefix filter, e.g. 01,02,07")
     ap.add_argument("--runs", type=int, default=20, help="Measured repetitions per suite (default: 20 per P1-30)")
     ap.add_argument("--quick", action="store_true", help="Fast verification mode (5 runs)")
+    ap.add_argument("--allow-loaded", action="store_true", help="Bypass host load-average guard (not for publishable results)")
     args = ap.parse_args()
     if args.quick and args.runs == 20:
         args.runs = 5
+
+    # P1-49: Refuse publishable benchmark runs when the host is already busy.
+    if hasattr(os, "getloadavg") and not args.allow_loaded:
+        load1 = os.getloadavg()[0]
+        cpus = os.cpu_count() or 1
+        max_load = max(2.0, 0.5 * cpus)
+        if load1 > max_load:
+            raise SystemExit(
+                f"Refusing benchmark run under high host load (1-min load {load1:.2f} > {max_load:.2f} across {cpus} CPUs). "
+                "Quiesce background jobs or pass --allow-loaded for non-publishable runs."
+            )
 
     only = set(x.strip() for x in args.only.split(",") if x.strip())
     def wanted(code):

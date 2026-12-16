@@ -1,0 +1,16 @@
+[package]
+name = "request_intelligence_system"
+version = "0.1.0"
+edition = "2027"
+entry = "src/main.mlk"
+
+[security]
+allowBuildScripts = false
+requireSignedPackages = true
+emitSbom = "cyclonedx"
+
+[realtime]
+strictWcet = false
+forbidHeapAlloc = false
+
+[dependencies]

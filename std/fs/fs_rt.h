@@ -182,6 +182,40 @@ MULK_FS_UNUSED static inline int64_t mulk_fs_append_str(const char* path, const 
     return mulk_fs_write_mode(path, content, "ab");
 }
 
+MULK_FS_UNUSED static inline int64_t mulk_fs_write_hex_bytes(const char* path, const char* hex) {
+    if (!path || !*path || !hex) return -1;
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t written = 0u;
+    uint8_t buf[1024];
+    size_t bi = 0u;
+    for (const char* p = hex; p[0] && p[1]; p += 2) {
+        char c0 = p[0], c1 = p[1];
+        int hi = (c0 >= '0' && c0 <= '9') ? (c0 - '0')
+               : (c0 >= 'a' && c0 <= 'f') ? (c0 - 'a' + 10)
+               : (c0 >= 'A' && c0 <= 'F') ? (c0 - 'A' + 10) : -1;
+        int lo = (c1 >= '0' && c1 <= '9') ? (c1 - '0')
+               : (c1 >= 'a' && c1 <= 'f') ? (c1 - 'a' + 10)
+               : (c1 >= 'A' && c1 <= 'F') ? (c1 - 'A' + 10) : -1;
+        if (hi < 0 || lo < 0) {
+            fclose(f);
+            return -1;
+        }
+        buf[bi++] = (uint8_t)((hi << 4) | lo);
+        if (bi == sizeof(buf)) {
+            if (fwrite(buf, 1u, bi, f) != bi) { fclose(f); return -1; }
+            written += bi;
+            bi = 0u;
+        }
+    }
+    if (bi > 0u) {
+        if (fwrite(buf, 1u, bi, f) != bi) { fclose(f); return -1; }
+        written += bi;
+    }
+    fclose(f);
+    return (int64_t)written;
+}
+
 MULK_FS_UNUSED static inline bool mulk_fs_delete(const char* path) {
     if (!path || !*path) return false;
     return remove(path) == 0;

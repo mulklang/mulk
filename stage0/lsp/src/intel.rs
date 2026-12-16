@@ -523,9 +523,12 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             if base_ty == "Bytes" {
                 for (meth, sig, doc_s, ins) in [
                     ("addByte", "addByte(b: i64)", "Append byte `0..255` (traps out of range)", "addByte(${1:0})"),
+                    ("addStr", "addStr(s: str)", "Append raw UTF-8 string bytes to `Bytes`", "addStr(${1:s})"),
                     ("get", "get(idx: i64) -> i64", "Read byte at bounds-checked index", "get(${1:0})"),
+                    ("set", "set(idx: i64, b: i64)", "Write byte `0..255` at bounds-checked index", "set(${1:0}, ${2:0})"),
                     ("len", "len() -> i64", "Byte count", "len()"),
                     ("isEmpty", "isEmpty() -> bool", "True if empty", "isEmpty()"),
+                    ("free", "free()", "Release owned `Bytes` buffer cleanly", "free()"),
                 ] {
                     push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
                 }
@@ -646,6 +649,26 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("limit", "limit(between: lo, and: hi)", "Clamp numeric or SI value inclusively between physical bounds"),
         ] {
             push_comp_json(&mut items, meth, 2, sig, doc_s, None, false);
+        }
+        if trimmed.contains("check(")
+            || trimmed.contains("parse(")
+            || trimmed.contains("tryParse(")
+            || trimmed.contains(".from(")
+            || trimmed.contains("dbAutoMigrate(")
+            || trimmed.contains("dbInsertRecord(")
+            || trimmed.contains("muidNewFor(")
+            || trimmed.contains("toOpenApiSchema(")
+            || trimmed.contains("toJsonSchema(")
+        {
+            for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
+                if let Item::Record(r) = item {
+                    let kind_lbl = if r.is_table { "ORM Table Record" } else { "Mulk Schema Record" };
+                    push_comp_json(&mut items, &r.name, 22, kind_lbl, "Record type in workspace/imports", None, false);
+                }
+            }
+            if !items.is_empty() {
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
         }
         if trimmed.ends_with('.') || trimmed.ends_with(": .") || trimmed.ends_with(", .") || trimmed.ends_with("[.") {
             for sym in [
@@ -1014,9 +1037,20 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "setFifoPriority", kind: 3, detail: "setFifoPriority(prio: i64) -> i64", doc: "Enable RT scheduling (`SCHED_FIFO` Linux, Mach time-constraint macOS, `std.robot.realtime`).", insert: Some("setFifoPriority(${1:80})"), is_snippet: true },
         CompItem { label: "pinCpu", kind: 3, detail: "pinCpu(cpu: i64) -> i64", doc: "Pin thread to physical core (`sched_setaffinity` Linux, `-ENOTSUP` Apple Silicon).", insert: Some("pinCpu(${1:0})"), is_snippet: true },
         CompItem { label: "sha3Digest256Hex", kind: 3, detail: "sha3Digest256Hex(msg: str) -> str", doc: "Constant-time zero-heap NIST FIPS 202 SHA3-256 hex digest (`std.crypto.pq`).", insert: Some("sha3Digest256Hex(${1:msg})"), is_snippet: true },
+        CompItem { label: "mlkem768KeyGen", kind: 3, detail: "mlkem768KeyGen() -> MlKem768KeyPair throws(str)", doc: "Generate OS-CSPRNG NIST FIPS 203 ML-KEM-768 keypair (`std.crypto.pq`).", insert: Some("mlkem768KeyGen()"), is_snippet: true },
+        CompItem { label: "mlkem768Encaps", kind: 3, detail: "mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation throws(str)", doc: "Encapsulate shared secret using OS CSPRNG under FIPS 203 ML-KEM-768 (`std.crypto.pq`).", insert: Some("mlkem768Encaps(${1:pk})"), is_snippet: true },
+        CompItem { label: "mlkem768Decaps", kind: 3, detail: "mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Bytes throws(str)", doc: "Implicit-rejection FIPS 203 ML-KEM-768 decapsulation (`std.crypto.pq`).", insert: Some("mlkem768Decaps(${1:sk}, ${2:ct})"), is_snippet: true },
+        CompItem { label: "mldsa65KeyGen", kind: 3, detail: "mldsa65KeyGen() -> MlDsa65KeyPair throws(str)", doc: "Generate OS-CSPRNG NIST FIPS 204 ML-DSA-65 signing keypair (`std.crypto.pq`).", insert: Some("mldsa65KeyGen()"), is_snippet: true },
+        CompItem { label: "mldsa65Sign", kind: 3, detail: "mldsa65Sign(read secret secretKey: Bytes, read msg: Bytes) -> Bytes throws(str)", doc: "Sign arbitrary message bytes under branchless FIPS 204 ML-DSA-65 (`std.crypto.pq`).", insert: Some("mldsa65Sign(${1:sk}, ${2:msgBytes})"), is_snippet: true },
+        CompItem { label: "mldsa65Verify", kind: 3, detail: "mldsa65Verify(read publicKey: Bytes, read msg: Bytes, read sig: Bytes) -> bool", doc: "Verify NIST FIPS 204 ML-DSA-65 signature (`std.crypto.pq`).", insert: Some("mldsa65Verify(${1:pk}, ${2:msgBytes}, ${3:sig})"), is_snippet: true },
+        CompItem { label: "pqBytesCtEq", kind: 3, detail: "pqBytesCtEq(read secret a: Bytes, read secret b: Bytes) -> bool", doc: "Constant-time length-checked comparison (`false` on empty buffers; `std.crypto.pq`).", insert: Some("pqBytesCtEq(${1:a}, ${2:b})"), is_snippet: true },
         CompItem { label: "mlkem768SelfTest", kind: 3, detail: "mlkem768SelfTest() -> bool", doc: "Run NIST FIPS 203 ML-KEM-768 KeyGen/Encaps/Decaps + implicit-rejection KAT (`std.crypto.pq`).", insert: None, is_snippet: false },
         CompItem { label: "mldsa65SelfTest", kind: 3, detail: "mldsa65SelfTest() -> bool", doc: "Run branchless NIST FIPS 204 ML-DSA-65 signature + tamper-rejection test (`std.crypto.pq`).", insert: None, is_snippet: false },
-        CompItem { label: "mldsa65SignVerify", kind: 3, detail: "mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool", doc: "Sign and verify message under NIST FIPS 204 ML-DSA-65 (`std.crypto.pq`).", insert: None, is_snippet: false },
+        CompItem { label: "mldsa65SignVerify", kind: 3, detail: "mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool", doc: "Test-only deterministic FIPS 204 ML-DSA-65 helper (`std.crypto.pq`).", insert: None, is_snippet: false },
+        CompItem { label: "toKelvin", kind: 3, detail: "toKelvin(t: TempC | TempF) -> Kelvin", doc: "Convert affine temperature point (`degC`/`degF`) to linear `Kelvin` scale (`[E0311]`).", insert: Some("toKelvin(${1:temp})"), is_snippet: true },
+        CompItem { label: "toCelsius", kind: 3, detail: "toCelsius(t: TempC | TempF) -> f64", doc: "Extract Celsius scalar value cleanly from affine temperature (`[E0311]`).", insert: Some("toCelsius(${1:temp})"), is_snippet: true },
+        CompItem { label: "tensorZeros", kind: 3, detail: "tensorZeros([R, C]) -> Tensor<[R, C], f16>", doc: "Create zero-filled compile-time shape-verified tensor.", insert: Some("tensorZeros([${1:2}, ${2:2}])"), is_snippet: true },
+        CompItem { label: "tensorOnes", kind: 3, detail: "tensorOnes([R, C]) -> Tensor<[R, C], f16>", doc: "Create ones-filled compile-time shape-verified tensor.", insert: Some("tensorOnes([${1:2}, ${2:2}])"), is_snippet: true },
         CompItem { label: "assertEq", kind: 3, detail: "assertEq(actual, expected)", doc: "Assert equality inside native `test` blocks or tasks.", insert: Some("assertEq(${1:actual}, ${2:expected})"), is_snippet: true },
         CompItem { label: "test (Unit Test)", kind: 15, detail: "test block template", doc: "Declare a native unit test executed by `mulk test`.", insert: Some("test \"${1:test name}\" allow: [] {\n    assertEq(${2:1}, ${3:1})\n}"), is_snippet: true },
         CompItem { label: "task (Zero-Heap)", kind: 15, detail: "task template", doc: "Declare an entrypoint or periodic hard real-time task.", insert: Some("task ${1:main}\n    memory: noHeap\n    allow: [${2:console}]\n{\n    $0\n}"), is_snippet: true },
@@ -1370,7 +1404,9 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "rtTicks" | "rtP99JitterNs" | "rtElapsedNs" | "rtOverruns" | "rtLastJitterNs" => Some("**Hard Real-Time Scheduler Telemetry**\n\nZero-heap instrumentation inside `every:` periodic tasks returning monotonic tick counts (`rtTicks`), live p99 wakeup jitter (`rtP99JitterNs`), elapsed ns (`rtElapsedNs`), overrun count (`rtOverruns`), and last tick jitter (`rtLastJitterNs`)."),
         "withinOk" | "raceWinner" | "raceCancelled" | "superviseRestarts" => Some("**Structured Concurrency Telemetry**\n\nInspect enclosing deadline status (`withinOk`), `race` winner index / cancellation flag (`raceWinner`, `raceCancelled`), and `supervise` restart count (`superviseRestarts`)."),
         "lockMemory" | "unlockMemory" | "setFifoPriority" | "pinCpu" => Some("**`std.robot.realtime` Deterministic OS Controls**\n\nReturns `0` on success or negative `-errno` (`-ENOTSUP = -45` on macOS for memory locking / Apple Silicon CPU pinning; `THREAD_TIME_CONSTRAINT_POLICY` active on macOS `setFifoPriority`)."),
-        "sha3Digest256Hex" | "fips202SelfTest" | "mlkem768SelfTest" | "mlkem768DeriveShared" | "mldsa65SelfTest" | "mldsa65SignVerify" | "mldsa65SignDigest" => Some("**`std.crypto.pq` Post-Quantum Cryptography (Zero-Heap)**\n\nConstant-time ISO C17 (`-DMULK_NO_HEAP`) implementations of NIST FIPS 202 (SHA3/SHAKE), FIPS 203 `ML-KEM-768`, and branchless FIPS 204 `ML-DSA-65`."),
+        "sha3Digest256Hex" | "fips202SelfTest" | "mlkem768SelfTest" | "mlkem768DeriveShared" | "mldsa65SelfTest" | "mldsa65SignVerify" | "mldsa65SignDigest" | "mlkem768KeyGen" | "mlkem768Encaps" | "mlkem768Decaps" | "mldsa65KeyGen" | "mldsa65Sign" | "mldsa65Verify" | "pqBytesCtEq" | "MlKem768KeyPair" | "MlKem768Encapsulation" | "MlDsa65KeyPair" => Some("**`std.crypto.pq` Post-Quantum Cryptography (`P1-44` / `P1-45`)**\n\nConstant-time zero-heap ISO C17 (`-DMULK_NO_HEAP`) NIST FIPS 202 (SHA3/SHAKE), FIPS 203 `ML-KEM-768`, and branchless FIPS 204 `ML-DSA-65`, including OS-CSPRNG `Bytes`-based APIs with `throws(str)` and `secret` tainting."),
+        "toKelvin" | "toCelsius" => Some("**Affine Temperature Conversions (`RFC 0002`, `[E0311]`)**\n\n`toKelvin(t)` converts `TempC`/`TempF` to `Kelvin`; `toCelsius(t)` extracts Celsius scalar `f64`."),
+        "Bytes" => Some("**`Bytes` Mutable Zero-GC Byte Buffer**\n\nSupports `.addByte(0..255)`, `.addStr(s)`, `.get(i)`, `.set(i, b)`, `.len()`, and HKDF-SHA256 `encrypt(..., using: Bytes)` / `std.crypto.pq` keys."),
         _ => None,
     }
 }
@@ -1765,6 +1801,66 @@ pub fn handle_code_actions(doc: &DocState) -> String {
                     break;
                 }
             }
+        } else if d.severity == Severity::Error && d.code == "E0510" {
+            let diag_line0 = d.span.line.saturating_sub(1);
+            if let Some(line) = lines.get(diag_line0) {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                actions.push(format!(
+                    "{{\"title\":\"Quick Fix: Audit non-secret summary with `declassify(..., \\\"reason\\\")`\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}// Audited boundary\\n{}let safe_val = declassify(secret_expr, \\\"audited summary\\\")\"}}]}}}}}}",
+                    json_escape(&doc.uri),
+                    diag_line0,
+                    diag_line0,
+                    line.len(),
+                    json_escape(&indent),
+                    json_escape(&indent)
+                ));
+            }
+        } else if d.severity == Severity::Error && d.code == "E0402" {
+            let diag_line0 = d.span.line.saturating_sub(1);
+            if let Some(line) = lines.get(diag_line0) {
+                if let Some(wpos) = line.find("while ") {
+                    let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                    actions.push(format!(
+                        "{{\"title\":\"Quick Fix: Replace unbounded `while` with bounded `for _i in 0..<1000` (WCET safe)\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"for _i in 0..<1000 {{\"}}]}}}}}}",
+                        json_escape(&doc.uri),
+                        diag_line0,
+                        indent.len().min(wpos),
+                        diag_line0,
+                        line.len()
+                    ));
+                }
+            }
+        } else if d.severity == Severity::Error && d.code == "E0314" {
+            let diag_line0 = d.span.line.saturating_sub(1);
+            if let Some(line) = lines.get(diag_line0) {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                actions.push(format!(
+                    "{{\"title\":\"Quick Fix: Add exhaustive wildcard fallback arm `_ => {{}}`\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\\n{}    _ => {{}}\"}}]}}}}}}",
+                    json_escape(&doc.uri),
+                    diag_line0,
+                    line.len(),
+                    diag_line0,
+                    line.len(),
+                    json_escape(line),
+                    json_escape(&indent)
+                ));
+            }
+        } else if d.severity == Severity::Error && d.code == "E0311" {
+            let diag_line0 = d.span.line.saturating_sub(1);
+            if let Some(line) = lines.get(diag_line0) {
+                if let Some(c0) = line.find('=') {
+                    let after = &line[c0 + 1..].trim();
+                    actions.push(format!(
+                        "{{\"title\":\"Quick Fix: Convert temperature cleanly via `toKelvin(...)`\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\" toKelvin({})\"}}]}}}}}}",
+                        json_escape(&doc.uri),
+                        diag_line0,
+                        c0 + 1,
+                        diag_line0,
+                        line.len(),
+                        json_escape(after)
+                    ));
+                }
+            }
         }
     }
     format!("[{}]", actions.join(","))
@@ -1935,6 +2031,15 @@ fn builtin_signature(fn_name: &str) -> Option<(&'static str, Vec<&'static str>, 
         "setFifoPriority" => Some(("setFifoPriority(prio: i64) -> i64", vec!["prio: i64"], "Enable OS RT scheduler (Linux SCHED_FIFO; macOS THREAD_TIME_CONSTRAINT_POLICY).")),
         "pinCpu" => Some(("pinCpu(cpu: i64) -> i64", vec!["cpu: i64"], "Pin thread to CPU core (Linux sched_setaffinity; -ENOTSUP on Apple Silicon).")),
         "sha3Digest256Hex" => Some(("sha3Digest256Hex(msg: str) -> str", vec!["msg: str"], "Constant-time NIST FIPS 202 SHA3-256 hex digest.")),
+        "mlkem768KeyGen" => Some(("mlkem768KeyGen() -> MlKem768KeyPair throws(str)", vec![], "Generate OS-CSPRNG FIPS 203 ML-KEM-768 keypair.")),
+        "mlkem768Encaps" => Some(("mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation throws(str)", vec!["read publicKey: Bytes"], "Encapsulate shared secret under FIPS 203 ML-KEM-768.")),
+        "mlkem768Decaps" => Some(("mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Bytes throws(str)", vec!["read secret secretKey: Bytes", "read ciphertext: Bytes"], "Decapsulate FIPS 203 ML-KEM-768 ciphertext with implicit rejection.")),
+        "mldsa65KeyGen" => Some(("mldsa65KeyGen() -> MlDsa65KeyPair throws(str)", vec![], "Generate OS-CSPRNG FIPS 204 ML-DSA-65 signing keypair.")),
+        "mldsa65Sign" => Some(("mldsa65Sign(read secret secretKey: Bytes, read msg: Bytes) -> Bytes throws(str)", vec!["read secret secretKey: Bytes", "read msg: Bytes"], "Sign bytes under branchless FIPS 204 ML-DSA-65.")),
+        "mldsa65Verify" => Some(("mldsa65Verify(read publicKey: Bytes, read msg: Bytes, read sig: Bytes) -> bool", vec!["read publicKey: Bytes", "read msg: Bytes", "read sig: Bytes"], "Verify FIPS 204 ML-DSA-65 signature.")),
+        "pqBytesCtEq" => Some(("pqBytesCtEq(read secret a: Bytes, read secret b: Bytes) -> bool", vec!["read secret a: Bytes", "read secret b: Bytes"], "Constant-time comparison (`false` on empty buffers).")),
+        "toKelvin" => Some(("toKelvin(t: TempC | TempF) -> Kelvin", vec!["t: TempC | TempF"], "Convert affine temperature point to linear Kelvin scale.")),
+        "toCelsius" => Some(("toCelsius(t: TempC | TempF) -> f64", vec!["t: TempC | TempF"], "Extract dimensionless Celsius scalar.")),
         "mlkem768DeriveShared" => Some(("mlkem768DeriveShared(secret keySeed: u64, msgSeed: u64) -> u64", vec!["secret keySeed: u64", "msgSeed: u64"], "Derive FIPS 203 ML-KEM-768 shared secret (0 on mismatch).")),
         "mldsa65SignVerify" => Some(("mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool", vec!["secret keySeed: u64", "msg: str"], "Sign and verify message under NIST FIPS 204 ML-DSA-65.")),
         "mldsa65SignDigest" => Some(("mldsa65SignDigest(secret keySeed: u64, msg: str) -> u64", vec!["secret keySeed: u64", "msg: str"], "Compute 64-bit digest of NIST FIPS 204 ML-DSA-65 signature.")),
@@ -2144,6 +2249,31 @@ pub fn handle_code_lens(doc: &DocState) -> String {
                     ));
                     lenses.push(format!(
                         "{{\"range\":{},\"command\":{{\"title\":\"Profile\",\"command\":\"mulk.profileFile\"}}}}",
+                        r
+                    ));
+                    lenses.push(format!(
+                        "{{\"range\":{},\"command\":{{\"title\":\"Play WASI\",\"command\":\"mulk.playWasi\"}}}}",
+                        r
+                    ));
+                    lenses.push(format!(
+                        "{{\"range\":{},\"command\":{{\"title\":\"Bench\",\"command\":\"mulk.benchFile\"}}}}",
+                        r
+                    ));
+                }
+                if t.every.is_some() {
+                    lenses.push(format!(
+                        "{{\"range\":{},\"command\":{{\"title\":\"Simulate\",\"command\":\"mulk.simFile\"}}}}",
+                        r
+                    ));
+                }
+            }
+            Item::Func(f) => {
+                let uses_tensor = f.params.iter().any(|p| p.ty.name == "Tensor")
+                    || f.return_type.as_ref().is_some_and(|t| t.name == "Tensor");
+                if uses_tensor {
+                    let r = span_to_range_json(f.span);
+                    lenses.push(format!(
+                        "{{\"range\":{},\"command\":{{\"title\":\"GPU Kernels\",\"command\":\"mulk.kernelInspect\"}}}}",
                         r
                     ));
                 }
@@ -2365,10 +2495,16 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
                         Some("i64".to_string())
                     }
                     "withinOk" | "raceCancelled" | "fips202SelfTest" | "mlkem768SelfTest"
-                    | "mldsa65SelfTest" | "mldsa65SignVerify" => {
+                    | "mldsa65SelfTest" | "mldsa65SignVerify" | "mldsa65Verify" | "pqBytesCtEq" => {
                         Some("bool".to_string())
                     }
-                    "sha3Digest256Hex" => Some("str".to_string()),
+                    "mlkem768KeyGen" => Some("MlKem768KeyPair".to_string()),
+                    "mlkem768Encaps" => Some("MlKem768Encapsulation".to_string()),
+                    "mldsa65KeyGen" => Some("MlDsa65KeyPair".to_string()),
+                    "mlkem768Decaps" | "mldsa65Sign" => Some("Bytes".to_string()),
+                    "toKelvin" => Some("Kelvin".to_string()),
+                    "toCelsius" => Some("f64".to_string()),
+                    "sha3Digest256Hex" | "sha256Hex" | "hmacSha256Hex" | "chachaSealStr" => Some("str".to_string()),
                     "mlkem768DeriveShared" | "mldsa65SignDigest" => Some("u64".to_string()),
                     other => lookup_func_return_type(&doc.module, other).or_else(|| {
                         doc.imported
@@ -2627,6 +2763,7 @@ pub fn handle_semantic_tokens(doc: &DocState) -> String {
                         "Own" | "List" | "Map" | "Set" | "TextBuf" | "Bytes" | "Lock" | "ReadWrite"
                             | "Atomic" | "Option" | "Result" | "TempC" | "TempF" | "DeltaC" | "Kelvin"
                             | "Meters" | "Radians" | "NewtonMeters" | "Muid" | "Uuid" | "StaticArena" | "Channel"
+                            | "MlKem768KeyPair" | "MlKem768Encapsulation" | "MlDsa65KeyPair" | "Tensor"
                     )
                 {
                     raw.push((l0, c0, len, 1, 0));
@@ -2693,4 +2830,214 @@ pub fn handle_workspace_symbols(docs: &HashMap<String, DocState>, query: &str) -
         }
     }
     format!("[{}]", out.join(","))
+}
+
+fn collect_secret_vars(doc: &DocState) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for tok_line in doc.text.lines() {
+        let mut rest = tok_line;
+        while let Some(idx) = rest.find("secret ") {
+            let prev_ok = idx == 0
+                || rest[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+            let after = &rest[idx + "secret ".len()..];
+            if prev_ok {
+                let trimmed = after.trim_start();
+                let nm: String = trimmed
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                let after_nm = trimmed[nm.len()..].trim_start();
+                if !nm.is_empty()
+                    && (after_nm.starts_with(':') || after_nm.starts_with('='))
+                    && !secrets.contains(&nm)
+                {
+                    secrets.push(nm);
+                }
+            }
+            rest = after;
+        }
+    }
+    secrets
+}
+
+fn collect_enum_variants(doc: &DocState, enum_name: &str) -> Option<Vec<(String, usize)>> {
+    match enum_name {
+        "Option" => return Some(vec![("Some".to_string(), 1), ("None".to_string(), 0)]),
+        "Result" => return Some(vec![("Ok".to_string(), 1), ("Err".to_string(), 1)]),
+        _ => {}
+    }
+    let clean = strip_generic_base(enum_name);
+    for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
+        if let Item::Enum(e) = item {
+            if e.name == clean {
+                return Some(
+                    e.variants
+                        .iter()
+                        .map(|v| (v.name.clone(), v.fields.len()))
+                        .collect(),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn wrap_inline_prediction_json(insert_text: &str, line0: usize, char0: usize) -> String {
+    format!(
+        "{{\"items\":[{{\"insertText\":\"{}\",\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}]}}",
+        json_escape(insert_text),
+        line0,
+        char0,
+        line0,
+        char0
+    )
+}
+
+/// Predicts deterministic next-line or inline ghost-text completions from AST, types, and diagnostics.
+pub fn handle_inline_prediction(doc: &DocState, line0: usize, char0: usize) -> String {
+    let lines: Vec<&str> = doc.text.lines().collect();
+    let cur_line = lines.get(line0).copied().unwrap_or("");
+    let prefix: String = cur_line.chars().take(char0).collect();
+    let trimmed = prefix.trim_start();
+    let indent: String = prefix.chars().take_while(|c| c.is_whitespace()).collect();
+    let secrets = collect_secret_vars(doc);
+
+    // 1. Inside `encrypt(` -> predict operand + `using: <secretVar>`
+    if trimmed.ends_with("encrypt(") {
+        let key_nm = secrets.first().map(String::as_str).unwrap_or("deviceKey");
+        return wrap_inline_prediction_json(&format!("value, using: {})", key_nm), line0, char0);
+    }
+
+    // 2. Inside `check(` / `parse(` / `tryParse(` -> predict declared record + `from: payload)`
+    if trimmed.ends_with("parse(") || trimmed.ends_with("tryParse(") || trimmed.ends_with("check(") {
+        if let Some(rec) = doc.module.items.iter().find_map(|i| match i {
+            Item::Record(r) => Some(r.name.as_str()),
+            _ => None,
+        }) {
+            return wrap_inline_prediction_json(&format!("{}, from: payload)", rec), line0, char0);
+        }
+    }
+
+    // 3. After `conn.` in a `@tenantScoped` module -> predict `.scoped(to: orgId).from(Table)`
+    if trimmed.ends_with("conn.") {
+        if let Some((table_nm, tenant_col)) = doc.module.items.iter().find_map(|i| match i {
+            Item::Record(r) if r.is_table => {
+                Some((r.name.as_str(), r.tenant_scope.as_deref().unwrap_or("")))
+            }
+            _ => None,
+        }) {
+            let pred = if !tenant_col.is_empty() {
+                format!("scoped(to: {}).from({})", tenant_col, table_nm)
+            } else {
+                format!("from({})", table_nm)
+            };
+            return wrap_inline_prediction_json(&pred, line0, char0);
+        }
+    }
+
+    // 4. Inside/after `match <expr> {` -> predict exhaustive enum arms from AST
+    let prev_nonempty = (0..line0)
+        .rev()
+        .find_map(|li| {
+            let t = lines.get(li)?.trim();
+            if t.is_empty() { None } else { Some((li, t)) }
+        });
+    if trimmed.is_empty() {
+        if let Some((_, prev_t)) = prev_nonempty {
+            if let Some(rest) = prev_t.strip_prefix("match ") {
+                if let Some(subj) = rest.strip_suffix('{') {
+                    let subj_nm = subj.trim();
+                    let ty_name = resolve_receiver_type(doc, subj_nm)
+                        .unwrap_or_else(|| "Option".to_string());
+                    if let Some(variants) = collect_enum_variants(doc, &ty_name) {
+                        let base_nm = strip_generic_base(&ty_name);
+                        let mut arm_lines = Vec::new();
+                        for (vname, arity) in variants {
+                            if arity == 0 {
+                                arm_lines.push(format!("{}.{} => {{ }}", base_nm, vname));
+                            } else {
+                                let binds: Vec<String> = (0..arity)
+                                    .map(|k| if arity == 1 { "v".to_string() } else { format!("v{}", k) })
+                                    .collect();
+                                arm_lines.push(format!(
+                                    "{}.{}({}) => {{ }}",
+                                    base_nm,
+                                    vname,
+                                    binds.join(", ")
+                                ));
+                            }
+                        }
+                        let joined = arm_lines.join(&format!("\n{}", indent));
+                        return wrap_inline_prediction_json(&joined, line0, char0);
+                    }
+                }
+            }
+
+            // 5. Right after `let x = Own.new(...)` / `Text.new()` / `List.new()` / `Bytes.new()` -> predict `always { x.free() }`
+            if (prev_t.starts_with("let ") || prev_t.starts_with("var "))
+                && (prev_t.contains("Own.new(")
+                    || prev_t.contains("Text.new(")
+                    || prev_t.contains("List.new(")
+                    || prev_t.contains("Map.new(")
+                    || prev_t.contains("Set.new(")
+                    || prev_t.contains("Bytes.new("))
+            {
+                let after_kw = prev_t
+                    .strip_prefix("let ")
+                    .or_else(|| prev_t.strip_prefix("var "))
+                    .unwrap_or("");
+                let var_nm: String = after_kw
+                    .trim_start()
+                    .strip_prefix("secret ")
+                    .unwrap_or(after_kw.trim_start())
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !var_nm.is_empty() {
+                    let pred = format!("always {{\n{}    {}.free()\n{}}}", indent, var_nm, indent);
+                    return wrap_inline_prediction_json(&pred, line0, char0);
+                }
+            }
+        }
+    }
+
+    // 6. Task header scaffold prediction (`task <name>` with no body yet)
+    if trimmed.starts_with("task ") && !trimmed.contains('{') && !trimmed.contains("allow:") {
+        let is_rt = trimmed.contains("loop") || trimmed.contains("rt") || trimmed.contains("ctrl");
+        let pred = if is_rt {
+            format!(
+                "\n{}    every: 500.us\n{}    memory: noHeap\n{}    allow: [canBus, console]\n{}{{\n{}    \n{}}}",
+                indent, indent, indent, indent, indent, indent
+            )
+        } else {
+            format!(
+                "\n{}    memory: noHeap\n{}    allow: [console]\n{}{{\n{}    \n{}}}",
+                indent, indent, indent, indent, indent
+            )
+        };
+        return wrap_inline_prediction_json(&pred, line0, char0);
+    }
+
+    // 7. Diagnostic-driven inline repair prediction near cursor
+    for d in &doc.diags {
+        let dl0 = d.span.line.saturating_sub(1);
+        if dl0.abs_diff(line0) <= 1 && d.severity == Severity::Error {
+            if d.code == "E0407" && trimmed.starts_with("import c \"") && !trimmed.contains("@wcet") {
+                return wrap_inline_prediction_json("@wcet(ns: 1000) ", line0, prefix.len() - trimmed.len());
+            }
+            if d.code == "E0510" && trimmed.ends_with("to ") {
+                let key_nm = secrets.first().map(String::as_str).unwrap_or("deviceKey");
+                return wrap_inline_prediction_json(
+                    &format!("console // wrap secret with encrypt(val, using: {})", key_nm),
+                    line0,
+                    char0,
+                );
+            }
+        }
+    }
+
+    "{\"items\":[]}".to_string()
 }

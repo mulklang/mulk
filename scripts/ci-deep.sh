@@ -131,11 +131,27 @@ test -f "$WORK/first_loop_rel.audit.json"
 "$MULK_BIN" verify "$WORK/first_loop_rel" --pub-key="$WORK/ci_signer.pub" >/dev/null
 "$MULK_BIN" audit examples/commerce_order_hub.mlk --diag=json >/dev/null
 
+# P0-28: non-C backends fail closed on unsupported hardware/crypto constructs (E0801),
+# while Tensor backends (MLIR/PTX/SPIR-V) + MulkIR + native object compile cleanly,
+# and scalar/WASI/LLVM backends run differential checks across examples/*.mlk.
 "$MULK_BIN" build examples/first_loop.mlk \
-  --emit-ir --emit-llvm --emit-mlir --emit-ptx --emit-spirv --emit-wasm --emit-native-obj \
+  --emit-ir --emit-mlir --emit-ptx --emit-spirv --emit-native-obj \
   -o "$WORK/multi_emit" >/dev/null
-for ext in mulkir ll mlir ptx spvasm wasm wat native.o; do
+for ext in mulkir mlir ptx spvasm native.o; do
   test -s "$WORK/multi_emit.$ext"
+done
+for rej_flag in --emit-llvm --emit-wasm --emit-standalone-elf; do
+  if "$MULK_BIN" build examples/first_loop.mlk "$rej_flag" -o "$WORK/reject_fl" >"$WORK/rej.log" 2>&1; then
+    echo "FAIL: first_loop unexpectedly succeeded under $rej_flag"
+    exit 1
+  fi
+  grep -q "E0801" "$WORK/rej.log"
+done
+"$MULK_BIN" build examples/hello.mlk \
+  --emit-ir --emit-llvm --emit-wasm --emit-native-obj --emit-standalone-elf \
+  -o "$WORK/hello_multi" >/dev/null
+for ext in mulkir ll wasm wat native.o elf; do
+  test -s "$WORK/hello_multi.$ext"
 done
 
 # P1-35: emitted SPIR-V must assemble and validate for SPIR-V 1.5 and Vulkan 1.2/1.3. CI sets
@@ -263,12 +279,12 @@ if [ "$RUN_PACKAGING" -eq 1 ]; then
   "$WORK/prefix/bin/mulk" version >/dev/null
   "$ROOT/scripts/uninstall.sh" --prefix "$WORK/prefix" --yes >/dev/null
 
-  "$ROOT/scripts/build-release-archive.sh" "0.1.0-alpha-4" "ci-host" "$WORK/dist" >/dev/null
-  test -s "$WORK/dist/mulk-0.1.0-alpha-4-ci-host.tar.gz"
-  test -s "$WORK/dist/mulk-0.1.0-alpha-4-ci-host.tar.gz.sha256"
+  "$ROOT/scripts/build-release-archive.sh" "0.1.0-alpha.5" "ci-host" "$WORK/dist" >/dev/null
+  test -s "$WORK/dist/mulk-0.1.0-alpha.5-ci-host.tar.gz"
+  test -s "$WORK/dist/mulk-0.1.0-alpha.5-ci-host.tar.gz.sha256"
 
   if [ "$(uname -s)" = "Linux" ] && command -v dpkg-deb >/dev/null 2>&1; then
-    "$ROOT/scripts/build-deb.sh" --skip-build --version=0.1.0-alpha-4 --out-dir="$WORK/deb" >/dev/null
+    "$ROOT/scripts/build-deb.sh" --skip-build --version=0.1.0-alpha.5 --out-dir="$WORK/deb" >/dev/null
     deb_files=("$WORK/deb/"*.deb)
     deb_pkg="${deb_files[0]}"
     test -s "$deb_pkg"

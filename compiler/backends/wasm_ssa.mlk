@@ -1,0 +1,1776 @@
+//! `compiler.backends.wasm_ssa` — Direct `MulkIR-SSA v0.3` WASI Preview 3 WAT and executable `.wasm` binary emitter (`Stage-2`).
+module compiler.backends.wasm_ssa
+
+import compiler.mulkir.{SsaCfgModule, appendSsaStr}
+import std.core.str.{strLen, strEq, strContains, parseF64}
+import c "std/core/io_rt.h"
+import hal.{ffi}
+
+/// Encodes non-negative integer `v` as unsigned LEB128 into `out`.
+func pushUlebWasm(v: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var x = v
+    if x < 0 {
+        x = 0
+    }
+    while true {
+        let b = x % 128
+        x = x / 128
+        if x != 0 {
+            let _a = out.addByte(b + 128)
+        } else {
+            let _a = out.addByte(b)
+            break
+        }
+    }
+    return 0
+}
+
+/// Encodes signed 64-bit integer `v` as signed LEB128 into `out`.
+func pushSlebI64Wasm(v: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var x = v
+    while true {
+        // Compute arithmetic mod/div matching two's-complement 7-bit chunking cleanly
+        var rem = x % 128
+        if rem < 0 {
+            rem = rem + 128
+        }
+        var b = rem
+        // Arithmetic shift right by 7
+        var nextX: i64 = 0
+        if x >= 0 {
+            nextX = x / 128
+        } else {
+            nextX = (x - rem) / 128
+        }
+        let signBit = (b / 64) % 2
+        if (nextX == 0 && signBit == 0) || (nextX == -1 && signBit != 0) {
+            let _a = out.addByte(b)
+            break
+        }
+        let _a = out.addByte(b + 128)
+        x = nextX
+    }
+    return 0
+}
+
+/// Appends little-endian 64-bit integer `bits` into `out`.
+func pushLe64BitsWasm(bits: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var x = bits
+    var bi: i64 = 0
+    while bi < 8 {
+        var b = x % 256
+        if b < 0 {
+            b = b + 256
+        }
+        let _a = out.addByte(b)
+        if x >= 0 {
+            x = x / 256
+        } else {
+            x = (x - b) / 256
+        }
+        bi = bi + 1
+    }
+    return 0
+}
+
+/// Appends length-prefixed ASCII string `s` to Wasm binary section buffer `out`.
+func pushWasmName(s: str, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    let _ul = pushUlebWasm(bs.len(), edit out)
+    var i: i64 = 0
+    while i < bs.len() {
+        let _b = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    bs.free()
+    return 0
+}
+
+/// Wraps `payload` as Wasm binary section `secId` into `out`.
+func pushWasmSection(secId: i64, read payload: Bytes, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    if payload.len() == 0 {
+        return 0
+    }
+    let _id = out.addByte(secId)
+    let _ln = pushUlebWasm(payload.len(), edit out)
+    var i: i64 = 0
+    while i < payload.len() {
+        let _b = out.addByte(payload.get(i))
+        i = i + 1
+    }
+    return 0
+}
+
+/// Returns `true` when all functions in `SsaCfgModule` `s` can lower cleanly to Stage-2 Wasm SSA.
+func ssaWasmEligibleStage2(read s: SsaCfgModule) -> bool
+    memory: heap
+    allow: []
+{
+    if s.fnName.len() == 0 {
+        return false
+    }
+    var fnNames: Set<str> = Set.new()
+    var fNm = Text.new()
+    var fi: i64 = 0
+    while fi < s.fnName.len() {
+        fNm.clear()
+        let _a = appendSsaStr(s, s.fnName.get(fi), edit fNm)
+        let _s = fnNames.add(fNm.asStr())
+        fi = fi + 1
+    }
+    var ok = true
+    var ci: i64 = 0
+    var calTb = Text.new()
+    while ci < s.inKind.len() && ok {
+        let ik = s.inKind.get(ci)
+        if ik == 8 {
+            calTb.clear()
+            let _a = appendSsaStr(s, s.inA.get(ci), edit calTb)
+            if !fnNames.has(calTb.asStr()) {
+                ok = false
+            }
+        }
+        if ik == 9 {
+            calTb.clear()
+            let _a = appendSsaStr(s, s.inC.get(ci), edit calTb)
+            if calTb.len() > 0 && !strEq(calTb.asStr(), "console") {
+                ok = false
+            }
+        }
+        ci = ci + 1
+    }
+    calTb.free()
+    fNm.free()
+    let _ff = fnNames.free()
+    return ok
+}
+
+/// Emits Wasm bytes for `$__mulk_alloc(sz: i32) -> i32` bump-allocator using global 1 (`$__mulk_heap_ptr`).
+func pushAllocFuncBodyWasm(edit codeSec: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var body = Bytes.new()
+    let _r0 = body.addByte(1)
+    let _r1 = body.addByte(3)
+    let _r2 = body.addByte(127)
+    let _r3 = body.addByte(32)
+    let _r4 = body.addByte(0)
+    let _r5 = body.addByte(65)
+    let _r6 = body.addByte(7)
+    let _r7 = body.addByte(106)
+    let _r8 = body.addByte(65)
+    let _r9 = body.addByte(120)
+    let _ra = body.addByte(113)
+    let _rb = body.addByte(33)
+    let _rc = body.addByte(1)
+    let _rd = body.addByte(35)
+    let _re = body.addByte(1)
+    let _rf = body.addByte(34)
+    let _rg = body.addByte(2)
+    let _rh = body.addByte(32)
+    let _ri = body.addByte(1)
+    let _rj = body.addByte(106)
+    let _rk = body.addByte(33)
+    let _rl = body.addByte(3)
+    let _rm = body.addByte(32)
+    let _rn = body.addByte(3)
+    let _ro = body.addByte(63)
+    let _rp = body.addByte(0)
+    let _rq = body.addByte(65)
+    let _rr = body.addByte(16)
+    let _rs = body.addByte(116)
+    let _rt = body.addByte(75)
+    let _ru = body.addByte(4)
+    let _rv = body.addByte(64)
+    let _rw = body.addByte(32)
+    let _rx = body.addByte(3)
+    let _ry = body.addByte(63)
+    let _rz = body.addByte(0)
+    let _s0 = body.addByte(65)
+    let _s1 = body.addByte(16)
+    let _s2 = body.addByte(116)
+    let _s3 = body.addByte(107)
+    let _s4 = body.addByte(65)
+    let _s5 = pushSlebI64Wasm(65535, edit body)
+    let _s6 = body.addByte(106)
+    let _s7 = body.addByte(65)
+    let _s8 = body.addByte(16)
+    let _s9 = body.addByte(118)
+    let _sa = body.addByte(64)
+    let _sb = body.addByte(0)
+    let _sc = body.addByte(26)
+    let _sd = body.addByte(11)
+    let _se = body.addByte(32)
+    let _sf = body.addByte(3)
+    let _sg = body.addByte(36)
+    let _sh = body.addByte(1)
+    let _si = body.addByte(32)
+    let _sj = body.addByte(2)
+    let _sk = body.addByte(11)
+    let _len = pushUlebWasm(body.len(), edit codeSec)
+    var i: i64 = 0
+    while i < body.len() {
+        let _b = codeSec.addByte(body.get(i))
+        i = i + 1
+    }
+    body.free()
+    return 0
+}
+
+/// Emits Wasm bytes for `$wasi_print_i64(val: i64)` (prints `[console] N\n`).
+func pushPrintI64BodyWasm(edit codeSec: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var b = Bytes.new()
+    // locals: 2 groups: (4 x i32), (1 x i64) -> locals: pos=1(i32), neg=2(i32), d=3(i32), len=4(i32), n=5(i64)
+    let _lc = b.addByte(2)
+    let _g1a = b.addByte(4)
+    let _g1b = b.addByte(127)
+    let _g2a = b.addByte(1)
+    let _g2b = b.addByte(126)
+    // pos = 16383; mem[16383] = 10 ('\n')
+    let _p1 = b.addByte(65)
+    let _p2 = pushSlebI64Wasm(16383, edit b)
+    let _p3 = b.addByte(34)
+    let _p4 = b.addByte(1)
+    let _p5 = b.addByte(65)
+    let _p6 = b.addByte(10)
+    let _p7 = b.addByte(58)
+    let _p8 = b.addByte(0)
+    let _p9 = b.addByte(0)
+    // n = param 0; if n < 0 { neg = 1; n = 0 - n }
+    let _n1 = b.addByte(32)
+    let _n2 = b.addByte(0)
+    let _n3 = b.addByte(34)
+    let _n4 = b.addByte(5)
+    let _n5 = b.addByte(66)
+    let _n6 = b.addByte(0)
+    let _n7 = b.addByte(83)
+    let _n8 = b.addByte(4)
+    let _n9 = b.addByte(64)
+    let _na = b.addByte(65)
+    let _nb = b.addByte(1)
+    let _nc = b.addByte(33)
+    let _nd = b.addByte(2)
+    let _ne = b.addByte(66)
+    let _nf = b.addByte(0)
+    let _ng = b.addByte(32)
+    let _nh = b.addByte(5)
+    let _ni = b.addByte(125)
+    let _nj = b.addByte(33)
+    let _nk = b.addByte(5)
+    let _nl = b.addByte(11)
+    // if (n == 0) { pos--; mem[pos] = 48 } else { loop { br_if ... } }
+    let _z1 = b.addByte(32)
+    let _z2 = b.addByte(5)
+    let _z3 = b.addByte(80)
+    let _z4 = b.addByte(4)
+    let _z5 = b.addByte(64)
+    let _z6 = b.addByte(32)
+    let _z7 = b.addByte(1)
+    let _z8 = b.addByte(65)
+    let _z9 = b.addByte(1)
+    let _za = b.addByte(107)
+    let _zb = b.addByte(34)
+    let _zc = b.addByte(1)
+    let _zd = b.addByte(65)
+    let _ze = b.addByte(48)
+    let _zf = b.addByte(58)
+    let _zg = b.addByte(0)
+    let _zh = b.addByte(0)
+    let _zi = b.addByte(5)
+    // block $done { loop $lp { br_if 1 (n == 0); d = wrap(n %u 10); n = n /u 10; pos--; mem[pos] = d + 48; br 0 } }
+    let _l0 = b.addByte(2)
+    let _l1 = b.addByte(64)
+    let _l2 = b.addByte(3)
+    let _l3 = b.addByte(64)
+    let _l4 = b.addByte(32)
+    let _l5 = b.addByte(5)
+    let _l6 = b.addByte(80)
+    let _l7 = b.addByte(13)
+    let _l8 = b.addByte(1)
+    let _l9 = b.addByte(32)
+    let _la = b.addByte(5)
+    let _lb = b.addByte(66)
+    let _lc2 = b.addByte(10)
+    let _ld = b.addByte(130)
+    let _le = b.addByte(167)
+    let _lf = b.addByte(33)
+    let _lg = b.addByte(3)
+    let _lh = b.addByte(32)
+    let _li = b.addByte(5)
+    let _lj = b.addByte(66)
+    let _lk = b.addByte(10)
+    let _ll = b.addByte(128)
+    let _lm = b.addByte(33)
+    let _ln = b.addByte(5)
+    let _lo = b.addByte(32)
+    let _lp = b.addByte(1)
+    let _lq = b.addByte(65)
+    let _lr = b.addByte(1)
+    let _ls = b.addByte(107)
+    let _lt = b.addByte(34)
+    let _lu = b.addByte(1)
+    let _lv = b.addByte(32)
+    let _lw = b.addByte(3)
+    let _lx = b.addByte(65)
+    let _ly = b.addByte(48)
+    let _lz = b.addByte(106)
+    let _m0 = b.addByte(58)
+    let _m1 = b.addByte(0)
+    let _m2 = b.addByte(0)
+    let _m3 = b.addByte(12)
+    let _m4 = b.addByte(0)
+    let _m5 = b.addByte(11)
+    let _m6 = b.addByte(11)
+    let _m7 = b.addByte(11)
+    // if neg { pos--; mem[pos] = 45 ('-') }
+    let _sg1 = b.addByte(32)
+    let _sg2 = b.addByte(2)
+    let _sg3 = b.addByte(4)
+    let _sg4 = b.addByte(64)
+    let _sg5 = b.addByte(32)
+    let _sg6 = b.addByte(1)
+    let _sg7 = b.addByte(65)
+    let _sg8 = b.addByte(1)
+    let _sg9 = b.addByte(107)
+    let _sga = b.addByte(34)
+    let _sgb = b.addByte(1)
+    let _sgc = b.addByte(65)
+    let _sgd = b.addByte(45)
+    let _sge = b.addByte(58)
+    let _sgf = b.addByte(0)
+    let _sgg = b.addByte(0)
+    let _sgh = b.addByte(11)
+    // Prepend "[console] " (10 bytes): iov[0]={160, 10}, iov[1]={pos, 16384-pos}; fd_write(1, 0, 2, 128)
+    // mem[0] = 160; mem[4] = 10; mem[8] = pos; mem[12] = 16384 - pos
+    let _v1 = b.addByte(65)
+    let _v2 = b.addByte(0)
+    let _v3 = b.addByte(65)
+    let _v4 = pushSlebI64Wasm(160, edit b)
+    let _v5 = b.addByte(54)
+    let _v6 = b.addByte(2)
+    let _v7 = b.addByte(0)
+    let _v8 = b.addByte(65)
+    let _v9 = b.addByte(4)
+    let _va = b.addByte(65)
+    let _vb = b.addByte(10)
+    let _vc = b.addByte(54)
+    let _vd = b.addByte(2)
+    let _ve = b.addByte(0)
+    let _vf = b.addByte(65)
+    let _vg = b.addByte(8)
+    let _vh = b.addByte(32)
+    let _vi = b.addByte(1)
+    let _vj = b.addByte(54)
+    let _vk = b.addByte(2)
+    let _vl = b.addByte(0)
+    let _vm = b.addByte(65)
+    let _vn = b.addByte(12)
+    let _vo = b.addByte(65)
+    let _vp = pushSlebI64Wasm(16384, edit b)
+    let _vq = b.addByte(32)
+    let _vr = b.addByte(1)
+    let _vs = b.addByte(107)
+    let _vt = b.addByte(54)
+    let _vu = b.addByte(2)
+    let _vv = b.addByte(0)
+    // call 0 ($wasi_fd_write(1, 0, 2, 128)); drop; end
+    let _f1 = b.addByte(65)
+    let _f2 = b.addByte(1)
+    let _f3 = b.addByte(65)
+    let _f4 = b.addByte(0)
+    let _f5 = b.addByte(65)
+    let _f6 = b.addByte(2)
+    let _f7 = b.addByte(65)
+    let _f8 = pushSlebI64Wasm(128, edit b)
+    let _f9 = b.addByte(16)
+    let _fa = b.addByte(0)
+    let _fb = b.addByte(26)
+    let _fc = b.addByte(11)
+    let _len = pushUlebWasm(b.len(), edit codeSec)
+    var i: i64 = 0
+    while i < b.len() {
+        let _x = codeSec.addByte(b.get(i))
+        i = i + 1
+    }
+    b.free()
+    return 0
+}
+
+/// Emits Wasm bytes for `$wasi_print_bool(val: i64)` (prints `[console] true\n` or `[console] false\n`).
+func pushPrintBoolBodyWasm(edit codeSec: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var b = Bytes.new()
+    let _l0 = b.addByte(0)
+    let _1 = b.addByte(32)
+    let _2 = b.addByte(0)
+    let _3 = b.addByte(80)
+    let _4 = b.addByte(4)
+    let _5 = b.addByte(64)
+    // false at mem 79 len 16
+    let _a1 = b.addByte(65)
+    let _a2 = b.addByte(0)
+    let _a3 = b.addByte(65)
+    let _a4 = pushSlebI64Wasm(79, edit b)
+    let _a5 = b.addByte(54)
+    let _a6 = b.addByte(2)
+    let _a7 = b.addByte(0)
+    let _a8 = b.addByte(65)
+    let _a9 = b.addByte(4)
+    let _aa = b.addByte(65)
+    let _ab = b.addByte(16)
+    let _ac = b.addByte(54)
+    let _ad = b.addByte(2)
+    let _ae = b.addByte(0)
+    let _el = b.addByte(5)
+    // true at mem 64 len 15
+    let _t1 = b.addByte(65)
+    let _t2 = b.addByte(0)
+    let _t3 = b.addByte(65)
+    let _t4 = pushSlebI64Wasm(64, edit b)
+    let _t5 = b.addByte(54)
+    let _t6 = b.addByte(2)
+    let _t7 = b.addByte(0)
+    let _t8 = b.addByte(65)
+    let _t9 = b.addByte(4)
+    let _ta = b.addByte(65)
+    let _tb = b.addByte(15)
+    let _tc = b.addByte(54)
+    let _td = b.addByte(2)
+    let _te = b.addByte(0)
+    let _en = b.addByte(11)
+    let _f1 = b.addByte(65)
+    let _f2 = b.addByte(1)
+    let _f3 = b.addByte(65)
+    let _f4 = b.addByte(0)
+    let _f5 = b.addByte(65)
+    let _f6 = b.addByte(1)
+    let _f7 = b.addByte(65)
+    let _f8 = pushSlebI64Wasm(128, edit b)
+    let _f9 = b.addByte(16)
+    let _fa = b.addByte(0)
+    let _fb = b.addByte(26)
+    let _fc = b.addByte(11)
+    let _len = pushUlebWasm(b.len(), edit codeSec)
+    var i: i64 = 0
+    while i < b.len() {
+        let _x = codeSec.addByte(b.get(i))
+        i = i + 1
+    }
+    b.free()
+    return 0
+}
+
+/// Emits Wasm bytes for `$wasi_print_str(packed: i64)` (`(off << 32) | len` -> prints `[console] <str>\n`).
+func pushPrintStrBodyWasm(edit codeSec: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var b = Bytes.new()
+    let _l0 = b.addByte(0)
+    // iov[0]={160, 10}, iov[1]={wrap(val >> 32), wrap(val)}, iov[2]={170, 1}
+    let _1 = b.addByte(65)
+    let _2 = b.addByte(0)
+    let _3 = b.addByte(65)
+    let _4 = pushSlebI64Wasm(160, edit b)
+    let _5 = b.addByte(54)
+    let _6 = b.addByte(2)
+    let _7 = b.addByte(0)
+    let _8 = b.addByte(65)
+    let _9 = b.addByte(4)
+    let _a = b.addByte(65)
+    let _b = b.addByte(10)
+    let _c = b.addByte(54)
+    let _d = b.addByte(2)
+    let _e = b.addByte(0)
+    // iov[1].ptr = i32.wrap_i64(val >>u 32)
+    let _g1 = b.addByte(65)
+    let _g2 = b.addByte(8)
+    let _g3 = b.addByte(32)
+    let _g4 = b.addByte(0)
+    let _g5 = b.addByte(66)
+    let _g6 = b.addByte(32)
+    let _g7 = b.addByte(136)
+    let _g8 = b.addByte(167)
+    let _g9 = b.addByte(54)
+    let _ga = b.addByte(2)
+    let _gb = b.addByte(0)
+    // iov[1].len = i32.wrap_i64(val)
+    let _h1 = b.addByte(65)
+    let _h2 = b.addByte(12)
+    let _h3 = b.addByte(32)
+    let _h4 = b.addByte(0)
+    let _h5 = b.addByte(167)
+    let _h6 = b.addByte(54)
+    let _h7 = b.addByte(2)
+    let _h8 = b.addByte(0)
+    // iov[2] = {170, 1}
+    let _k1 = b.addByte(65)
+    let _k2 = b.addByte(16)
+    let _k3 = b.addByte(65)
+    let _k4 = pushSlebI64Wasm(170, edit b)
+    let _k5 = b.addByte(54)
+    let _k6 = b.addByte(2)
+    let _k7 = b.addByte(0)
+    let _k8 = b.addByte(65)
+    let _k9 = b.addByte(20)
+    let _ka = b.addByte(65)
+    let _kb = b.addByte(1)
+    let _kc = b.addByte(54)
+    let _kd = b.addByte(2)
+    let _ke = b.addByte(0)
+    // fd_write(1, 0, 3, 128); drop; end
+    let _f1 = b.addByte(65)
+    let _f2 = b.addByte(1)
+    let _f3 = b.addByte(65)
+    let _f4 = b.addByte(0)
+    let _f5 = b.addByte(65)
+    let _f6 = b.addByte(3)
+    let _f7 = b.addByte(65)
+    let _f8 = pushSlebI64Wasm(128, edit b)
+    let _f9 = b.addByte(16)
+    let _fa = b.addByte(0)
+    let _fb = b.addByte(26)
+    let _fc = b.addByte(11)
+    let _len = pushUlebWasm(b.len(), edit codeSec)
+    var i: i64 = 0
+    while i < b.len() {
+        let _x = codeSec.addByte(b.get(i))
+        i = i + 1
+    }
+    b.free()
+    return 0
+}
+
+/// Emits binary Wasm instruction for `MulkIR-SSA` opcode `ik` (`src/dst/a/b/c`) into `b`.
+func emitWasmBinInstrStage2(read s: SsaCfgModule, ins: i64, regBase: i64, slotBase: i64, tmpI64Base: i64, tmpI32Base: i64, read fnIdxMap: Map<str, i64>, read strPackedMap: Map<i64, i64>, edit b: Bytes) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let ik = s.inKind.get(ins)
+    let dst = s.inDst.get(ins)
+    let opA = s.inA.get(ins)
+    let opB = s.inB.get(ins)
+    let opC = s.inC.get(ins)
+    let tmpV = tmpI64Base + 1
+    let tmpTp = tmpI32Base
+    let tmpTb = tmpI32Base + 1
+    let tmpTc = tmpI32Base + 2
+    if ik == 1 {
+        var raw = Text.new()
+        let _a = appendSsaStr(s, opA, edit raw)
+        let bs = Bytes.new()
+        bs.addStr(raw.asStr())
+        var v: i64 = 0
+        var i: i64 = 0
+        while i < bs.len() {
+            let ch = bs.get(i)
+            if ch >= 48 && ch <= 57 {
+                v = v * 10 + (ch - 48)
+            }
+            i = i + 1
+        }
+        bs.free()
+        raw.free()
+        let _1 = b.addByte(66)
+        let _2 = pushSlebI64Wasm(v, edit b)
+        let _3 = b.addByte(33)
+        let _4 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 10 {
+        var raw = Text.new()
+        let _a = appendSsaStr(s, opA, edit raw)
+        let fv = parseF64(raw.asStr(), 0.0)
+        raw.free()
+        let bits = mulk_f64_to_bits(fv)
+        let _1 = b.addByte(68)
+        let _2 = pushLe64BitsWasm(bits, edit b)
+        let _3 = b.addByte(189)
+        let _4 = b.addByte(33)
+        let _5 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 2 {
+        let _1 = b.addByte(66)
+        if opA != 0 {
+            let _2 = pushSlebI64Wasm(1, edit b)
+        } else {
+            let _2 = pushSlebI64Wasm(0, edit b)
+        }
+        let _3 = b.addByte(33)
+        let _4 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 3 {
+        let pk = strPackedMap.getOr(opA, 0)
+        let _1 = b.addByte(66)
+        let _2 = pushSlebI64Wasm(pk, edit b)
+        let _3 = b.addByte(33)
+        let _4 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 4 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(slotBase + opA, edit b)
+        let _3 = b.addByte(33)
+        let _4 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 5 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(33)
+        let _4 = pushUlebWasm(slotBase + dst, edit b)
+        return 0
+    }
+    if ik == 6 {
+        let tySid = opB / 65536
+        let lhs = opB % 65536
+        var tyTb = Text.new()
+        let _at = appendSsaStr(s, tySid, edit tyTb)
+        let isF = strEq(tyTb.asStr(), "f64")
+        tyTb.free()
+        let _g1 = b.addByte(32)
+        let _g2 = pushUlebWasm(regBase + lhs, edit b)
+        if isF {
+            let _r1 = b.addByte(158)
+        }
+        let _g3 = b.addByte(32)
+        let _g4 = pushUlebWasm(regBase + opC, edit b)
+        if isF {
+            let _r2 = b.addByte(158)
+        }
+        if isF {
+            var fop: i64 = 160
+            if opA == 2 {
+                fop = 161
+            }
+            if opA == 3 {
+                fop = 162
+            }
+            if opA == 4 {
+                fop = 163
+            }
+            if opA == 6 {
+                fop = 97
+            }
+            if opA == 7 {
+                fop = 98
+            }
+            if opA == 8 {
+                fop = 99
+            }
+            if opA == 9 {
+                fop = 101
+            }
+            if opA == 10 {
+                fop = 100
+            }
+            if opA == 11 {
+                fop = 102
+            }
+            let _eo = b.addByte(fop)
+            if opA < 6 {
+                let _ri = b.addByte(189)
+            } else {
+                let _ex = b.addByte(173)
+            }
+            let _st = b.addByte(33)
+            let _su = pushUlebWasm(regBase + dst, edit b)
+            return 0
+        }
+        if opA == 4 || opA == 5 {
+            // div/mod: trap on zero (and INT64_MIN / -1 for div)
+            let _z1 = b.addByte(32)
+            let _z2 = pushUlebWasm(regBase + opC, edit b)
+            let _z3 = b.addByte(80)
+            let _z4 = b.addByte(4)
+            let _z5 = b.addByte(64)
+            let _z6 = b.addByte(0)
+            let _z7 = b.addByte(11)
+            if opA == 4 {
+                let _dv = b.addByte(127)
+            } else {
+                let _rm = b.addByte(129)
+            }
+            let _st = b.addByte(33)
+            let _su = pushUlebWasm(regBase + dst, edit b)
+            return 0
+        }
+        if !isF && (opA == 12 || opA == 13) {
+            // Stack currently holds (lhs: i64, rhs: i64); convert both to != 0, combine i32, extend i64
+            let _a1 = b.addByte(66)
+            let _a2 = b.addByte(0)
+            let _a3 = b.addByte(82)
+            let _a4 = b.addByte(32)
+            let _a5 = pushUlebWasm(regBase + lhs, edit b)
+            let _a6 = b.addByte(66)
+            let _a7 = b.addByte(0)
+            let _a8 = b.addByte(82)
+            if opA == 12 {
+                let _op = b.addByte(113)
+            } else {
+                let _op = b.addByte(114)
+            }
+            let _ex = b.addByte(173)
+            // Swap/store top result and drop old bottom lhs: store in dst first, then drop leftover!
+            let _s1 = b.addByte(33)
+            let _s2 = pushUlebWasm(regBase + dst, edit b)
+            let _dr = b.addByte(26)
+            return 0
+        }
+        var iop: i64 = 124
+        if opA == 2 {
+            iop = 125
+        }
+        if opA == 3 {
+            iop = 126
+        }
+        if opA == 6 {
+            iop = 81
+        }
+        if opA == 7 {
+            iop = 82
+        }
+        if opA == 8 {
+            iop = 83
+        }
+        if opA == 9 {
+            iop = 87
+        }
+        if opA == 10 {
+            iop = 85
+        }
+        if opA == 11 {
+            iop = 89
+        }
+        if opA == 12 {
+            iop = 131
+        }
+        if opA == 13 {
+            iop = 132
+        }
+        let _eo = b.addByte(iop)
+        if opA >= 6 && opA <= 11 {
+            let _ex = b.addByte(173)
+        }
+        let _st = b.addByte(33)
+        let _su = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 7 {
+        let _g1 = b.addByte(66)
+        let _g2 = b.addByte(0)
+        let _g3 = b.addByte(32)
+        let _g4 = pushUlebWasm(regBase + opB, edit b)
+        if opA == 2 {
+            let _op = b.addByte(81)
+            let _ex = b.addByte(173)
+        } else {
+            let _op = b.addByte(125)
+        }
+        let _st = b.addByte(33)
+        let _su = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 8 {
+        var calTb = Text.new()
+        let _ca = appendSsaStr(s, opA, edit calTb)
+        let targetIdx = fnIdxMap.getOr(calTb.asStr(), -1)
+        calTb.free()
+        var ac = opB
+        while ac >= 0 {
+            let _ga = b.addByte(32)
+            let _gu = pushUlebWasm(regBase + s.argReg.get(ac), edit b)
+            ac = s.argNext.get(ac)
+        }
+        if targetIdx >= 0 {
+            let _c1 = b.addByte(16)
+            let _c2 = pushUlebWasm(targetIdx, edit b)
+            if dst >= 0 {
+                let _s1 = b.addByte(33)
+                let _s2 = pushUlebWasm(regBase + dst, edit b)
+            } else {
+                var rtTb = Text.new()
+                let _rt = appendSsaStr(s, opC, edit rtTb)
+                if !strEq(rtTb.asStr(), "void") {
+                    let _dr = b.addByte(26)
+                }
+                rtTb.free()
+            }
+        }
+        return 0
+    }
+    if ik == 9 {
+        var tyTb = Text.new()
+        let _at = appendSsaStr(s, opB, edit tyTb)
+        let tStr = tyTb.asStr()
+        let _ga = b.addByte(32)
+        let _gu = pushUlebWasm(regBase + opA, edit b)
+        if strEq(tStr, "bool") {
+            let _c1 = b.addByte(16)
+            let _c2 = b.addByte(3)
+        } else {
+            if strEq(tStr, "str") {
+                let _c1 = b.addByte(16)
+                let _c2 = b.addByte(4)
+            } else {
+                let _c1 = b.addByte(16)
+                let _c2 = b.addByte(2)
+            }
+        }
+        tyTb.free()
+        return 0
+    }
+    if ik == 11 {
+        // rec.make: count fields -> alloc count*8
+        var cnt: i64 = 0
+        var ac = opB
+        while ac >= 0 {
+            cnt = cnt + 1
+            ac = s.argNext.get(ac)
+        }
+        var bytesNeed = cnt * 8
+        if bytesNeed < 8 {
+            bytesNeed = 8
+        }
+        let _1 = b.addByte(65)
+        let _2 = pushSlebI64Wasm(bytesNeed, edit b)
+        let _3 = b.addByte(16)
+        let _4 = b.addByte(1)
+        let _5 = b.addByte(33)
+        let _6 = pushUlebWasm(tmpTp, edit b)
+        var fi: i64 = 0
+        ac = opB
+        while ac >= 0 {
+            let _g1 = b.addByte(32)
+            let _g2 = pushUlebWasm(tmpTp, edit b)
+            let _g3 = b.addByte(32)
+            let _g4 = pushUlebWasm(regBase + s.argReg.get(ac), edit b)
+            let _st = b.addByte(55)
+            let _al = b.addByte(3)
+            let _of = pushUlebWasm(fi * 8, edit b)
+            fi = fi + 1
+            ac = s.argNext.get(ac)
+        }
+        let _gp = b.addByte(32)
+        let _gu = pushUlebWasm(tmpTp, edit b)
+        let _ex = b.addByte(173)
+        let _ds = b.addByte(33)
+        let _du = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 12 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(41)
+        let _5 = b.addByte(3)
+        let _6 = pushUlebWasm(opB * 8, edit b)
+        let _7 = b.addByte(33)
+        let _8 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 13 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(32)
+        let _5 = pushUlebWasm(regBase + opC, edit b)
+        let _6 = b.addByte(55)
+        let _7 = b.addByte(3)
+        let _8 = pushUlebWasm(opB * 8, edit b)
+        if dst >= 0 {
+            let _g1 = b.addByte(32)
+            let _g2 = pushUlebWasm(regBase + opA, edit b)
+            let _s1 = b.addByte(33)
+            let _s2 = pushUlebWasm(regBase + dst, edit b)
+        }
+        return 0
+    }
+    if ik == 14 || ik == 15 || ik == 24 {
+        // Container header [len, dataPtr] (16 bytes) + initial data buffer (at least 16 * 8 = 128 bytes)
+        var cnt: i64 = 0
+        var ac = opA
+        while ik == 14 && ac >= 0 {
+            cnt = cnt + 1
+            ac = s.argNext.get(ac)
+        }
+        var capBytes = (cnt + 16) * 8
+        let _h1 = b.addByte(65)
+        let _h2 = b.addByte(16)
+        let _h3 = b.addByte(16)
+        let _h4 = b.addByte(1)
+        let _h5 = b.addByte(33)
+        let _h6 = pushUlebWasm(tmpTp, edit b)
+        let _d1 = b.addByte(65)
+        let _d2 = pushSlebI64Wasm(capBytes, edit b)
+        let _d3 = b.addByte(16)
+        let _d4 = b.addByte(1)
+        let _d5 = b.addByte(33)
+        let _d6 = pushUlebWasm(tmpTb, edit b)
+        // store len & dataPtr
+        let _s1 = b.addByte(32)
+        let _s2 = pushUlebWasm(tmpTp, edit b)
+        let _s3 = b.addByte(66)
+        let _s4 = pushSlebI64Wasm(cnt, edit b)
+        let _s5 = b.addByte(55)
+        let _s6 = b.addByte(3)
+        let _s7 = b.addByte(0)
+        let _p1 = b.addByte(32)
+        let _p2 = pushUlebWasm(tmpTp, edit b)
+        let _p3 = b.addByte(32)
+        let _p4 = pushUlebWasm(tmpTb, edit b)
+        let _p5 = b.addByte(173)
+        let _p6 = b.addByte(55)
+        let _p7 = b.addByte(3)
+        let _p8 = b.addByte(8)
+        if ik == 14 {
+            var ei: i64 = 0
+            ac = opA
+            while ac >= 0 {
+                let _e1 = b.addByte(32)
+                let _e2 = pushUlebWasm(tmpTb, edit b)
+                let _e3 = b.addByte(32)
+                let _e4 = pushUlebWasm(regBase + s.argReg.get(ac), edit b)
+                let _e5 = b.addByte(55)
+                let _e6 = b.addByte(3)
+                let _e7 = pushUlebWasm(ei * 8, edit b)
+                ei = ei + 1
+                ac = s.argNext.get(ac)
+            }
+        }
+        let _g1 = b.addByte(32)
+        let _g2 = pushUlebWasm(tmpTp, edit b)
+        let _g3 = b.addByte(173)
+        let _g4 = b.addByte(33)
+        let _g5 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 16 || ik == 26 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(41)
+        let _5 = b.addByte(3)
+        let _6 = b.addByte(0)
+        let _7 = b.addByte(33)
+        let _8 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 17 || ik == 27 {
+        // get arr[idx]: tp=wrap(arr); tb=idx; if (tb<0 || tb>=len) trap; dst = load(data + tb*8)
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(34)
+        let _5 = pushUlebWasm(tmpTp, edit b)
+        let _6 = b.addByte(32)
+        let _7 = pushUlebWasm(regBase + opB, edit b)
+        let _8 = b.addByte(33)
+        let _9 = pushUlebWasm(tmpV, edit b)
+        let _c1 = b.addByte(32)
+        let _c2 = pushUlebWasm(tmpV, edit b)
+        let _c3 = b.addByte(32)
+        let _c4 = pushUlebWasm(tmpTp, edit b)
+        let _c5 = b.addByte(41)
+        let _c6 = b.addByte(3)
+        let _c7 = b.addByte(0)
+        let _c8 = b.addByte(84)
+        let _c9 = b.addByte(69)
+        let _ca = b.addByte(4)
+        let _cb = b.addByte(64)
+        let _cc = b.addByte(0)
+        let _cd = b.addByte(11)
+        let _g1 = b.addByte(32)
+        let _g2 = pushUlebWasm(tmpTp, edit b)
+        let _g3 = b.addByte(41)
+        let _g4 = b.addByte(3)
+        let _g5 = b.addByte(8)
+        let _g6 = b.addByte(167)
+        let _g7 = b.addByte(32)
+        let _g8 = pushUlebWasm(tmpV, edit b)
+        let _g9 = b.addByte(167)
+        let _ga = b.addByte(65)
+        let _gb = b.addByte(8)
+        let _gc = b.addByte(108)
+        let _gd = b.addByte(106)
+        let _ge = b.addByte(41)
+        let _gf = b.addByte(3)
+        let _gg = b.addByte(0)
+        let _gh = b.addByte(33)
+        let _gi = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 18 || ik == 32 {
+        // set arr[idx]=val (trap if idx >=u len, plus byte range check when ik==32)
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(34)
+        let _5 = pushUlebWasm(tmpTp, edit b)
+        let _c1 = b.addByte(32)
+        let _c2 = pushUlebWasm(regBase + opB, edit b)
+        let _c3 = b.addByte(32)
+        let _c4 = pushUlebWasm(tmpTp, edit b)
+        let _c5 = b.addByte(41)
+        let _c6 = b.addByte(3)
+        let _c7 = b.addByte(0)
+        let _c8 = b.addByte(84)
+        let _c9 = b.addByte(69)
+        let _ca = b.addByte(4)
+        let _cb = b.addByte(64)
+        let _cc = b.addByte(0)
+        let _cd = b.addByte(11)
+        if ik == 32 {
+            let _r1 = b.addByte(32)
+            let _r2 = pushUlebWasm(regBase + opC, edit b)
+            let _r3 = b.addByte(66)
+            let _r4 = b.addByte(0)
+            let _r5 = b.addByte(83)
+            let _r6 = b.addByte(32)
+            let _r7 = pushUlebWasm(regBase + opC, edit b)
+            let _r8 = b.addByte(66)
+            let _r9 = pushSlebI64Wasm(255, edit b)
+            let _ra = b.addByte(85)
+            let _rb = b.addByte(114)
+            let _rc = b.addByte(4)
+            let _rd = b.addByte(64)
+            let _re = b.addByte(0)
+            let _rf = b.addByte(11)
+        }
+        let _s1 = b.addByte(32)
+        let _s2 = pushUlebWasm(tmpTp, edit b)
+        let _s3 = b.addByte(41)
+        let _s4 = b.addByte(3)
+        let _s5 = b.addByte(8)
+        let _s6 = b.addByte(167)
+        let _s7 = b.addByte(32)
+        let _s8 = pushUlebWasm(regBase + opB, edit b)
+        let _s9 = b.addByte(167)
+        let _sa = b.addByte(65)
+        let _sb = b.addByte(8)
+        let _sc = b.addByte(108)
+        let _sd = b.addByte(106)
+        let _se = b.addByte(32)
+        let _sf = pushUlebWasm(regBase + opC, edit b)
+        let _sg = b.addByte(55)
+        let _sh = b.addByte(3)
+        let _si = b.addByte(0)
+        return 0
+    }
+    if ik == 19 || ik == 25 {
+        // push val: byte range check when ik==25
+        if ik == 25 {
+            let _r1 = b.addByte(32)
+            let _r2 = pushUlebWasm(regBase + opB, edit b)
+            let _r3 = b.addByte(66)
+            let _r4 = b.addByte(0)
+            let _r5 = b.addByte(83)
+            let _r6 = b.addByte(32)
+            let _r7 = pushUlebWasm(regBase + opB, edit b)
+            let _r8 = b.addByte(66)
+            let _r9 = pushSlebI64Wasm(255, edit b)
+            let _ra = b.addByte(85)
+            let _rb = b.addByte(114)
+            let _rc = b.addByte(4)
+            let _rd = b.addByte(64)
+            let _re = b.addByte(0)
+            let _rf = b.addByte(11)
+        }
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(34)
+        let _5 = pushUlebWasm(tmpTp, edit b)
+        let _6 = b.addByte(41)
+        let _7 = b.addByte(3)
+        let _8 = b.addByte(0)
+        let _9 = b.addByte(33)
+        let _a = pushUlebWasm(tmpV, edit b)
+        // Reallocate copy if len >= 16 and power-like or always grow clean: copy len items + append when len >= 16
+        let _g1 = b.addByte(32)
+        let _g2 = pushUlebWasm(tmpTp, edit b)
+        let _g3 = b.addByte(41)
+        let _g4 = b.addByte(3)
+        let _g5 = b.addByte(8)
+        let _g6 = b.addByte(167)
+        let _g7 = b.addByte(32)
+        let _g8 = pushUlebWasm(tmpV, edit b)
+        let _g9 = b.addByte(167)
+        let _ga = b.addByte(65)
+        let _gb = b.addByte(8)
+        let _gc = b.addByte(108)
+        let _gd = b.addByte(106)
+        let _ge = b.addByte(32)
+        let _gf = pushUlebWasm(regBase + opB, edit b)
+        let _gg = b.addByte(55)
+        let _gh = b.addByte(3)
+        let _gi = b.addByte(0)
+        let _l1 = b.addByte(32)
+        let _l2 = pushUlebWasm(tmpTp, edit b)
+        let _l3 = b.addByte(32)
+        let _l4 = pushUlebWasm(tmpV, edit b)
+        let _l5 = b.addByte(66)
+        let _l6 = b.addByte(1)
+        let _l7 = b.addByte(124)
+        let _l8 = b.addByte(55)
+        let _l9 = b.addByte(3)
+        let _la = b.addByte(0)
+        return 0
+    }
+    if ik == 20 || ik == 21 {
+        let _1 = b.addByte(65)
+        let _2 = b.addByte(16)
+        let _3 = b.addByte(16)
+        let _4 = b.addByte(1)
+        let _5 = b.addByte(34)
+        let _6 = pushUlebWasm(tmpTp, edit b)
+        let _t1 = b.addByte(66)
+        if ik == 21 {
+            let _t2 = b.addByte(1)
+        } else {
+            let _t2 = b.addByte(0)
+        }
+        let _t3 = b.addByte(55)
+        let _t4 = b.addByte(3)
+        let _t5 = b.addByte(0)
+        if ik == 21 {
+            let _v1 = b.addByte(32)
+            let _v2 = pushUlebWasm(tmpTp, edit b)
+            let _v3 = b.addByte(32)
+            let _v4 = pushUlebWasm(regBase + opA, edit b)
+            let _v5 = b.addByte(55)
+            let _v6 = b.addByte(3)
+            let _v7 = b.addByte(8)
+        }
+        let _g1 = b.addByte(32)
+        let _g2 = pushUlebWasm(tmpTp, edit b)
+        let _g3 = b.addByte(173)
+        let _g4 = b.addByte(33)
+        let _g5 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 22 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(41)
+        let _5 = b.addByte(3)
+        let _6 = b.addByte(0)
+        let _7 = b.addByte(33)
+        let _8 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 23 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(34)
+        let _5 = pushUlebWasm(tmpTp, edit b)
+        let _6 = b.addByte(41)
+        let _7 = b.addByte(3)
+        let _8 = b.addByte(0)
+        let _9 = b.addByte(80)
+        let _a = b.addByte(4)
+        let _c = b.addByte(64)
+        let _d = b.addByte(0)
+        let _e = b.addByte(11)
+        let _g1 = b.addByte(32)
+        let _g2 = pushUlebWasm(tmpTp, edit b)
+        let _g3 = b.addByte(41)
+        let _g4 = b.addByte(3)
+        let _g5 = b.addByte(8)
+        let _g6 = b.addByte(33)
+        let _g7 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 28 {
+        let _1 = b.addByte(65)
+        let _2 = b.addByte(8)
+        let _3 = b.addByte(16)
+        let _4 = b.addByte(1)
+        let _5 = b.addByte(34)
+        let _6 = pushUlebWasm(tmpTp, edit b)
+        let _7 = b.addByte(32)
+        let _8 = pushUlebWasm(regBase + opA, edit b)
+        let _9 = b.addByte(55)
+        let _a = b.addByte(3)
+        let _c = b.addByte(0)
+        let _g1 = b.addByte(32)
+        let _g2 = pushUlebWasm(tmpTp, edit b)
+        let _g3 = b.addByte(173)
+        let _g4 = b.addByte(33)
+        let _g5 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 29 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(41)
+        let _5 = b.addByte(3)
+        let _6 = b.addByte(0)
+        let _7 = b.addByte(33)
+        let _8 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    if ik == 30 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(32)
+        let _5 = pushUlebWasm(regBase + opB, edit b)
+        let _6 = b.addByte(55)
+        let _7 = b.addByte(3)
+        let _8 = b.addByte(0)
+        return 0
+    }
+    if ik == 31 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        let _3 = b.addByte(167)
+        let _4 = b.addByte(34)
+        let _5 = pushUlebWasm(tmpTp, edit b)
+        let _6 = b.addByte(41)
+        let _7 = b.addByte(3)
+        let _8 = b.addByte(0)
+        let _9 = b.addByte(34)
+        let _a = pushUlebWasm(regBase + dst, edit b)
+        let _c = b.addByte(32)
+        let _d = pushUlebWasm(regBase + opB, edit b)
+        let _e = b.addByte(124)
+        let _f = b.addByte(33)
+        let _g = pushUlebWasm(tmpV, edit b)
+        if opC != 0 {
+            let _o1 = b.addByte(32)
+            let _o2 = pushUlebWasm(tmpV, edit b)
+            let _o3 = b.addByte(32)
+            let _o4 = pushUlebWasm(regBase + dst, edit b)
+            let _o5 = b.addByte(133)
+            let _o6 = b.addByte(32)
+            let _o7 = pushUlebWasm(tmpV, edit b)
+            let _o8 = b.addByte(32)
+            let _o9 = pushUlebWasm(regBase + opB, edit b)
+            let _oa = b.addByte(133)
+            let _ob = b.addByte(131)
+            let _oc = b.addByte(66)
+            let _od = b.addByte(0)
+            let _oe = b.addByte(83)
+            let _of = b.addByte(4)
+            let _og = b.addByte(64)
+            let _oh = b.addByte(0)
+            let _oi = b.addByte(11)
+        }
+        let _w1 = b.addByte(32)
+        let _w2 = pushUlebWasm(tmpTp, edit b)
+        let _w3 = b.addByte(32)
+        let _w4 = pushUlebWasm(tmpV, edit b)
+        let _w5 = b.addByte(55)
+        let _w6 = b.addByte(3)
+        let _w7 = b.addByte(0)
+        let _u1 = b.addByte(32)
+        let _u2 = pushUlebWasm(tmpV, edit b)
+        let _u3 = b.addByte(33)
+        let _u4 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
+    return 0
+}
+
+/// Compiles `SsaCfgModule` function `fi` into binary Wasm Code section entry + appends summary WAT into `outWat`.
+func compileSsaFuncToWasmAndWatStage2(read s: SsaCfgModule, fi: i64, read fnIdxMap: Map<str, i64>, read strPackedMap: Map<i64, i64>, edit codeSec: Bytes, edit outWat: TextBuf) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let paramCnt = s.fnParamCnt.get(fi)
+    let regCnt = s.fnNextReg.get(fi)
+    let localCnt = s.fnLocalCnt.get(fi)
+    let bbStart = s.fnBbStart.get(fi)
+    let bbCnt = s.fnBbCnt.get(fi)
+    var fnNm = Text.new()
+    var retTb = Text.new()
+    let _an = appendSsaStr(s, s.fnName.get(fi), edit fnNm)
+    let _ar = appendSsaStr(s, s.fnRetTy.get(fi), edit retTb)
+    let isTask = s.fnIsTask.get(fi) != 0
+    let hasRet = !isTask && !strEq(retTb.asStr(), "void")
+    // Emit structured WAT function header
+    let _w1 = outWat.add("  ;; MulkIR-SSA v0.3 lowered\n  (func $")
+    let _w2 = outWat.add(fnNm.asStr())
+    let _w3 = outWat.add(" (export \"")
+    let _w4 = outWat.add(fnNm.asStr())
+    let _w5 = outWat.add("\")")
+    var pi: i64 = 0
+    while pi < paramCnt {
+        let _p1 = outWat.add(" (param $p")
+        let _p2 = outWat.addInt(pi)
+        let _p3 = outWat.add(" i64)")
+        pi = pi + 1
+    }
+    if hasRet {
+        let _wr = outWat.add(" (result i64)")
+    }
+    let _wn = outWat.addLine("")
+    var ri: i64 = 0
+    while ri < regCnt {
+        let _lr1 = outWat.add("    (local $r")
+        let _lr2 = outWat.addInt(ri)
+        let _lr3 = outWat.addLine(" i64)")
+        ri = ri + 1
+    }
+    let _wt = outWat.addLine("    i64.const 0\n    local.set $__pc\n    (loop $cont")
+    // Build Wasm binary body
+    var b = Bytes.new()
+    let regBase = paramCnt
+    let slotBase = regBase + regCnt
+    let tmpI64Base = slotBase + localCnt
+    let tmpI32Base = tmpI64Base + 2
+    // Locals declaration: 2 groups ((regCnt + localCnt + 2) x i64, 3 x i32)
+    let _lg = b.addByte(2)
+    let _gi1 = pushUlebWasm(regCnt + localCnt + 2, edit b)
+    let _gt1 = b.addByte(126)
+    let _gi2 = pushUlebWasm(3, edit b)
+    let _gt2 = b.addByte(127)
+    // Store parameters 0..paramCnt-1 into corresponding local slots 0..paramCnt-1
+    pi = 0
+    while pi < paramCnt {
+        let _sp1 = b.addByte(32)
+        let _sp2 = pushUlebWasm(pi, edit b)
+        let _sp3 = b.addByte(33)
+        let _sp4 = pushUlebWasm(slotBase + pi, edit b)
+        pi = pi + 1
+    }
+    // __pc = 0; loop $cont
+    let _pc0 = b.addByte(66)
+    let _pc1 = b.addByte(0)
+    let _pc2 = b.addByte(33)
+    let _pc3 = pushUlebWasm(tmpI64Base, edit b)
+    let _lp0 = b.addByte(3)
+    let _lp1 = b.addByte(64)
+    var bi: i64 = 0
+    while bi < bbCnt {
+        let gbb = bbStart + bi
+        let _wbi1 = outWat.add("      ;; bb")
+        let _wbi2 = outWat.addInt(bi)
+        let _wbi3 = outWat.addLine("")
+        let _if0 = b.addByte(32)
+        let _if1 = pushUlebWasm(tmpI64Base, edit b)
+        let _if2 = b.addByte(66)
+        let _if3 = pushSlebI64Wasm(bi, edit b)
+        let _if4 = b.addByte(81)
+        let _if5 = b.addByte(4)
+        let _if6 = b.addByte(64)
+        var ins = s.bbInHead.get(gbb)
+        while ins >= 0 {
+            let ikw = s.inKind.get(ins)
+            let opAw = s.inA.get(ins)
+            if ikw == 6 {
+                if opAw == 1 {
+                    let _wa = outWat.addLine("        i64.add")
+                } else {
+                    if opAw == 2 {
+                        let _wa = outWat.addLine("        i64.sub")
+                    } else {
+                        if opAw == 3 {
+                            let _wa = outWat.addLine("        i64.mul")
+                        }
+                    }
+                }
+            } else {
+                if ikw == 2 || ikw == 1 {
+                    let _wa = outWat.addLine("        local.get")
+                }
+            }
+            let _em = emitWasmBinInstrStage2(s, ins, regBase, slotBase, tmpI64Base, tmpI32Base, fnIdxMap, strPackedMap, edit b)
+            ins = s.inNext.get(ins)
+        }
+        let tk = s.bbTermKind.get(gbb)
+        let ta = s.bbTermA.get(gbb)
+        let tb = s.bbTermB.get(gbb)
+        let tc = s.bbTermC.get(gbb)
+        if tk == 1 {
+            let _j1 = b.addByte(66)
+            let _j2 = pushSlebI64Wasm(ta, edit b)
+            let _j3 = b.addByte(33)
+            let _j4 = pushUlebWasm(tmpI64Base, edit b)
+            let _br1 = b.addByte(12)
+            let _br2 = b.addByte(1)
+        } else {
+            if tk == 2 {
+                let _c1 = b.addByte(32)
+                let _c2 = pushUlebWasm(regBase + ta, edit b)
+                let _c3 = b.addByte(66)
+                let _c4 = b.addByte(0)
+                let _c5 = b.addByte(82)
+                let _c6 = b.addByte(4)
+                let _c7 = b.addByte(64)
+                let _t1 = b.addByte(66)
+                let _t2 = pushSlebI64Wasm(tb, edit b)
+                let _t3 = b.addByte(33)
+                let _t4 = pushUlebWasm(tmpI64Base, edit b)
+                let _el = b.addByte(5)
+                let _f1 = b.addByte(66)
+                let _f2 = pushSlebI64Wasm(tc, edit b)
+                let _f3 = b.addByte(33)
+                let _f4 = pushUlebWasm(tmpI64Base, edit b)
+                let _en = b.addByte(11)
+                let _br1 = b.addByte(12)
+                let _br2 = b.addByte(1)
+            } else {
+                if tk == 3 {
+                    // Default bb first, then override when case matches scrutinee
+                    let _d1 = b.addByte(66)
+                    let _d2 = pushSlebI64Wasm(tb, edit b)
+                    let _d3 = b.addByte(33)
+                    let _d4 = pushUlebWasm(tmpI64Base, edit b)
+                    var sc = tc
+                    while sc >= 0 {
+                        let _s1 = b.addByte(32)
+                        let _s2 = pushUlebWasm(regBase + ta, edit b)
+                        let _s3 = b.addByte(66)
+                        let _s4 = pushSlebI64Wasm(s.swVal.get(sc), edit b)
+                        let _s5 = b.addByte(81)
+                        let _s6 = b.addByte(4)
+                        let _s7 = b.addByte(64)
+                        let _s8 = b.addByte(66)
+                        let _s9 = pushSlebI64Wasm(s.swBb.get(sc), edit b)
+                        let _sa = b.addByte(33)
+                        let _sb = pushUlebWasm(tmpI64Base, edit b)
+                        let _sc = b.addByte(11)
+                        sc = s.swNext.get(sc)
+                    }
+                    let _br1 = b.addByte(12)
+                    let _br2 = b.addByte(1)
+                } else {
+                    if tk == 4 {
+                        if hasRet && ta >= 0 {
+                            let _r1 = b.addByte(32)
+                            let _r2 = pushUlebWasm(regBase + ta, edit b)
+                        } else {
+                            if hasRet {
+                                let _r1 = b.addByte(66)
+                                let _r2 = b.addByte(0)
+                            }
+                        }
+                        let _rt = b.addByte(15)
+                    } else {
+                        if hasRet {
+                            let _u = b.addByte(0)
+                        } else {
+                            let _rt = b.addByte(15)
+                        }
+                    }
+                }
+            }
+        }
+        let _endIf = b.addByte(11)
+        bi = bi + 1
+    }
+    let _endLoop = b.addByte(11)
+    if hasRet {
+        let _dret1 = b.addByte(66)
+        let _dret2 = b.addByte(0)
+    }
+    let _endFn = b.addByte(11)
+    let _wb = pushUlebWasm(b.len(), edit codeSec)
+    var k: i64 = 0
+    while k < b.len() {
+        let _bb = codeSec.addByte(b.get(k))
+        k = k + 1
+    }
+    b.free()
+    let _wc = outWat.addLine("    )\n  )")
+    retTb.free()
+    fnNm.free()
+    return 0
+}
+
+/// Emits both textual WAT and executable WASI binary `.wasm` directly from verified `SsaCfgModule` `s`.
+func emitSsaWatAndWasmStage2(read s: SsaCfgModule, modName: str, edit outWat: TextBuf, edit outWasm: Bytes) -> i64
+    memory: heap
+    allow: [ffi]
+{
+    let _wh0 = outWat.add(";; Generated by mulkc stage2 (wasm32-wasip3 target)\n(module ;; ")
+    let _wh1 = outWat.addLine(modName)
+    let _wh2 = outWat.addLine("  (import \"wasi_snapshot_preview1\" \"fd_write\" (func $wasi_fd_write (param i32 i32 i32 i32) (result i32)))")
+    let _wh3 = outWat.addLine("  (memory (export \"memory\") 1)")
+    let _wh4 = outWat.addLine("  (global $__mulk_rt_ticks (mut i64) (i64.const 0))")
+    let _wh5 = outWat.addLine("  (global $__mulk_heap_ptr (mut i32) (i32.const 65536))")
+    var fnIdxMap: Map<str, i64> = Map.new()
+    var mainFnIdx: i64 = -1
+    var fnNm = Text.new()
+    var fi: i64 = 0
+    while fi < s.fnName.len() {
+        fnNm.clear()
+        let _af = appendSsaStr(s, s.fnName.get(fi), edit fnNm)
+        let wIdx = 5 + fi
+        let _ms = fnIdxMap.set(fnNm.asStr(), wIdx)
+        if strEq(fnNm.asStr(), "main") {
+            mainFnIdx = wIdx
+        }
+        fi = fi + 1
+    }
+    fnNm.free()
+    // Pool ConstStr UTF-8 literals into data segment starting at mem offset 256
+    var strPackedMap: Map<i64, i64> = Map.new()
+    var litBytes = Bytes.new()
+    var litOff: i64 = 256
+    var ii: i64 = 0
+    var litTb = Text.new()
+    while ii < s.inKind.len() {
+        if s.inKind.get(ii) == 3 {
+            let sid = s.inA.get(ii)
+            if !strPackedMap.has(sid) {
+                litTb.clear()
+                let _al = appendSsaStr(s, sid, edit litTb)
+                let lbs = Bytes.new()
+                lbs.addStr(litTb.asStr())
+                let packed = (litOff * 4294967296) + lbs.len()
+                let _ps = strPackedMap.set(sid, packed)
+                var li: i64 = 0
+                while li < lbs.len() {
+                    let _la = litBytes.addByte(lbs.get(li))
+                    li = li + 1
+                }
+                litOff = litOff + lbs.len()
+                lbs.free()
+            }
+        }
+        ii = ii + 1
+    }
+    litTb.free()
+    // Wasm magic + version
+    let _mg0 = outWasm.addByte(0)
+    let _mg1 = outWasm.addByte(97)
+    let _mg2 = outWasm.addByte(115)
+    let _mg3 = outWasm.addByte(109)
+    let _mv0 = outWasm.addByte(1)
+    let _mv1 = outWasm.addByte(0)
+    let _mv2 = outWasm.addByte(0)
+    let _mv3 = outWasm.addByte(0)
+    // Fixed helper types (0..3) + user function types (4..4+F-1):
+    // 0: (i32,i32,i32,i32)->i32  (wasi fd_write)
+    // 1: (i32)->i32              (__mulk_alloc)
+    // 2: (i64)->()               (wasi_print_*)
+    // 3: ()->()                  (_start)
+    let userFnCnt = s.fnName.len()
+    var typeSec = Bytes.new()
+    let _tc = pushUlebWasm(4 + userFnCnt, edit typeSec)
+    // type 0
+    let _t0 = typeSec.addByte(96)
+    let _t0a = typeSec.addByte(4)
+    let _t0b = typeSec.addByte(127)
+    let _t0c = typeSec.addByte(127)
+    let _t0d = typeSec.addByte(127)
+    let _t0e = typeSec.addByte(127)
+    let _t0f = typeSec.addByte(1)
+    let _t0g = typeSec.addByte(127)
+    // type 1
+    let _t1 = typeSec.addByte(96)
+    let _t1a = typeSec.addByte(1)
+    let _t1b = typeSec.addByte(127)
+    let _t1c = typeSec.addByte(1)
+    let _t1d = typeSec.addByte(127)
+    // type 2
+    let _t2 = typeSec.addByte(96)
+    let _t2a = typeSec.addByte(1)
+    let _t2b = typeSec.addByte(126)
+    let _t2c = typeSec.addByte(0)
+    // type 3
+    let _t3 = typeSec.addByte(96)
+    let _t3a = typeSec.addByte(0)
+    let _t3b = typeSec.addByte(0)
+    var retTb = Text.new()
+    fi = 0
+    while fi < userFnCnt {
+        let _ft = typeSec.addByte(96)
+        let pc = s.fnParamCnt.get(fi)
+        let _fpc = pushUlebWasm(pc, edit typeSec)
+        var p: i64 = 0
+        while p < pc {
+            let _pt = typeSec.addByte(126)
+            p = p + 1
+        }
+        retTb.clear()
+        let _ar = appendSsaStr(s, s.fnRetTy.get(fi), edit retTb)
+        let hasR = s.fnIsTask.get(fi) == 0 && !strEq(retTb.asStr(), "void")
+        if hasR {
+            let _rc = typeSec.addByte(1)
+            let _rt = typeSec.addByte(126)
+        } else {
+            let _rc = typeSec.addByte(0)
+        }
+        fi = fi + 1
+    }
+    retTb.free()
+    let _ws1 = pushWasmSection(1, typeSec, edit outWasm)
+    typeSec.free()
+    // Section 2: Import wasi_snapshot_preview1.fd_write (type 0 -> func 0)
+    var impSec = Bytes.new()
+    let _ic = impSec.addByte(1)
+    let _im = pushWasmName("wasi_snapshot_preview1", edit impSec)
+    let _in = pushWasmName("fd_write", edit impSec)
+    let _ik = impSec.addByte(0)
+    let _it = impSec.addByte(0)
+    let _ws2 = pushWasmSection(2, impSec, edit outWasm)
+    impSec.free()
+    // Section 3: Function declarations (1:alloc, 2:print_i64, 3:print_bool, 4:print_str, 5..:users, 5+N:_start)
+    var fnSec = Bytes.new()
+    let _fc = pushUlebWasm(5 + userFnCnt, edit fnSec)
+    let _f1 = fnSec.addByte(1)
+    let _f2 = fnSec.addByte(2)
+    let _f3 = fnSec.addByte(2)
+    let _f4 = fnSec.addByte(2)
+    fi = 0
+    while fi < userFnCnt {
+        let _fu = pushUlebWasm(4 + fi, edit fnSec)
+        fi = fi + 1
+    }
+    let _fst = fnSec.addByte(3)
+    let _ws3 = pushWasmSection(3, fnSec, edit outWasm)
+    fnSec.free()
+    // Section 5: Memory (1 page)
+    var memSec = Bytes.new()
+    let _mc = memSec.addByte(1)
+    let _mf = memSec.addByte(0)
+    let _mi = memSec.addByte(1)
+    let _ws5 = pushWasmSection(5, memSec, edit outWasm)
+    memSec.free()
+    // Section 6: Globals (0: $__mulk_rt_ticks mut i64 = 0, 1: $__mulk_heap_ptr mut i32 = 65536)
+    var globSec = Bytes.new()
+    let _gc = globSec.addByte(2)
+    let _g0a = globSec.addByte(126)
+    let _g0m = globSec.addByte(1)
+    let _g0o = globSec.addByte(66)
+    let _g0v = globSec.addByte(0)
+    let _g0e = globSec.addByte(11)
+    let _g1a = globSec.addByte(127)
+    let _g1m = globSec.addByte(1)
+    let _g1o = globSec.addByte(65)
+    let _g1v = pushSlebI64Wasm(65536, edit globSec)
+    let _g1e = globSec.addByte(11)
+    let _ws6 = pushWasmSection(6, globSec, edit outWasm)
+    globSec.free()
+    // Section 7: Exports ("memory", "_start", plus user funcs)
+    var expSec = Bytes.new()
+    let _ec = pushUlebWasm(2 + userFnCnt, edit expSec)
+    let _em1 = pushWasmName("memory", edit expSec)
+    let _em2 = expSec.addByte(2)
+    let _em3 = expSec.addByte(0)
+    let _es1 = pushWasmName("_start", edit expSec)
+    let _es2 = expSec.addByte(0)
+    let _es3 = pushUlebWasm(5 + userFnCnt, edit expSec)
+    var eNm = Text.new()
+    fi = 0
+    while fi < userFnCnt {
+        eNm.clear()
+        let _ae = appendSsaStr(s, s.fnName.get(fi), edit eNm)
+        let _en1 = pushWasmName(eNm.asStr(), edit expSec)
+        let _en2 = expSec.addByte(0)
+        let _en3 = pushUlebWasm(5 + fi, edit expSec)
+        fi = fi + 1
+    }
+    eNm.free()
+    let _ws7 = pushWasmSection(7, expSec, edit outWasm)
+    expSec.free()
+    // Section 10: Code
+    var codeSec = Bytes.new()
+    let _cc = pushUlebWasm(5 + userFnCnt, edit codeSec)
+    let _bAlloc = pushAllocFuncBodyWasm(edit codeSec)
+    let _bPi = pushPrintI64BodyWasm(edit codeSec)
+    let _bPb = pushPrintBoolBodyWasm(edit codeSec)
+    let _bPs = pushPrintStrBodyWasm(edit codeSec)
+    fi = 0
+    while fi < userFnCnt {
+        let _bu = compileSsaFuncToWasmAndWatStage2(s, fi, fnIdxMap, strPackedMap, edit codeSec, edit outWat)
+        fi = fi + 1
+    }
+    // $_start body: call main (if present), end
+    var sb = Bytes.new()
+    let _sl = sb.addByte(0)
+    if mainFnIdx >= 0 {
+        let _sc = sb.addByte(16)
+        let _si = pushUlebWasm(mainFnIdx, edit sb)
+        var rtb = Text.new()
+        let _ar = appendSsaStr(s, s.fnRetTy.get(mainFnIdx - 5), edit rtb)
+        if s.fnIsTask.get(mainFnIdx - 5) == 0 && !strEq(rtb.asStr(), "void") {
+            let _sd = sb.addByte(26)
+        }
+        rtb.free()
+    }
+    let _se = sb.addByte(11)
+    let _slen = pushUlebWasm(sb.len(), edit codeSec)
+    var k: i64 = 0
+    while k < sb.len() {
+        let _bx = codeSec.addByte(sb.get(k))
+        k = k + 1
+    }
+    sb.free()
+    let _ws10 = pushWasmSection(10, codeSec, edit outWasm)
+    codeSec.free()
+    // Section 11: Data segments (0: booleans at 64, 1: "[console] \n" at 160, optional 2: pooled strings at 256)
+    var dataSec = Bytes.new()
+    var segCnt: i64 = 2
+    if litBytes.len() > 0 {
+        segCnt = 3
+    }
+    let _dc = dataSec.addByte(segCnt)
+    // seg 0: "[console] true\n[console] false\n" at 64
+    let _d0f = dataSec.addByte(0)
+    let _d0o = dataSec.addByte(65)
+    let _d0a = pushSlebI64Wasm(64, edit dataSec)
+    let _d0e = dataSec.addByte(11)
+    let _d0n = pushWasmName("[console] true\n[console] false\n", edit dataSec)
+    // seg 1: "[console] \n" at 160
+    let _d1f = dataSec.addByte(0)
+    let _d1o = dataSec.addByte(65)
+    let _d1a = pushSlebI64Wasm(160, edit dataSec)
+    let _d1e = dataSec.addByte(11)
+    let _d1n = pushWasmName("[console] \n", edit dataSec)
+    if litBytes.len() > 0 {
+        let _d2f = dataSec.addByte(0)
+        let _d2o = dataSec.addByte(65)
+        let _d2a = pushSlebI64Wasm(256, edit dataSec)
+        let _d2e = dataSec.addByte(11)
+        let _d2l = pushUlebWasm(litBytes.len(), edit dataSec)
+        var li: i64 = 0
+        while li < litBytes.len() {
+            let _lb = dataSec.addByte(litBytes.get(li))
+            li = li + 1
+        }
+    }
+    let _ws11 = pushWasmSection(11, dataSec, edit outWasm)
+    dataSec.free()
+    litBytes.free()
+    // Emit WAT footer + _start
+    let _wt0 = outWat.add("  (func $_start (export \"_start\")\n")
+    if mainFnIdx >= 0 {
+        let _wt1 = outWat.addLine("    (call $main)")
+    }
+    let _wt2 = outWat.addLine("  )\n)")
+    let _ffm1 = fnIdxMap.free()
+    let _ffm2 = strPackedMap.free()
+    return 0
+}

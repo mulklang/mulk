@@ -14,11 +14,11 @@ use mulk_ast::{
     format_diagnostics_human, format_diagnostics_json, format_module,
 };
 use mulk_codegen::{
-    emit_c23_program_with_options, emit_capability_audit, emit_cyclonedx_sbom, emit_llvm_ir,
+    emit_c23_program_with_options, emit_capability_audit, emit_cyclonedx_sbom,
     emit_mlir, emit_multi_bom_audit, emit_native_object, emit_ptx, emit_spirv,
-    emit_standalone_elf64, emit_wasm_wasip3, emit_wat_wasip3, format_mulk_ir,
-    is_baremetal_target, lower_to_mulk_ir, resolve_target_triple, validate_wasm_module,
-    verify_mulk_ir,
+    format_mulk_ir, is_baremetal_target, lower_to_mulk_ir, resolve_target_triple,
+    try_emit_llvm_ir, try_emit_standalone_elf64, try_emit_wasm_wasip3, try_emit_wat_wasip3,
+    validate_wasm_module, verify_mulk_ir,
 };
 use mulk_lexer::tokenize;
 use mulk_parser::parse_tokens;
@@ -37,7 +37,58 @@ use mulk_sema::manifest::{
 pub(crate) const VERSION: &str = mulk_ast::MULK_VERSION;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut cli_compiler: Option<String> = None;
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    for a in raw_args {
+        if let Some(val) = a.strip_prefix("--compiler=") {
+            cli_compiler = Some(val.to_string());
+        } else {
+            args.push(a);
+        }
+    }
+    let compiler_explicit = cli_compiler.is_some();
+    let compiler_mode = cli_compiler
+        .or_else(|| env::var("MULK_COMPILER").ok())
+        .unwrap_or_else(|| "stage0".to_string());
+    match compiler_mode.as_str() {
+        "stage0" | "" => {}
+        "stage2" => {
+            if let Some(first) = args.first() {
+                let force_stage0_diff = !compiler_explicit
+                    && (!alpha6::has_compiler_root()
+                        || first == "selfhost"
+                        || (first == "build"
+                            && args.iter().any(|a| {
+                                a == "--emit-llvm"
+                                    || a == "--emit-wasm"
+                                    || a == "--emit-wat"
+                                    || a.contains("wasm32")
+                                    || a.contains("freebsd")
+                            }))
+                        || (first == "build"
+                            && args.iter().any(|a| a == "--emit-native-obj")
+                            && args.iter().any(|a| a.contains("windows"))));
+                if !force_stage0_diff && alpha6::supports_stage2_cmd(first) {
+                    return alpha6::dispatch_stage2(&args);
+                }
+                if compiler_explicit {
+                    eprintln!(
+                        "error: subcommand `{}` is not yet supported by `--compiler=stage2`",
+                        first
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "error: unknown `--compiler` backend `{}` (expected `stage0` or `stage2`)",
+                other
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     if args.is_empty() {
         print_help();
         return ExitCode::SUCCESS;
@@ -163,6 +214,7 @@ CHECK / BUILD / FMT OPTIONS:
     --emit-native-obj           Emit direct ARM64/x86_64/RISC-V Mach-O/ELF `.o` without clang
     --emit-standalone-elf       Emit zero-linker static ET_EXEC ELF64 Linux binary (`.elf`)
     --target=<triple>           Target triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `thumbv8m`, `riscv64`, `wasm32-wasip3`)
+    --compiler=<stage0|stage2>  Select compiler driver (`stage0` default; `stage2` pure-Mulk self-hosted CLI; env `MULK_COMPILER`)
     --profile=<name>            Build profile (`freestanding` omits libc/OS headers and routes HAL via board hooks)
     --linker=<tool>             Cross-compiler driver or linker (`aarch64-linux-gnu-gcc`, `zig`, `ld.lld`, etc.; env `MULK_LINKER`)
     --sysroot=<dir>             Target sysroot directory for cross-linking (env `MULK_SYSROOT`)
@@ -174,85 +226,7 @@ CHECK / BUILD / FMT OPTIONS:
 }
 
 fn cmd_init(args: &[String]) -> ExitCode {
-    let target_dir = if let Some(name) = args.first() {
-        PathBuf::from(name)
-    } else {
-        PathBuf::from(".")
-    };
-
-    let project_name = if let Some(name) = args.first() {
-        name.clone()
-    } else {
-        env::current_dir()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "mulk_app".to_string())
-    };
-
-    let manifest_path = target_dir.join("Mulk.toml");
-    if manifest_path.exists() {
-        eprintln!("error: `{}` already exists", manifest_path.display());
-        return ExitCode::FAILURE;
-    }
-
-    let src_dir = target_dir.join("src");
-    if let Err(e) = fs::create_dir_all(&src_dir) {
-        eprintln!("error: failed to create `{}`: {}", src_dir.display(), e);
-        return ExitCode::FAILURE;
-    }
-
-    let manifest = format!(
-        r#"[package]
-name = "{}"
-version = "0.1.0"
-edition = "2027"
-
-[security]
-allowBuildScripts = false
-requireSignedPackages = true
-emitSbom = "cyclonedx"
-
-[realtime]
-strictWcet = true
-forbidHeapAlloc = true
-
-[dependencies]
-"#,
-        project_name
-    );
-
-    let main_mlk = format!(
-        r#"// src/main.mlk
-module {}
-
-import hal.console
-
-task main
-    memory: noHeap
-    allow: [console]
-{{
-    let msg = "Mulk project `{}` ready"
-    send msg to console
-}}
-"#,
-        project_name.replace('-', "_"),
-        project_name
-    );
-
-    if let Err(e) = fs::write(&manifest_path, manifest) {
-        eprintln!("error: failed to write `{}`: {}", manifest_path.display(), e);
-        return ExitCode::FAILURE;
-    }
-    let main_path = src_dir.join("main.mlk");
-    if let Err(e) = fs::write(&main_path, main_mlk) {
-        eprintln!("error: failed to write `{}`: {}", main_path.display(), e);
-        return ExitCode::FAILURE;
-    }
-
-    println!("Initialized Mulk project `{}`:", project_name);
-    println!("  created {}", manifest_path.display());
-    println!("  created {}", main_path.display());
-    ExitCode::SUCCESS
+    alpha6::scaffold_project("init", args, false, false)
 }
 
 fn cmd_clean() -> ExitCode {
@@ -932,7 +906,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
-pub(crate) fn check_pipeline(path: &str) -> Result<(SourceFile, Module, Vec<Diagnostic>), ExitCode> {
+pub(crate) fn check_pipeline_with_imports(
+    path: &str,
+) -> Result<(SourceFile, Module, Vec<Module>, Vec<Diagnostic>), ExitCode> {
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
@@ -943,7 +919,7 @@ pub(crate) fn check_pipeline(path: &str) -> Result<(SourceFile, Module, Vec<Diag
     let source = SourceFile::new(0, path, src);
     let lex = tokenize(&source);
     let parsed = parse_tokens(&lex.tokens);
-    let (sema, _wcet, _target, _imported, import_diags) =
+    let (sema, _wcet, _target, imported, import_diags) =
         analyze_module_with_context(path, &parsed.module, None);
 
     let mut all_diags = Vec::new();
@@ -952,7 +928,12 @@ pub(crate) fn check_pipeline(path: &str) -> Result<(SourceFile, Module, Vec<Diag
     all_diags.extend(import_diags);
     all_diags.extend(sema.diagnostics);
 
-    Ok((source, parsed.module, all_diags))
+    Ok((source, parsed.module, imported, all_diags))
+}
+
+pub(crate) fn check_pipeline(path: &str) -> Result<(SourceFile, Module, Vec<Diagnostic>), ExitCode> {
+    let (source, module, _imported, diags) = check_pipeline_with_imports(path)?;
+    Ok((source, module, diags))
 }
 
 pub(crate) fn analyze_module_with_context(
@@ -1708,7 +1689,13 @@ fn build_native_inner(
 
     if emit_llvm {
         let ll_path = PathBuf::from(format!("{}.ll", bin_path.display()));
-        let ll_code = emit_llvm_ir(&module, &imported_modules, llvm_target);
+        let ll_code = match try_emit_llvm_ir(&module, &imported_modules, llvm_target) {
+            Ok(code) => code,
+            Err(errs) => {
+                eprintln!("{}", errs.join("\n"));
+                return Err(ExitCode::FAILURE);
+            }
+        };
         if let Err(e) = fs::write(&ll_path, ll_code) {
             eprintln!("error: failed to write `{}`: {}", ll_path.display(), e);
             return Err(ExitCode::FAILURE);
@@ -1749,12 +1736,24 @@ fn build_native_inner(
             PathBuf::from(format!("{}.wasm", bin_path.display()))
         };
         let wat_path = wasm_path.with_extension("wat");
-        let wasm_bytes = emit_wasm_wasip3(&module);
+        let wasm_bytes = match try_emit_wasm_wasip3(&module) {
+            Ok(bytes) => bytes,
+            Err(errs) => {
+                eprintln!("{}", errs.join("\n"));
+                return Err(ExitCode::FAILURE);
+            }
+        };
         if let Err(verr) = validate_wasm_module(&wasm_bytes) {
             eprintln!("error[E9000]: WebAssembly module validation failed: {}", verr);
             return Err(ExitCode::FAILURE);
         }
-        let wat_text = emit_wat_wasip3(&module);
+        let wat_text = match try_emit_wat_wasip3(&module) {
+            Ok(txt) => txt,
+            Err(errs) => {
+                eprintln!("{}", errs.join("\n"));
+                return Err(ExitCode::FAILURE);
+            }
+        };
         if let Err(e) = fs::write(&wasm_path, &wasm_bytes).and_then(|_| fs::write(&wat_path, &wat_text))
         {
             eprintln!("error: failed to write WASM artifacts: {}", e);
@@ -1808,7 +1807,13 @@ fn build_native_inner(
 
     if emit_standalone_elf_flag {
         let elf_path = PathBuf::from(format!("{}.elf", bin_path.display()));
-        let elf_bytes = emit_standalone_elf64(&module, target);
+        let elf_bytes = match try_emit_standalone_elf64(&module, target) {
+            Ok(bytes) => bytes,
+            Err(errs) => {
+                eprintln!("{}", errs.join("\n"));
+                return Err(ExitCode::FAILURE);
+            }
+        };
         if let Err(e) = fs::write(&elf_path, elf_bytes) {
             eprintln!("error: failed to write `{}`: {}", elf_path.display(), e);
             return Err(ExitCode::FAILURE);
@@ -1929,7 +1934,13 @@ fn build_native_inner(
                     .status()
             } else {
                 let ll_path = cache_dir.join(format!("{}.ll", stem));
-                let ll_code = emit_llvm_ir(&module, &imported_modules, target);
+                let ll_code = match try_emit_llvm_ir(&module, &imported_modules, target) {
+                    Ok(code) => code,
+                    Err(errs) => {
+                        eprintln!("{}", errs.join("\n"));
+                        return Err(ExitCode::FAILURE);
+                    }
+                };
                 if let Err(e) = fs::write(&ll_path, ll_code) {
                     eprintln!("error: failed to write `{}`: {}", ll_path.display(), e);
                     return Err(ExitCode::FAILURE);

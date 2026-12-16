@@ -5,7 +5,7 @@
 //! (`verifyMulkIrStage2`), and byte-identical `.mulkir` formatting matching `stage0/codegen/src/ir.rs`.
 module compiler.mulkir
 
-import compiler.sema.{SemaCtx, newSemaCtx, freeSemaCtx, loadProgramSema, internSema, appendSidSema, sidEqStrSema, pushErrorSema}
+import compiler.sema.{SemaCtx, newSemaCtx, freeSemaCtx, loadProgramSema, internSema, appendSidSema, sidEqStrSema, pushErrorSema, parsePosIntStrSema}
 import compiler.loader.{findProjectRootStage2, resolveImportCandidatesStage2}
 import std.core.str.{strLen, strEq, strContains}
 import std.core.env.{envString}
@@ -1962,4 +1962,1985 @@ func emitMulkIrStage2(entryPath: str, outPath: str) -> i64
         out.free()
     }
     return 0
+}
+
+/// Self-hosted `MulkIR v0.3` SSA CFG module representation (`compiler/mulkir`).
+record SsaCfgModule {
+    /// Source module name.
+    modName: TextBuf
+    /// Interned string buffer for SSA symbols, labels, and type names.
+    spData: TextBuf
+    /// Start offsets inside `spData`.
+    spOff: List<i64>
+    /// Byte lengths inside `spData`.
+    spLen: List<i64>
+    /// Lookup map for string interning.
+    spMap: Map<str, i64>
+    /// Unit enum variant tag lookup (`Enum.Var` -> integer tag).
+    enumTags: Map<str, i64>
+    /// Declared record `name -> recId` mapping.
+    recIds: Map<str, i64>
+    /// Declared record field index (`Rec.field` -> fieldIdx).
+    recFieldIdx: Map<str, i64>
+    /// Declared record field type (`Rec.field` -> tySid).
+    recFieldTy: Map<str, i64>
+    /// Function return type map (`name -> interned type string ID`).
+    fnRetTys: Map<str, i64>
+    /// Lowered SSA function/task names (interned string IDs).
+    fnName: List<i64>
+    /// `1` if task, `0` if function.
+    fnIsTask: List<i64>
+    /// Return type string ID (`i64`, `f64`, `bool`, `str`, `void`).
+    fnRetTy: List<i64>
+    /// First parameter index in `pm*`.
+    fnParamStart: List<i64>
+    /// Parameter count.
+    fnParamCnt: List<i64>
+    /// First basic-block index in `bb*`.
+    fnBbStart: List<i64>
+    /// Basic-block count.
+    fnBbCnt: List<i64>
+    /// Local slot count.
+    fnLocalCnt: List<i64>
+    /// Total virtual registers allocated in function.
+    fnNextReg: List<i64>
+    /// Parameter name string ID.
+    pmName: List<i64>
+    /// Parameter type string ID.
+    pmTy: List<i64>
+    /// Basic-block label string ID.
+    bbLabel: List<i64>
+    /// Head instruction index (`-1` if empty).
+    bbInHead: List<i64>
+    /// Tail instruction index (`-1` if empty).
+    bbInTail: List<i64>
+    /// Terminator kind (`1=Jump`, `2=Branch`, `3=Switch`, `4=Ret`, `5=Unreachable`).
+    bbTermKind: List<i64>
+    /// Terminator operand A (target BB, cond reg, scrutinee reg, ret reg or `-1`).
+    bbTermA: List<i64>
+    /// Terminator operand B (`then_bb`, `default_bb`, `hasRetVal`).
+    bbTermB: List<i64>
+    /// Terminator operand C (`else_bb`, `switchCaseHead`).
+    bbTermC: List<i64>
+    /// Switch case match value.
+    swVal: List<i64>
+    /// Switch case target local BB index.
+    swBb: List<i64>
+    /// Switch case linked-list next (`-1` end).
+    swNext: List<i64>
+    /// Instruction opcode (`1=ConstInt`, `2=ConstBool`, `3=ConstStr`, `4=Load`, `5=Store`, `6=BinOp`, `7=UnaryOp`, `8=Call`, `9=SendConsole`, `10=ConstFloat`, `11=RecordLit`, `12=FieldGet`, `13=FieldSet`, `14=ArrayLit`, `15=ListNew`, `16=ArrayLen`, `17=ArrayGet`, `18=ArraySet`, `19=ListPush`, `20=OptNone`, `21=OptSome`, `22=OptIsSome`, `23=OptUnwrap`, `24=BytesNew`, `25=BytesPush`, `26=BytesLen`, `27=BytesGet`, `28=AtomicNew`, `29=AtomicLoad`, `30=AtomicStore`, `31=AtomicAdd`).
+    inKind: List<i64>
+    /// Destination SSA register (`-1` if none).
+    inDst: List<i64>
+    /// Operand A (`raw`/slot/op/callee sid/val reg).
+    inA: List<i64>
+    /// Operand B (ty sid/lhs reg/src reg/first arg reg).
+    inB: List<i64>
+    /// Operand C (rhs reg/argCount/ty sid).
+    inC: List<i64>
+    /// Call argument value registers (`List<i64>` via `argNext`).
+    argReg: List<i64>
+    /// Call argument linked-list next (`-1` end).
+    argNext: List<i64>
+    /// Intrusive next instruction index (`-1` end).
+    inNext: List<i64>
+    /// Verification error buffer.
+    errs: TextBuf
+    /// Total SSA verification error count.
+    errCount: i64
+}
+
+/// Allocates an empty `SsaCfgModule`.
+func newSsaCfgModule() -> SsaCfgModule
+    memory: heap
+    allow: []
+{
+    return SsaCfgModule { modName: Text.new(), spData: Text.new(), spOff: List.new(), spLen: List.new(), spMap: Map.new(), enumTags: Map.new(), recIds: Map.new(), recFieldIdx: Map.new(), recFieldTy: Map.new(), fnRetTys: Map.new(), fnName: List.new(), fnIsTask: List.new(), fnRetTy: List.new(), fnParamStart: List.new(), fnParamCnt: List.new(), fnBbStart: List.new(), fnBbCnt: List.new(), fnLocalCnt: List.new(), fnNextReg: List.new(), pmName: List.new(), pmTy: List.new(), bbLabel: List.new(), bbInHead: List.new(), bbInTail: List.new(), bbTermKind: List.new(), bbTermA: List.new(), bbTermB: List.new(), bbTermC: List.new(), swVal: List.new(), swBb: List.new(), swNext: List.new(), inKind: List.new(), inDst: List.new(), inA: List.new(), inB: List.new(), inC: List.new(), argReg: List.new(), argNext: List.new(), inNext: List.new(), errs: Text.new(), errCount: 0 }
+}
+
+/// Frees all buffers inside `SsaCfgModule` `s`.
+func freeSsaCfgModule(edit s: SsaCfgModule) -> i64
+    memory: heap
+    allow: []
+{
+    var d0 = s.modName
+    d0.free()
+    var d1 = s.spData
+    d1.free()
+    var d2 = s.spOff
+    let _2 = d2.free()
+    var d3 = s.spLen
+    let _3 = d3.free()
+    var d4 = s.spMap
+    let _4 = d4.free()
+    var d4b = s.enumTags
+    let _4b = d4b.free()
+    var d4r = s.recIds
+    let _4r = d4r.free()
+    var d4ri = s.recFieldIdx
+    let _4ri = d4ri.free()
+    var d4rt = s.recFieldTy
+    let _4rt = d4rt.free()
+    var d4c = s.fnRetTys
+    let _4c = d4c.free()
+    var d5 = s.fnName
+    let _5 = d5.free()
+    var d6 = s.fnIsTask
+    let _6 = d6.free()
+    var d7 = s.fnRetTy
+    let _7 = d7.free()
+    var d8 = s.fnParamStart
+    let _8 = d8.free()
+    var d9 = s.fnParamCnt
+    let _9 = d9.free()
+    var d10 = s.fnBbStart
+    let _10 = d10.free()
+    var d11 = s.fnBbCnt
+    let _11 = d11.free()
+    var d12 = s.fnLocalCnt
+    let _12 = d12.free()
+    var d13 = s.fnNextReg
+    let _13 = d13.free()
+    var d14 = s.pmName
+    let _14 = d14.free()
+    var d15 = s.pmTy
+    let _15 = d15.free()
+    var d16 = s.bbLabel
+    let _16 = d16.free()
+    var d17 = s.bbInHead
+    let _17 = d17.free()
+    var d18 = s.bbInTail
+    let _18 = d18.free()
+    var d19 = s.bbTermKind
+    let _19 = d19.free()
+    var d20 = s.bbTermA
+    let _20 = d20.free()
+    var d21 = s.bbTermB
+    let _21 = d21.free()
+    var d22 = s.bbTermC
+    let _22 = d22.free()
+    var d23 = s.swVal
+    let _23 = d23.free()
+    var d24 = s.swBb
+    let _24 = d24.free()
+    var d25 = s.swNext
+    let _25 = d25.free()
+    var d26 = s.inKind
+    let _26 = d26.free()
+    var d27 = s.inDst
+    let _27 = d27.free()
+    var d28 = s.inA
+    let _28 = d28.free()
+    var d29 = s.inB
+    let _29 = d29.free()
+    var d30 = s.inC
+    let _30 = d30.free()
+    var d31 = s.argReg
+    let _31 = d31.free()
+    var d32 = s.argNext
+    let _32 = d32.free()
+    var d33 = s.inNext
+    let _33 = d33.free()
+    var d34 = s.errs
+    d34.free()
+    return 0
+}
+
+/// Interns `txt` inside `SsaCfgModule` `s` and returns its string ID.
+func internSsaCfg(edit s: SsaCfgModule, txt: str) -> i64
+    memory: heap
+    allow: []
+{
+    if s.spMap.has(txt) {
+        return s.spMap.getOr(txt, 0)
+    }
+    let id = s.spOff.len()
+    let off = s.spData.len()
+    let _a = s.spData.add(txt)
+    let _o = s.spOff.add(off)
+    let _l = s.spLen.add(s.spData.len() - off)
+    let _m = s.spMap.set(txt, id)
+    return id
+}
+
+/// Appends interned string `id` from `s` into `out`.
+func appendSsaStr(read s: SsaCfgModule, id: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if id < 0 || id >= s.spOff.len() {
+        return 0
+    }
+    let off = s.spOff.get(id)
+    let ln = s.spLen.get(id)
+    var i: i64 = 0
+    while i < ln {
+        let _b = out.addByte(s.spData.byteAt(off + i))
+        i = i + 1
+    }
+    return 0
+}
+
+/// Mutable SSA builder cursor for lowering a single Stage-2 function or task CFG.
+record SsaCfgCursor {
+    /// Local symbol slot mapping.
+    slots: Map<str, i64>
+    /// Local slot base type string IDs.
+    slotTys: List<i64>
+    /// Base BB offset inside `SsaCfgModule`.
+    bbBase: i64
+    /// Local BB count within current function.
+    bbCnt: i64
+    /// Current local BB index (`0..bbCnt-1`).
+    curBb: i64
+    /// Next virtual register number.
+    nextReg: i64
+    /// Active loop `continue` local BB target stack.
+    loopCont: List<i64>
+    /// Active loop `break` local BB target stack.
+    loopBreak: List<i64>
+}
+
+/// Allocates a new basic block in `s` under cursor `c` and returns its local BB index.
+func ssaCfgNewBb(edit s: SsaCfgModule, edit c: SsaCfgCursor, label: str) -> i64
+    memory: heap
+    allow: []
+{
+    let localId = c.bbCnt
+    c.bbCnt = c.bbCnt + 1
+    let lblSid = internSsaCfg(edit s, label)
+    let _1 = s.bbLabel.add(lblSid)
+    let _2 = s.bbInHead.add(-1)
+    let _3 = s.bbInTail.add(-1)
+    let _4 = s.bbTermKind.add(5)
+    let _5 = s.bbTermA.add(0)
+    let _6 = s.bbTermB.add(0)
+    let _7 = s.bbTermC.add(-1)
+    return localId
+}
+
+/// Appends an SSA instruction to the current basic block of `c` inside `s`.
+func ssaCfgEmit(edit s: SsaCfgModule, edit c: SsaCfgCursor, kind: i64, dst: i64, a: i64, b: i64, p3: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let id = s.inKind.len()
+    let _1 = s.inKind.add(kind)
+    let _2 = s.inDst.add(dst)
+    let _3 = s.inA.add(a)
+    let _4 = s.inB.add(b)
+    let _5 = s.inC.add(p3)
+    let _6 = s.inNext.add(-1)
+    let gbb = c.bbBase + c.curBb
+    let tail = s.bbInTail.get(gbb)
+    if tail < 0 {
+        let _h = s.bbInHead.set(gbb, id)
+    } else {
+        let _n = s.inNext.set(tail, id)
+    }
+    let _t = s.bbInTail.set(gbb, id)
+    return id
+}
+
+/// Sets terminator of current basic block `c.curBb` if still `Unreachable`.
+func ssaCfgSetTerm(edit s: SsaCfgModule, read c: SsaCfgCursor, kind: i64, a: i64, b: i64, p3: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let gbb = c.bbBase + c.curBb
+    if s.bbTermKind.get(gbb) == 5 {
+        let _1 = s.bbTermKind.set(gbb, kind)
+        let _2 = s.bbTermA.set(gbb, a)
+        let _3 = s.bbTermB.set(gbb, b)
+        let _4 = s.bbTermC.set(gbb, p3)
+    }
+    return 0
+}
+
+/// Normalizes a `SemaCtx` type node into canonical SSA scalar name (`i64`/`f64`/`bool`/`str`/`void`).
+func ssaScalarTyFromAst(read st: SemaCtx, tyNd: i64, read s: SsaCfgModule) -> str
+    memory: heap
+    allow: []
+{
+    if tyNd < 0 {
+        return "i64"
+    }
+    var tb = Text.new()
+    let _a = appendSidSema(st, st.snA.get(tyNd), edit tb)
+    let nm = tb.asStr()
+    var res = "i64"
+    if strEq(nm, "f16") || strEq(nm, "bf16") || strEq(nm, "f32") || strEq(nm, "f64") || strEq(nm, "Meters") || strEq(nm, "Radians") || strEq(nm, "Kilograms") || strEq(nm, "Hertz") || strEq(nm, "MetersPerSec") || strEq(nm, "NewtonMeters") || strEq(nm, "NmPerRad") || strEq(nm, "Microseconds") {
+        res = "f64"
+    } else {
+        if strEq(nm, "bool") || strEq(nm, "Bool") {
+            res = "bool"
+        } else {
+            if strEq(nm, "str") || strEq(nm, "Text") {
+                res = "str"
+            } else {
+                if strEq(nm, "void") || strEq(nm, "Void") {
+                    res = "void"
+                } else {
+                    if s.enumTags.has(nm) {
+                        res = "i64"
+                    } else {
+                        if s.recIds.has(nm) {
+                            res = nm
+                        } else {
+                            if strEq(nm, "Bytes") {
+                                res = "bytes"
+                            } else {
+                                if strEq(nm, "Atomic") {
+                                    res = "atomic.i64"
+                                } else {
+                                    if strEq(nm, "List") {
+                                        res = "list<i64>"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tb.free()
+    return res
+}
+
+/// Lowers AST argument/element chain `headNd` (`unwrapField` 1 unwraps `.snB`) into `SsaCfgModule` arg linked list.
+func ssaCfgLowerNodeChain(read st: SemaCtx, headNd: i64, unwrapField: i64, edit s: SsaCfgModule, edit c: SsaCfgCursor) -> i64
+    memory: heap
+    allow: []
+{
+    var aHead: i64 = -1
+    var aTail: i64 = -1
+    var cur = headNd
+    var tmpTy = Text.new()
+    while cur >= 0 {
+        var valNd = cur
+        if unwrapField != 0 {
+            valNd = st.snB.get(cur)
+        }
+        let vr = ssaCfgLowerExpr(st, valNd, edit s, edit c, edit tmpTy)
+        let nodeIdx = s.argReg.len()
+        let _ar = s.argReg.add(vr)
+        let _an = s.argNext.add(-1)
+        if aTail < 0 {
+            aHead = nodeIdx
+        } else {
+            let _nx = s.argNext.set(aTail, nodeIdx)
+        }
+        aTail = nodeIdx
+        cur = st.snNext.get(cur)
+    }
+    tmpTy.free()
+    return aHead
+}
+
+/// Lowers static container constructor calls (`List.new`, `Bytes.new`, `Atomic.new`); returns `-1` if unmatched.
+func ssaCfgTryLowerStaticCall(read st: SemaCtx, nd: i64, cNm: str, mNm: str, edit s: SsaCfgModule, edit c: SsaCfgCursor, edit tyOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cNm, "List") && strEq(mNm, "new") {
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 15, r, 0, 0, 0)
+        let _t = tyOut.add("list<i64>")
+        return r
+    }
+    if strEq(cNm, "Bytes") && strEq(mNm, "new") {
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 24, r, 0, 0, 0)
+        let _t = tyOut.add("bytes")
+        return r
+    }
+    if strEq(cNm, "Atomic") && strEq(mNm, "new") && st.snB.get(nd) >= 0 {
+        var aty = Text.new()
+        let ir0 = ssaCfgLowerExpr(st, st.snB.get(st.snB.get(nd)), edit s, edit c, edit aty)
+        aty.free()
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 28, r, ir0, 0, 0)
+        let _t = tyOut.add("atomic.i64")
+        return r
+    }
+    return -1
+}
+
+/// Lowers container/optional method calls (`List`, `Opt`, `Bytes`, `Atomic`); returns `-1` if unmatched.
+func ssaCfgTryLowerMethodCall(read st: SemaCtx, nd: i64, recvR: i64, rty: str, mNm: str, edit s: SsaCfgModule, edit c: SsaCfgCursor, edit tyOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let arg0 = st.snB.get(nd)
+    if strEq(rty, "bytes") {
+        if strEq(mNm, "len") {
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e = ssaCfgEmit(edit s, edit c, 26, r, recvR, 0, 0)
+            let _t = tyOut.add("i64")
+            return r
+        }
+        if strEq(mNm, "addByte") && arg0 >= 0 {
+            var aty = Text.new()
+            let vr = ssaCfgLowerExpr(st, st.snB.get(arg0), edit s, edit c, edit aty)
+            aty.free()
+            let _e = ssaCfgEmit(edit s, edit c, 25, -1, recvR, vr, 0)
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e2 = ssaCfgEmit(edit s, edit c, 1, r, internSsaCfg(edit s, "1"), 0, 0)
+            let _t = tyOut.add("i64")
+            return r
+        }
+        if strEq(mNm, "get") && arg0 >= 0 {
+            var aty = Text.new()
+            let ir0 = ssaCfgLowerExpr(st, st.snB.get(arg0), edit s, edit c, edit aty)
+            aty.free()
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e = ssaCfgEmit(edit s, edit c, 27, r, recvR, ir0, 0)
+            let _t = tyOut.add("i64")
+            return r
+        }
+        if strEq(mNm, "set") && arg0 >= 0 && st.snNext.get(arg0) >= 0 {
+            var aty = Text.new()
+            let ir0 = ssaCfgLowerExpr(st, st.snB.get(arg0), edit s, edit c, edit aty)
+            let vr = ssaCfgLowerExpr(st, st.snB.get(st.snNext.get(arg0)), edit s, edit c, edit aty)
+            aty.free()
+            let _e = ssaCfgEmit(edit s, edit c, 32, -1, recvR, ir0, vr)
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e2 = ssaCfgEmit(edit s, edit c, 1, r, internSsaCfg(edit s, "0"), 0, 0)
+            let _t = tyOut.add("void")
+            return r
+        }
+        return -1
+    }
+    if strEq(rty, "atomic.i64") {
+        if strEq(mNm, "load") {
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e = ssaCfgEmit(edit s, edit c, 29, r, recvR, 0, 0)
+            let _t = tyOut.add("i64")
+            return r
+        }
+        if strEq(mNm, "store") && arg0 >= 0 {
+            var aty = Text.new()
+            let vr = ssaCfgLowerExpr(st, st.snB.get(arg0), edit s, edit c, edit aty)
+            aty.free()
+            let _e = ssaCfgEmit(edit s, edit c, 30, -1, recvR, vr, 0)
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e2 = ssaCfgEmit(edit s, edit c, 1, r, internSsaCfg(edit s, "0"), 0, 0)
+            let _t = tyOut.add("void")
+            return r
+        }
+        if (strEq(mNm, "add") || strEq(mNm, "wrappingAdd")) && arg0 >= 0 {
+            var aty = Text.new()
+            let dr = ssaCfgLowerExpr(st, st.snB.get(arg0), edit s, edit c, edit aty)
+            aty.free()
+            var chk: i64 = 0
+            if strEq(mNm, "add") {
+                chk = 1
+            }
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e = ssaCfgEmit(edit s, edit c, 31, r, recvR, dr, chk)
+            let _t = tyOut.add("i64")
+            return r
+        }
+        return -1
+    }
+    if strEq(mNm, "len") {
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 16, r, recvR, 0, 0)
+        let _t = tyOut.add("i64")
+        return r
+    }
+    if strEq(mNm, "add") && arg0 >= 0 {
+        var aty = Text.new()
+        let vr = ssaCfgLowerExpr(st, st.snB.get(arg0), edit s, edit c, edit aty)
+        aty.free()
+        let _e = ssaCfgEmit(edit s, edit c, 19, -1, recvR, vr, 0)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e2 = ssaCfgEmit(edit s, edit c, 1, r, internSsaCfg(edit s, "1"), 0, 0)
+        let _t = tyOut.add("i64")
+        return r
+    }
+    if strEq(mNm, "get") && arg0 >= 0 {
+        var aty = Text.new()
+        let ir0 = ssaCfgLowerExpr(st, st.snB.get(arg0), edit s, edit c, edit aty)
+        aty.free()
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 17, r, recvR, ir0, 0)
+        let _t = tyOut.add("i64")
+        return r
+    }
+    if strEq(mNm, "isSome") {
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 22, r, recvR, 0, 0)
+        let _t = tyOut.add("bool")
+        return r
+    }
+    if strEq(mNm, "unwrap") {
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 23, r, recvR, 0, 0)
+        let _t = tyOut.add("i64")
+        return r
+    }
+    return -1
+}
+
+/// Lowers AST expression `nd` into SSA registers in `s`/`c`; returns packed register ID (`tyOut` receives type name).
+func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: SsaCfgCursor, edit tyOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    tyOut.clear()
+    if nd < 0 {
+        let _t = tyOut.add("i64")
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 1, r, 0, 0, 0)
+        return r
+    }
+    let k = st.snKind.get(nd)
+    if k == 61 {
+        var raw = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit raw)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let rSid = internSsaCfg(edit s, raw.asStr())
+        if strContains(raw.asStr(), ".") || strContains(raw.asStr(), "e") || strContains(raw.asStr(), "E") {
+            let _e = ssaCfgEmit(edit s, edit c, 10, r, rSid, 0, 0)
+            let _t = tyOut.add("f64")
+        } else {
+            let _e = ssaCfgEmit(edit s, edit c, 1, r, rSid, 0, 0)
+            let _t = tyOut.add("i64")
+        }
+        raw.free()
+        return r
+    }
+    if k == 62 {
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let bv = st.snB.get(nd)
+        let _e = ssaCfgEmit(edit s, edit c, 2, r, bv, 0, 0)
+        let _t = tyOut.add("bool")
+        return r
+    }
+    if k == 63 {
+        var sv = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit sv)
+        let sSid = internSsaCfg(edit s, sv.asStr())
+        sv.free()
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 3, r, sSid, 0, 0)
+        let _t = tyOut.add("str")
+        return r
+    }
+    if k == 60 {
+        var nm = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit nm)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        if c.slots.has(nm.asStr()) {
+            let sl = c.slots.getOr(nm.asStr(), 0)
+            let tySid = c.slotTys.get(sl)
+            let _e = ssaCfgEmit(edit s, edit c, 4, r, sl, tySid, 0)
+            let _at = appendSsaStr(s, tySid, edit tyOut)
+        } else {
+            let _e = ssaCfgEmit(edit s, edit c, 1, r, internSsaCfg(edit s, "0"), 0, 0)
+            let _t = tyOut.add("i64")
+        }
+        nm.free()
+        return r
+    }
+    if k == 81 || k == 74 {
+        return ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit tyOut)
+    }
+    if k == 68 {
+        var dotted = Text.new()
+        let _d = appendExprTargetNameIr(st, nd, edit dotted)
+        let isEnumTag = s.enumTags.has(dotted.asStr())
+        let tag = s.enumTags.getOr(dotted.asStr(), 0)
+        dotted.free()
+        if isEnumTag {
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            var ttb = Text.new()
+            let _ti = ttb.addInt(tag)
+            let _e = ssaCfgEmit(edit s, edit c, 1, r, internSsaCfg(edit s, ttb.asStr()), 0, 0)
+            ttb.free()
+            let _t = tyOut.add("i64")
+            return r
+        }
+        var oty = Text.new()
+        let objR = ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit oty)
+        var fld = Text.new()
+        let _fn = appendSidSema(st, st.snB.get(nd), edit fld)
+        var fk = Text.new()
+        let _f1 = fk.add(oty.asStr())
+        let _f2 = fk.add(".")
+        let _f3 = fk.add(fld.asStr())
+        let fIdx = s.recFieldIdx.getOr(fk.asStr(), 0)
+        let fTySid = s.recFieldTy.getOr(fk.asStr(), internSsaCfg(edit s, "i64"))
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 12, r, objR, fIdx, fTySid)
+        let _at = appendSsaStr(s, fTySid, edit tyOut)
+        fk.free()
+        fld.free()
+        oty.free()
+        return r
+    }
+    if k == 66 {
+        let uOp = st.snA.get(nd)
+        let sr = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit tyOut)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let tySid = internSsaCfg(edit s, tyOut.asStr())
+        let _e = ssaCfgEmit(edit s, edit c, 7, r, uOp, sr, tySid)
+        if uOp == 2 {
+            tyOut.clear()
+            let _b = tyOut.add("bool")
+        }
+        return r
+    }
+    if k == 67 {
+        var lty = Text.new()
+        var rty = Text.new()
+        let lr = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit lty)
+        let rr = ssaCfgLowerExpr(st, st.snC.get(nd), edit s, edit c, edit rty)
+        let op = st.snA.get(nd)
+        var opTy = lty.asStr()
+        if strEq(rty.asStr(), "f64") {
+            opTy = "f64"
+        }
+        if op >= 12 {
+            opTy = "bool"
+        }
+        let opTySid = internSsaCfg(edit s, opTy)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 6, r, op, lr, rr)
+        let _st = s.inB.set(_e, opTySid * 65536 + lr)
+        if op >= 6 {
+            let _t = tyOut.add("bool")
+        } else {
+            let _t = tyOut.add(opTy)
+        }
+        lty.free()
+        rty.free()
+        return r
+    }
+    if k == 72 {
+        let calleeNd = st.snA.get(nd)
+        if calleeNd >= 0 && st.snKind.get(calleeNd) == 68 {
+            let recvNd = st.snA.get(calleeNd)
+            var mNm = Text.new()
+            let _mn = appendSidSema(st, st.snB.get(calleeNd), edit mNm)
+            var matchedR: i64 = -1
+            if recvNd >= 0 && st.snKind.get(recvNd) == 60 {
+                var cNm = Text.new()
+                let _cn = appendSidSema(st, st.snA.get(recvNd), edit cNm)
+                matchedR = ssaCfgTryLowerStaticCall(st, nd, cNm.asStr(), mNm.asStr(), edit s, edit c, edit tyOut)
+                cNm.free()
+            }
+            if matchedR < 0 {
+                var rty = Text.new()
+                let recvR = ssaCfgLowerExpr(st, recvNd, edit s, edit c, edit rty)
+                matchedR = ssaCfgTryLowerMethodCall(st, nd, recvR, rty.asStr(), mNm.asStr(), edit s, edit c, edit tyOut)
+                rty.free()
+            }
+            mNm.free()
+            if matchedR >= 0 {
+                return matchedR
+            }
+        }
+        var fnTb = Text.new()
+        let _fn = appendExprTargetNameIr(st, calleeNd, edit fnTb)
+        let isNoneCall = strEq(fnTb.asStr(), "none") && st.snB.get(nd) < 0
+        let isSomeCall = strEq(fnTb.asStr(), "some") && st.snB.get(nd) >= 0
+        if isNoneCall {
+            fnTb.free()
+            let r = c.nextReg
+            c.nextReg = c.nextReg + 1
+            let _e = ssaCfgEmit(edit s, edit c, 20, r, 0, 0, 0)
+            let _t = tyOut.add("opt<i64>")
+            return r
+        } else {
+            if isSomeCall {
+                fnTb.free()
+                var sty = Text.new()
+                let vr = ssaCfgLowerExpr(st, st.snB.get(st.snB.get(nd)), edit s, edit c, edit sty)
+                let r = c.nextReg
+                c.nextReg = c.nextReg + 1
+                let _e = ssaCfgEmit(edit s, edit c, 21, r, vr, 0, 0)
+                let _t = tyOut.add("opt<")
+                let _t2 = tyOut.add(sty.asStr())
+                let _t3 = tyOut.add(">")
+                sty.free()
+                return r
+            } else {
+                let aHead = ssaCfgLowerNodeChain(st, st.snB.get(nd), 1, edit s, edit c)
+                let retSid = s.fnRetTys.getOr(fnTb.asStr(), internSsaCfg(edit s, "i64"))
+                var retTb = Text.new()
+                let _ra = appendSsaStr(s, retSid, edit retTb)
+                let retStr = retTb.asStr()
+                let fnSid = internSsaCfg(edit s, fnTb.asStr())
+                let dst = c.nextReg
+                c.nextReg = c.nextReg + 1
+                var useDst = dst
+                if strEq(retStr, "void") {
+                    useDst = -1
+                }
+                let _e = ssaCfgEmit(edit s, edit c, 8, useDst, fnSid, aHead, retSid)
+                let _t = tyOut.add(retStr)
+                retTb.free()
+                fnTb.free()
+                return dst
+            }
+        }
+    }
+    if k == 65 {
+        var rNm = Text.new()
+        let _rn = appendSidSema(st, st.snA.get(nd), edit rNm)
+        let rid = s.recIds.getOr(rNm.asStr(), 0)
+        let aHead = ssaCfgLowerNodeChain(st, st.snB.get(nd), 1, edit s, edit c)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 11, r, rid, aHead, 0)
+        let _t = tyOut.add(rNm.asStr())
+        rNm.free()
+        return r
+    }
+    if k == 64 {
+        let aHead = ssaCfgLowerNodeChain(st, st.snA.get(nd), 0, edit s, edit c)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _e = ssaCfgEmit(edit s, edit c, 14, r, aHead, 0, 0)
+        let _t = tyOut.add("list<i64>")
+        return r
+    }
+    if k == 71 {
+        var aty = Text.new()
+        var ity = Text.new()
+        let arrR = ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit aty)
+        let idxR = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit ity)
+        let r = c.nextReg
+        c.nextReg = c.nextReg + 1
+        if strEq(aty.asStr(), "bytes") {
+            let _e = ssaCfgEmit(edit s, edit c, 27, r, arrR, idxR, 0)
+        } else {
+            let _e = ssaCfgEmit(edit s, edit c, 17, r, arrR, idxR, 0)
+        }
+        aty.free()
+        ity.free()
+        let _t = tyOut.add("i64")
+        return r
+    }
+    if k == 75 || k == 76 {
+        let optR = ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit tyOut)
+        let hasR = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _is = ssaCfgEmit(edit s, edit c, 22, hasR, optR, 0, 0)
+        let resSlot = c.slotTys.len()
+        let resTySid = internSsaCfg(edit s, "i64")
+        let _st = c.slotTys.add(resTySid)
+        let someBb = ssaCfgNewBb(edit s, edit c, "coal_some")
+        let noneBb = ssaCfgNewBb(edit s, edit c, "coal_none")
+        let joinBb = ssaCfgNewBb(edit s, edit c, "coal_join")
+        let _br = ssaCfgSetTerm(edit s, c, 2, hasR, someBb, noneBb)
+        c.curBb = someBb
+        let unR = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _un = ssaCfgEmit(edit s, edit c, 23, unR, optR, 0, 0)
+        let _s1 = ssaCfgEmit(edit s, edit c, 5, resSlot, unR, resTySid, 0)
+        let _j1 = ssaCfgSetTerm(edit s, c, 1, joinBb, 0, 0)
+        c.curBb = noneBb
+        let fbR = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit tyOut)
+        let _s2 = ssaCfgEmit(edit s, edit c, 5, resSlot, fbR, resTySid, 0)
+        let _j2 = ssaCfgSetTerm(edit s, c, 1, joinBb, 0, 0)
+        c.curBb = joinBb
+        let dst = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _ld = ssaCfgEmit(edit s, edit c, 4, dst, resSlot, resTySid, 0)
+        return dst
+    }
+    if k == 77 {
+        var sty = Text.new()
+        let scrutR = ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit sty)
+        sty.free()
+        let dispBb = c.curBb
+        var swHead: i64 = -1
+        var swTail: i64 = -1
+        var wildBb: i64 = -1
+        var lastBb: i64 = -1
+        var armBbs: List<i64> = List.new()
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            let abb = ssaCfgNewBb(edit s, edit c, "match_arm")
+            let _aa = armBbs.add(abb)
+            lastBb = abb
+            var patTb = Text.new()
+            let _pt = appendSidSema(st, st.snA.get(arm), edit patTb)
+            let pStr = patTb.asStr()
+            if strEq(pStr, "_") {
+                if wildBb < 0 {
+                    wildBb = abb
+                }
+            } else {
+                var pVal: i64 = 0
+                if s.enumTags.has(pStr) {
+                    pVal = s.enumTags.getOr(pStr, 0)
+                } else {
+                    if strEq(pStr, "true") {
+                        pVal = 1
+                    } else {
+                        if !strEq(pStr, "false") {
+                            let parsed = parsePosIntStrSema(st, st.snA.get(arm))
+                            if parsed >= 0 {
+                                pVal = parsed
+                            }
+                        }
+                    }
+                }
+                let nodeIdx = s.swVal.len()
+                let _sv = s.swVal.add(pVal)
+                let _sb = s.swBb.add(abb)
+                let _sn = s.swNext.add(-1)
+                if swTail < 0 {
+                    swHead = nodeIdx
+                } else {
+                    let _nx = s.swNext.set(swTail, nodeIdx)
+                }
+                swTail = nodeIdx
+            }
+            patTb.free()
+            arm = st.snNext.get(arm)
+        }
+        var defBb = lastBb
+        if wildBb >= 0 {
+            defBb = wildBb
+        }
+        if defBb < 0 {
+            defBb = dispBb
+        }
+        let gDisp = c.bbBase + dispBb
+        let _tk = s.bbTermKind.set(gDisp, 3)
+        let _ta = s.bbTermA.set(gDisp, scrutR)
+        let _tb = s.bbTermB.set(gDisp, defBb)
+        let _tc = s.bbTermC.set(gDisp, swHead)
+        let mergeBb = ssaCfgNewBb(edit s, edit c, "match_merge")
+        let resSlot = c.slotTys.len()
+        let resTySid = internSsaCfg(edit s, "i64")
+        let _rs = c.slotTys.add(resTySid)
+        arm = st.snB.get(nd)
+        var ai: i64 = 0
+        while arm >= 0 {
+            c.curBb = armBbs.get(ai)
+            var aTy = Text.new()
+            let ar = ssaCfgLowerExpr(st, st.snC.get(arm), edit s, edit c, edit aTy)
+            tyOut.clear()
+            let _tc2 = tyOut.add(aTy.asStr())
+            aTy.free()
+            if s.bbTermKind.get(c.bbBase + c.curBb) == 5 {
+                let _sr = ssaCfgEmit(edit s, edit c, 5, resSlot, ar, resTySid, 0)
+                let _jm = ssaCfgSetTerm(edit s, c, 1, mergeBb, 0, 0)
+            }
+            ai = ai + 1
+            arm = st.snNext.get(arm)
+        }
+        let _fab = armBbs.free()
+        c.curBb = mergeBb
+        let dst = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _ld = ssaCfgEmit(edit s, edit c, 4, dst, resSlot, resTySid, 0)
+        return dst
+    }
+    let _t = tyOut.add("i64")
+    let fallback = c.nextReg
+    c.nextReg = c.nextReg + 1
+    let _e = ssaCfgEmit(edit s, edit c, 1, fallback, internSsaCfg(edit s, "0"), 0, 0)
+    return fallback
+}
+
+/// Lowers AST block `blkNd` into SSA CFG basic blocks inside `s`/`c`.
+func ssaCfgLowerBlock(read st: SemaCtx, blkNd: i64, edit s: SsaCfgModule, edit c: SsaCfgCursor) -> i64
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var stNd = st.snA.get(blkNd)
+    var tyTmp = Text.new()
+    while stNd >= 0 {
+        if s.bbTermKind.get(c.bbBase + c.curBb) != 5 {
+            break
+        }
+        let k = st.snKind.get(stNd)
+        if k == 41 {
+            var nm = Text.new()
+            let _a = appendSidSema(st, st.snA.get(stNd), edit nm)
+            let vr = ssaCfgLowerExpr(st, st.snD.get(stNd), edit s, edit c, edit tyTmp)
+            var tySid = internSsaCfg(edit s, tyTmp.asStr())
+            if st.snC.get(stNd) >= 0 {
+                tySid = internSsaCfg(edit s, ssaScalarTyFromAst(st, st.snC.get(stNd), s))
+            }
+            var slot = c.slotTys.len()
+            if c.slots.has(nm.asStr()) {
+                slot = c.slots.getOr(nm.asStr(), 0)
+            } else {
+                let _sl = c.slots.set(nm.asStr(), slot)
+                let _st = c.slotTys.add(tySid)
+            }
+            let _e = ssaCfgEmit(edit s, edit c, 5, slot, vr, tySid, 0)
+            nm.free()
+        } else {
+            if k == 42 {
+                let lhsNd = st.snA.get(stNd)
+                if lhsNd >= 0 && st.snKind.get(lhsNd) == 60 {
+                    var nm = Text.new()
+                    let _a = appendSidSema(st, st.snA.get(lhsNd), edit nm)
+                    if c.slots.has(nm.asStr()) {
+                        let sl = c.slots.getOr(nm.asStr(), 0)
+                        let tySid = c.slotTys.get(sl)
+                        let vr = ssaCfgLowerExpr(st, st.snB.get(stNd), edit s, edit c, edit tyTmp)
+                        let _e = ssaCfgEmit(edit s, edit c, 5, sl, vr, tySid, 0)
+                    }
+                    nm.free()
+                } else {
+                    if lhsNd >= 0 && st.snKind.get(lhsNd) == 68 && st.snKind.get(st.snA.get(lhsNd)) == 60 {
+                        var nm = Text.new()
+                        let _a = appendSidSema(st, st.snA.get(st.snA.get(lhsNd)), edit nm)
+                        if c.slots.has(nm.asStr()) {
+                            let sl = c.slots.getOr(nm.asStr(), 0)
+                            let tySid = c.slotTys.get(sl)
+                            var oty = Text.new()
+                            let _ao = appendSsaStr(s, tySid, edit oty)
+                            var fld = Text.new()
+                            let _fn = appendSidSema(st, st.snB.get(lhsNd), edit fld)
+                            var fk = Text.new()
+                            let _f1 = fk.add(oty.asStr())
+                            let _f2 = fk.add(".")
+                            let _f3 = fk.add(fld.asStr())
+                            let fIdx = s.recFieldIdx.getOr(fk.asStr(), 0)
+                            let oldR = c.nextReg
+                            c.nextReg = c.nextReg + 1
+                            let _ld = ssaCfgEmit(edit s, edit c, 4, oldR, sl, tySid, 0)
+                            let valR = ssaCfgLowerExpr(st, st.snB.get(stNd), edit s, edit c, edit tyTmp)
+                            let updR = c.nextReg
+                            c.nextReg = c.nextReg + 1
+                            let _fs = ssaCfgEmit(edit s, edit c, 13, updR, oldR, fIdx, valR)
+                            let _st = ssaCfgEmit(edit s, edit c, 5, sl, updR, tySid, 0)
+                            fk.free()
+                            fld.free()
+                            oty.free()
+                        }
+                        nm.free()
+                    } else {
+                        if lhsNd >= 0 && st.snKind.get(lhsNd) == 71 {
+                            var aty = Text.new()
+                            let arrR = ssaCfgLowerExpr(st, st.snA.get(lhsNd), edit s, edit c, edit aty)
+                            let idxR = ssaCfgLowerExpr(st, st.snB.get(lhsNd), edit s, edit c, edit tyTmp)
+                            let valR = ssaCfgLowerExpr(st, st.snB.get(stNd), edit s, edit c, edit tyTmp)
+                            if strEq(aty.asStr(), "bytes") {
+                                let _bs = ssaCfgEmit(edit s, edit c, 32, -1, arrR, idxR, valR)
+                            } else {
+                                let _as = ssaCfgEmit(edit s, edit c, 18, -1, arrR, idxR, valR)
+                            }
+                            aty.free()
+                        }
+                    }
+                }
+            } else {
+                if k == 44 {
+                    let vNd = st.snA.get(stNd)
+                    if vNd >= 0 {
+                        let rr = ssaCfgLowerExpr(st, vNd, edit s, edit c, edit tyTmp)
+                        let _tr = ssaCfgSetTerm(edit s, c, 4, rr, 1, 0)
+                    } else {
+                        let _tr = ssaCfgSetTerm(edit s, c, 4, -1, 0, 0)
+                    }
+                } else {
+                    if k == 43 {
+                        let vr = ssaCfgLowerExpr(st, st.snA.get(stNd), edit s, edit c, edit tyTmp)
+                        let tySid = internSsaCfg(edit s, tyTmp.asStr())
+                        var skNm = Text.new()
+                        let skNd = st.snB.get(stNd)
+                        if skNd >= 0 {
+                            let _sn = appendSidSema(st, skNd, edit skNm)
+                        } else {
+                            let _sn = skNm.add("console")
+                        }
+                        let skSid = internSsaCfg(edit s, skNm.asStr())
+                        skNm.free()
+                        let _e = ssaCfgEmit(edit s, edit c, 9, -1, vr, tySid, skSid)
+                    } else {
+                        if k == 54 {
+                            let _vr = ssaCfgLowerExpr(st, st.snA.get(stNd), edit s, edit c, edit tyTmp)
+                        } else {
+                            if k == 50 {
+                                let condR = ssaCfgLowerExpr(st, st.snA.get(stNd), edit s, edit c, edit tyTmp)
+                                let thenBb = ssaCfgNewBb(edit s, edit c, "then")
+                                var elseBb: i64 = -1
+                                if st.snC.get(stNd) >= 0 {
+                                    elseBb = ssaCfgNewBb(edit s, edit c, "else")
+                                }
+                                let mergeBb = ssaCfgNewBb(edit s, edit c, "if_merge")
+                                var tgtElse = mergeBb
+                                if elseBb >= 0 {
+                                    tgtElse = elseBb
+                                }
+                                let _tb = ssaCfgSetTerm(edit s, c, 2, condR, thenBb, tgtElse)
+                                c.curBb = thenBb
+                                let _lt = ssaCfgLowerBlock(st, st.snB.get(stNd), edit s, edit c)
+                                let _jt = ssaCfgSetTerm(edit s, c, 1, mergeBb, 0, 0)
+                                if elseBb >= 0 {
+                                    c.curBb = elseBb
+                                    let _le = ssaCfgLowerBlock(st, st.snC.get(stNd), edit s, edit c)
+                                    let _je = ssaCfgSetTerm(edit s, c, 1, mergeBb, 0, 0)
+                                }
+                                c.curBb = mergeBb
+                            } else {
+                                if k == 51 {
+                                    let optR = ssaCfgLowerExpr(st, st.snB.get(stNd), edit s, edit c, edit tyTmp)
+                                    let hasR = c.nextReg
+                                    c.nextReg = c.nextReg + 1
+                                    let _is = ssaCfgEmit(edit s, edit c, 22, hasR, optR, 0, 0)
+                                    let thenBb = ssaCfgNewBb(edit s, edit c, "iflet_then")
+                                    var elseBb: i64 = -1
+                                    if st.snD.get(stNd) >= 0 {
+                                        elseBb = ssaCfgNewBb(edit s, edit c, "iflet_else")
+                                    }
+                                    let mergeBb = ssaCfgNewBb(edit s, edit c, "iflet_merge")
+                                    var tgtElse = mergeBb
+                                    if elseBb >= 0 {
+                                        tgtElse = elseBb
+                                    }
+                                    let _tb = ssaCfgSetTerm(edit s, c, 2, hasR, thenBb, tgtElse)
+                                    c.curBb = thenBb
+                                    let unR = c.nextReg
+                                    c.nextReg = c.nextReg + 1
+                                    let _un = ssaCfgEmit(edit s, edit c, 23, unR, optR, 0, 0)
+                                    var bNm = Text.new()
+                                    let _bn = appendSidSema(st, st.snA.get(stNd), edit bNm)
+                                    let iTySid = internSsaCfg(edit s, "i64")
+                                    let bSlot = c.slotTys.len()
+                                    let _bsl = c.slots.set(bNm.asStr(), bSlot)
+                                    let _bst = c.slotTys.add(iTySid)
+                                    let _se = ssaCfgEmit(edit s, edit c, 5, bSlot, unR, iTySid, 0)
+                                    bNm.free()
+                                    let _lt = ssaCfgLowerBlock(st, st.snC.get(stNd), edit s, edit c)
+                                    let _jt = ssaCfgSetTerm(edit s, c, 1, mergeBb, 0, 0)
+                                    if elseBb >= 0 {
+                                        c.curBb = elseBb
+                                        let _le = ssaCfgLowerBlock(st, st.snD.get(stNd), edit s, edit c)
+                                        let _je = ssaCfgSetTerm(edit s, c, 1, mergeBb, 0, 0)
+                                    }
+                                    c.curBb = mergeBb
+                                } else {
+                                    if k == 45 {
+                                        let startR = ssaCfgLowerExpr(st, st.snB.get(stNd), edit s, edit c, edit tyTmp)
+                                        let endR = ssaCfgLowerExpr(st, st.snC.get(stNd), edit s, edit c, edit tyTmp)
+                                        var vNm = Text.new()
+                                        let _vn = appendSidSema(st, st.snA.get(stNd), edit vNm)
+                                        let iTySid = internSsaCfg(edit s, "i64")
+                                        var ivSlot = c.slotTys.len()
+                                        if c.slots.has(vNm.asStr()) {
+                                            ivSlot = c.slots.getOr(vNm.asStr(), 0)
+                                        } else {
+                                            let _sl = c.slots.set(vNm.asStr(), ivSlot)
+                                            let _st = c.slotTys.add(iTySid)
+                                        }
+                                        vNm.free()
+                                        let _is0 = ssaCfgEmit(edit s, edit c, 5, ivSlot, startR, iTySid, 0)
+                                        let hdrBb = ssaCfgNewBb(edit s, edit c, "for_hdr")
+                                        let bodyBb = ssaCfgNewBb(edit s, edit c, "for_body")
+                                        let stepBb = ssaCfgNewBb(edit s, edit c, "for_step")
+                                        let exitBb = ssaCfgNewBb(edit s, edit c, "for_exit")
+                                        let _j0 = ssaCfgSetTerm(edit s, c, 1, hdrBb, 0, 0)
+                                        c.curBb = hdrBb
+                                        let curIv = c.nextReg
+                                        c.nextReg = c.nextReg + 1
+                                        let _ld0 = ssaCfgEmit(edit s, edit c, 4, curIv, ivSlot, iTySid, 0)
+                                        var cmpOp: i64 = 8
+                                        if st.forIncl.has(stNd) {
+                                            cmpOp = 9
+                                        }
+                                        let cmpR = c.nextReg
+                                        c.nextReg = c.nextReg + 1
+                                        let _cm = ssaCfgEmit(edit s, edit c, 6, cmpR, cmpOp, iTySid * 65536 + curIv, endR)
+                                        let _br = ssaCfgSetTerm(edit s, c, 2, cmpR, bodyBb, exitBb)
+                                        let _pc = c.loopCont.add(stepBb)
+                                        let _pb = c.loopBreak.add(exitBb)
+                                        c.curBb = bodyBb
+                                        let _lb = ssaCfgLowerBlock(st, st.snD.get(stNd), edit s, edit c)
+                                        let _j1 = ssaCfgSetTerm(edit s, c, 1, stepBb, 0, 0)
+                                        let _qc = c.loopCont.pop()
+                                        let _qb = c.loopBreak.pop()
+                                        c.curBb = stepBb
+                                        let stepIv = c.nextReg
+                                        c.nextReg = c.nextReg + 1
+                                        let _ld1 = ssaCfgEmit(edit s, edit c, 4, stepIv, ivSlot, iTySid, 0)
+                                        let oneR = c.nextReg
+                                        c.nextReg = c.nextReg + 1
+                                        let _c1 = ssaCfgEmit(edit s, edit c, 1, oneR, internSsaCfg(edit s, "1"), 0, 0)
+                                        let nextIv = c.nextReg
+                                        c.nextReg = c.nextReg + 1
+                                        let _ad = ssaCfgEmit(edit s, edit c, 6, nextIv, 1, iTySid * 65536 + stepIv, oneR)
+                                        let _st1 = ssaCfgEmit(edit s, edit c, 5, ivSlot, nextIv, iTySid, 0)
+                                        let _j2 = ssaCfgSetTerm(edit s, c, 1, hdrBb, 0, 0)
+                                        c.curBb = exitBb
+                                    } else {
+                                        if k == 46 {
+                                            let arrR = ssaCfgLowerExpr(st, st.snB.get(stNd), edit s, edit c, edit tyTmp)
+                                            let aTySid = internSsaCfg(edit s, tyTmp.asStr())
+                                            let arrSlot = c.slotTys.len()
+                                            let _as = c.slotTys.add(aTySid)
+                                            let _sa = ssaCfgEmit(edit s, edit c, 5, arrSlot, arrR, aTySid, 0)
+                                            let iTySid = internSsaCfg(edit s, "i64")
+                                            let ivSlot = c.slotTys.len()
+                                            let _is = c.slotTys.add(iTySid)
+                                            let zR = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _cz = ssaCfgEmit(edit s, edit c, 1, zR, internSsaCfg(edit s, "0"), 0, 0)
+                                            let _sz = ssaCfgEmit(edit s, edit c, 5, ivSlot, zR, iTySid, 0)
+                                            let hdrBb = ssaCfgNewBb(edit s, edit c, "foreach_hdr")
+                                            let bodyBb = ssaCfgNewBb(edit s, edit c, "foreach_body")
+                                            let stepBb = ssaCfgNewBb(edit s, edit c, "foreach_step")
+                                            let exitBb = ssaCfgNewBb(edit s, edit c, "foreach_exit")
+                                            let _j0 = ssaCfgSetTerm(edit s, c, 1, hdrBb, 0, 0)
+                                            c.curBb = hdrBb
+                                            let curArr = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _la = ssaCfgEmit(edit s, edit c, 4, curArr, arrSlot, aTySid, 0)
+                                            let lenR = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _ln = ssaCfgEmit(edit s, edit c, 16, lenR, curArr, 0, 0)
+                                            let curIv = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _li = ssaCfgEmit(edit s, edit c, 4, curIv, ivSlot, iTySid, 0)
+                                            let cmpR = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _cm = ssaCfgEmit(edit s, edit c, 6, cmpR, 8, iTySid * 65536 + curIv, lenR)
+                                            let _br = ssaCfgSetTerm(edit s, c, 2, cmpR, bodyBb, exitBb)
+                                            let _pc = c.loopCont.add(stepBb)
+                                            let _pb = c.loopBreak.add(exitBb)
+                                            c.curBb = bodyBb
+                                            let bArr = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _la2 = ssaCfgEmit(edit s, edit c, 4, bArr, arrSlot, aTySid, 0)
+                                            let bIv = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _li2 = ssaCfgEmit(edit s, edit c, 4, bIv, ivSlot, iTySid, 0)
+                                            let elR = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _ag = ssaCfgEmit(edit s, edit c, 17, elR, bArr, bIv, 0)
+                                            var vNm = Text.new()
+                                            let _vn = appendSidSema(st, st.snA.get(stNd), edit vNm)
+                                            var vSlot = c.slotTys.len()
+                                            if c.slots.has(vNm.asStr()) {
+                                                vSlot = c.slots.getOr(vNm.asStr(), 0)
+                                            } else {
+                                                let _sl = c.slots.set(vNm.asStr(), vSlot)
+                                                let _st = c.slotTys.add(iTySid)
+                                            }
+                                            vNm.free()
+                                            let _sv = ssaCfgEmit(edit s, edit c, 5, vSlot, elR, iTySid, 0)
+                                            let _lb = ssaCfgLowerBlock(st, st.snC.get(stNd), edit s, edit c)
+                                            let _j1 = ssaCfgSetTerm(edit s, c, 1, stepBb, 0, 0)
+                                            let _qc = c.loopCont.pop()
+                                            let _qb = c.loopBreak.pop()
+                                            c.curBb = stepBb
+                                            let sIv = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _ls = ssaCfgEmit(edit s, edit c, 4, sIv, ivSlot, iTySid, 0)
+                                            let oneR = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _o1 = ssaCfgEmit(edit s, edit c, 1, oneR, internSsaCfg(edit s, "1"), 0, 0)
+                                            let nextIv = c.nextReg
+                                            c.nextReg = c.nextReg + 1
+                                            let _ad = ssaCfgEmit(edit s, edit c, 6, nextIv, 1, iTySid * 65536 + sIv, oneR)
+                                            let _sv2 = ssaCfgEmit(edit s, edit c, 5, ivSlot, nextIv, iTySid, 0)
+                                            let _j2 = ssaCfgSetTerm(edit s, c, 1, hdrBb, 0, 0)
+                                            c.curBb = exitBb
+                                        } else {
+                                            if k == 47 {
+                                                let hdrBb = ssaCfgNewBb(edit s, edit c, "while_hdr")
+                                                let bodyBb = ssaCfgNewBb(edit s, edit c, "while_body")
+                                                let exitBb = ssaCfgNewBb(edit s, edit c, "while_exit")
+                                                let _j0 = ssaCfgSetTerm(edit s, c, 1, hdrBb, 0, 0)
+                                                c.curBb = hdrBb
+                                                let condR = ssaCfgLowerExpr(st, st.snA.get(stNd), edit s, edit c, edit tyTmp)
+                                                let _br = ssaCfgSetTerm(edit s, c, 2, condR, bodyBb, exitBb)
+                                                let _pc = c.loopCont.add(hdrBb)
+                                                let _pb = c.loopBreak.add(exitBb)
+                                                c.curBb = bodyBb
+                                                let _lb = ssaCfgLowerBlock(st, st.snB.get(stNd), edit s, edit c)
+                                                let _j1 = ssaCfgSetTerm(edit s, c, 1, hdrBb, 0, 0)
+                                                let _qc = c.loopCont.pop()
+                                                let _qb = c.loopBreak.pop()
+                                                c.curBb = exitBb
+                                            } else {
+                                                if k == 48 && c.loopBreak.len() > 0 {
+                                                    let bTgt = c.loopBreak.get(c.loopBreak.len() - 1)
+                                                    let _jb = ssaCfgSetTerm(edit s, c, 1, bTgt, 0, 0)
+                                                } else {
+                                                    if k == 49 && c.loopCont.len() > 0 {
+                                                        let cTgt = c.loopCont.get(c.loopCont.len() - 1)
+                                                        let _jc = ssaCfgSetTerm(edit s, c, 1, cTgt, 0, 0)
+                                                    } else {
+                                                        if k == 40 {
+                                                            let _lb = ssaCfgLowerBlock(st, stNd, edit s, edit c)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stNd = st.snNext.get(stNd)
+    }
+    tyTmp.free()
+    return 0
+}
+
+/// Lowers `SemaCtx` functions and entry tasks into `SsaCfgModule` `s` (`MulkIR v0.3`).
+func lowerToSsaCfgStage2(read st: SemaCtx, edit s: SsaCfgModule) -> i64
+    memory: heap
+    allow: []
+{
+    if st.modNameSid.len() > 0 && st.modNameSid.get(0) >= 0 {
+        let _m = appendSidSema(st, st.modNameSid.get(0), edit s.modName)
+    } else {
+        let _m = s.modName.add("mulk_module")
+    }
+    var nd: i64 = 0
+    var nextRecId: i64 = 0
+    while nd < st.snKind.len() {
+        if st.snKind.get(nd) == 22 {
+            var rNm = Text.new()
+            let _rn = appendSidSema(st, st.snA.get(nd), edit rNm)
+            if !s.recIds.has(rNm.asStr()) {
+                let _rm = s.recIds.set(rNm.asStr(), nextRecId)
+                nextRecId = nextRecId + 1
+                var fl = st.snC.get(nd)
+                var fi2: i64 = 0
+                while fl >= 0 {
+                    var fNm = Text.new()
+                    let _fn = appendSidSema(st, st.snA.get(fl), edit fNm)
+                    var fk = Text.new()
+                    let _k1 = fk.add(rNm.asStr())
+                    let _k2 = fk.add(".")
+                    let _k3 = fk.add(fNm.asStr())
+                    let _ki = s.recFieldIdx.set(fk.asStr(), fi2)
+                    let fTySid = internSsaCfg(edit s, ssaScalarTyFromAst(st, st.snB.get(fl), s))
+                    let _kt = s.recFieldTy.set(fk.asStr(), fTySid)
+                    fk.free()
+                    fNm.free()
+                    fi2 = fi2 + 1
+                    fl = st.snNext.get(fl)
+                }
+            }
+            rNm.free()
+        } else {
+            if st.snKind.get(nd) == 23 {
+                var eNm = Text.new()
+                let _en = appendSidSema(st, st.snA.get(nd), edit eNm)
+                var vr = st.snC.get(nd)
+                var tag: i64 = 0
+                while vr >= 0 {
+                    if st.snB.get(vr) < 0 {
+                        var vNm = Text.new()
+                        let _vn = appendSidSema(st, st.snA.get(vr), edit vNm)
+                        var full = Text.new()
+                        let _f1 = full.add(eNm.asStr())
+                        let _f2 = full.add(".")
+                        let _f3 = full.add(vNm.asStr())
+                        let _em = s.enumTags.set(full.asStr(), tag)
+                        full.free()
+                        vNm.free()
+                    }
+                    tag = tag + 1
+                    vr = st.snNext.get(vr)
+                }
+                eNm.free()
+            }
+        }
+        nd = nd + 1
+    }
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 1 && st.fnMod.get(fi) == 0 {
+            var fNm = Text.new()
+            let _fn = appendSidSema(st, st.fnNameSid.get(fi), edit fNm)
+            let meta = st.fnMetaNd.get(fi)
+            var retS = "void"
+            if meta >= 0 && st.snB.get(meta) >= 0 {
+                retS = ssaScalarTyFromAst(st, st.snB.get(meta), s)
+            }
+            let _fr = s.fnRetTys.set(fNm.asStr(), internSsaCfg(edit s, retS))
+            fNm.free()
+        }
+        fi = fi + 1
+    }
+    fi = 0
+    while fi < st.fnKind.len() {
+        let fkd = st.fnKind.get(fi)
+        if (fkd == 0 || fkd == 1) && st.fnMod.get(fi) == 0 {
+            let isTask = st.fnKind.get(fi) == 0
+            var fNm = Text.new()
+            let _fn = appendSidSema(st, st.fnNameSid.get(fi), edit fNm)
+            let meta = st.fnMetaNd.get(fi)
+            var retS = "void"
+            if !isTask && meta >= 0 && st.snB.get(meta) >= 0 {
+                retS = ssaScalarTyFromAst(st, st.snB.get(meta), s)
+            }
+            var cur = SsaCfgCursor { slots: Map.new(), slotTys: List.new(), bbBase: s.bbLabel.len(), bbCnt: 0, curBb: 0, nextReg: 0, loopCont: List.new(), loopBreak: List.new() }
+            let pStart = s.pmName.len()
+            var pCnt: i64 = 0
+            if !isTask && meta >= 0 {
+                var pm = st.snA.get(meta)
+                while pm >= 0 {
+                    var pNm = Text.new()
+                    let _pn = appendSidSema(st, st.snC.get(pm), edit pNm)
+                    let pTyS = ssaScalarTyFromAst(st, st.snD.get(pm), s)
+                    let pTySid = internSsaCfg(edit s, pTyS)
+                    let _pa = s.pmName.add(internSsaCfg(edit s, pNm.asStr()))
+                    let _pt = s.pmTy.add(pTySid)
+                    let sl = cur.slotTys.len()
+                    let _sm = cur.slots.set(pNm.asStr(), sl)
+                    let _st = cur.slotTys.add(pTySid)
+                    pNm.free()
+                    pCnt = pCnt + 1
+                    pm = st.snNext.get(pm)
+                }
+            }
+            let _eb = ssaCfgNewBb(edit s, edit cur, "entry")
+            let _lb = ssaCfgLowerBlock(st, st.fnBodyNd.get(fi), edit s, edit cur)
+            let lastKind = s.bbTermKind.get(cur.bbBase + cur.curBb)
+            if lastKind == 5 {
+                let _rt = ssaCfgSetTerm(edit s, cur, 4, -1, 0, 0)
+            }
+            let _1 = s.fnName.add(internSsaCfg(edit s, fNm.asStr()))
+            if isTask {
+                let _2 = s.fnIsTask.add(1)
+            } else {
+                let _2 = s.fnIsTask.add(0)
+            }
+            let _3 = s.fnRetTy.add(internSsaCfg(edit s, retS))
+            let _4 = s.fnParamStart.add(pStart)
+            let _5 = s.fnParamCnt.add(pCnt)
+            let _6 = s.fnBbStart.add(cur.bbBase)
+            let _7 = s.fnBbCnt.add(cur.bbCnt)
+            let _8 = s.fnLocalCnt.add(cur.slotTys.len())
+            let _9 = s.fnNextReg.add(cur.nextReg)
+            var d_slots = cur.slots
+            let _cs = d_slots.free()
+            var d_stys = cur.slotTys
+            let _cst = d_stys.free()
+            var d_lc = cur.loopCont
+            let _flc = d_lc.free()
+            var d_lb = cur.loopBreak
+            let _flb = d_lb.free()
+            fNm.free()
+        }
+        fi = fi + 1
+    }
+    return 0
+}
+
+/// Verifies CFG bounds, register definitions, and local slots on Stage-2 `SsaCfgModule` `s`; returns error count.
+func verifySsaCfgStage2(edit s: SsaCfgModule) -> i64
+    memory: heap
+    allow: []
+{
+    var fi: i64 = 0
+    while fi < s.fnName.len() {
+        let bbStart = s.fnBbStart.get(fi)
+        let bbCnt = s.fnBbCnt.get(fi)
+        let lCnt = s.fnLocalCnt.get(fi)
+        if bbCnt <= 0 {
+            let _e = s.errs.add("MulkIR-SSA function has no entry block\n")
+            s.errCount = s.errCount + 1
+        }
+        var bi: i64 = 0
+        while bi < bbCnt {
+            let gbb = bbStart + bi
+            let tk = s.bbTermKind.get(gbb)
+            if tk == 1 {
+                let tgt = s.bbTermA.get(gbb)
+                if tgt < 0 || tgt >= bbCnt {
+                    let _e = s.errs.add("MulkIR-SSA jump target out of bounds\n")
+                    s.errCount = s.errCount + 1
+                }
+            }
+            if tk == 2 {
+                let tb = s.bbTermB.get(gbb)
+                let eb = s.bbTermC.get(gbb)
+                if tb < 0 || tb >= bbCnt || eb < 0 || eb >= bbCnt {
+                    let _e = s.errs.add("MulkIR-SSA branch target out of bounds\n")
+                    s.errCount = s.errCount + 1
+                }
+            }
+            if tk == 3 {
+                let db = s.bbTermB.get(gbb)
+                if db < 0 || db >= bbCnt {
+                    let _e = s.errs.add("MulkIR-SSA switch default target out of bounds\n")
+                    s.errCount = s.errCount + 1
+                }
+                var sc = s.bbTermC.get(gbb)
+                while sc >= 0 {
+                    let cbb = s.swBb.get(sc)
+                    if cbb < 0 || cbb >= bbCnt {
+                        let _e = s.errs.add("MulkIR-SSA switch case target out of bounds\n")
+                        s.errCount = s.errCount + 1
+                    }
+                    sc = s.swNext.get(sc)
+                }
+            }
+            var ins = s.bbInHead.get(gbb)
+            while ins >= 0 {
+                let ik = s.inKind.get(ins)
+                if ik == 4 && (s.inA.get(ins) < 0 || s.inA.get(ins) >= lCnt) {
+                    let _e = s.errs.add("MulkIR-SSA invalid load slot\n")
+                    s.errCount = s.errCount + 1
+                }
+                if ik == 5 && (s.inDst.get(ins) < 0 || s.inDst.get(ins) >= lCnt) {
+                    let _e = s.errs.add("MulkIR-SSA invalid store slot\n")
+                    s.errCount = s.errCount + 1
+                }
+                ins = s.inNext.get(ins)
+            }
+            bi = bi + 1
+        }
+        fi = fi + 1
+    }
+    return s.errCount
+}
+
+/// Formats `SsaCfgModule` `s` in canonical `; MulkIR-SSA v0.3 module @...` form matching `stage0::codegen::ssa::format_ssa_module`.
+func formatSsaCfgStage2(read s: SsaCfgModule, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _h1 = out.add("; MulkIR-SSA v0.3 module @")
+    let _h2 = out.add(s.modName.asStr())
+    let _h3 = out.addByte(10)
+    var fi: i64 = 0
+    while fi < s.fnName.len() {
+        if s.fnIsTask.get(fi) != 0 {
+            let _k = out.add("ssa.task @")
+        } else {
+            let _k = out.add("ssa.func @")
+        }
+        let _fn = appendSsaStr(s, s.fnName.get(fi), edit out)
+        let _lp = out.add("(")
+        let ps = s.fnParamStart.get(fi)
+        let pc = s.fnParamCnt.get(fi)
+        var pi: i64 = 0
+        while pi < pc {
+            if pi > 0 {
+                let _cm = out.add(", ")
+            }
+            let _p1 = out.add("$")
+            let _p2 = out.addInt(pi)
+            let _p3 = out.add(":")
+            let _p4 = appendSsaStr(s, s.pmName.get(ps + pi), edit out)
+            let _p5 = out.add(":")
+            let _p6 = appendSsaStr(s, s.pmTy.get(ps + pi), edit out)
+            pi = pi + 1
+        }
+        let _rp = out.add(") -> ")
+        let _rt = appendSsaStr(s, s.fnRetTy.get(fi), edit out)
+        let _ob = out.add(" {\n")
+        let bbStart = s.fnBbStart.get(fi)
+        let bbCnt = s.fnBbCnt.get(fi)
+        var bi: i64 = 0
+        while bi < bbCnt {
+            let gbb = bbStart + bi
+            let _b1 = out.add("  bb")
+            let _b2 = out.addInt(bi)
+            let _b3 = out.add("_")
+            let _b4 = appendSsaStr(s, s.bbLabel.get(gbb), edit out)
+            let _b5 = out.add(":\n")
+            var ins = s.bbInHead.get(gbb)
+            while ins >= 0 {
+                let ik = s.inKind.get(ins)
+                let dst = s.inDst.get(ins)
+                let a = s.inA.get(ins)
+                let b = s.inB.get(ins)
+                let p3 = s.inC.get(ins)
+                if ik == 1 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = const.i64 ")
+                    let _i4 = appendSsaStr(s, a, edit out)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 10 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = const.f64 ")
+                    let _i4 = appendSsaStr(s, a, edit out)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 2 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    if a != 0 {
+                        let _i3 = out.add(" = const.bool true\n")
+                    } else {
+                        let _i3 = out.add(" = const.bool false\n")
+                    }
+                }
+                if ik == 3 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = const.str \"")
+                    let _i4 = appendSsaStr(s, a, edit out)
+                    let _i5 = out.add("\"\n")
+                }
+                if ik == 4 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = load.")
+                    let _i4 = appendSsaStr(s, b, edit out)
+                    let _i5 = out.add(" $")
+                    let _i6 = out.addInt(a)
+                    let _i7 = out.addByte(10)
+                }
+                if ik == 5 {
+                    let _i1 = out.add("    store.")
+                    let _i2 = appendSsaStr(s, b, edit out)
+                    let _i3 = out.add(" $")
+                    let _i4 = out.addInt(dst)
+                    let _i5 = out.add(", %r")
+                    let _i6 = out.addInt(a)
+                    let _i7 = out.addByte(10)
+                }
+                if ik == 6 {
+                    let tySid = b / 65536
+                    let lhsR = b % 65536
+                    var opM = "add"
+                    if a == 2 {
+                        opM = "sub"
+                    } else {
+                        if a == 3 {
+                            opM = "mul"
+                        } else {
+                            if a == 4 {
+                                opM = "div"
+                            } else {
+                                if a == 5 {
+                                    opM = "mod"
+                                } else {
+                                    if a == 6 {
+                                        opM = "cmp.eq"
+                                    } else {
+                                        if a == 7 {
+                                            opM = "cmp.ne"
+                                        } else {
+                                            if a == 8 {
+                                                opM = "cmp.lt"
+                                            } else {
+                                                if a == 9 {
+                                                    opM = "cmp.le"
+                                                } else {
+                                                    if a == 10 {
+                                                        opM = "cmp.gt"
+                                                    } else {
+                                                        if a == 11 {
+                                                            opM = "cmp.ge"
+                                                        } else {
+                                                            if a == 12 {
+                                                                opM = "and"
+                                                            } else {
+                                                                if a == 13 {
+                                                                    opM = "or"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = ")
+                    let _i4 = out.add(opM)
+                    let _i5 = out.add(".")
+                    let _i6 = appendSsaStr(s, tySid, edit out)
+                    let _i7 = out.add(" %r")
+                    let _i8 = out.addInt(lhsR)
+                    let _i9 = out.add(", %r")
+                    let _i10 = out.addInt(p3)
+                    let _i11 = out.addByte(10)
+                }
+                if ik == 7 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    if a == 2 {
+                        let _i3 = out.add(" = not.")
+                    } else {
+                        let _i3 = out.add(" = neg.")
+                    }
+                    let _i4 = appendSsaStr(s, p3, edit out)
+                    let _i5 = out.add(" %r")
+                    let _i6 = out.addInt(b)
+                    let _i7 = out.addByte(10)
+                }
+                if ik == 8 {
+                    if dst >= 0 {
+                        let _i1 = out.add("    %r")
+                        let _i2 = out.addInt(dst)
+                        let _i3 = out.add(" = call.")
+                        let _i4 = appendSsaStr(s, p3, edit out)
+                        let _i5 = out.add(" @")
+                    } else {
+                        let _i1 = out.add("    call.void @")
+                    }
+                    let _i6 = appendSsaStr(s, a, edit out)
+                    let _i7 = out.add("(")
+                    var ac = b
+                    var firstA = true
+                    while ac >= 0 {
+                        if !firstA {
+                            let _cm = out.add(", ")
+                        }
+                        let _r1 = out.add("%r")
+                        let _r2 = out.addInt(s.argReg.get(ac))
+                        firstA = false
+                        ac = s.argNext.get(ac)
+                    }
+                    let _i8 = out.add(")\n")
+                }
+                if ik == 9 {
+                    let _i1 = out.add("    send.")
+                    let _i2 = appendSsaStr(s, b, edit out)
+                    let _i3 = out.add(" console, %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 11 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = rec.make rec.")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.add(" (")
+                    var ac = b
+                    var firstA = true
+                    while ac >= 0 {
+                        if !firstA {
+                            let _cm = out.add(", ")
+                        }
+                        let _r1 = out.add("%r")
+                        let _r2 = out.addInt(s.argReg.get(ac))
+                        firstA = false
+                        ac = s.argNext.get(ac)
+                    }
+                    let _i6 = out.add(")\n")
+                }
+                if ik == 12 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = field.get.")
+                    let _i4 = appendSsaStr(s, p3, edit out)
+                    let _i5 = out.add(" %r")
+                    let _i6 = out.addInt(a)
+                    let _i7 = out.add(".")
+                    let _i8 = out.addInt(b)
+                    let _i9 = out.addByte(10)
+                }
+                if ik == 13 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = field.set %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.add(".")
+                    let _i6 = out.addInt(b)
+                    let _i7 = out.add(", %r")
+                    let _i8 = out.addInt(p3)
+                    let _i9 = out.addByte(10)
+                }
+                if ik == 14 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = arr.lit [")
+                    var ac = a
+                    var firstA = true
+                    while ac >= 0 {
+                        if !firstA {
+                            let _cm = out.add(", ")
+                        }
+                        let _r1 = out.add("%r")
+                        let _r2 = out.addInt(s.argReg.get(ac))
+                        firstA = false
+                        ac = s.argNext.get(ac)
+                    }
+                    let _i4 = out.add("]\n")
+                }
+                if ik == 15 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = list.new\n")
+                }
+                if ik == 16 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = arr.len %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 17 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = arr.get %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.add("[%r")
+                    let _i6 = out.addInt(b)
+                    let _i7 = out.add("]\n")
+                }
+                if ik == 18 {
+                    let _i1 = out.add("    arr.set %r")
+                    let _i2 = out.addInt(a)
+                    let _i3 = out.add("[%r")
+                    let _i4 = out.addInt(b)
+                    let _i5 = out.add("], %r")
+                    let _i6 = out.addInt(p3)
+                    let _i7 = out.addByte(10)
+                }
+                if ik == 19 {
+                    let _i1 = out.add("    list.push %r")
+                    let _i2 = out.addInt(a)
+                    let _i3 = out.add(", %r")
+                    let _i4 = out.addInt(b)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 20 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = opt.none\n")
+                }
+                if ik == 21 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = opt.some %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 22 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = opt.is_some %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 23 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = opt.unwrap %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 24 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = bytes.new\n")
+                }
+                if ik == 25 {
+                    let _i1 = out.add("    bytes.push %r")
+                    let _i2 = out.addInt(a)
+                    let _i3 = out.add(", %r")
+                    let _i4 = out.addInt(b)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 26 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = bytes.len %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 27 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = bytes.get %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.add("[%r")
+                    let _i6 = out.addInt(b)
+                    let _i7 = out.add("]\n")
+                }
+                if ik == 28 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = atomic.new %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 29 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    let _i3 = out.add(" = atomic.load %r")
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 30 {
+                    let _i1 = out.add("    atomic.store %r")
+                    let _i2 = out.addInt(a)
+                    let _i3 = out.add(", %r")
+                    let _i4 = out.addInt(b)
+                    let _i5 = out.addByte(10)
+                }
+                if ik == 31 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    if p3 != 0 {
+                        let _i3 = out.add(" = atomic.add %r")
+                    } else {
+                        let _i3 = out.add(" = atomic.wrap_add %r")
+                    }
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.add(", %r")
+                    let _i6 = out.addInt(b)
+                    let _i7 = out.addByte(10)
+                }
+                if ik == 32 {
+                    let _i1 = out.add("    bytes.set %r")
+                    let _i2 = out.addInt(a)
+                    let _i3 = out.add("[%r")
+                    let _i4 = out.addInt(b)
+                    let _i5 = out.add("], %r")
+                    let _i6 = out.addInt(p3)
+                    let _i7 = out.addByte(10)
+                }
+                ins = s.inNext.get(ins)
+            }
+            let tk = s.bbTermKind.get(gbb)
+            let ta = s.bbTermA.get(gbb)
+            let tb = s.bbTermB.get(gbb)
+            let tc = s.bbTermC.get(gbb)
+            if tk == 1 {
+                let _t1 = out.add("    br bb")
+                let _t2 = out.addInt(ta)
+                let _t3 = out.add("_")
+                let _t4 = appendSsaStr(s, s.bbLabel.get(bbStart + ta), edit out)
+                let _t5 = out.addByte(10)
+            } else {
+                if tk == 2 {
+                    let _t1 = out.add("    br.cond %r")
+                    let _t2 = out.addInt(ta)
+                    let _t3 = out.add(", bb")
+                    let _t4 = out.addInt(tb)
+                    let _t5 = out.add("_")
+                    let _t6 = appendSsaStr(s, s.bbLabel.get(bbStart + tb), edit out)
+                    let _t7 = out.add(", bb")
+                    let _t8 = out.addInt(tc)
+                    let _t9 = out.add("_")
+                    let _t10 = appendSsaStr(s, s.bbLabel.get(bbStart + tc), edit out)
+                    let _t11 = out.addByte(10)
+                } else {
+                    if tk == 3 {
+                        let _t1 = out.add("    switch %r")
+                        let _t2 = out.addInt(ta)
+                        let _t3 = out.add(", default bb")
+                        let _t4 = out.addInt(tb)
+                        let _t5 = out.add("_")
+                        let _t6 = appendSsaStr(s, s.bbLabel.get(bbStart + tb), edit out)
+                        let _t7 = out.add(", [ ")
+                        var sc = tc
+                        var firstSc = true
+                        while sc >= 0 {
+                            if !firstSc {
+                                let _cm = out.add(", ")
+                            }
+                            let _sv1 = out.add("i64 ")
+                            let _sv2 = out.addInt(s.swVal.get(sc))
+                            let _sv3 = out.add(" -> bb")
+                            let cb = s.swBb.get(sc)
+                            let _sv4 = out.addInt(cb)
+                            let _sv5 = out.add("_")
+                            let _sv6 = appendSsaStr(s, s.bbLabel.get(bbStart + cb), edit out)
+                            firstSc = false
+                            sc = s.swNext.get(sc)
+                        }
+                        let _t8 = out.add(" ]\n")
+                    } else {
+                        if tk == 4 {
+                            if tb != 0 {
+                                let _t1 = out.add("    ret %r")
+                                let _t2 = out.addInt(ta)
+                                let _t3 = out.addByte(10)
+                            } else {
+                                let _t1 = out.add("    ret void\n")
+                            }
+                        } else {
+                            let _t1 = out.add("    unreachable\n")
+                        }
+                    }
+                }
+            }
+            bi = bi + 1
+        }
+        let _cb = out.add("}\n")
+        fi = fi + 1
+    }
+    return 0
+}
+
+/// Loads `entryPath`, lowers to Stage-2 `MulkIR v0.3` SSA CFGs, verifies, and writes textual `.mulkir.ssa` to `outPath`.
+func emitSsaCfgStage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ssa = newSsaCfgModule()
+    let _lm = loadProgramSema(entryPath, edit st)
+    var errs: i64 = st.errCount
+    if errs > 0 {
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, st.diagsOut.asStr())
+        }
+    } else {
+        let _lw = lowerToSsaCfgStage2(st, edit ssa)
+        errs = verifySsaCfgStage2(edit ssa)
+        if errs > 0 {
+            if strLen(outPath) > 0 {
+                let _w = writeFileStr(outPath, ssa.errs.asStr())
+            }
+        } else {
+            if strLen(outPath) > 0 {
+                var out = Text.new()
+                let _fm = formatSsaCfgStage2(ssa, edit out)
+                let _w = writeFileStr(outPath, out.asStr())
+                out.free()
+            }
+        }
+    }
+    let _fsa = freeSsaCfgModule(edit ssa)
+    let _fs = freeSemaCtx(edit st)
+    return errs
 }

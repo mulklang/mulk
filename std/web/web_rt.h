@@ -58,6 +58,8 @@ MULK_WEB_UNUSED static __thread char mulk_route_capture_buf[65536] = {0};
 MULK_WEB_UNUSED static __thread char mulk_req_path_buf[1024] = "";
 MULK_WEB_UNUSED static __thread char mulk_req_query_buf[4096] = "";
 MULK_WEB_UNUSED static __thread char mulk_req_body_buf[65536] = "";
+MULK_WEB_UNUSED static __thread char mulk_req_headers_buf[8192] = "";
+MULK_WEB_UNUSED static __thread int mulk_web_req_status = 0;
 
 #define MULK_WEB_ARENA_CAP 65536
 MULK_WEB_UNUSED static __thread uint8_t mulk_web_req_arena[MULK_WEB_ARENA_CAP];
@@ -800,6 +802,8 @@ static inline void mulk_web_exec_route_capture(
         return;
     }
     mulk_route_capture_buf[0] = '\0';
+    mulk_web_req_status = 0;
+    mulk_web_req_used = 0;
     if (rt->handler) {
         mulk_route_capture_on = 1;
         rt->handler();
@@ -898,6 +902,19 @@ MULK_WEB_UNUSED static inline const char* mulk_web_req_path(void) {
 
 MULK_WEB_UNUSED static inline const char* mulk_web_req_body(void) {
     return mulk_req_body_buf;
+}
+
+MULK_WEB_UNUSED static inline const char* mulk_web_req_header(const char* name) {
+    char* out = mulk_ws_next_slot();
+    if (!name || !name[0] || !mulk_req_headers_buf[0]) return out;
+    (void)mulk_ws_extract_header(mulk_req_headers_buf, name, out, 512u);
+    return out;
+}
+
+MULK_WEB_UNUSED static inline void mulk_web_set_resp_status(int64_t code) {
+    if (code >= 100 && code <= 599) {
+        mulk_web_req_status = (int)code;
+    }
 }
 
 MULK_WEB_UNUSED static inline const char* mulk_web_req_query_param(const char* key) {
@@ -1216,8 +1233,13 @@ static inline void mulk_web_handle_client(
         snprintf(mulk_req_path_buf, sizeof(mulk_req_path_buf), "%s", path);
         const char* hdr_end = strstr(req, "\r\n\r\n");
         if (hdr_end) {
+            size_t hlen = (size_t)(hdr_end - req) + 4u;
+            if (hlen >= sizeof(mulk_req_headers_buf)) hlen = sizeof(mulk_req_headers_buf) - 1u;
+            memcpy(mulk_req_headers_buf, req, hlen);
+            mulk_req_headers_buf[hlen] = '\0';
             snprintf(mulk_req_body_buf, sizeof(mulk_req_body_buf), "%s", hdr_end + 4);
         } else {
+            snprintf(mulk_req_headers_buf, sizeof(mulk_req_headers_buf), "%s", req);
             mulk_req_body_buf[0] = '\0';
         }
 
@@ -1320,7 +1342,7 @@ static inline void mulk_web_handle_client(
         const char* receipt = "none";
         if (matched) {
             mulk_web_exec_route_capture(matched, method, path, body_buf, body_cap);
-            status = matched->status;
+            status = (mulk_web_req_status > 0) ? mulk_web_req_status : matched->status;
             if (matched->has_receipt) {
                 receipt = mulk_web_scitt_receipt(matched->pattern, body_buf);
             }
@@ -1695,6 +1717,9 @@ static inline int mulk_web_serve_fast_h1(
     size_t rp_len = plen0 < sizeof(mulk_req_path_buf) ? plen0 : (sizeof(mulk_req_path_buf) - 1u);
     memcpy(mulk_req_path_buf, path, rp_len);
     mulk_req_path_buf[rp_len] = '\0';
+    size_t hlen_fast = (hp->hdr_bytes < sizeof(mulk_req_headers_buf)) ? hp->hdr_bytes : (sizeof(mulk_req_headers_buf) - 1u);
+    memcpy(mulk_req_headers_buf, req, hlen_fast);
+    mulk_req_headers_buf[hlen_fast] = '\0';
     if (hp->content_len > 0u && rn > hp->hdr_bytes) {
         size_t bl = rn - hp->hdr_bytes;
         if (bl >= sizeof(mulk_req_body_buf)) bl = sizeof(mulk_req_body_buf) - 1u;
@@ -1709,7 +1734,7 @@ static inline int mulk_web_serve_fast_h1(
     const char* receipt = "none";
     if (matched) {
         mulk_web_exec_route_capture(matched, hp->method, path, body_buf, body_cap);
-        status = matched->status;
+        status = (mulk_web_req_status > 0) ? mulk_web_req_status : matched->status;
         if (matched->has_receipt) {
             receipt = mulk_web_scitt_receipt(matched->pattern, body_buf);
         }

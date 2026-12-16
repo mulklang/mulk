@@ -15,8 +15,89 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// `mulk new <name> [--edition=2027|2028]`
-pub fn cmd_new(args: &[String]) -> ExitCode {
+fn write_if_missing(path: &Path, content: &str, created: &mut Vec<String>) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating `{}`: {}", parent.display(), e))?;
+    }
+    fs::write(path, content).map_err(|e| format!("failed to write `{}`: {}", path.display(), e))?;
+    created.push(path.display().to_string());
+    Ok(())
+}
+
+fn sanitize_pkg_name(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty() && s != ".")
+        .unwrap_or_else(|| "mulk_app".to_string());
+    base.chars()
+        .map(|c| if c == '-' || c == '.' || c == ' ' { '_' } else { c })
+        .collect()
+}
+
+fn build_manifest_toml(pkg_name: &str, edition: &str) -> String {
+    format!(
+        r#"[package]
+name = "{pkg}"
+version = "0.1.0"
+edition = "{edition}"
+entry = "src/main.mlk"
+
+[security]
+allowBuildScripts = false
+requireSignedPackages = true
+emitSbom = "cyclonedx"
+
+[realtime]
+strictWcet = true
+forbidHeapAlloc = true
+
+[dependencies]
+"#,
+        pkg = pkg_name,
+        edition = edition
+    )
+}
+
+fn build_skills_md() -> &'static str {
+    r#"---
+name: mulk
+description: Write, fix, review and test Mulk (.mlk) programs with the mulk toolchain, capabilities (allow:), secrets, SI units, and Mulk.toml.
+---
+
+# SKILLS.md: Mulk AI Coding Agent Guide
+
+## 1. Authoritative Verification Loop
+
+```bash
+mulk fmt src/main.mlk src/lib.mlk tests/main_test.mlk
+mulk check --diag=json src/main.mlk
+mulk doc --check src/main.mlk src/lib.mlk
+mulk test --diag=json .
+mulk audit --diag=json src/main.mlk
+```
+
+## 2. Hard Rules
+1. Never widen `allow: [...]` to silence `E0501`; grant only the minimal capability needed.
+2. Never add `declassify(...)` unless values are genuinely safe to leave `secret` taint (`E0510`), and document why.
+3. Never name user modules under reserved `std.*` or `mulk.*` namespaces (`E0290`/`E0510`).
+4. Do not replace trapping arithmetic with `wrappingAdd` unless modular wrap-around is intended (`checkedAdd`/`saturatingAdd` otherwise).
+5. Keep `memory: noHeap`, bounded loops, and `@wcet(ns: N)` on real-time `every:` tasks and `forbidHeapAlloc = true` packages.
+6. Never enable `allowBuildScripts = true` or `requireSignedPackages = false` in `Mulk.toml` without explicit human review.
+"#
+}
+
+/// Shared project scaffolder used by both `mulk init` (idempotent fill of missing files) and `mulk new`.
+pub fn scaffold_project(
+    cmd_name: &str,
+    args: &[String],
+    require_name: bool,
+    fail_if_exists: bool,
+) -> ExitCode {
     let mut name: Option<String> = None;
     let mut edition = "2027".to_string();
     let mut diag_json = false;
@@ -35,85 +116,149 @@ pub fn cmd_new(args: &[String]) -> ExitCode {
         } else if a == "--diag=json" {
             diag_json = true;
         } else if a.starts_with('-') {
-            eprintln!("error: unknown flag `{}` for `mulk new`", a);
+            eprintln!("error: unknown flag `{}` for `mulk {}`", a, cmd_name);
             return ExitCode::FAILURE;
         } else {
             name = Some(a.clone());
         }
     }
 
-    let Some(proj_name) = name else {
-        eprintln!("usage: mulk new <project_name> [--edition=2027|2028]");
+    if require_name && name.is_none() {
+        eprintln!("usage: mulk {} <project_name> [--edition=2027|2028]", cmd_name);
         return ExitCode::FAILURE;
+    }
+
+    let dir = name.as_deref().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let display_name = match name {
+        Some(n) => Path::new(&n)
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty() && s != ".")
+            .unwrap_or(n),
+        None => env::current_dir()
+            .ok()
+            .and_then(|p| p.file_name().map(|x| x.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "mulk_app".to_string()),
     };
+    let pkg_name = sanitize_pkg_name(&display_name);
 
-    let dir = PathBuf::from(&proj_name);
-    if dir.join("Mulk.toml").exists() {
-        eprintln!("error: `{}/Mulk.toml` already exists", proj_name);
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = fs::create_dir_all(dir.join("src")) {
-        eprintln!("error: failed creating `{}`: {}", dir.display(), e);
+    if fail_if_exists && dir.join("Mulk.toml").exists() {
+        eprintln!("error: `{}/Mulk.toml` already exists", dir.display());
         return ExitCode::FAILURE;
     }
 
-    let manifest = format!(
-        r#"[package]
-name = "{proj}"
-version = "0.1.0"
-edition = "{edition}"
+    for sub in [
+        "src",
+        "tests",
+        "config",
+        "docs",
+        ".agents/skills/mulk",
+        ".cursor/rules",
+        ".vscode",
+        ".github/workflows",
+    ] {
+        if let Err(e) = fs::create_dir_all(dir.join(sub)) {
+            eprintln!("error: failed creating `{}`: {}", dir.join(sub).display(), e);
+            return ExitCode::FAILURE;
+        }
+    }
 
-[security]
-allowBuildScripts = false
-requireSignedPackages = true
-emitSbom = "cyclonedx"
-
-[realtime]
-strictWcet = true
-forbidHeapAlloc = true
-
-[dependencies]
-"#,
-        proj = proj_name,
-        edition = edition
-    );
+    let manifest = build_manifest_toml(&pkg_name, &edition);
     let dotenv = format!(
         "SERVICE_SLUG={}\nPORT=8080\nREDIS_URL=memory://local\nSQLITE_PATH=:memory:\n",
-        proj_name
+        pkg_name
+    );
+    let lib_mlk = format!(
+        "//! `src.lib` — Pure zero-heap library primitives for `{}`.\nmodule src.lib\n\n/// Clamps `value` into inclusive range `0..=maxVal` (`memory: noHeap`, `allow: []`).\n///\n/// # Parameters\n/// - `value`: Input value.\n/// - `maxVal`: Upper inclusive bound (`>= 0`).\n///\n/// # Returns\n/// Clamped integer in `0..=maxVal`.\nfunc clampScore(value: i64, maxVal: i64) -> i64\n    memory: noHeap\n    allow: []\n    requires: maxVal >= 0\n    ensures: result >= 0 && result <= maxVal\n{{\n    if value < 0 {{\n        return 0\n    }}\n    if value > maxVal {{\n        return maxVal\n    }}\n    return value\n}}\n\ntest \"clampScore enforces 0..=maxVal contract\"\n    allow: []\n{{\n    assertEq(clampScore(-5, 100), 0)\n    assertEq(clampScore(42, 100), 42)\n    assertEq(clampScore(250, 100), 100)\n}}\n",
+        pkg_name
     );
     let main_mlk = format!(
-        "// src/main.mlk\nmodule {}\n\nimport hal.{{console}}\n\ntask main\n    memory: noHeap\n    allow: [console]\n{{\n    send \"Hello from {} (Edition {})\" to console\n}}\n",
-        proj_name.replace('-', "_"),
-        proj_name,
-        edition
+        "//! `src.main` — Executable entry point for `{}` (Edition `{}`).\nmodule src.main\n\nimport src.lib.{{clampScore}}\nimport hal.{{console}}\n\n/// Main task executing in strict `memory: noHeap`.\ntask main\n    memory: noHeap\n    allow: [console]\n{{\n    let score = clampScore(100, 100)\n    assertEq(score, 100)\n    send \"Hello from Mulk project `{}`\" to console\n}}\n",
+        pkg_name, edition, pkg_name
     );
+    let test_mlk = "//! `tests.main_test` — Integration tests for this Mulk project.\nmodule tests.main_test\n\nimport src.lib.{clampScore}\n\ntest \"project integration suite verifies bounded contracts\"\n    allow: []\n{\n    assertEq(clampScore(0, 10), 0)\n    assertEq(clampScore(15, 10), 10)\n}\n";
+    let readme_md = format!(
+        "# {proj}\n\nZero-trust Mulk project (Edition `{ed}`).\n\n## Layout\n- `Mulk.toml` / `Mulk.lock`: Package manifest and SHA-256 lockfile\n- `src/main.mlk` & `src/lib.mlk`: Application entry & pure verified library module\n- `tests/main_test.mlk`: Cross-module test suite\n- `config/app.env` & `.env`: Default configuration\n- `docs/ARCHITECTURE.md`: Security & real-time design notes\n- `SKILLS.md`, `AGENTS.md`, `.agents/skills/mulk/SKILL.md`, `.cursor/rules/mulk.mdc`: AI coding agent guides\n\n## Commands\n```bash\nmulk check src/main.mlk\nmulk fmt --check src/main.mlk src/lib.mlk tests/main_test.mlk\nmulk doc --check src/main.mlk src/lib.mlk\nmulk test .\nmulk run src/main.mlk\nmulk audit --diag=json src/main.mlk\nmulk approve --check\n```\n",
+        proj = pkg_name,
+        ed = edition
+    );
+    let arch_md = format!(
+        "# Architecture — {}\n\n- **Capability Boundary:** Pure helpers (`src/lib.mlk`) declare `allow: []`; only `main` declares external capabilities.\n- **Memory & WCET Policy:** Enabled `[realtime]` defaults in `Mulk.toml` (`strictWcet = true`, `forbidHeapAlloc = true`).\n- **Supply-Chain Hygiene:** `allowBuildScripts = false` and `requireSignedPackages = true` enforced via `mulk approve --check`.\n",
+        pkg_name
+    );
+    let agents_md = "# AGENTS.md\n\nBefore editing `.mlk` files, read [`SKILLS.md`](SKILLS.md) and [`.agents/skills/mulk/SKILL.md`](.agents/skills/mulk/SKILL.md).\nAlways finish edits by running:\n- `mulk fmt src/main.mlk src/lib.mlk tests/main_test.mlk`\n- `mulk check --diag=json src/main.mlk`\n- `mulk test --diag=json .`\n- `mulk audit --diag=json src/main.mlk`\n";
+    let cursor_mdc = "---\ndescription: Mulk zero-trust language rules and verification commands\nglobs: [\"**/*.mlk\", \"Mulk.toml\", \"Mulk.lock\"]\nalwaysApply: true\n---\n\nFollow `SKILLS.md` and run `mulk fmt`, `mulk check --diag=json`, `mulk test`, and `mulk audit --diag=json` after changes.\n";
+    let vscode_ext = "{\n  \"recommendations\": [\"mulklang.mulk-lang\"]\n}\n";
+    let vscode_cfg = "{\n  \"mulk.lsp.inlinePredictions\": true,\n  \"mulk.compiler\": \"auto\",\n  \"files.associations\": {\n    \"*.mlk\": \"mulk\"\n  }\n}\n";
+    let gitignore = ".mulk-cache/\ntarget/\nbuild/\n*.o\n*.out\n.env.local\n";
+    let ci_yml = "name: Mulk CI\n\non:\n  push:\n    branches: [main, master]\n  pull_request:\n\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash\n      - run: ~/.mulk/bin/mulk approve --check\n      - run: ~/.mulk/bin/mulk fmt --check src/main.mlk src/lib.mlk tests/main_test.mlk\n      - run: ~/.mulk/bin/mulk doc --check src/main.mlk src/lib.mlk\n      - run: ~/.mulk/bin/mulk check --diag=json src/main.mlk\n      - run: ~/.mulk/bin/mulk test --diag=json .\n      - run: ~/.mulk/bin/mulk audit --diag=json src/main.mlk\n";
 
-    if fs::write(dir.join("Mulk.toml"), &manifest).is_err()
-        || fs::write(dir.join(".env"), &dotenv).is_err()
-        || fs::write(dir.join("src/main.mlk"), &main_mlk).is_err()
-    {
-        eprintln!("error: failed writing project files in `{}`", dir.display());
-        return ExitCode::FAILURE;
+    let skills_md = build_skills_md();
+    let mut created: Vec<String> = Vec::new();
+    let files: Vec<(PathBuf, &str)> = vec![
+        (dir.join("Mulk.toml"), &manifest),
+        (dir.join(".env"), &dotenv),
+        (dir.join("config/app.env"), &dotenv),
+        (dir.join("src/lib.mlk"), &lib_mlk),
+        (dir.join("src/main.mlk"), &main_mlk),
+        (dir.join("tests/main_test.mlk"), test_mlk),
+        (dir.join("README.md"), &readme_md),
+        (dir.join("docs/ARCHITECTURE.md"), &arch_md),
+        (dir.join("SKILLS.md"), skills_md),
+        (dir.join(".agents/skills/mulk/SKILL.md"), skills_md),
+        (dir.join("AGENTS.md"), agents_md),
+        (dir.join(".cursor/rules/mulk.mdc"), cursor_mdc),
+        (dir.join(".vscode/extensions.json"), vscode_ext),
+        (dir.join(".vscode/settings.json"), vscode_cfg),
+        (dir.join(".gitignore"), gitignore),
+        (dir.join(".github/workflows/ci.yml"), ci_yml),
+    ];
+
+    for (path, content) in files {
+        if let Err(e) = write_if_missing(&path, content, &mut created) {
+            eprintln!("error: {}", e);
+            return ExitCode::FAILURE;
+        }
     }
 
-    if let Ok(mf) = parse_manifest(&manifest) {
-        let lock = render_lockfile(&manifest, &mf);
-        let _ = fs::write(dir.join("Mulk.lock"), lock);
+    if !dir.join("Mulk.lock").exists() {
+        let cur_manifest = fs::read_to_string(dir.join("Mulk.toml")).unwrap_or(manifest);
+        if let Ok(mf) = parse_manifest(&cur_manifest) {
+            let lock = render_lockfile(&cur_manifest, &mf);
+            if let Err(e) = write_if_missing(&dir.join("Mulk.lock"), &lock, &mut created) {
+                eprintln!("error: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"new\",\"ok\":true,\"project\":\"{}\",\"edition\":\"{}\"}}",
-            esc(&proj_name),
-            esc(&edition)
+            "{{\"tool\":\"mulk\",\"command\":\"{}\",\"ok\":true,\"project\":\"{}\",\"edition\":\"{}\",\"created_count\":{}}}",
+            cmd_name,
+            esc(&display_name),
+            esc(&edition),
+            created.len()
         );
+    } else if created.is_empty() {
+        println!("Mulk project `{}` already has all scaffold files.", pkg_name);
     } else {
         println!(
-            "created Mulk edition `{}` project `{}` (Mulk.toml, Mulk.lock, .env, src/main.mlk)",
-            edition, proj_name
+            "created Mulk edition `{}` project `{}` ({} files including src/, tests/, config/, docs/, SKILLS.md, AGENTS.md, CI):",
+            edition,
+            pkg_name,
+            created.len()
         );
+        for c in &created {
+            println!("  created {}", c);
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// `mulk new <name> [--edition=2027|2028]`
+pub fn cmd_new(args: &[String]) -> ExitCode {
+    scaffold_project("new", args, true, true)
 }
 
 /// `mulk add <org/pkg> [--version=...] [--allow=cap1,cap2] [--diag=json]`
@@ -1728,11 +1873,21 @@ pub fn cmd_serve(args: &[String]) -> ExitCode {
     if let Some(ref ca) = tls_ca {
         cmd.env("MULK_TLS_CA", ca);
     }
-    let out = cmd.status();
-    if out.is_ok_and(|s| s.success()) {
-        ExitCode::SUCCESS
-    } else {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        eprintln!("error: failed starting server `{}`: {}", bin, err);
         ExitCode::FAILURE
+    }
+    #[cfg(not(unix))]
+    {
+        let out = cmd.status();
+        if out.is_ok_and(|s| s.success()) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1864,12 +2019,14 @@ pub fn cmd_docker(args: &[String]) -> ExitCode {
             .unwrap_or(&entry_path)
             .to_string_lossy()
             .replace('\\', "/")
+    } else if out_dir == Path::new(".") {
+        raw_target.trim_start_matches("./").replace('\\', "/")
     } else {
         entry_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("main.mlk")
-            .to_string()
+            .strip_prefix(&out_dir)
+            .unwrap_or(&entry_path)
+            .to_string_lossy()
+            .replace('\\', "/")
     };
 
     let healthcheck_line = if has_routes {
@@ -2096,4 +2253,341 @@ dist/
     }
 
     ExitCode::SUCCESS
+}
+
+/// Returns `true` when a `compiler/main.mlk` workspace/sysroot tree is discoverable on disk.
+pub fn has_compiler_root() -> bool {
+    find_compiler_root().is_some()
+}
+
+/// Returns `true` when `cmd` is supported by the Stage-2 pure-Mulk compiler (`compiler/cli.mlk`).
+pub fn supports_stage2_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "version"
+            | "--version"
+            | "-V"
+            | "help"
+            | "--help"
+            | "-h"
+            | "doctor"
+            | "clean"
+            | "init"
+            | "new"
+            | "approve"
+            | "check"
+            | "build"
+            | "run"
+            | "test"
+            | "fmt"
+            | "lint"
+            | "doc"
+            | "audit"
+            | "ci"
+            | "keygen"
+            | "verify"
+            | "bundle"
+            | "docker"
+            | "web"
+            | "bench"
+            | "profile"
+            | "kernel"
+            | "serve"
+            | "flash"
+            | "monitor"
+            | "selfhost"
+            | "add"
+            | "sim"
+            | "ota"
+            | "otel"
+            | "quant"
+            | "probe"
+            | "play"
+            | "bindgen"
+    )
+}
+
+fn find_compiler_root() -> Option<PathBuf> {
+    // P0-29: Never trust CWD or arbitrary directories for compiler sources.
+    // Resolve strictly from explicit `MULK_HOME`, an installed `share/mulk` sibling/parent
+    // of the executing binary, or the toolchain source checkout containing `stage0/Cargo.toml`.
+    if let Ok(mh) = env::var("MULK_HOME") {
+        let trimmed = mh.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            for root in [p.join("share/mulk"), p] {
+                if root.join("compiler/main.mlk").is_file() {
+                    return Some(fs::canonicalize(&root).unwrap_or(root));
+                }
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for share in [dir.join("share/mulk"), dir.join("../share/mulk")] {
+                if share.join("compiler/main.mlk").is_file() {
+                    return Some(fs::canonicalize(&share).unwrap_or(share));
+                }
+            }
+        }
+        let mut cur = exe.parent();
+        while let Some(d) = cur {
+            if d.join("stage0/Cargo.toml").is_file() && d.join("compiler/main.mlk").is_file() {
+                return Some(fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+            }
+            cur = d.parent();
+        }
+    }
+    None
+}
+
+fn collect_compiler_hash_recursive(dir: &Path, acc: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_compiler_hash_recursive(&p, acc);
+        } else if p.extension().is_some_and(|e| e == "mlk") {
+            acc.push(p);
+        }
+    }
+}
+
+fn compute_stage2_source_hash(repo_root: &Path) -> String {
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_compiler_hash_recursive(&repo_root.join("compiler"), &mut files);
+    files.sort();
+    let mut buf = format!("mulk-stage2|{}|", mulk_ast::MULK_VERSION);
+    for f in files {
+        let rel = f.strip_prefix(repo_root).unwrap_or(&f);
+        let bytes = fs::read(&f).unwrap_or_default();
+        buf.push_str(&rel.to_string_lossy());
+        buf.push(':');
+        buf.push_str(&mulk_sema::manifest::sha256_hex(&bytes));
+        buf.push('\n');
+    }
+    mulk_sema::manifest::sha256_hex(buf.as_bytes())
+}
+
+fn user_stage2_cache_dir(repo_root: &Path) -> PathBuf {
+    if let Ok(explicit) = env::var("MULK_STAGE2_CACHE") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let root_id = &mulk_sema::manifest::sha256_hex(repo_root.to_string_lossy().as_bytes())[..12];
+    if let Ok(home) = env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(format!(".mulk/cache/stage2/{}", root_id));
+        }
+    }
+    env::temp_dir().join(format!("mulk_stage2_cache_{}", root_id))
+}
+
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    label: &str,
+    timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("failed collecting output for {label}: {e}"));
+            }
+            Ok(None) => {
+                if start.elapsed().as_secs() >= timeout_secs {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{label} timed out after {timeout_secs}s"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("failed waiting on {label}: {e}")),
+        }
+    }
+}
+
+fn ensure_stage2_binary(repo_root: &Path) -> Result<PathBuf, String> {
+    // P0-29 & P1-48: Store Stage-2 cache in a user-owned dir (not inside untrusted checkouts)
+    // and serialize concurrent bootstraps with an atomic lockfile + timeout.
+    // Fall back to the system temp dir if $HOME is read-only / sandboxed.
+    let primary_dir = user_stage2_cache_dir(repo_root);
+    let cache_dir = match fs::create_dir_all(&primary_dir) {
+        Ok(()) => primary_dir,
+        Err(first_err) => {
+            if env::var("MULK_STAGE2_CACHE")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return Err(format!("failed creating stage2 cache dir: {first_err}"));
+            }
+            let root_id =
+                &mulk_sema::manifest::sha256_hex(repo_root.to_string_lossy().as_bytes())[..12];
+            let fallback = env::temp_dir().join(format!("mulk_stage2_cache_{}", root_id));
+            fs::create_dir_all(&fallback)
+                .map_err(|e| format!("failed creating stage2 cache dir: {e}"))?;
+            fallback
+        }
+    };
+    let s2_bin = cache_dir.join("mulkc_stage2");
+    let hash_path = cache_dir.join("stage2.sha256");
+    let expected = compute_stage2_source_hash(repo_root);
+    if s2_bin.is_file()
+        && fs::read_to_string(&hash_path).is_ok_and(|h| h.trim() == expected)
+    {
+        return Ok(s2_bin);
+    }
+
+    let lock_path = cache_dir.join("stage2.lock");
+    let lock_start = Instant::now();
+    loop {
+        match fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut lf) => {
+                use std::io::Write;
+                let _ = writeln!(lf, "{}", std::process::id());
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if s2_bin.is_file()
+                    && fs::read_to_string(&hash_path).is_ok_and(|h| h.trim() == expected)
+                {
+                    return Ok(s2_bin);
+                }
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(mod_time) = meta.modified() {
+                        if mod_time.elapsed().is_ok_and(|d| d.as_secs() >= 180) {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if lock_start.elapsed().as_secs() >= 180 {
+                    return Err("timed out waiting for stage2 bootstrap lock".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("failed acquiring stage2 lock: {e}")),
+        }
+    }
+    struct LockGuard(PathBuf);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _guard = LockGuard(lock_path);
+
+    if s2_bin.is_file()
+        && fs::read_to_string(&hash_path).is_ok_and(|h| h.trim() == expected)
+    {
+        return Ok(s2_bin);
+    }
+
+    let tmp_dir = env::temp_dir().join(format!("mulk_stage2_build_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("failed creating stage2 temp dir: {e}"))?;
+    let compiler_entry = repo_root.join("compiler/main.mlk");
+    let s1_bin = tmp_dir.join("mulkc_stage1");
+    let s2_c = tmp_dir.join("stage2.c");
+    let s2_tmp_bin = cache_dir.join(format!("mulkc_stage2.tmp.{}", std::process::id()));
+
+    if crate::cmd_build(&[
+        compiler_entry.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        s1_bin.to_string_lossy().into_owned(),
+    ]) != ExitCode::SUCCESS
+    {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("failed building stage1 compiler binary".to_string());
+    }
+
+    let child1 = Command::new(&s1_bin)
+        .current_dir(repo_root)
+        .env("MULK_STAGE1_IN", &compiler_entry)
+        .env("MULK_STAGE2_OUT", &s2_c)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed spawning stage1 compiler: {e}"))?;
+    let r1 = wait_child_with_timeout(child1, "stage1 bootstrap", 180).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    })?;
+    if !r1.status.success() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "stage1 compilation of compiler/main.mlk failed: {}",
+            String::from_utf8_lossy(&r1.stderr)
+        ));
+    }
+
+    let cc = if Path::new("/usr/bin/clang").exists() { "clang" } else { "cc" };
+    let std_dir = repo_root.join("std");
+    let child_cc = Command::new(cc)
+        .current_dir(repo_root)
+        .args(["-std=c17", "-fwrapv", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", repo_root.display()))
+        .arg(format!("-I{}", std_dir.display()))
+        .arg(&s2_c)
+        .arg("-o")
+        .arg(&s2_tmp_bin)
+        .args(["-lm", "-lpthread"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed invoking `{cc}` on stage2.c: {e}"))?;
+    let rcc = wait_child_with_timeout(child_cc, "stage2.c compilation", 180).inspect_err(|_| {
+        let _ = fs::remove_file(&s2_tmp_bin);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    })?;
+    if !rcc.status.success() {
+        let _ = fs::remove_file(&s2_tmp_bin);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "failed compiling stage2.c: {}",
+            String::from_utf8_lossy(&rcc.stderr)
+        ));
+    }
+
+    fs::rename(&s2_tmp_bin, &s2_bin)
+        .map_err(|e| format!("failed atomically installing stage2 binary: {e}"))?;
+    let _ = fs::write(&hash_path, format!("{expected}\n"));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(s2_bin)
+}
+
+/// Dispatches `args` through the cached Stage-2 pure-Mulk compiler binary (`mulkc_stage2`).
+pub fn dispatch_stage2(args: &[String]) -> ExitCode {
+    let Some(repo_root) = find_compiler_root() else {
+        eprintln!(
+            "error: `--compiler=stage2` requires Mulk compiler sources (`compiler/main.mlk` not found; set `MULK_HOME` to repository root)"
+        );
+        return ExitCode::FAILURE;
+    };
+    let s2_bin = match ensure_stage2_binary(&repo_root) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: `--compiler=stage2` bootstrap failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut cmd = Command::new(&s2_bin);
+    cmd.args(args);
+    if env::var_os("MULK_STD").is_none() {
+        cmd.env("MULK_STD", repo_root.join("std"));
+    }
+    if env::var_os("MULK_HOME").is_none() {
+        cmd.env("MULK_HOME", &repo_root);
+    }
+    match cmd.status() {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1).clamp(1, 255) as u8),
+        Err(e) => {
+            eprintln!("error: failed running stage2 compiler `{}`: {}", s2_bin.display(), e);
+            ExitCode::FAILURE
+        }
+    }
 }

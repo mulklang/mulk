@@ -29,6 +29,30 @@ func strContains(s: str, sub: str) -> bool
     return mulk_str_contains(s, sub)
 }
 
+/// Returns `true` when `sub` occurs inside `s` using ASCII case-insensitive comparison.
+func strContainsCi(s: str, sub: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_str_contains_ci(s, sub)
+}
+
+/// Concatenates `a` and `b` in a thread-local zero-heap ring buffer (up to 8191 bytes).
+func strCat(a: str, b: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_str_cat(a, b)
+}
+
+/// Returns up to the first `n` bytes of `s` in a thread-local zero-heap ring buffer.
+func strPrefix(s: str, n: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_str_prefix(s, n)
+}
+
 /// Returns `true` when `s` starts with `prefix`.
 func strStartsWith(s: str, prefix: str) -> bool
     memory: noHeap

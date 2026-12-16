@@ -185,10 +185,24 @@ static inline void mulk_io_fail_exit(int64_t code) {
     exit((int)code);
 }
 
+static inline int64_t mulk_f64_to_bits(double v) {
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    return (int64_t)bits;
+}
+
 static inline bool mulk_io_is_diag_json(void) {
     const char* d = getenv("MULK_STAGE1_DIAG");
     if (!d) return false;
     return d[0] == 'j' && d[1] == 's' && d[2] == 'o' && d[3] == 'n' && d[4] == '\0';
+}
+
+static inline int64_t mulk_io_eprintln(const char* s) {
+    if (s) {
+        fprintf(stderr, "%s\n", s);
+        fflush(stderr);
+    }
+    return 0;
 }
 
 #endif // MULK_IO_RT_H

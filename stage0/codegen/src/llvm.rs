@@ -165,14 +165,13 @@ fn from_ir_type(t: &IrType) -> LlType {
     }
 }
 
-pub fn emit_llvm_ir(
+pub fn try_emit_llvm_ir(
     main_module: &Module,
     imported_modules: &[Module],
     target: Option<&str>,
-) -> String {
+) -> Result<String, Vec<String>> {
     let ir = verify_backend_ir(main_module, imported_modules, target);
-    let ssa = lower_and_verify_ssa(main_module, imported_modules, &ir)
-        .unwrap_or_else(|errs| panic!("MulkIR-SSA verification failed: {}", errs.join("; ")));
+    let ssa = lower_and_verify_ssa(main_module, imported_modules, &ir)?;
     let mut e = LlvmGen {
         out: String::new(),
         globals: String::new(),
@@ -216,9 +215,23 @@ pub fn emit_llvm_ir(
         target_clock_id: 1,
         is_windows: false,
         ssa,
+        errors: Vec::new(),
     };
     e.emit(&ir, main_module, imported_modules);
-    e.out
+    if e.errors.is_empty() {
+        Ok(e.out)
+    } else {
+        Err(e.errors)
+    }
+}
+
+pub fn emit_llvm_ir(
+    main_module: &Module,
+    imported_modules: &[Module],
+    target: Option<&str>,
+) -> String {
+    try_emit_llvm_ir(main_module, imported_modules, target)
+        .unwrap_or_else(|errs| panic!("LLVM backend error:\n{}", errs.join("\n")))
 }
 
 struct LlvmGen {
@@ -264,9 +277,22 @@ struct LlvmGen {
     target_clock_id: i32,
     is_windows: bool,
     ssa: SsaModule,
+    errors: Vec<String>,
 }
 
 impl LlvmGen {
+    fn unsupported(&mut self, line: usize, what: &str) {
+        self.errors.push(format!(
+            "error[E0801]: LLVM backend does not support {} (line {})",
+            what, line
+        ));
+    }
+
+    fn unsupported_expr(&mut self, line: usize, what: &str) -> (String, LlType) {
+        self.unsupported(line, what);
+        ("0".to_string(), LlType::I64)
+    }
+
     fn next_reg(&mut self) -> String {
         self.tmp += 1;
         format!("%r{}", self.tmp)
@@ -524,6 +550,20 @@ impl LlvmGen {
                     first_task = Some(t.name.clone());
                 }
                 self.emit_task(t);
+            }
+        }
+
+        let mut cls_names: Vec<String> = self
+            .ssa
+            .funcs
+            .iter()
+            .filter(|(_, f)| f.is_closure)
+            .map(|(n, _)| n.clone())
+            .collect();
+        cls_names.sort();
+        for cname in cls_names {
+            if let Some(ssa_fn) = self.ssa.func(&cname).cloned() {
+                self.emit_ssa_function(&ssa_fn);
             }
         }
 
@@ -1604,7 +1644,13 @@ entry:
                 ));
                 i64v
             }
-            _ => "0".to_string(),
+            _ => {
+                self.errors.push(format!(
+                    "error[E0801]: LLVM backend cannot box type {:?} into i64",
+                    ty
+                ));
+                "0".to_string()
+            }
         }
     }
 
@@ -1798,7 +1844,7 @@ entry:
                 self.locals.insert(name.clone(), (slot, final_ty));
                 false
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, span } => {
                 let (val_reg, val_ty) = self.emit_expr(value);
                 match &target.kind {
                     ExprKind::Ident(name) => {
@@ -1810,6 +1856,8 @@ entry:
                                 coerced,
                                 slot
                             ));
+                        } else {
+                            self.unsupported(span.line, &format!("assignment to undefined identifier `{}`", name));
                         }
                     }
                     ExprKind::Member {
@@ -1838,12 +1886,22 @@ entry:
                                             coerced,
                                             fptr
                                         ));
+                                    } else {
+                                        self.unsupported(span.line, &format!("assignment to unknown field `{}.{}`", rec_name, member));
                                     }
+                                } else {
+                                    self.unsupported(span.line, &format!("assignment to unknown record `{}`", rec_name));
                                 }
+                            } else {
+                                self.unsupported(span.line, &format!("field assignment on non-record `{}`", var_name));
                             }
+                        } else {
+                            self.unsupported(span.line, "nested member assignment");
                         }
                     }
-                    _ => {}
+                    _ => {
+                        self.unsupported(span.line, "assignment target form");
+                    }
                 }
                 false
             }
@@ -1993,9 +2051,9 @@ entry:
                 self.out.push_str(&format!("{}:\n", merge_lbl));
                 false
             }
-            Stmt::Send { value, target, .. } => {
+            Stmt::Send { value, target, span } => {
                 if let ExprKind::Ident(tname) = &target.kind {
-                    if tname == "console" {
+                    if tname == "console" || tname == "stdout" {
                         let (r, ty) = self.emit_expr(value);
                         match ty {
                             LlType::Ptr => {
@@ -2046,10 +2104,18 @@ entry:
                                 self.out
                                     .push_str(&format!("  call i32 @puts(ptr {})\n", sel));
                             }
-                            _ => {}
+                            _ => {
+                                self.unsupported(
+                                    span.line,
+                                    &format!("sending {:?} value to `{}`", ty, tname),
+                                );
+                            }
                         }
                         return false;
                     }
+                    self.unsupported(span.line, &format!("`send ... to {}`", tname));
+                } else {
+                    self.unsupported(span.line, "`send` to non-console target");
                 }
                 let _ = self.emit_expr(value);
                 false
@@ -2059,12 +2125,18 @@ entry:
                 false
             }
             Stmt::ForEach {
-                var, iter, body, ..
+                var, iter, body, span
             } => {
                 let (it_reg, it_ty) = self.emit_expr(iter);
                 let elem_ty = match it_ty {
                     LlType::List(e) | LlType::Set(e) => *e,
-                    _ => LlType::I64,
+                    other => {
+                        self.unsupported(
+                            span.line,
+                            &format!("`for .. in` over `{:?}` (only List/Set supported)", other),
+                        );
+                        return false;
+                    }
                 };
                 self.needs_list_rt = true;
                 self.needs_alloc = true;
@@ -2236,7 +2308,7 @@ entry:
                 kind,
                 deadline,
                 body,
-                ..
+                span,
             } => match kind {
                 ConcurrencyKind::Within => {
                     self.needs_within_rt = true;
@@ -2277,7 +2349,10 @@ entry:
                     }
                     term
                 }
-                _ => self.emit_block(body),
+                _ => {
+                    self.unsupported(span.line, &format!("structured concurrency `{:?}`", kind));
+                    false
+                }
             },
             Stmt::Block(b) => self.emit_block(b),
             Stmt::Cleanup { kind, body, .. } => {
@@ -2476,7 +2551,7 @@ entry:
                         .push_str(&format!("  {} = load {}, ptr {}\n", r, ty.as_ll(), slot));
                     (r, ty)
                 } else {
-                    ("0".to_string(), LlType::I64)
+                    self.unsupported_expr(expr.span.line, &format!("undefined identifier `{}`", name))
                 }
             }
             ExprKind::LeadingDot(vname) => {
@@ -2488,7 +2563,7 @@ entry:
                     ));
                     (t1, LlType::Enum(en))
                 } else {
-                    ("0".to_string(), LlType::I64)
+                    self.unsupported_expr(expr.span.line, &format!("unresolved enum variant `.{}`", vname))
                 }
             }
             ExprKind::Member { target, member } => {
@@ -2517,8 +2592,8 @@ entry:
                     obj_reg = loaded;
                     obj_ty = *inner;
                 }
-                if let LlType::Struct(rec_name) = obj_ty {
-                    if let Some(fields) = self.records.get(&rec_name).cloned() {
+                if let LlType::Struct(ref rec_name) = obj_ty {
+                    if let Some(fields) = self.records.get(rec_name).cloned() {
                         if let Some((idx, (_, fty))) = fields
                             .iter()
                             .enumerate()
@@ -2533,7 +2608,10 @@ entry:
                         }
                     }
                 }
-                ("0".to_string(), LlType::I64)
+                self.unsupported_expr(
+                    expr.span.line,
+                    &format!("member access `.{}` on `{:?}`", member, obj_ty),
+                )
             }
             ExprKind::Index { target, index } => {
                 let (tr, tt) = self.emit_expr(target);
@@ -2550,7 +2628,10 @@ entry:
                     let v = self.unpack_i64(&raw, &elem);
                     return (v, *elem);
                 }
-                ("0".to_string(), LlType::I64)
+                self.unsupported_expr(
+                    expr.span.line,
+                    &format!("indexing `{:?}` (only `List` indexing supported)", tt),
+                )
             }
             ExprKind::Coalesce { opt, fallback } => {
                 let (or, ot) = self.emit_expr(opt);
@@ -2601,11 +2682,16 @@ entry:
                                 idx
                             ));
                             cur = next;
+                        } else {
+                            self.unsupported(
+                                expr.span.line,
+                                &format!("unknown field `{}.{}` in record literal", name, fname),
+                            );
                         }
                     }
                     (cur, LlType::Struct(name.clone()))
                 } else {
-                    ("0".to_string(), LlType::I64)
+                    self.unsupported_expr(expr.span.line, &format!("unknown record `{}`", name))
                 }
             }
             ExprKind::Closure {
@@ -2615,9 +2701,8 @@ entry:
                 body,
                 ..
             } => self.emit_closure(params, param_types, return_type, body),
-            ExprKind::Block(body) => {
-                let _ = self.emit_block(body);
-                ("0".to_string(), LlType::I64)
+            ExprKind::Block(_) => {
+                self.unsupported_expr(expr.span.line, "value-yielding block expressions")
             }
             ExprKind::Paren(inner)
             | ExprKind::Ownership { expr: inner, .. }
@@ -2854,7 +2939,13 @@ entry:
                         ));
                         (t64, pr)
                     }
-                    _ => (self.coerce(&sub_reg, &sub_ty, &LlType::I64), "0".to_string()),
+                    _ => {
+                        self.unsupported(
+                            subject.span.line,
+                            &format!("`match` on subject type `{:?}`", sub_ty),
+                        );
+                        ("0".to_string(), "0".to_string())
+                    }
                 };
 
                 let merge_lbl = self.next_lbl("match_end");
@@ -2879,8 +2970,11 @@ entry:
                         if let Some((_, idx, _)) = self.enum_variants.get(&format!("{}.{}", en, leaf)).cloned().or_else(|| self.resolve_enum_variant(&arm.pattern)) {
                             switch_cases.push(format!("    i64 {}, label %{}", idx, lbl));
                             v_idx_opt = Some(idx);
-                        } else if default_lbl == merge_lbl && i + 1 == arms.len() {
-                            default_lbl = lbl.clone();
+                        } else {
+                            self.unsupported(
+                                expr.span.line,
+                                &format!("match arm pattern `{}` for enum `{}`", arm.pattern, en),
+                            );
                         }
                     } else if let Some((_, idx, _)) = self.resolve_enum_variant(&arm.pattern) {
                         switch_cases.push(format!("    i64 {}, label %{}", idx, lbl));
@@ -2891,8 +2985,11 @@ entry:
                     } else if arm.pattern == "None" || arm.pattern.ends_with(".None") {
                         switch_cases.push(format!("    i64 1, label %{}", lbl));
                         v_idx_opt = Some(1);
-                    } else if default_lbl == merge_lbl && i + 1 == arms.len() {
-                        default_lbl = lbl.clone();
+                    } else {
+                        self.unsupported(
+                            expr.span.line,
+                            &format!("match arm pattern `{}`", arm.pattern),
+                        );
                     }
                     arm_var_idxs.push(v_idx_opt);
                     arm_lbls.push(lbl);
@@ -2961,7 +3058,16 @@ entry:
                 }
             }
             ExprKind::Call { callee, args } => self.emit_call(callee, args),
-            _ => ("0".to_string(), LlType::I64),
+            other => {
+                let kind_name = match other {
+                    ExprKind::List(_) => "list/array literal",
+                    ExprKind::OptionalChain { .. } => "optional chaining (`?.`)",
+                    ExprKind::OrFail { .. } => "`orFail` expression",
+                    ExprKind::Latest { .. } => "`latest ... or` expression",
+                    _ => "expression kind",
+                };
+                self.unsupported_expr(expr.span.line, kind_name)
+            }
         }
     }
 
@@ -3037,7 +3143,12 @@ entry:
                             ));
                             return (r, LlType::Atomic(Box::new(vt)));
                         }
-                        _ => {}
+                        _ => {
+                            return self.unsupported_expr(
+                                callee.span.line,
+                                &format!("{}.{}({} args)", cls, member, args.len()),
+                            );
+                        }
                     }
                 }
                 if self.generic_enums.contains_key(cls) {
@@ -3219,7 +3330,12 @@ entry:
                             ));
                             return ("0".to_string(), LlType::Void);
                         }
-                        _ => {}
+                        _ => {
+                            return self.unsupported_expr(
+                                callee.span.line,
+                                &format!("List.{}({} args)", member, args.len()),
+                            );
+                        }
                     }
                 }
                 LlType::Map(kt, vt) => {
@@ -3303,7 +3419,12 @@ entry:
                             ));
                             return ("0".to_string(), LlType::Void);
                         }
-                        _ => {}
+                        _ => {
+                            return self.unsupported_expr(
+                                callee.span.line,
+                                &format!("Map.{}({} args)", member, args.len()),
+                            );
+                        }
                     }
                 }
                 LlType::Set(elem) => {
@@ -3350,7 +3471,12 @@ entry:
                             ));
                             return ("0".to_string(), LlType::Void);
                         }
-                        _ => {}
+                        _ => {
+                            return self.unsupported_expr(
+                                callee.span.line,
+                                &format!("Set.{}({} args)", member, args.len()),
+                            );
+                        }
                     }
                 }
                 LlType::Lock(inner) => {
@@ -3423,7 +3549,12 @@ entry:
                             ));
                             return (call_res, ret_ty);
                         }
-                        _ => {}
+                        _ => {
+                            return self.unsupported_expr(
+                                callee.span.line,
+                                &format!("Lock.{}({} args)", member, args.len()),
+                            );
+                        }
                     }
                 }
                 LlType::Atomic(_) => match member.as_str() {
@@ -3477,9 +3608,19 @@ entry:
                         ));
                         return (ok, LlType::I1);
                     }
-                    _ => {}
+                    _ => {
+                        return self.unsupported_expr(
+                            callee.span.line,
+                            &format!("Atomic.{}({} args)", member, args.len()),
+                        );
+                    }
                 },
-                _ => {}
+                other => {
+                    return self.unsupported_expr(
+                        callee.span.line,
+                        &format!("method `.{}` on `{:?}`", member, other),
+                    );
+                }
             }
         }
 
@@ -3564,7 +3705,7 @@ entry:
                 return (r1, LlType::I1);
             }
             if fn_name == "superviseRestarts" && args.is_empty() {
-                return ("0".to_string(), LlType::I64);
+                return self.unsupported_expr(callee.span.line, "`superviseRestarts()`");
             }
             if fn_name == "assert" && args.len() == 1 {
                 let (cr, ct) = self.emit_expr(&args[0].value);
@@ -3663,8 +3804,9 @@ entry:
             if let Some(ret_ty) = self.fn_sigs.get(fn_name).cloned() {
                 return self.emit_direct_call(fn_name, ret_ty, args, None);
             }
+            return self.unsupported_expr(callee.span.line, &format!("call to `{}`", fn_name));
         }
-        ("0".to_string(), LlType::I64)
+        self.unsupported_expr(callee.span.line, "indirect/unsupported call target")
     }
 
     fn emit_direct_call(
@@ -3725,31 +3867,64 @@ entry:
         (r, ret_ty)
     }
 
-    fn ssa_ll_type(ty: SsaType) -> &'static str {
+    fn ssa_ll_type_in(&self, ty: SsaType) -> String {
         match ty {
-            SsaType::I64 => "i64",
-            SsaType::F64 => "double",
-            SsaType::Bool => "i1",
-            SsaType::Str => "ptr",
-            SsaType::Void => "void",
+            SsaType::I64 => "i64".to_string(),
+            SsaType::F64 => "double".to_string(),
+            SsaType::Bool => "i1".to_string(),
+            SsaType::Str | SsaType::Array(_) => "ptr".to_string(),
+            SsaType::Void => "void".to_string(),
+            SsaType::Record(id) => {
+                if let Some(rec) = self.ssa.records.get(id as usize) {
+                    if rec.fields.is_empty() {
+                        "{ i8 }".to_string()
+                    } else {
+                        let fs: Vec<String> = rec
+                            .fields
+                            .iter()
+                            .map(|(_, ft)| self.ssa_ll_type_in(*ft))
+                            .collect();
+                        format!("{{ {} }}", fs.join(", "))
+                    }
+                } else {
+                    "{ i64 }".to_string()
+                }
+            }
+            SsaType::Enum(_) => "{ i64, ptr }".to_string(),
+            SsaType::Fn(_) => "{ ptr, ptr }".to_string(),
+            SsaType::Opt(id) => {
+                let inner = self.ssa.opts.get(id as usize).copied().unwrap_or(SsaType::I64);
+                format!("{{ i1, {} }}", self.ssa_ll_type_in(inner))
+            }
+            SsaType::Bytes | SsaType::AtomicI64 => "ptr".to_string(),
         }
+    }
+
+    fn ssa_ll_sizeof(&mut self, ll_ty: &str) -> String {
+        let gep = self.next_reg();
+        let sz = self.next_reg();
+        self.out.push_str(&format!(
+            "  {gep} = getelementptr {ll_ty}, ptr null, i32 1\n  {sz} = ptrtoint ptr {gep} to i64\n"
+        ));
+        sz
     }
 
     fn emit_ssa_function(&mut self, func: &SsaFunction) {
         self.tmp = 0;
-        let ret_ty = Self::ssa_ll_type(func.ret_ty);
+        let ret_ty = self.ssa_ll_type_in(func.ret_ty);
         if func.is_task {
             self.out.push_str(&format!(
                 "; MulkIR-SSA v0.3 lowered\ndefine internal void @mulk_task_{}() {{\n",
                 func.name
             ));
         } else {
-            let p_sig: Vec<String> = func
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, (_, t))| format!("{} %arg_{}", Self::ssa_ll_type(*t), i))
-                .collect();
+            let mut p_sig: Vec<String> = Vec::new();
+            if func.is_closure {
+                p_sig.push("ptr %__env".to_string());
+            }
+            for (i, (_, t)) in func.params.iter().enumerate() {
+                p_sig.push(format!("{} %arg_{}", self.ssa_ll_type_in(*t), i));
+            }
             self.out.push_str(&format!(
                 "; MulkIR-SSA v0.3 lowered\ndefine {ret_ty} @{}({}) {{\n",
                 func.name,
@@ -3758,18 +3933,37 @@ entry:
         }
 
         let mut reg_tys: HashMap<SsaReg, SsaType> = HashMap::new();
+        let cap_cnt = func.capture_tys.len();
         for (idx, bb) in func.blocks.iter().enumerate() {
             if idx == 0 {
                 self.out.push_str("entry:\n");
                 for (slot, (_, sty)) in func.locals.iter().enumerate() {
-                    let lt = Self::ssa_ll_type(*sty);
+                    let lt = self.ssa_ll_type_in(*sty);
                     self.out
                         .push_str(&format!("  %slot_{slot} = alloca {lt}\n"));
-                    if slot < func.params.len() {
+                }
+                if func.is_closure && cap_cnt > 0 {
+                    let cap_fields: Vec<String> = func
+                        .capture_tys
+                        .iter()
+                        .map(|t| self.ssa_ll_type_in(*t))
+                        .collect();
+                    let env_ll = format!("{{ {} }}", cap_fields.join(", "));
+                    for (ci, cty) in func.capture_tys.iter().enumerate() {
+                        let clt = self.ssa_ll_type_in(*cty);
+                        let ep = self.next_reg();
+                        let cv = self.next_reg();
                         self.out.push_str(&format!(
-                            "  store {lt} %arg_{slot}, ptr %slot_{slot}\n"
+                            "  {ep} = getelementptr inbounds {env_ll}, ptr %__env, i32 0, i32 {ci}\n  {cv} = load {clt}, ptr {ep}\n  store {clt} {cv}, ptr %slot_{ci}\n"
                         ));
                     }
+                }
+                for (pi, (_, pty)) in func.params.iter().enumerate() {
+                    let slot = cap_cnt + pi;
+                    let lt = self.ssa_ll_type_in(*pty);
+                    self.out.push_str(&format!(
+                        "  store {lt} %arg_{pi}, ptr %slot_{slot}\n"
+                    ));
                 }
             } else {
                 self.out.push_str(&format!("bb_{}_{}:\n", bb.id, bb.label));
@@ -3923,13 +4117,13 @@ entry:
                 reg_tys.insert(*dst, SsaType::F64);
             }
             SsaInstr::LoadLocal { dst, slot, ty } => {
-                let lt = Self::ssa_ll_type(*ty);
+                let lt = self.ssa_ll_type_in(*ty);
                 self.out
                     .push_str(&format!("  %s{dst} = load {lt}, ptr %slot_{slot}\n"));
                 reg_tys.insert(*dst, *ty);
             }
             SsaInstr::StoreLocal { slot, val, ty } => {
-                let lt = Self::ssa_ll_type(*ty);
+                let lt = self.ssa_ll_type_in(*ty);
                 let from = reg_tys.get(val).copied().unwrap_or(*ty);
                 let r_val = self.coerce_ssa_reg(*val, from, *ty);
                 self.out
@@ -4012,9 +4206,9 @@ entry:
                         .unwrap_or(SsaType::I64);
                     let from = reg_tys.get(&areg).copied().unwrap_or(expected);
                     let rv = self.coerce_ssa_reg(areg, from, expected);
-                    a_ir.push(format!("{} {rv}", Self::ssa_ll_type(expected)));
+                    a_ir.push(format!("{} {rv}", self.ssa_ll_type_in(expected)));
                 }
-                let r_ll = Self::ssa_ll_type(*ret_ty);
+                let r_ll = self.ssa_ll_type_in(*ret_ty);
                 if let Some(d) = dst {
                     self.out.push_str(&format!(
                         "  %s{d} = call {r_ll} @{callee}({})\n",
@@ -4031,6 +4225,672 @@ entry:
             }
             SsaInstr::SendConsole { val, ty } => {
                 self.emit_ssa_send_console(*val, *ty, reg_tys);
+            }
+            SsaInstr::RecordLit {
+                dst,
+                rec_id,
+                fields,
+            } => {
+                let r_ll = self.ssa_ll_type_in(SsaType::Record(*rec_id));
+                let rdef = self.ssa.records[*rec_id as usize].clone();
+                let mut cur = "undef".to_string();
+                for (i, &fr) in fields.iter().enumerate() {
+                    let fty = rdef.fields[i].1;
+                    let ft_ll = self.ssa_ll_type_in(fty);
+                    let f_from = reg_tys.get(&fr).copied().unwrap_or(fty);
+                    let fv = self.coerce_ssa_reg(fr, f_from, fty);
+                    let next = if i + 1 == fields.len() {
+                        format!("%s{dst}")
+                    } else {
+                        self.next_reg()
+                    };
+                    self.out.push_str(&format!(
+                        "  {next} = insertvalue {r_ll} {cur}, {ft_ll} {fv}, {i}\n"
+                    ));
+                    cur = next;
+                }
+                if fields.is_empty() {
+                    self.out.push_str(&format!("  %s{dst} = insertvalue {r_ll} undef, i8 0, 0\n"));
+                }
+                reg_tys.insert(*dst, SsaType::Record(*rec_id));
+            }
+            SsaInstr::FieldGet {
+                dst,
+                obj,
+                rec_id,
+                field_idx,
+                ty,
+            } => {
+                let r_ll = self.ssa_ll_type_in(SsaType::Record(*rec_id));
+                self.out.push_str(&format!(
+                    "  %s{dst} = extractvalue {r_ll} %s{obj}, {field_idx}\n"
+                ));
+                reg_tys.insert(*dst, *ty);
+            }
+            SsaInstr::FieldSet {
+                dst,
+                obj,
+                rec_id,
+                field_idx,
+                val,
+            } => {
+                let r_ll = self.ssa_ll_type_in(SsaType::Record(*rec_id));
+                let fty = self.ssa.records[*rec_id as usize].fields[*field_idx as usize].1;
+                let ft_ll = self.ssa_ll_type_in(fty);
+                let from = reg_tys.get(val).copied().unwrap_or(fty);
+                let vv = self.coerce_ssa_reg(*val, from, fty);
+                self.out.push_str(&format!(
+                    "  %s{dst} = insertvalue {r_ll} %s{obj}, {ft_ll} {vv}, {field_idx}\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Record(*rec_id));
+            }
+            SsaInstr::EnumConstruct {
+                dst,
+                enum_id,
+                tag,
+                fields,
+            } => {
+                let mut payload_ptr = "null".to_string();
+                if !fields.is_empty() {
+                    self.needs_alloc = true;
+                    let vdef = self.ssa.enums[*enum_id as usize]
+                        .variants
+                        .iter()
+                        .find(|v| v.tag == *tag)
+                        .expect("verified enum variant")
+                        .clone();
+                    let ft_strs: Vec<String> = vdef
+                        .fields
+                        .iter()
+                        .map(|ft| self.ssa_ll_type_in(*ft))
+                        .collect();
+                    let v_ll = format!("{{ {} }}", ft_strs.join(", "));
+                    let sz = self.ssa_ll_sizeof(&v_ll);
+                    let p = self.next_reg();
+                    self.out.push_str(&format!("  {p} = call ptr @calloc(i64 1, i64 {sz})\n"));
+                    for (fi, &fr) in fields.iter().enumerate() {
+                        let fty = vdef.fields[fi];
+                        let ft_ll = self.ssa_ll_type_in(fty);
+                        let from = reg_tys.get(&fr).copied().unwrap_or(fty);
+                        let fv = self.coerce_ssa_reg(fr, from, fty);
+                        let gp = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {gp} = getelementptr inbounds {v_ll}, ptr {p}, i32 0, i32 {fi}\n  store {ft_ll} {fv}, ptr {gp}\n"
+                        ));
+                    }
+                    payload_ptr = p;
+                }
+                let t0 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {t0} = insertvalue {{ i64, ptr }} undef, i64 {tag}, 0\n  %s{dst} = insertvalue {{ i64, ptr }} {t0}, ptr {payload_ptr}, 1\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Enum(*enum_id));
+            }
+            SsaInstr::EnumTag { dst, obj, .. } => {
+                self.out.push_str(&format!(
+                    "  %s{dst} = extractvalue {{ i64, ptr }} %s{obj}, 0\n"
+                ));
+                reg_tys.insert(*dst, SsaType::I64);
+            }
+            SsaInstr::EnumFieldGet {
+                dst,
+                obj,
+                enum_id,
+                tag,
+                field_idx,
+                ty,
+            } => {
+                let vdef = self.ssa.enums[*enum_id as usize]
+                    .variants
+                    .iter()
+                    .find(|v| v.tag == *tag)
+                    .expect("verified enum variant")
+                    .clone();
+                let ft_strs: Vec<String> = vdef
+                    .fields
+                    .iter()
+                    .map(|ft| self.ssa_ll_type_in(*ft))
+                    .collect();
+                let v_ll = format!("{{ {} }}", ft_strs.join(", "));
+                let f_ll = self.ssa_ll_type_in(*ty);
+                let pl = self.next_reg();
+                let gp = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {pl} = extractvalue {{ i64, ptr }} %s{obj}, 1\n  {gp} = getelementptr inbounds {v_ll}, ptr {pl}, i32 0, i32 {field_idx}\n  %s{dst} = load {f_ll}, ptr {gp}\n"
+                ));
+                reg_tys.insert(*dst, *ty);
+            }
+            SsaInstr::ArrayLit { dst, arr_id, elems } => {
+                self.needs_alloc = true;
+                let elem_ty = self.ssa.arrays[*arr_id as usize].elem;
+                let e_ll = self.ssa_ll_type_in(elem_ty);
+                let esz = self.ssa_ll_sizeof(&e_ll);
+                let len = elems.len() as i64;
+                let cap = if len > 0 { len } else { 4 };
+                let hdr = format!("%s{dst}");
+                let buf = self.next_reg();
+                let dp = self.next_reg();
+                let lp = self.next_reg();
+                let cp = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {hdr} = call ptr @calloc(i64 1, i64 24)\n\
+                     \x20 {buf} = call ptr @calloc(i64 {cap}, i64 {esz})\n\
+                     \x20 {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {hdr}, i32 0, i32 0\n\
+                     \x20 store ptr {buf}, ptr {dp}\n\
+                     \x20 {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {hdr}, i32 0, i32 1\n\
+                     \x20 store i64 {len}, ptr {lp}\n\
+                     \x20 {cp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {hdr}, i32 0, i32 2\n\
+                     \x20 store i64 {cap}, ptr {cp}\n"
+                ));
+                for (i, &er) in elems.iter().enumerate() {
+                    let from = reg_tys.get(&er).copied().unwrap_or(elem_ty);
+                    let ev = self.coerce_ssa_reg(er, from, elem_ty);
+                    let gp = self.next_reg();
+                    self.out.push_str(&format!(
+                        "  {gp} = getelementptr inbounds {e_ll}, ptr {buf}, i64 {i}\n  store {e_ll} {ev}, ptr {gp}\n"
+                    ));
+                }
+                reg_tys.insert(*dst, SsaType::Array(*arr_id));
+            }
+            SsaInstr::ListNew { dst, arr_id } => {
+                self.needs_alloc = true;
+                let elem_ty = self.ssa.arrays[*arr_id as usize].elem;
+                let e_ll = self.ssa_ll_type_in(elem_ty);
+                let esz = self.ssa_ll_sizeof(&e_ll);
+                let hdr = format!("%s{dst}");
+                let buf = self.next_reg();
+                let dp = self.next_reg();
+                let cp = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {hdr} = call ptr @calloc(i64 1, i64 24)\n\
+                     \x20 {buf} = call ptr @calloc(i64 8, i64 {esz})\n\
+                     \x20 {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {hdr}, i32 0, i32 0\n\
+                     \x20 store ptr {buf}, ptr {dp}\n\
+                     \x20 {cp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {hdr}, i32 0, i32 2\n\
+                     \x20 store i64 8, ptr {cp}\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Array(*arr_id));
+            }
+            SsaInstr::ArrayLen { dst, arr, .. } => {
+                let lp = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 1\n  %s{dst} = load i64, ptr {lp}\n"
+                ));
+                reg_tys.insert(*dst, SsaType::I64);
+            }
+            SsaInstr::ArrayGet {
+                dst,
+                arr,
+                idx,
+                elem_ty,
+                ..
+            } => {
+                self.needs_arith_rt = true;
+                let e_ll = self.ssa_ll_type_in(*elem_ty);
+                let lp = self.next_reg();
+                let len = self.next_reg();
+                let neg = self.next_reg();
+                let ge = self.next_reg();
+                let bad = self.next_reg();
+                let trap_lbl = self.next_lbl("ssa_oob_trap");
+                let ok_lbl = self.next_lbl("ssa_oob_ok");
+                let (oob_sym, oob_len) = self.add_c_string("panic: array index %lld out of bounds at line %d\n");
+                let oob_gep = self.next_reg();
+                let fmt_arg = format!("i64 %s{idx}, i32 {line}");
+                let trap_ir = self.emit_stderr_trap(&oob_gep, &fmt_arg);
+                self.out.push_str(&format!(
+                    "  {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 1\n\
+                     \x20 {len} = load i64, ptr {lp}\n\
+                     \x20 {neg} = icmp slt i64 %s{idx}, 0\n\
+                     \x20 {ge} = icmp sge i64 %s{idx}, {len}\n\
+                     \x20 {bad} = or i1 {neg}, {ge}\n\
+                     \x20 br i1 {bad}, label %{trap_lbl}, label %{ok_lbl}\n\
+                     {trap_lbl}:\n\
+                     \x20 {oob_gep} = getelementptr inbounds [{oob_len} x i8], ptr {oob_sym}, i64 0, i64 0\n\
+                     {trap_ir}{ok_lbl}:\n"
+                ));
+                let dp = self.next_reg();
+                let buf = self.next_reg();
+                let ep = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 0\n\
+                     \x20 {buf} = load ptr, ptr {dp}\n\
+                     \x20 {ep} = getelementptr inbounds {e_ll}, ptr {buf}, i64 %s{idx}\n\
+                     \x20 %s{dst} = load {e_ll}, ptr {ep}\n"
+                ));
+                reg_tys.insert(*dst, *elem_ty);
+            }
+            SsaInstr::ArraySet {
+                arr,
+                idx,
+                val,
+                elem_ty,
+                ..
+            } => {
+                self.needs_arith_rt = true;
+                let e_ll = self.ssa_ll_type_in(*elem_ty);
+                let lp = self.next_reg();
+                let len = self.next_reg();
+                let neg = self.next_reg();
+                let ge = self.next_reg();
+                let bad = self.next_reg();
+                let trap_lbl = self.next_lbl("ssa_oob_trap");
+                let ok_lbl = self.next_lbl("ssa_oob_ok");
+                let (oob_sym, oob_len) = self.add_c_string("panic: array index %lld out of bounds at line %d\n");
+                let oob_gep = self.next_reg();
+                let fmt_arg = format!("i64 %s{idx}, i32 {line}");
+                let trap_ir = self.emit_stderr_trap(&oob_gep, &fmt_arg);
+                self.out.push_str(&format!(
+                    "  {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 1\n\
+                     \x20 {len} = load i64, ptr {lp}\n\
+                     \x20 {neg} = icmp slt i64 %s{idx}, 0\n\
+                     \x20 {ge} = icmp sge i64 %s{idx}, {len}\n\
+                     \x20 {bad} = or i1 {neg}, {ge}\n\
+                     \x20 br i1 {bad}, label %{trap_lbl}, label %{ok_lbl}\n\
+                     {trap_lbl}:\n\
+                     \x20 {oob_gep} = getelementptr inbounds [{oob_len} x i8], ptr {oob_sym}, i64 0, i64 0\n\
+                     {trap_ir}{ok_lbl}:\n"
+                ));
+                let dp = self.next_reg();
+                let buf = self.next_reg();
+                let ep = self.next_reg();
+                let from = reg_tys.get(val).copied().unwrap_or(*elem_ty);
+                let vv = self.coerce_ssa_reg(*val, from, *elem_ty);
+                self.out.push_str(&format!(
+                    "  {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 0\n\
+                     \x20 {buf} = load ptr, ptr {dp}\n\
+                     \x20 {ep} = getelementptr inbounds {e_ll}, ptr {buf}, i64 %s{idx}\n\
+                     \x20 store {e_ll} {vv}, ptr {ep}\n"
+                ));
+            }
+            SsaInstr::ListPush {
+                arr, val, elem_ty, ..
+            } => {
+                self.needs_alloc = true;
+                let e_ll = self.ssa_ll_type_in(*elem_ty);
+                let esz = self.ssa_ll_sizeof(&e_ll);
+                let lp = self.next_reg();
+                let len = self.next_reg();
+                let cp = self.next_reg();
+                let cap = self.next_reg();
+                let full = self.next_reg();
+                let grow_lbl = self.next_lbl("ssa_push_grow");
+                let ok_lbl = self.next_lbl("ssa_push_ok");
+                let dp_g = self.next_reg();
+                let old_buf = self.next_reg();
+                let new_cap = self.next_reg();
+                let new_bytes = self.next_reg();
+                let new_buf = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 1\n\
+                     \x20 {len} = load i64, ptr {lp}\n\
+                     \x20 {cp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 2\n\
+                     \x20 {cap} = load i64, ptr {cp}\n\
+                     \x20 {full} = icmp sge i64 {len}, {cap}\n\
+                     \x20 br i1 {full}, label %{grow_lbl}, label %{ok_lbl}\n\
+                     {grow_lbl}:\n\
+                     \x20 {dp_g} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 0\n\
+                     \x20 {old_buf} = load ptr, ptr {dp_g}\n\
+                     \x20 {new_cap} = mul i64 {cap}, 2\n\
+                     \x20 {new_bytes} = mul i64 {new_cap}, {esz}\n\
+                     \x20 {new_buf} = call ptr @realloc(ptr {old_buf}, i64 {new_bytes})\n\
+                     \x20 store ptr {new_buf}, ptr {dp_g}\n\
+                     \x20 store i64 {new_cap}, ptr {cp}\n\
+                     \x20 br label %{ok_lbl}\n\
+                     {ok_lbl}:\n"
+                ));
+                let dp = self.next_reg();
+                let buf = self.next_reg();
+                let ep = self.next_reg();
+                let nlen = self.next_reg();
+                let from = reg_tys.get(val).copied().unwrap_or(*elem_ty);
+                let vv = self.coerce_ssa_reg(*val, from, *elem_ty);
+                self.out.push_str(&format!(
+                    "  {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{arr}, i32 0, i32 0\n\
+                     \x20 {buf} = load ptr, ptr {dp}\n\
+                     \x20 {ep} = getelementptr inbounds {e_ll}, ptr {buf}, i64 {len}\n\
+                     \x20 store {e_ll} {vv}, ptr {ep}\n\
+                     \x20 {nlen} = add i64 {len}, 1\n\
+                     \x20 store i64 {nlen}, ptr {lp}\n"
+                ));
+            }
+            SsaInstr::ClosureMake {
+                dst,
+                fn_id,
+                helper_fn,
+                captures,
+            } => {
+                let mut env_ptr = "null".to_string();
+                if !captures.is_empty() {
+                    self.needs_alloc = true;
+                    let cap_tys: Vec<SsaType> = captures
+                        .iter()
+                        .map(|r| reg_tys.get(r).copied().unwrap_or(SsaType::I64))
+                        .collect();
+                    let ft_strs: Vec<String> =
+                        cap_tys.iter().map(|t| self.ssa_ll_type_in(*t)).collect();
+                    let env_ll = format!("{{ {} }}", ft_strs.join(", "));
+                    let sz = self.ssa_ll_sizeof(&env_ll);
+                    let ep = self.next_reg();
+                    self.out
+                        .push_str(&format!("  {ep} = call ptr @calloc(i64 1, i64 {sz})\n"));
+                    for (ci, (&cr, &cty)) in captures.iter().zip(&cap_tys).enumerate() {
+                        let clt = self.ssa_ll_type_in(cty);
+                        let gp = self.next_reg();
+                        self.out.push_str(&format!(
+                            "  {gp} = getelementptr inbounds {env_ll}, ptr {ep}, i32 0, i32 {ci}\n  store {clt} %s{cr}, ptr {gp}\n"
+                        ));
+                    }
+                    env_ptr = ep;
+                }
+                let t0 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {t0} = insertvalue {{ ptr, ptr }} undef, ptr @{helper_fn}, 0\n  %s{dst} = insertvalue {{ ptr, ptr }} {t0}, ptr {env_ptr}, 1\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Fn(*fn_id));
+            }
+            SsaInstr::ClosureCall {
+                dst,
+                callee,
+                fn_id,
+                args,
+                ret_ty,
+            } => {
+                let fptr = self.next_reg();
+                let eptr = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {fptr} = extractvalue {{ ptr, ptr }} %s{callee}, 0\n  {eptr} = extractvalue {{ ptr, ptr }} %s{callee}, 1\n"
+                ));
+                let param_tys = self.ssa.closures[*fn_id as usize].params.clone();
+                let mut a_ir = vec![format!("ptr {eptr}")];
+                for (i, &areg) in args.iter().enumerate() {
+                    let expected = param_tys.get(i).copied().unwrap_or(SsaType::I64);
+                    let from = reg_tys.get(&areg).copied().unwrap_or(expected);
+                    let rv = self.coerce_ssa_reg(areg, from, expected);
+                    a_ir.push(format!("{} {rv}", self.ssa_ll_type_in(expected)));
+                }
+                let r_ll = self.ssa_ll_type_in(*ret_ty);
+                if let Some(d) = dst {
+                    self.out.push_str(&format!(
+                        "  %s{d} = call {r_ll} {fptr}({})\n",
+                        a_ir.join(", ")
+                    ));
+                    reg_tys.insert(*d, *ret_ty);
+                } else {
+                    self.out.push_str(&format!(
+                        "  call {r_ll} {fptr}({})\n",
+                        a_ir.join(", ")
+                    ));
+                }
+            }
+            SsaInstr::OptNone { dst, opt_id } => {
+                let o_ll = self.ssa_ll_type_in(SsaType::Opt(*opt_id));
+                let inner = self.ssa.opts[*opt_id as usize];
+                let i_ll = self.ssa_ll_type_in(inner);
+                let z = match inner {
+                    SsaType::F64 => "0.0",
+                    SsaType::Bool | SsaType::I64 => "0",
+                    SsaType::Str | SsaType::Array(_) | SsaType::Bytes | SsaType::AtomicI64 => "null",
+                    _ => "zeroinitializer",
+                };
+                let t0 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {t0} = insertvalue {o_ll} undef, i1 0, 0\n  %s{dst} = insertvalue {o_ll} {t0}, {i_ll} {z}, 1\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Opt(*opt_id));
+            }
+            SsaInstr::OptSome { dst, opt_id, val } => {
+                let o_ll = self.ssa_ll_type_in(SsaType::Opt(*opt_id));
+                let inner = self.ssa.opts[*opt_id as usize];
+                let i_ll = self.ssa_ll_type_in(inner);
+                let from = reg_tys.get(val).copied().unwrap_or(inner);
+                let vv = self.coerce_ssa_reg(*val, from, inner);
+                let t0 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {t0} = insertvalue {o_ll} undef, i1 1, 0\n  %s{dst} = insertvalue {o_ll} {t0}, {i_ll} {vv}, 1\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Opt(*opt_id));
+            }
+            SsaInstr::OptIsSome { dst, opt, opt_id } => {
+                let o_ll = self.ssa_ll_type_in(SsaType::Opt(*opt_id));
+                self.out.push_str(&format!("  %s{dst} = extractvalue {o_ll} %s{opt}, 0\n"));
+                reg_tys.insert(*dst, SsaType::Bool);
+            }
+            SsaInstr::OptUnwrap {
+                dst,
+                opt,
+                opt_id,
+                inner_ty,
+                line: uline,
+            } => {
+                self.needs_arith_rt = true;
+                let o_ll = self.ssa_ll_type_in(SsaType::Opt(*opt_id));
+                let ok_r = self.next_reg();
+                let ok_lbl = self.next_lbl("ssa_opt_ok");
+                let trap_lbl = self.next_lbl("ssa_opt_trap");
+                let (sym, slen) = self.add_c_string("panic: unwrap of none optional at line %d\n");
+                let gep = self.next_reg();
+                let trap_ir = self.emit_stderr_trap(&gep, &format!("i32 {uline}"));
+                self.out.push_str(&format!(
+                    "  {ok_r} = extractvalue {o_ll} %s{opt}, 0\n\
+                     \x20 br i1 {ok_r}, label %{ok_lbl}, label %{trap_lbl}\n\
+                     {trap_lbl}:\n\
+                     \x20 {gep} = getelementptr inbounds [{slen} x i8], ptr {sym}, i64 0, i64 0\n\
+                     {trap_ir}{ok_lbl}:\n\
+                     \x20 %s{dst} = extractvalue {o_ll} %s{opt}, 1\n"
+                ));
+                reg_tys.insert(*dst, *inner_ty);
+            }
+            SsaInstr::BytesNew { dst } => {
+                self.needs_alloc = true;
+                let buf = self.next_reg();
+                let dp = self.next_reg();
+                let cp = self.next_reg();
+                self.out.push_str(&format!(
+                    "  %s{dst} = call ptr @calloc(i64 1, i64 24)\n\
+                     \x20 {buf} = call ptr @calloc(i64 32, i64 1)\n\
+                     \x20 {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{dst}, i32 0, i32 0\n\
+                     \x20 store ptr {buf}, ptr {dp}\n\
+                     \x20 {cp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{dst}, i32 0, i32 2\n\
+                     \x20 store i64 32, ptr {cp}\n"
+                ));
+                reg_tys.insert(*dst, SsaType::Bytes);
+            }
+            SsaInstr::BytesPush { buf, val, line: bline } => {
+                self.needs_alloc = true;
+                self.needs_arith_rt = true;
+                let neg = self.next_reg();
+                let hi = self.next_reg();
+                let bad = self.next_reg();
+                let r_trap = self.next_lbl("ssa_brange_trap");
+                let r_ok = self.next_lbl("ssa_brange_ok");
+                let (sym, slen) = self.add_c_string("panic: Bytes.addByte value %lld out of 0..255 range at line %d\n");
+                let gep = self.next_reg();
+                let trap_ir = self.emit_stderr_trap(&gep, &format!("i64 %s{val}, i32 {bline}"));
+                let lp = self.next_reg();
+                let len = self.next_reg();
+                let cp = self.next_reg();
+                let cap = self.next_reg();
+                let full = self.next_reg();
+                let g_lbl = self.next_lbl("ssa_bpush_grow");
+                let o_lbl = self.next_lbl("ssa_bpush_ok");
+                let dp_g = self.next_reg();
+                let old_d = self.next_reg();
+                let nc = self.next_reg();
+                let nd = self.next_reg();
+                let dp = self.next_reg();
+                let dptr = self.next_reg();
+                let ep = self.next_reg();
+                let bv = self.next_reg();
+                let nlen = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {neg} = icmp slt i64 %s{val}, 0\n\
+                     \x20 {hi} = icmp sgt i64 %s{val}, 255\n\
+                     \x20 {bad} = or i1 {neg}, {hi}\n\
+                     \x20 br i1 {bad}, label %{r_trap}, label %{r_ok}\n\
+                     {r_trap}:\n\
+                     \x20 {gep} = getelementptr inbounds [{slen} x i8], ptr {sym}, i64 0, i64 0\n\
+                     {trap_ir}{r_ok}:\n\
+                     \x20 {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 1\n\
+                     \x20 {len} = load i64, ptr {lp}\n\
+                     \x20 {cp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 2\n\
+                     \x20 {cap} = load i64, ptr {cp}\n\
+                     \x20 {full} = icmp sge i64 {len}, {cap}\n\
+                     \x20 br i1 {full}, label %{g_lbl}, label %{o_lbl}\n\
+                     {g_lbl}:\n\
+                     \x20 {dp_g} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 0\n\
+                     \x20 {old_d} = load ptr, ptr {dp_g}\n\
+                     \x20 {nc} = mul i64 {cap}, 2\n\
+                     \x20 {nd} = call ptr @realloc(ptr {old_d}, i64 {nc})\n\
+                     \x20 store ptr {nd}, ptr {dp_g}\n\
+                     \x20 store i64 {nc}, ptr {cp}\n\
+                     \x20 br label %{o_lbl}\n\
+                     {o_lbl}:\n\
+                     \x20 {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 0\n\
+                     \x20 {dptr} = load ptr, ptr {dp}\n\
+                     \x20 {ep} = getelementptr inbounds i8, ptr {dptr}, i64 {len}\n\
+                     \x20 {bv} = trunc i64 %s{val} to i8\n\
+                     \x20 store i8 {bv}, ptr {ep}\n\
+                     \x20 {nlen} = add i64 {len}, 1\n\
+                     \x20 store i64 {nlen}, ptr {lp}\n"
+                ));
+            }
+            SsaInstr::BytesLen { dst, buf } => {
+                let lp = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 1\n  %s{dst} = load i64, ptr {lp}\n"
+                ));
+                reg_tys.insert(*dst, SsaType::I64);
+            }
+            SsaInstr::BytesGet { dst, buf, idx, line: bline } => {
+                self.needs_arith_rt = true;
+                let lp = self.next_reg();
+                let len = self.next_reg();
+                let neg = self.next_reg();
+                let ge = self.next_reg();
+                let bad = self.next_reg();
+                let t_lbl = self.next_lbl("ssa_boob_trap");
+                let o_lbl = self.next_lbl("ssa_boob_ok");
+                let (sym, slen) = self.add_c_string("panic: bytes index %lld out of bounds at line %d\n");
+                let gep = self.next_reg();
+                let trap_ir = self.emit_stderr_trap(&gep, &format!("i64 %s{idx}, i32 {bline}"));
+                let dp = self.next_reg();
+                let dptr = self.next_reg();
+                let ep = self.next_reg();
+                let b8 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 1\n\
+                     \x20 {len} = load i64, ptr {lp}\n\
+                     \x20 {neg} = icmp slt i64 %s{idx}, 0\n\
+                     \x20 {ge} = icmp sge i64 %s{idx}, {len}\n\
+                     \x20 {bad} = or i1 {neg}, {ge}\n\
+                     \x20 br i1 {bad}, label %{t_lbl}, label %{o_lbl}\n\
+                     {t_lbl}:\n\
+                     \x20 {gep} = getelementptr inbounds [{slen} x i8], ptr {sym}, i64 0, i64 0\n\
+                     {trap_ir}{o_lbl}:\n\
+                     \x20 {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 0\n\
+                     \x20 {dptr} = load ptr, ptr {dp}\n\
+                     \x20 {ep} = getelementptr inbounds i8, ptr {dptr}, i64 %s{idx}\n\
+                     \x20 {b8} = load i8, ptr {ep}\n\
+                     \x20 %s{dst} = zext i8 {b8} to i64\n"
+                ));
+                reg_tys.insert(*dst, SsaType::I64);
+            }
+            SsaInstr::BytesSet { buf, idx, val, line: bline } => {
+                self.needs_arith_rt = true;
+                let lp = self.next_reg();
+                let len = self.next_reg();
+                let neg = self.next_reg();
+                let ge = self.next_reg();
+                let boob = self.next_reg();
+                let bneg = self.next_reg();
+                let bhi = self.next_reg();
+                let bad = self.next_reg();
+                let t_lbl = self.next_lbl("ssa_bset_trap");
+                let o_lbl = self.next_lbl("ssa_bset_ok");
+                let (sym, slen) = self.add_c_string("panic: Bytes.set index/value %lld/%lld out of bounds at line %d\n");
+                let gep = self.next_reg();
+                let trap_ir = self.emit_stderr_trap(&gep, &format!("i64 %s{idx}, i64 %s{val}, i32 {bline}"));
+                let dp = self.next_reg();
+                let dptr = self.next_reg();
+                let ep = self.next_reg();
+                let bv = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {lp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 1\n\
+                     \x20 {len} = load i64, ptr {lp}\n\
+                     \x20 {neg} = icmp slt i64 %s{idx}, 0\n\
+                     \x20 {ge} = icmp sge i64 %s{idx}, {len}\n\
+                     \x20 {boob} = or i1 {neg}, {ge}\n\
+                     \x20 {bneg} = icmp slt i64 %s{val}, 0\n\
+                     \x20 {bhi} = icmp sgt i64 %s{val}, 255\n\
+                     \x20 {bad} = or i1 {boob}, {bneg}\n"
+                ));
+                let bad2 = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {bad2} = or i1 {bad}, {bhi}\n\
+                     \x20 br i1 {bad2}, label %{t_lbl}, label %{o_lbl}\n\
+                     {t_lbl}:\n\
+                     \x20 {gep} = getelementptr inbounds [{slen} x i8], ptr {sym}, i64 0, i64 0\n\
+                     {trap_ir}{o_lbl}:\n\
+                     \x20 {dp} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s{buf}, i32 0, i32 0\n\
+                     \x20 {dptr} = load ptr, ptr {dp}\n\
+                     \x20 {ep} = getelementptr inbounds i8, ptr {dptr}, i64 %s{idx}\n\
+                     \x20 {bv} = trunc i64 %s{val} to i8\n\
+                     \x20 store i8 {bv}, ptr {ep}\n"
+                ));
+            }
+            SsaInstr::AtomicNew { dst, init } => {
+                self.needs_alloc = true;
+                self.out.push_str(&format!(
+                    "  %s{dst} = call ptr @calloc(i64 1, i64 8)\n  store atomic i64 %s{init}, ptr %s{dst} seq_cst, align 8\n"
+                ));
+                reg_tys.insert(*dst, SsaType::AtomicI64);
+            }
+            SsaInstr::AtomicLoad { dst, atom } => {
+                self.out.push_str(&format!(
+                    "  %s{dst} = load atomic i64, ptr %s{atom} seq_cst, align 8\n"
+                ));
+                reg_tys.insert(*dst, SsaType::I64);
+            }
+            SsaInstr::AtomicStore { atom, val } => {
+                self.out.push_str(&format!(
+                    "  store atomic i64 %s{val}, ptr %s{atom} seq_cst, align 8\n"
+                ));
+            }
+            SsaInstr::AtomicAdd {
+                dst,
+                atom,
+                delta,
+                checked,
+                line: aline,
+            } => {
+                let old = self.next_reg();
+                if *checked {
+                    self.needs_arith_rt = true;
+                    let pair = self.next_reg();
+                    let ovf = self.next_reg();
+                    let t_lbl = self.next_lbl("ssa_aadd_trap");
+                    let o_lbl = self.next_lbl("ssa_aadd_ok");
+                    let (sym, slen) = self.add_c_string("panic: atomic add overflow at line %d\n");
+                    let gep = self.next_reg();
+                    let trap_ir = self.emit_stderr_trap(&gep, &format!("i32 {aline}"));
+                    self.out.push_str(&format!(
+                        "  {old} = atomicrmw add ptr %s{atom}, i64 %s{delta} seq_cst, align 8\n\
+                         \x20 {pair} = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {old}, i64 %s{delta})\n\
+                         \x20 {ovf} = extractvalue {{ i64, i1 }} {pair}, 1\n\
+                         \x20 br i1 {ovf}, label %{t_lbl}, label %{o_lbl}\n\
+                         {t_lbl}:\n\
+                         \x20 {gep} = getelementptr inbounds [{slen} x i8], ptr {sym}, i64 0, i64 0\n\
+                         {trap_ir}{o_lbl}:\n\
+                         \x20 %s{dst} = extractvalue {{ i64, i1 }} {pair}, 0\n"
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "  {old} = atomicrmw add ptr %s{atom}, i64 %s{delta} seq_cst, align 8\n\
+                         \x20 %s{dst} = add i64 {old}, %s{delta}\n"
+                    ));
+                }
+                reg_tys.insert(*dst, SsaType::I64);
             }
         }
     }
@@ -4145,7 +5005,11 @@ entry:
             SsaBinOp::Sub => "fsub",
             SsaBinOp::Mul => "fmul",
             SsaBinOp::Div => "fdiv",
-            _ => "fadd",
+            SsaBinOp::Mod => "frem",
+            _ => {
+                self.unsupported(0, &format!("floating-point SSA op `{:?}`", op));
+                "fadd"
+            }
         };
         self.out.push_str(&format!(
             "  %s{dst} = {fop} double %s{lhs}, %s{rhs}\n"
@@ -4189,7 +5053,14 @@ entry:
                      \x20 call i32 @puts(ptr {sel})\n"
                 ));
             }
-            SsaType::Void => {}
+            SsaType::Void
+            | SsaType::Record(_)
+            | SsaType::Enum(_)
+            | SsaType::Array(_)
+            | SsaType::Fn(_)
+            | SsaType::Opt(_)
+            | SsaType::Bytes
+            | SsaType::AtomicI64 => {}
         }
     }
 

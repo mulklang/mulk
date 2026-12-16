@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -60,9 +60,25 @@ jobs:
           fi
           rm -f /tmp/san_probe
 
-      - name: Install SPIR-V tools (Linux)
+      - name: Install SPIR-V tools & SQLite headers (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y spirv-tools
+        run: sudo apt-get update && sudo apt-get install -y spirv-tools libsqlite3-dev
+
+      - name: Build Stage-0 CLI & default Pure-Mulk Stage-2 compiler
+        run: |
+          cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+          ./stage0/target/release/mulk build --release compiler/cli.mlk -o .mulk-cache/mulkc_stage2
+
+      - name: Run full release test suites (unit, dod_v01, architect_probes, labs, rover, pre-push)
+        run: |
+          cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
+          cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test dod_v01 -- --test-threads=4
+          cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test architect_probes -- --test-threads=4
+          ./stage0/target/release/mulk test tests
+          ./stage0/target/release/mulk selfhost --diag=json
+          ./examples/guarantee_rover/verify.sh
+          ./course/labs/grade.sh --selfcheck
+          ./scripts/pre-push-check.sh
 
       - name: Run full 9-phase Mulk Deep CI pipeline
         env:

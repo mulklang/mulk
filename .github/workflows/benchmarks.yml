@@ -1,0 +1,151 @@
+name: Cross-OS Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Measured repetitions per suite (default 20)"
+        required: false
+        default: "20"
+      only:
+        description: "Optional comma-separated suite prefix filter (e.g. 05,07,10)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Also publish combined bundle to the benchmarks-latest release (true/false)"
+        required: false
+        default: "false"
+  push:
+    branches: [main, master]
+    paths:
+      - "compiler/**"
+      - "std/**"
+      - "stage0/**"
+      - "benchmarks/lang-suite/**"
+      - ".github/workflows/benchmarks.yml"
+  schedule:
+    - cron: "0 3 * * 1"
+
+jobs:
+  bench:
+    name: Bench (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            slug: linux-x86_64
+            label: Linux x86_64
+          - os: ubuntu-24.04-arm
+            slug: linux-arm64
+            label: Linux arm64
+          - os: macos-latest
+            slug: macos-arm64
+            label: macOS Apple Silicon
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install compilers, runtimes & SQLite headers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang golang-go libsqlite3-dev nodejs python3
+
+      - name: Install Go & Node (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install go node || true
+
+      - name: Build Stage-0 CLI & Pure-Mulk Stage-2 compiler
+        run: |
+          cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+          ./stage0/target/release/mulk build --release compiler/cli.mlk -o .mulk-cache/mulkc_stage2
+
+      - name: Run Mulk cross-language benchmark suite (${{ matrix.label }})
+        env:
+          BENCH_RUNS: ${{ inputs.runs }}
+          BENCH_ONLY: ${{ inputs.only }}
+        run: |
+          args=("--runs" "${BENCH_RUNS:-20}")
+          if [[ -n "${BENCH_ONLY:-}" ]]; then
+            args+=("--only" "$BENCH_ONLY")
+          fi
+          python3 benchmarks/lang-suite/run_all.py "${args[@]}"
+          if [[ -f benchmarks/lang-suite/RESULTS.md ]]; then
+            {
+              echo "# Mulk Cross-Language Benchmarks — ${{ matrix.label }}"
+              echo ""
+              cat benchmarks/lang-suite/RESULTS.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload ${{ matrix.slug }} benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mulk-bench-${{ matrix.slug }}
+          path: |
+            benchmarks/lang-suite/RESULTS.md
+            benchmarks/lang-suite/results.csv
+            benchmarks/lang-suite/results.json
+
+  publish:
+    name: Aggregate & Publish Cross-OS Benchmarks
+    needs: bench
+    if: always() && (needs.bench.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download per-OS benchmark artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mulk-bench-*
+          path: benchmarks/published
+          merge-multiple: false
+
+      - name: Build consolidated cross-OS benchmark summary
+        run: |
+          out="benchmarks/published/CROSS_OS_RESULTS.md"
+          {
+            echo "# Mulk Cross-OS Language Benchmarks"
+            echo ""
+            echo "Generated from CI run ${GITHUB_RUN_ID} (${GITHUB_SHA})."
+            echo ""
+            for d in benchmarks/published/mulk-bench-*; do
+              slug="$(basename "$d" | sed 's/^mulk-bench-//')"
+              echo "## Target: ${slug}"
+              echo ""
+              if [[ -f "$d/RESULTS.md" ]]; then
+                cat "$d/RESULTS.md"
+                echo ""
+              fi
+            done
+          } > "$out"
+          cat "$out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unified cross-OS benchmark bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mulk-benchmarks-cross-os
+          path: benchmarks/published/
+
+      - name: Update benchmarks-latest release assets (when enabled)
+        if: github.ref == 'refs/heads/main' && (inputs.publish_release == 'true' || vars.MULK_PUBLISH_BENCH_TAG == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf mulk-benchmarks-cross-os.tar.gz -C benchmarks/published .
+          if gh release view benchmarks-latest >/dev/null 2>&1; then
+            gh release upload benchmarks-latest mulk-benchmarks-cross-os.tar.gz benchmarks/published/CROSS_OS_RESULTS.md --clobber
+          else
+            gh release create benchmarks-latest mulk-benchmarks-cross-os.tar.gz benchmarks/published/CROSS_OS_RESULTS.md --title "Latest Cross-OS Benchmarks" --notes "Automated Linux x86_64, Linux arm64, and macOS Apple Silicon benchmark results." --prerelease
+          fi

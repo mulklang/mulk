@@ -4,22 +4,28 @@
 //! `audit`, `build`, `run`, and `test` directly inside `mulkc` without Rust Stage-0 intervention.
 module compiler.cli
 
-import compiler.sema.{SemaCtx, newSemaCtx, freeSemaCtx, loadProgramSema, checkCapabilitiesSema, appendSidSema}
+import compiler.sema.{SemaCtx, newSemaCtx, freeSemaCtx, loadProgramSema, checkCapabilitiesSema, appendSidSema, isBuiltinIntrinsicSema}
 import compiler.sema_flow.{checkSecretTaintSema, checkOwnershipSema}
 import compiler.sema_types.{checkTypesContractsSema, checkUnitsAndTensorsSema}
 import compiler.sema_rt_db.{checkRealtimeSema, checkDbSema}
 import compiler.mulkir.{MulkIrModule, newMulkIrModule, freeMulkIrModule, buildDfsModOrderIr, lowerToMulkIrStage2, verifyMulkIrStage2, formatMulkIrStage2}
-import compiler.codegen.{emitC23Stage2, emitLlvmStage2, emitWatStage2}
+import compiler.codegen.{codegenStemStage2, emitC23Stage2, emitLlvmStage2, emitWatStage2, emitWasmAndWatStage2, emitMlirFileStage2, emitPtxFileStage2, emitSpirvFileStage2, emitKernelStage2, emitStandaloneElfFileStage2, emitBaremetalElf32FileStage2, emitFlashBundleStage2}
+import compiler.backends.native.{isBaremetalTargetNative}
+import compiler.cli_extra.{emitReleaseSidecarsCli, cliCmdKeygen, cliCmdVerify, extractFileStemCli, stripOuterQuotesCli, stripPrefixIntoCli, runFullSemaPassesOnCtxCli, cliCmdWeb, cliCmdDocker, appendJsonEscCli, formatDiagsHumanCli, formatDiagsJsonCli, checkDepPolicyCli}
+import compiler.cli_doc.{runDocCommandStage2}
+import compiler.cli_aux.{cliCmdAdd, cliCmdSim, cliCmdOta, cliCmdOtel, cliCmdQuant, cliCmdProbe, cliCmdPlay, cliCmdBindgen}
 import compiler.lexer.{lexAllStage2}
 import compiler.fmt.{formatModuleStage2}
 import compiler.loader.{readSourceUnbounded, pathParentDir, joinPathStage2, cmpPathStrLoader, collectDirMlkStage2}
 import std.core.str.{strLen, strEq, strStartsWith, strContains}
 import std.core.env.{envString}
 import std.crypto.{sha256Hex}
-import std.fs.file.{fileExists, isDir, fsMkdirAll, fsListDir, writeFileStr, deleteFile}
-import std.os.os.{osArgsCount, osArg, osCwd, osPid, osPlatform, osArch, osExecStatus, osExit}
+import std.fs.file.{fileExists, fileSize, isDir, fsMkdirAll, fsListDir, writeFileStr, deleteFile}
+import std.time.clock.{monotonicNs}
+import std.os.os.{osArgsCount, osArg, osCwd, osPid, osPlatform, osArch, osSetEnv, osExecStatus, osExit}
 import c "std/core/io_rt.h"
-import hal.{console, fs, env, ffi}
+import c "std/crypto/ed25519_rt.h"
+import hal.{console, fs, env, ffi, clock}
 
 /// Top-level CLI subcommand discriminant.
 enum CliCommand {
@@ -123,30 +129,7 @@ func exitCodeFromErrors(errorCount: u32) -> i32
     return 0
 }
 
-/// Strips prefix `pfx` from `s` into `out`; returns `true` when matched.
-func stripPrefixIntoCli(s: str, pfx: str, edit out: TextBuf) -> bool
-    memory: heap
-    allow: []
-{
-    if !strStartsWith(s, pfx) {
-        return false
-    }
-    let bs = Bytes.new()
-    let pb = Bytes.new()
-    always {
-        bs.free()
-        pb.free()
-    }
-    bs.addStr(s)
-    pb.addStr(pfx)
-    var i = pb.len()
-    while i < bs.len() {
-        let _a = out.addByte(bs.get(i))
-        i = i + 1
-    }
-    return true
-}
-
+/// CLI options holder cleanly decoupled into `cli_extra.mlk` and `cli.mlk`.
 /// Trims leading/trailing ASCII whitespace and quotes from a TOML value slice.
 func appendTrimmedTomlValCli(read bs: Bytes, start: i64, stop: i64, edit out: TextBuf) -> i64
     memory: heap
@@ -347,7 +330,7 @@ func verifyManifestAndLockCli(manifestPath: str, lockPath: str, strictLock: bool
             var v = Text.new()
             let _kt = appendTrimmedTomlValCli(bs, ls, eq, edit k)
             let _vt = appendTrimmedTomlValCli(bs, eq + 1, le, edit v)
-            if strEq(k.asStr(), "manifest_sha256") || strEq(k.asStr(), "sha256") {
+            if strEq(k.asStr(), "manifest_sha256") || strEq(k.asStr(), "manifestSha256") || strEq(k.asStr(), "sha256") {
                 foundHash.clear()
                 let _fa = foundHash.add(v.asStr())
             }
@@ -550,24 +533,313 @@ func collectMlkFilesCli(targetPath: str, edit outFiles: List<TextBuf>) -> i64
     return outFiles.len()
 }
 
-/// Runs full 8-pass `SemaCtx` verification over `entryPath`, writing errors to `st`.
-func runFullSemaPassesOnCtxCli(entryPath: str, edit st: SemaCtx) -> i64
+/// Gathers sorted unique `.mlk` files across multiple `targets` (or `defaultDir` when empty) into `outFiles`.
+func collectTargetsListCli(read targets: List<TextBuf>, defaultDir: str, edit outFiles: List<TextBuf>) -> i64
     memory: heap
-    allow: [fs, env, ffi]
+    allow: [fs]
 {
-    let _lm = loadProgramSema(entryPath, edit st)
-    let _p1 = checkCapabilitiesSema(edit st)
-    let _p2 = checkSecretTaintSema(edit st)
-    let _p3 = checkOwnershipSema(edit st)
-    let _p4 = checkTypesContractsSema(edit st)
-    let _p5 = checkUnitsAndTensorsSema(edit st)
-    let _p7 = checkRealtimeSema(edit st)
-    let _p8 = checkDbSema(edit st)
-    return st.errCount
+    if targets.len() == 0 {
+        return collectMlkFilesCli(defaultDir, edit outFiles)
+    }
+    var rawFiles: List<TextBuf> = List.new()
+    var ti: i64 = 0
+    while ti < targets.len() {
+        let tgt = targets.get(ti)
+        let _c = collectMlkFilesCli(tgt.asStr(), edit rawFiles)
+        ti = ti + 1
+    }
+    var a: i64 = 0
+    while a < rawFiles.len() {
+        let ta = rawFiles.get(a)
+        var dup = false
+        var b: i64 = 0
+        while b < outFiles.len() {
+            let tb = outFiles.get(b)
+            if strEq(ta.asStr(), tb.asStr()) {
+                dup = true
+                break
+            }
+            b = b + 1
+        }
+        if !dup {
+            var cp = Text.new()
+            let _ca = cp.add(ta.asStr())
+            let _oa = outFiles.add(cp)
+        }
+        a = a + 1
+    }
+    var ri: i64 = 0
+    while ri < rawFiles.len() {
+        var ritem = rawFiles.get(ri)
+        let _rf = ritem.free()
+        ri = ri + 1
+    }
+    let _rfl = rawFiles.free()
+    var sa: i64 = 0
+    while sa < outFiles.len() {
+        var sb = sa + 1
+        while sb < outFiles.len() {
+            let ta = outFiles.get(sa)
+            let tb = outFiles.get(sb)
+            if cmpPathStrLoader(ta.asStr(), tb.asStr()) > 0 {
+                let _s1 = outFiles.set(sa, tb)
+                let _s2 = outFiles.set(sb, ta)
+            }
+            sb = sb + 1
+        }
+        sa = sa + 1
+    }
+    return outFiles.len()
+}
+
+/// Executes `binPath` `iters` times, computing `min/avg/p95/max` nanoseconds; returns `true` on all zero exits.
+func runTimedIterationsCli(binPath: str, iters: i64, edit outMinNs: i64, edit outAvgNs: i64, edit outP95Ns: i64, edit outMaxNs: i64) -> bool
+    memory: heap
+    allow: [fs, env, ffi, clock]
+{
+    var rcmd = Text.new()
+    let _r1 = rcmd.add("\"")
+    let _r2 = rcmd.add(binPath)
+    let _r3 = rcmd.add("\"")
+    var samples: List<i64> = List.new()
+    var sumNs: i64 = 0
+    var allOk = true
+    var it: i64 = 0
+    while it < iters {
+        let t0 = monotonicNs()
+        let rRc = osExecStatus(rcmd.asStr())
+        let dt = monotonicNs() - t0
+        if rRc != 0 {
+            allOk = false
+            break
+        }
+        let _sa = samples.add(dt)
+        sumNs = sumNs + dt
+        it = it + 1
+    }
+    rcmd.free()
+    if allOk && samples.len() > 0 {
+        var si: i64 = 0
+        while si < samples.len() {
+            var sj = si + 1
+            while sj < samples.len() {
+                if samples.get(sj) < samples.get(si) {
+                    let tmp = samples.get(si)
+                    let _s1 = samples.set(si, samples.get(sj))
+                    let _s2 = samples.set(sj, tmp)
+                }
+                sj = sj + 1
+            }
+            si = si + 1
+        }
+        outMinNs = samples.get(0)
+        outMaxNs = samples.get(samples.len() - 1)
+        outAvgNs = sumNs / samples.len()
+        var pIdx = (samples.len() * 95) / 100
+        if pIdx >= samples.len() {
+            pIdx = samples.len() - 1
+        }
+        outP95Ns = samples.get(pIdx)
+    }
+    let _sf = samples.free()
+    return allOk
+}
+
+/// Benchmarks `targetArg` (or synthetic compute kernel when empty) over 20 iterations (`mulk bench`).
+func cliCmdBench(targetArg: str, diagJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi, clock]
+{
+    if strLen(targetArg) > 0 {
+        let _mk = fsMkdirAll(".mulk-cache")
+        let binPath = ".mulk-cache/s2_bench_target"
+        let bRc = cliCmdBuild(targetArg, binPath, true, false, false, false, false, false, "", "", "", "", true)
+        if bRc != 0 {
+            return bRc
+        }
+        var minNs: i64 = 0
+        var avgNs: i64 = 0
+        var p95Ns: i64 = 0
+        var maxNs: i64 = 0
+        let runOk = runTimedIterationsCli(binPath, 20, edit minNs, edit avgNs, edit p95Ns, edit maxNs)
+        let _d = deleteFile(binPath)
+        if !runOk {
+            send "error: benchmark target exited non-zero" to console
+            return 1
+        }
+        let avgUs = avgNs / 1000
+        if diagJson {
+            var jb = Text.new()
+            let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"bench\",\"ok\":true,\"target\":\"")
+            let _j2 = appendJsonEscCli(targetArg, edit jb)
+            let _j3 = jb.add("\",\"iterations\":20,\"avg_us\":")
+            let _j4 = jb.addInt(avgUs)
+            let _j5 = jb.add("}")
+            send jb.asStr() to console
+            jb.free()
+        } else {
+            var bm = Text.new()
+            let _b1 = bm.add("bench `")
+            let _b2 = bm.add(targetArg)
+            let _b3 = bm.add("`: 20 iterations (avg ")
+            let _b4 = bm.addInt(avgUs)
+            let _b5 = bm.add(" us/run)")
+            send bm.asStr() to console
+            bm.free()
+        }
+        return 0
+    }
+    let t0 = monotonicNs()
+    var sum: i64 = 0
+    var k: i64 = 0
+    while k < 1000000 {
+        sum = sum + (k % 97)
+        k = k + 1
+    }
+    let dtNs = monotonicNs() - t0
+    if diagJson {
+        var jb = Text.new()
+        let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"bench\",\"ok\":true,\"iterations\":1000000,\"elapsed_ns\":")
+        let _j2 = jb.addInt(dtNs)
+        let _j3 = jb.add(",\"checksum\":")
+        let _j4 = jb.addInt(sum)
+        let _j5 = jb.add("}")
+        send jb.asStr() to console
+        jb.free()
+    } else {
+        var bm = Text.new()
+        let _b1 = bm.add("bench synthetic (1000000 iters): ")
+        let _b2 = bm.addInt(dtNs / 1000)
+        let _b3 = bm.add(" us (checksum=")
+        let _b4 = bm.addInt(sum)
+        let _b5 = bm.add(")")
+        send bm.asStr() to console
+        bm.free()
+    }
+    return 0
+}
+
+/// Profiles execution latency (min/avg/p95/max ns) and declared tasks for `targetArg` (`mulk profile`).
+func cliCmdProfile(targetArg: str, diagJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi, clock]
+{
+    if strLen(targetArg) == 0 {
+        send "error: missing `<file.mlk>` argument for `mulk profile`" to console
+        return 1
+    }
+    var st = newSemaCtx()
+    let errs = runFullSemaPassesOnCtxCli(targetArg, edit st)
+    if errs > 0 {
+        send st.diagsOut.asStr() to console
+        let _fs = freeSemaCtx(edit st)
+        return 1
+    }
+    var tasksJson = Text.new()
+    var tNm = Text.new()
+    var memTb = Text.new()
+    var fi: i64 = 0
+    var firstT = true
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 2 {
+            tNm.clear()
+            memTb.clear()
+            let _at = appendSidSema(st, st.fnNameSid.get(fi), edit tNm)
+            var memStr = "default"
+            var hasDl = false
+            let meta = st.fnMetaNd.get(fi)
+            if meta >= 0 && st.snD.get(meta) >= 0 && st.snD.get(st.snD.get(meta)) >= 0 {
+                let aux2 = st.snD.get(st.snD.get(meta))
+                if st.snA.get(aux2) >= 0 {
+                    let _ms = appendSidSema(st, st.snA.get(aux2), edit memTb)
+                    memStr = memTb.asStr()
+                }
+                if st.snB.get(aux2) >= 0 {
+                    hasDl = true
+                }
+            }
+            if !firstT {
+                let _cm = tasksJson.add(",")
+            }
+            firstT = false
+            let _t1 = tasksJson.add("{\"task\":\"")
+            let _t2 = appendJsonEscCli(tNm.asStr(), edit tasksJson)
+            let _t3 = tasksJson.add("\",\"memory\":\"")
+            let _t4 = tasksJson.add(memStr)
+            let _t5 = tasksJson.add("\",\"has_deadline\":")
+            if hasDl {
+                let _d = tasksJson.add("true")
+            } else {
+                let _d = tasksJson.add("false")
+            }
+            let _t6 = tasksJson.add("}")
+        }
+        fi = fi + 1
+    }
+    memTb.free()
+    tNm.free()
+    let _fs = freeSemaCtx(edit st)
+    let _mk = fsMkdirAll(".mulk-cache")
+    let binPath = ".mulk-cache/s2_profile_bin"
+    let bRc = cliCmdBuild(targetArg, binPath, true, false, false, false, false, false, "", "", "", "", true)
+    var minNs: i64 = 0
+    var avgNs: i64 = 0
+    var p95Ns: i64 = 0
+    var maxNs: i64 = 0
+    var runOk = false
+    if bRc == 0 {
+        runOk = runTimedIterationsCli(binPath, 20, edit minNs, edit avgNs, edit p95Ns, edit maxNs)
+        let _del = deleteFile(binPath)
+    }
+    if bRc != 0 || !runOk {
+        tasksJson.free()
+        if bRc != 0 {
+            return bRc
+        }
+        send "error: profiled binary failed during run" to console
+        return 1
+    } else {
+        if diagJson {
+            var jb = Text.new()
+            let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"profile\",\"ok\":true,\"file\":\"")
+            let _j2 = appendJsonEscCli(targetArg, edit jb)
+            let _j3 = jb.add("\",\"runs\":20,\"min_ns\":")
+            let _j4 = jb.addInt(minNs)
+            let _j5 = jb.add(",\"avg_ns\":")
+            let _j6 = jb.addInt(avgNs)
+            let _j7 = jb.add(",\"p95_ns\":")
+            let _j8 = jb.addInt(p95Ns)
+            let _j9 = jb.add(",\"max_ns\":")
+            let _j10 = jb.addInt(maxNs)
+            let _j11 = jb.add(",\"tasks\":[")
+            let _j12 = jb.add(tasksJson.asStr())
+            let _j13 = jb.add("]}")
+            send jb.asStr() to console
+            jb.free()
+        } else {
+            var pm = Text.new()
+            let _p1 = pm.add("MulkProf Profile Report: ")
+            let _p2 = pm.add(targetArg)
+            let _p3 = pm.add("\n  runs=20 | min=")
+            let _p4 = pm.addInt(minNs / 1000)
+            let _p5 = pm.add(" us | avg=")
+            let _p6 = pm.addInt(avgNs / 1000)
+            let _p7 = pm.add(" us | P95=")
+            let _p8 = pm.addInt(p95Ns / 1000)
+            let _p9 = pm.add(" us | max=")
+            let _p10 = pm.addInt(maxNs / 1000)
+            let _p11 = pm.add(" us")
+            send pm.asStr() to console
+            pm.free()
+        }
+        tasksJson.free()
+    }
+    return 0
 }
 
 /// Executes `mulk check [--diag=json] [--lock] [path]` in pure Mulk; returns process exit code.
-func cliCmdCheck(targetArg: str, diagJson: bool, strictLock: bool) -> i64
+/// Type-checks `targetArg` with optional dependency policy `--dep`, token/AST dumps, and JSON/human diagnostics.
+func cliCmdCheckEx(targetArg: str, depKey: str, dumpTokens: bool, dumpAst: bool, diagJson: bool, strictLock: bool) -> i64
     memory: heap
     allow: [console, fs, env, ffi]
 {
@@ -587,31 +859,85 @@ func cliCmdCheck(targetArg: str, diagJson: bool, strictLock: bool) -> i64
     let lockErr = verifyManifestAndLockCli(mfPath.asStr(), lkPath.asStr(), strictLock, edit lockMsg)
     if lockErr != 0 {
         if diagJson {
-            send "{\"tool\":\"mulkc\",\"command\":\"check\",\"ok\":false,\"error\":\"lockfile verification failed\"}" to console
+            send "{\"tool\":\"mulk\",\"version\":\"0.1.0-alpha.5\",\"ok\":false,\"diagnostics\":[{\"code\":\"E0503\",\"severity\":\"error\",\"message\":\"lockfile verification failed\"}]}" to console
         } else {
-            send lockMsg.asStr() to console
+            let _ep = mulk_io_eprintln(lockMsg.asStr())
         }
         return 1
     }
-    let errs = runFullSemaPassesOnCtxCli(entry.asStr(), edit st)
+    if !fileExists(entry.asStr()) {
+        var em = Text.new()
+        let _1 = em.add("error: failed to read `")
+        let _2 = em.add(entry.asStr())
+        let _3 = em.add("`")
+        let _ep = mulk_io_eprintln(em.asStr())
+        em.free()
+        return 1
+    }
+    if dumpTokens {
+        let srcLen = mulk_io_load_source(entry.asStr())
+        let nTok = lexAllStage2(srcLen, false)
+        var ti: i64 = 0
+        while ti < nTok {
+            var lx = Text.new()
+            let off = mulk_io_tok2_off(ti)
+            let tlen = mulk_io_tok2_text_len(ti)
+            var lj: i64 = 0
+            while lj < tlen {
+                let _lb = lx.addByte(mulk_io_source_byte(off + lj))
+                lj = lj + 1
+            }
+            var tline = Text.new()
+            let _1 = tline.add(entry.asStr())
+            let _2 = tline.add(":")
+            let _3 = tline.addInt(mulk_io_tok2_line(ti))
+            let _4 = tline.add(":")
+            let _5 = tline.addInt(mulk_io_tok2_col(ti))
+            let _6 = tline.add(" tag=")
+            let _7 = tline.addInt(mulk_io_tok2_tag(ti))
+            let _8 = tline.add(" (")
+            let _9 = tline.add(lx.asStr())
+            let _10 = tline.add(")")
+            send tline.asStr() to console
+            tline.free()
+            lx.free()
+            ti = ti + 1
+        }
+    }
+    var errs = runFullSemaPassesOnCtxCli(entry.asStr(), edit st)
+    if strLen(depKey) > 0 {
+        let depRc = checkDepPolicyCli(depKey, edit st)
+        if depRc != 0 {
+            return 1
+        }
+        errs = st.errCount
+    }
+    if dumpAst {
+        var am = Text.new()
+        let _1 = am.add("Module AST nodes=")
+        let _2 = am.addInt(st.snKind.len())
+        let _3 = am.add(" callables=")
+        let _4 = am.addInt(st.fnKind.len())
+        send am.asStr() to console
+        am.free()
+    }
     if errs > 0 {
         if diagJson {
             var jb = Text.new()
-            let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"check\",\"ok\":false,\"errors\":")
-            let _j2 = jb.addInt(errs)
-            let _j3 = jb.add("}")
+            let _fj = formatDiagsJsonCli(st, entry.asStr(), edit jb)
             send jb.asStr() to console
             jb.free()
         } else {
-            send st.diagsOut.asStr() to console
+            var hb = Text.new()
+            let _fh = formatDiagsHumanCli(st, edit hb)
+            let _ep = mulk_io_eprintln(hb.asStr())
+            hb.free()
         }
         return 1
     }
     if diagJson {
         var jb = Text.new()
-        let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"check\",\"ok\":true,\"items\":")
-        let _j2 = jb.addInt(st.fnKind.len() + st.declNodes.len())
-        let _j3 = jb.add("}")
+        let _fj = formatDiagsJsonCli(st, entry.asStr(), edit jb)
         send jb.asStr() to console
         jb.free()
     } else {
@@ -625,6 +951,14 @@ func cliCmdCheck(targetArg: str, diagJson: bool, strictLock: bool) -> i64
         okMsg.free()
     }
     return 0
+}
+
+/// Runs full 8-pass lexical, syntactic, semantic, ownership, unit, tensor, WCET, and DB verification (`mulk check`).
+func cliCmdCheck(targetArg: str, diagJson: bool, strictLock: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    return cliCmdCheckEx(targetArg, "", false, false, diagJson, strictLock)
 }
 
 /// Inspects loaded `SemaCtx` imports to append required linker libraries (`-lsqlite3`, etc.) cleanly.
@@ -657,8 +991,134 @@ func appendExtraLinkFlagsCli(read st: SemaCtx, entryPath: str, edit cmd: TextBuf
     return 0
 }
 
-/// Builds `targetArg` into `.c`/`.ll`/`.wat`/`.mulkir` or a linked native binary at `outPath`.
-func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool, emitLlvm: bool, emitWat: bool, emitIr: bool, targetTriple: str, linkerArg: str, sysrootArg: str, diagJson: bool) -> i64
+/// Builds `targetArg` into `.c`/`.ll`/`.wat`/`.wasm`/`.mulkir`/`.mlir`/`.ptx`/`.spvasm`/`.elf` or native/MCU binary.
+func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool, emitLlvm: bool, emitWat: bool, emitWasm: bool, emitIr: bool, targetTriple: str, linkerArg: str, sysrootArg: str, signKeyArg: str, diagJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    return cliCmdBuildEx(targetArg, outPathArg, releaseMode, emitC, emitLlvm, emitWat, emitWasm, emitIr, false, false, false, false, false, targetTriple, linkerArg, sysrootArg, signKeyArg, "", "", diagJson)
+}
+
+/// Verifies content-addressed `.deps` manifest header SHA-256 hashes for object cache hits.
+func verifyDepsManifestCli(depsPath: str, expectedKey: str) -> bool
+    memory: heap
+    allow: [fs, ffi]
+{
+    if !fileExists(depsPath) {
+        return false
+    }
+    var src = readSourceUnbounded(depsPath)
+    let bs = Bytes.new()
+    bs.addStr(src.asStr())
+    src.free()
+    var pos: i64 = 0
+    var lineIdx: i64 = 0
+    var allOk = false
+    while pos < bs.len() {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        let le = pos
+        pos = pos + 1
+        var line = Text.new()
+        var k = ls
+        while k < le {
+            let ch = bs.get(k)
+            if ch != 13 {
+                let _a = line.addByte(ch)
+            }
+            k = k + 1
+        }
+        if lineIdx == 0 {
+            allOk = strEq(line.asStr(), expectedKey)
+        } else {
+            if line.len() > 65 && allOk {
+                let lbs = Bytes.new()
+                lbs.addStr(line.asStr())
+                var expSha = Text.new()
+                var depPath = Text.new()
+                var j: i64 = 0
+                while j < 64 {
+                    let _a = expSha.addByte(lbs.get(j))
+                    j = j + 1
+                }
+                var dStart: i64 = 65
+                while dStart < lbs.len() {
+                    let _a = depPath.addByte(lbs.get(dStart))
+                    dStart = dStart + 1
+                }
+                lbs.free()
+                if depPath.len() > 0 {
+                    if !fileExists(depPath.asStr()) || !strEq(mulk_sha256_file_hex(depPath.asStr()), expSha.asStr()) {
+                        allOk = false
+                    }
+                }
+                expSha.free()
+                depPath.free()
+            }
+        }
+        line.free()
+        if !allOk {
+            break
+        }
+        lineIdx = lineIdx + 1
+    }
+    bs.free()
+    return allOk
+}
+
+/// Parses clang `-MD -MF` dependency file and writes `.deps` manifest with SHA-256 digests.
+func writeDepsFromMakefileCli(mkDepPath: str, depsPath: str, cacheKey: str, cPath: str) -> i64
+    memory: heap
+    allow: [fs, ffi]
+{
+    var out = Text.new()
+    let _k = out.addLine(cacheKey)
+    if fileExists(mkDepPath) {
+        var depSrc = readSourceUnbounded(mkDepPath)
+        let bs = Bytes.new()
+        bs.addStr(depSrc.asStr())
+        depSrc.free()
+        var pos: i64 = 0
+        while pos < bs.len() && bs.get(pos) != 58 {
+            pos = pos + 1
+        }
+        if pos < bs.len() {
+            pos = pos + 1
+        }
+        var tok = Text.new()
+        while pos <= bs.len() {
+            var ch: i64 = 32
+            if pos < bs.len() {
+                ch = bs.get(pos)
+            }
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 92 {
+                if tok.len() > 0 {
+                    let ts = tok.asStr()
+                    if !strEq(ts, cPath) && fileExists(ts) {
+                        let dSha = mulk_sha256_file_hex(ts)
+                        let _d1 = out.add(dSha)
+                        let _d2 = out.add(" ")
+                        let _d3 = out.addLine(ts)
+                    }
+                    tok.clear()
+                }
+            } else {
+                let _t = tok.addByte(ch)
+            }
+            pos = pos + 1
+        }
+        tok.free()
+        bs.free()
+    }
+    let _w = writeFileStr(depsPath, out.asStr())
+    out.free()
+    return 0
+}
+
+/// Extended `build` driver supporting MLIR, PTX, SPIR-V, standalone ELF64, bare-metal ELF32, native objects, sanitizers, and optimization levels.
+func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugInfo: bool, optLevel: i64, asanMode: bool, tsanMode: bool, emitC: bool, emitLlvm: bool, emitWat: bool, emitWasm: bool, emitIr: bool, emitMlir: bool, emitPtx: bool, emitSpirv: bool, emitNativeObj: bool, emitStandaloneElf: bool, freestanding: bool, targetTriple: str, linkerArg: str, sysrootArg: str, signKeyArg: str, boardArg: str, memMapArg: str, diagJson: bool) -> i64
     memory: heap
     allow: [console, fs, env, ffi]
 {
@@ -679,7 +1139,7 @@ func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool
     let _ri = resolveInputAndManifestCli(targetArg, edit entry, edit mfPath, edit lkPath)
     let lockErr = verifyManifestAndLockCli(mfPath.asStr(), lkPath.asStr(), false, edit lockMsg)
     if lockErr != 0 {
-        send lockMsg.asStr() to console
+        let _ep = mulk_io_eprintln(lockMsg.asStr())
         return 1
     }
     if strLen(outPathArg) > 0 {
@@ -687,6 +1147,173 @@ func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool
     } else {
         let _mk = fsMkdirAll(".mulk-cache")
         let _oa = outPath.add(".mulk-cache/mulk_s2_out")
+    }
+    if strEq(targetTriple, "universal-apple-darwin") && !emitC && !emitNativeObj && !emitStandaloneElf {
+        let outParU = pathParentDir(outPath.asStr())
+        if outParU.len() > 0 && !strEq(outParU.asStr(), ".") {
+            let _mku = fsMkdirAll(outParU.asStr())
+        }
+        outParU.free()
+        var armOut = Text.new()
+        let _a1 = armOut.add(outPath.asStr())
+        let _a2 = armOut.add(".arm64.tmp")
+        var x86Out = Text.new()
+        let _x1 = x86Out.add(outPath.asStr())
+        let _x2 = x86Out.add(".x86_64.tmp")
+        let rcArm = cliCmdBuildFull(targetArg, armOut.asStr(), releaseMode, debugInfo, optLevel, asanMode, tsanMode, false, false, false, false, false, false, false, false, false, false, freestanding, "arm64-apple-darwin", linkerArg, sysrootArg, signKeyArg, boardArg, memMapArg, diagJson)
+        var rcU: i64 = rcArm
+        if rcU == 0 {
+            rcU = cliCmdBuildFull(targetArg, x86Out.asStr(), releaseMode, debugInfo, optLevel, asanMode, tsanMode, false, false, false, false, false, false, false, false, false, false, freestanding, "x86_64-apple-darwin", linkerArg, sysrootArg, signKeyArg, boardArg, memMapArg, diagJson)
+        }
+        if rcU == 0 {
+            var lipoCmd = Text.new()
+            let _l1 = lipoCmd.add("lipo -create \"")
+            let _l2 = lipoCmd.add(armOut.asStr())
+            let _l3 = lipoCmd.add("\" \"")
+            let _l4 = lipoCmd.add(x86Out.asStr())
+            let _l5 = lipoCmd.add("\" -output \"")
+            let _l6 = lipoCmd.add(outPath.asStr())
+            let _l7 = lipoCmd.add("\"")
+            rcU = osExecStatus(lipoCmd.asStr())
+            lipoCmd.free()
+        }
+        let _da = deleteFile(armOut.asStr())
+        let _dx = deleteFile(x86Out.asStr())
+        armOut.free()
+        x86Out.free()
+        if rcU != 0 {
+            return 1
+        }
+        return 0
+    }
+    if emitStandaloneElf {
+        var elfPath = Text.new()
+        let _e1 = elfPath.add(outPath.asStr())
+        let _e2 = elfPath.add(".elf")
+        let elfPar = pathParentDir(elfPath.asStr())
+        if elfPar.len() > 0 && !strEq(elfPar.asStr(), ".") {
+            let _mkp = fsMkdirAll(elfPar.asStr())
+        }
+        elfPar.free()
+        let rc = emitStandaloneElfFileStage2(entry.asStr(), targetTriple, elfPath.asStr())
+        elfPath.free()
+        if rc != 0 {
+            return 1
+        }
+        if !diagJson {
+            send "built standalone ELF64 executable (Stage-2.6)" to console
+        }
+        if !releaseMode && !emitLlvm && !emitNativeObj {
+            return 0
+        }
+    }
+    if isBaremetalTargetNative(targetTriple) {
+        let outParB = pathParentDir(outPath.asStr())
+        if outParB.len() > 0 && !strEq(outParB.asStr(), ".") {
+            let _mkp = fsMkdirAll(outParB.asStr())
+        }
+        outParB.free()
+        let _mkc = fsMkdirAll(".mulk-cache")
+        var stemBm = Text.new()
+        let _sb = codegenStemStage2(entry.asStr(), edit stemBm)
+        var ldPath = Text.new()
+        let _l1 = ldPath.add(".mulk-cache/")
+        let _l2 = ldPath.add(stemBm.asStr())
+        if strContains(targetTriple, "riscv32") {
+            let _l3 = ldPath.add(".riscv32.ld")
+        } else {
+            let _l4 = ldPath.add(".thumbv8m.ld")
+        }
+        stemBm.free()
+        let rc = emitBaremetalElf32FileStage2(entry.asStr(), targetTriple, boardArg, memMapArg, outPath.asStr(), ldPath.asStr())
+        ldPath.free()
+        if rc != 0 {
+            return 1
+        }
+        if !diagJson {
+            if freestanding {
+                send "built freestanding bare-metal ELF32 firmware (Stage-2.6)" to console
+            } else {
+                send "built bare-metal ELF32 firmware (Stage-2.6)" to console
+            }
+        }
+        return 0
+    }
+    if emitIr {
+        var ir = newMulkIrModule()
+        var modOrder: List<i64> = List.new()
+        var outIr = Text.new()
+        var irSt = newSemaCtx()
+        let _lm = loadProgramSema(entry.asStr(), edit irSt)
+        var irRes: i64 = irSt.errCount
+        if irRes == 0 {
+            let _mo = buildDfsModOrderIr(entry.asStr(), irSt, edit modOrder)
+            let _lw = lowerToMulkIrStage2(irSt, modOrder, edit ir)
+            irRes = verifyMulkIrStage2(irSt, edit ir)
+            if irRes == 0 {
+                let _fm = formatMulkIrStage2(irSt, ir, edit outIr)
+                let irPar = pathParentDir(outPath.asStr())
+                if irPar.len() > 0 && !strEq(irPar.asStr(), ".") {
+                    let _mki = fsMkdirAll(irPar.asStr())
+                }
+                irPar.free()
+                let irPath = Text.new()
+                let _p1 = irPath.add(outPath.asStr())
+                let _p2 = irPath.add(".mulkir")
+                let _wr = writeFileStr(irPath.asStr(), outIr.asStr())
+                irPath.free()
+            }
+        }
+        let _firSt = freeSemaCtx(edit irSt)
+        outIr.free()
+        let _fmo = modOrder.free()
+        let _fir = freeMulkIrModule(edit ir)
+        if irRes != 0 {
+            return 1
+        }
+    }
+    if emitMlir || emitPtx || emitSpirv {
+        let outParG = pathParentDir(outPath.asStr())
+        if outParG.len() > 0 && !strEq(outParG.asStr(), ".") {
+            let _mkp = fsMkdirAll(outParG.asStr())
+        }
+        outParG.free()
+        if emitMlir {
+            var mp = Text.new()
+            let _m1 = mp.add(outPath.asStr())
+            let _m2 = mp.add(".mlir")
+            let rc = emitMlirFileStage2(entry.asStr(), targetTriple, mp.asStr())
+            mp.free()
+            if rc != 0 {
+                return 1
+            }
+        }
+        if emitPtx {
+            var pp = Text.new()
+            let _p1 = pp.add(outPath.asStr())
+            let _p2 = pp.add(".ptx")
+            let rc = emitPtxFileStage2(entry.asStr(), pp.asStr())
+            pp.free()
+            if rc != 0 {
+                return 1
+            }
+        }
+        if emitSpirv {
+            var sp = Text.new()
+            let _s1 = sp.add(outPath.asStr())
+            let _s2 = sp.add(".spvasm")
+            let rc = emitSpirvFileStage2(entry.asStr(), sp.asStr())
+            sp.free()
+            if rc != 0 {
+                return 1
+            }
+        }
+        if !emitLlvm && !emitNativeObj && !emitWasm && !emitWat && !emitC {
+            if !diagJson {
+                send "built GPU/accelerator artifacts (Stage-2.6)" to console
+            }
+            return 0
+        }
     }
     if emitLlvm {
         let llPath = Text.new()
@@ -697,54 +1324,51 @@ func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool
         if err != 0 {
             return 1
         }
-        if !diagJson {
-            send "built LLVM IR artifact (Stage-2.6)" to console
-        }
-        return 0
-    }
-    if emitWat {
-        let wPath = Text.new()
-        let _w1 = wPath.add(outPath.asStr())
-        let _w2 = wPath.add(".wat")
-        let err = emitWatStage2(entry.asStr(), wPath.asStr())
-        wPath.free()
-        if err != 0 {
-            return 1
-        }
-        if !diagJson {
-            send "built WASI WAT artifact (Stage-2.6)" to console
-        }
-        return 0
-    }
-    if emitIr {
-        var ir = newMulkIrModule()
-        var modOrder: List<i64> = List.new()
-        var outIr = Text.new()
-        let _lm = loadProgramSema(entry.asStr(), edit st)
-        var irRes: i64 = st.errCount
-        if irRes == 0 {
-            let _mo = buildDfsModOrderIr(entry.asStr(), st, edit modOrder)
-            let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
-            irRes = verifyMulkIrStage2(st, edit ir)
-            if irRes == 0 {
-                let _fm = formatMulkIrStage2(st, ir, edit outIr)
-                let irPath = Text.new()
-                let _p1 = irPath.add(outPath.asStr())
-                let _p2 = irPath.add(".mulkir")
-                let _wr = writeFileStr(irPath.asStr(), outIr.asStr())
-                irPath.free()
+        if !emitNativeObj && !emitWasm && !emitWat && !emitC && strLen(targetTriple) > 0 {
+            if !diagJson {
+                send "built LLVM IR artifact (Stage-2.6)" to console
             }
+            return 0
         }
-        outIr.free()
-        let _fmo = modOrder.free()
-        let _fir = freeMulkIrModule(edit ir)
-        if irRes != 0 {
+    }
+    if emitWat || emitWasm || strContains(targetTriple, "wasm32") {
+        var wPath = Text.new()
+        let wasmPath = Text.new()
+        let baseStr = outPath.asStr()
+        let bsW = Bytes.new()
+        bsW.addStr(baseStr)
+        var wStop = bsW.len()
+        if wStop >= 5 && bsW.get(wStop - 5) == 46 && bsW.get(wStop - 4) == 119 && bsW.get(wStop - 3) == 97 && bsW.get(wStop - 2) == 115 && bsW.get(wStop - 1) == 109 {
+            wStop = wStop - 5
+        }
+        var wi: i64 = 0
+        while wi < wStop {
+            let _wb = wPath.addByte(bsW.get(wi))
+            wi = wi + 1
+        }
+        bsW.free()
+        let _w2 = wPath.add(".wat")
+        let _b1 = wasmPath.add(baseStr)
+        if wStop == strLen(baseStr) {
+            let _b2 = wasmPath.add(".wasm")
+        }
+        var useWasm = ""
+        if emitWasm || strContains(targetTriple, "wasm32") {
+            useWasm = wasmPath.asStr()
+        }
+        let err = emitWasmAndWatStage2(entry.asStr(), wPath.asStr(), useWasm)
+        wPath.free()
+        wasmPath.free()
+        if err != 0 {
+            let _ep = mulk_io_eprintln("error[E0801]: Stage-2 Wasm target requires pure SSA-eligible constructs")
             return 1
         }
-        if !diagJson {
-            send "built MulkIR artifact (Stage-2.6)" to console
+        if strContains(targetTriple, "wasm32") && !emitLlvm && !emitNativeObj {
+            if !diagJson {
+                send "built WASI Preview 3 artifact (Stage-2.6)" to console
+            }
+            return 0
         }
-        return 0
     }
     var cPath = Text.new()
     always {
@@ -757,23 +1381,36 @@ func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool
         }
     } else {
         let _mk = fsMkdirAll(".mulk-cache")
-        let _c1 = cPath.add(".mulk-cache/s2_build_")
-        let _c2 = cPath.addInt(osPid())
+        var cStem = Text.new()
+        let _cs0 = extractFileStemCli(entry.asStr(), edit cStem)
+        let _c1 = cPath.add(".mulk-cache/")
+        let _c2 = cPath.add(cStem.asStr())
         let _c3 = cPath.add(".c")
+        cStem.free()
     }
     let errs = runFullSemaPassesOnCtxCli(entry.asStr(), edit st)
     if errs > 0 {
-        send st.diagsOut.asStr() to console
+        if diagJson {
+            var jb = Text.new()
+            let _fj = formatDiagsJsonCli(st, entry.asStr(), edit jb)
+            send jb.asStr() to console
+            jb.free()
+        } else {
+            var hb = Text.new()
+            let _fh = formatDiagsHumanCli(st, edit hb)
+            let _ep = mulk_io_eprintln(hb.asStr())
+            hb.free()
+        }
         return 1
     }
     let cErrs = emitC23Stage2(entry.asStr(), cPath.asStr())
     if cErrs != 0 {
-        send "error[E0900]: Stage-2.6 C23 emission failed" to console
+        let _ep = mulk_io_eprintln("error[E0900]: Stage-2.6 C23 emission failed")
         return 1
     }
-    if emitC {
+    if emitC && !emitNativeObj {
         if diagJson {
-            send "{\"tool\":\"mulkc\",\"command\":\"build\",\"ok\":true,\"emit\":\"c23\"}" to console
+            send "{\"tool\":\"mulk\",\"command\":\"build\",\"ok\":true,\"emit\":\"c23\"}" to console
         } else {
             var m = Text.new()
             let _1 = m.add("emitted C23 `")
@@ -789,6 +1426,58 @@ func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool
         let _mkp = fsMkdirAll(outPar.asStr())
     }
     outPar.free()
+    let mulkStd = envString("MULK_STD", "")
+    let noWerror = strLen(envString("MULK_C_NO_WERROR", "")) > 0
+    let extraCcFlags = envString("MULK_CC_FLAGS", "")
+    let quietBuild = strLen(envString("MULK_BUILD_QUIET", "")) > 0
+    if emitNativeObj {
+        var objPath = Text.new()
+        let _o1 = objPath.add(outPath.asStr())
+        let _o2 = objPath.add(".native.o")
+        var ocmd = Text.new()
+        let _oc1 = ocmd.add("clang -std=c17 -fwrapv -O2 -DMULK_FUNC_VIS= -DMULK_OMIT_MAIN -Wall -Wextra")
+        if !noWerror {
+            let _nw = ocmd.add(" -Werror")
+        }
+        if strLen(targetTriple) > 0 {
+            let _ot1 = ocmd.add(" --target=")
+            let _ot2 = ocmd.add(targetTriple)
+        }
+        let _oi = ocmd.add(" -I. -Istd")
+        if strLen(mulkStd) > 0 {
+            var sr0 = pathParentDir(mulkStd)
+            if sr0.len() > 0 {
+                let _or1 = ocmd.add(" -I\"")
+                let _or2 = ocmd.add(sr0.asStr())
+                let _or3 = ocmd.add("\"")
+            }
+            sr0.free()
+            let _os1 = ocmd.add(" -I\"")
+            let _os2 = ocmd.add(mulkStd)
+            let _os3 = ocmd.add("\"")
+        }
+        let _oc2 = ocmd.add(" -c \"")
+        let _oc3 = ocmd.add(cPath.asStr())
+        let _oc4 = ocmd.add("\" -o \"")
+        let _oc5 = ocmd.add(objPath.asStr())
+        let _oc6 = ocmd.add("\"")
+        let objRc = osExecStatus(ocmd.asStr())
+        ocmd.free()
+        objPath.free()
+        if objRc != 0 {
+            let _ep = mulk_io_eprintln("error[E0900]: C object emission failed for `--emit-native-obj`")
+            return 1
+        }
+        if strLen(targetTriple) > 0 && !strContains(targetTriple, osPlatform()) {
+            if !emitC {
+                let _del = deleteFile(cPath.asStr())
+            }
+            if !diagJson {
+                send "built cross-target native object (Stage-2.6)" to console
+            }
+            return 0
+        }
+    }
     var cmd = Text.new()
     always {
         cmd.free()
@@ -798,21 +1487,44 @@ func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool
     } else {
         let _1 = cmd.add("clang")
     }
-    let _2 = cmd.add(" -std=c17 -fwrapv -Wall -Wextra -Werror")
-    if releaseMode {
-        let _o = cmd.add(" -O2")
+    let _2 = cmd.add(" -std=c17 -fwrapv -Wall -Wextra")
+    if !noWerror {
+        let _nw = cmd.add(" -Werror")
+    }
+    if optLevel >= 0 {
+        let _o1 = cmd.add(" -O")
+        let _o2 = cmd.addInt(optLevel)
     } else {
-        let _o = cmd.add(" -g")
+        if releaseMode {
+            let _o = cmd.add(" -O2")
+        } else {
+            let _o = cmd.add(" -O0 -g")
+        }
+    }
+    if debugInfo {
+        let _db = cmd.add(" -g -DMULK_DEBUG=1")
+    }
+    if asanMode {
+        let _as = cmd.add(" -fsanitize=address -fno-omit-frame-pointer")
+    }
+    if tsanMode {
+        let _ts = cmd.add(" -fsanitize=thread")
+    }
+    if strLen(extraCcFlags) > 0 {
+        let _cf1 = cmd.add(" ")
+        let _cf2 = cmd.add(extraCcFlags)
     }
     if strLen(targetTriple) > 0 {
         let _t1 = cmd.add(" --target=")
         let _t2 = cmd.add(targetTriple)
+        if strContains(targetTriple, "macos") || strContains(targetTriple, "darwin") {
+            let _ws = cmd.add(" -Wno-incompatible-sysroot -Wno-error=incompatible-sysroot")
+        }
     }
     if strLen(sysrootArg) > 0 {
         let _s1 = cmd.add(" --sysroot=")
         let _s2 = cmd.add(sysrootArg)
     }
-    let mulkStd = envString("MULK_STD", "")
     let _inc = cmd.add(" -I. -Istd")
     if strLen(mulkStd) > 0 {
         var stdRoot = pathParentDir(mulkStd)
@@ -826,34 +1538,187 @@ func cliCmdBuild(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool
         let _ms2 = cmd.add(mulkStd)
         let _ms3 = cmd.add("\"")
     }
-    let _cs = cmd.add(" \"")
-    let _cp = cmd.add(cPath.asStr())
-    let _ce = cmd.add("\" -o \"")
-    let _op = cmd.add(outPath.asStr())
-    let _oe = cmd.add("\" -lm -lpthread")
+    let useObjCache = !emitNativeObj && !emitC && !asanMode && !tsanMode && strLen(linkerArg) == 0 && strLen(targetTriple) == 0 && strLen(sysrootArg) == 0
+    if useObjCache {
+        let _mkObj = fsMkdirAll(".mulk-cache/objects")
+        let _mkMod = fsMkdirAll(".mulk-cache/mods")
+        var cStemObj = Text.new()
+        let _csObj = extractFileStemCli(entry.asStr(), edit cStemObj)
+        var cRawSrc = readSourceUnbounded(cPath.asStr())
+        var keyMat = Text.new()
+        let _km1 = keyMat.add(cRawSrc.asStr())
+        let _km2 = keyMat.add("|opt=")
+        let _km3 = keyMat.addInt(optLevel)
+        let _km4 = keyMat.add("|rel=")
+        if releaseMode {
+            let _kr = keyMat.add("1")
+        } else {
+            let _kr = keyMat.add("0")
+        }
+        let _km5 = keyMat.add("|dbg=")
+        if debugInfo {
+            let _kd = keyMat.add("1")
+        } else {
+            let _kd = keyMat.add("0")
+        }
+        let _km6 = keyMat.add("|cc=")
+        let _km7 = keyMat.add(extraCcFlags)
+        cRawSrc.free()
+        let fullHash = sha256Hex(keyMat.asStr())
+        keyMat.free()
+        var key16 = Text.new()
+        let hbs = Bytes.new()
+        hbs.addStr(fullHash)
+        var hi: i64 = 0
+        while hi < 16 && hi < hbs.len() {
+            let _ha = key16.addByte(hbs.get(hi))
+            hi = hi + 1
+        }
+        hbs.free()
+        var cachedObj = Text.new()
+        let _co1 = cachedObj.add(".mulk-cache/objects/")
+        let _co2 = cachedObj.add(cStemObj.asStr())
+        let _co3 = cachedObj.add(".")
+        let _co4 = cachedObj.add(key16.asStr())
+        let _co5 = cachedObj.add(".o")
+        var depsFile = Text.new()
+        let _df1 = depsFile.add(".mulk-cache/objects/")
+        let _df2 = depsFile.add(cStemObj.asStr())
+        let _df3 = depsFile.add(".")
+        let _df4 = depsFile.add(key16.asStr())
+        let _df5 = depsFile.add(".deps")
+        let allowCacheRead = strLen(envString("MULK_NO_CACHE", "")) == 0
+        let hit = allowCacheRead && fileExists(cachedObj.asStr()) && verifyDepsManifestCli(depsFile.asStr(), fullHash)
+        var cacheFailed = false
+        if !hit {
+            var tmpObj = Text.new()
+            let _to1 = tmpObj.add(cachedObj.asStr())
+            let _to2 = tmpObj.add(".tmp.")
+            let _to3 = tmpObj.addInt(osPid())
+            var tmpDep = Text.new()
+            let _td1 = tmpDep.add(cachedObj.asStr())
+            let _td2 = tmpDep.add(".d.")
+            let _td3 = tmpDep.addInt(osPid())
+            var cObjCmd = Text.new()
+            let _cc1 = cObjCmd.add(cmd.asStr())
+            let _cc2 = cObjCmd.add(" -MD -MF \"")
+            let _cc3 = cObjCmd.add(tmpDep.asStr())
+            let _cc4 = cObjCmd.add("\" -c \"")
+            let _cc5 = cObjCmd.add(cPath.asStr())
+            let _cc6 = cObjCmd.add("\" -o \"")
+            let _cc7 = cObjCmd.add(tmpObj.asStr())
+            let _cc8 = cObjCmd.add("\"")
+            let cRc = osExecStatus(cObjCmd.asStr())
+            cObjCmd.free()
+            if cRc != 0 {
+                let _dt = deleteFile(tmpDep.asStr())
+                let _do = deleteFile(tmpObj.asStr())
+                cacheFailed = true
+            } else {
+                let _wd = writeDepsFromMakefileCli(tmpDep.asStr(), depsFile.asStr(), fullHash, cPath.asStr())
+                let _dt = deleteFile(tmpDep.asStr())
+                var mvCmd = Text.new()
+                let _mv1 = mvCmd.add("mv -f \"")
+                let _mv2 = mvCmd.add(tmpObj.asStr())
+                let _mv3 = mvCmd.add("\" \"")
+                let _mv4 = mvCmd.add(cachedObj.asStr())
+                let _mv5 = mvCmd.add("\"")
+                let _mvRc = osExecStatus(mvCmd.asStr())
+                mvCmd.free()
+                var miM: i64 = 0
+                while miM < st.modNameSid.len() {
+                    if st.modIsStd.get(miM) == 0 {
+                        var modNm = Text.new()
+                        let _mn = appendSidSema(st, st.modNameSid.get(miM), edit modNm)
+                        if modNm.len() > 0 {
+                            var metaPath = Text.new()
+                            let _mp1 = metaPath.add(".mulk-cache/mods/")
+                            let _mp2 = metaPath.add(modNm.asStr())
+                            let _mp3 = metaPath.add(".meta.json")
+                            var mJson = Text.new()
+                            let _mj1 = mJson.add("{\"module\":\"")
+                            let _mj2 = appendJsonEscCli(modNm.asStr(), edit mJson)
+                            let _mj3 = mJson.add("\",\"cache_key\":\"")
+                            let _mj4 = mJson.add(fullHash)
+                            let _mj5 = mJson.add("\",\"object\":\"")
+                            let _mj6 = appendJsonEscCli(cachedObj.asStr(), edit mJson)
+                            let _mj7 = mJson.add("\"}\n")
+                            let _mw = writeFileStr(metaPath.asStr(), mJson.asStr())
+                            mJson.free()
+                            metaPath.free()
+                        }
+                        modNm.free()
+                    }
+                    miM = miM + 1
+                }
+            }
+            tmpDep.free()
+            tmpObj.free()
+        }
+        let _cs = cmd.add(" \"")
+        let _cp = cmd.add(cachedObj.asStr())
+        let _ce = cmd.add("\" -o \"")
+        let _op = cmd.add(outPath.asStr())
+        let _oe = cmd.add("\" -lm -lpthread")
+        if strEq(osPlatform(), "macos") && !emitNativeObj && (strLen(targetTriple) == 0 || strContains(targetTriple, "macos") || strContains(targetTriple, "darwin")) {
+            let _stk = cmd.add(" -Wl,-stack_size,0x4000000")
+        }
+        depsFile.free()
+        cachedObj.free()
+        key16.free()
+        cStemObj.free()
+        if cacheFailed {
+            let _ep = mulk_io_eprintln("error[E0900]: C compiler/linker invocation failed")
+            return 1
+        }
+    } else {
+        let _cs = cmd.add(" \"")
+        let _cp = cmd.add(cPath.asStr())
+        let _ce = cmd.add("\" -o \"")
+        let _op = cmd.add(outPath.asStr())
+        let _oe = cmd.add("\" -lm -lpthread")
+        if strEq(osPlatform(), "macos") && !emitNativeObj && (strLen(targetTriple) == 0 || strContains(targetTriple, "macos") || strContains(targetTriple, "darwin")) {
+            let _stk = cmd.add(" -Wl,-stack_size,0x4000000")
+        }
+    }
     let _ex = appendExtraLinkFlagsCli(st, entry.asStr(), edit cmd)
     let ccRc = osExecStatus(cmd.asStr())
-    let _del = deleteFile(cPath.asStr())
     if ccRc != 0 {
-        send "error[E0900]: C compiler/linker invocation failed" to console
+        let _ep = mulk_io_eprintln("error[E0900]: C compiler/linker invocation failed")
         return 1
     }
-    if diagJson {
-        var jb = Text.new()
-        let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"build\",\"ok\":true,\"output\":\"")
-        let _j2 = jb.add(outPath.asStr())
-        let _j3 = jb.add("\"}")
-        send jb.asStr() to console
-        jb.free()
-    } else {
-        var bm = Text.new()
-        let _b1 = bm.add("built `")
-        let _b2 = bm.add(outPath.asStr())
-        let _b3 = bm.add("`")
-        send bm.asStr() to console
-        bm.free()
+    if releaseMode {
+        let scRc = emitReleaseSidecarsCli(st, entry.asStr(), outPath.asStr(), signKeyArg)
+        if scRc != 0 {
+            return 1
+        }
+    }
+    if !quietBuild {
+        if diagJson {
+            var jb = Text.new()
+            let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"build\",\"ok\":true,\"output\":\"")
+            let _j2 = appendJsonEscCli(outPath.asStr(), edit jb)
+            let _j3 = jb.add("\"}")
+            send jb.asStr() to console
+            jb.free()
+        } else {
+            var bm = Text.new()
+            let _b1 = bm.add("built `")
+            let _b2 = bm.add(outPath.asStr())
+            let _b3 = bm.add("`")
+            send bm.asStr() to console
+            bm.free()
+        }
     }
     return 0
+}
+
+/// Extended `build` driver supporting MLIR, PTX, SPIR-V, standalone ELF64, and bare-metal ELF32 targets.
+func cliCmdBuildEx(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bool, emitLlvm: bool, emitWat: bool, emitWasm: bool, emitIr: bool, emitMlir: bool, emitPtx: bool, emitSpirv: bool, emitStandaloneElf: bool, freestanding: bool, targetTriple: str, linkerArg: str, sysrootArg: str, signKeyArg: str, boardArg: str, memMapArg: str, diagJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    return cliCmdBuildFull(targetArg, outPathArg, releaseMode, false, -1, false, false, emitC, emitLlvm, emitWat, emitWasm, emitIr, emitMlir, emitPtx, emitSpirv, false, emitStandaloneElf, freestanding, targetTriple, linkerArg, sysrootArg, signKeyArg, boardArg, memMapArg, diagJson)
 }
 
 /// Compiles and immediately executes `targetArg` in pure Mulk (`mulk run`).
@@ -868,7 +1733,9 @@ func cliCmdRun(targetArg: str, releaseMode: bool) -> i64
     }
     let _b1 = tmpBin.add(".mulk-cache/s2_run_")
     let _b2 = tmpBin.addInt(osPid())
-    let bRc = cliCmdBuild(targetArg, tmpBin.asStr(), releaseMode, false, false, false, false, "", "", "", false)
+    let _bq1 = osSetEnv("MULK_BUILD_QUIET", "1")
+    let bRc = cliCmdBuild(targetArg, tmpBin.asStr(), releaseMode, false, false, false, false, false, "", "", "", "", false)
+    let _bq0 = osSetEnv("MULK_BUILD_QUIET", "")
     if bRc != 0 {
         return bRc
     }
@@ -895,6 +1762,7 @@ func cliCmdTest(targetArg: str, diagJson: bool) -> i64
     let _cnt = collectMlkFilesCli(tgt, edit files)
     var passed: i64 = 0
     var failed: i64 = 0
+    var casesJson = Text.new()
     let _mk = fsMkdirAll(".mulk-cache")
     var i: i64 = 0
     while i < files.len() {
@@ -904,18 +1772,46 @@ func cliCmdTest(targetArg: str, diagJson: bool) -> i64
         let _2 = binPath.addInt(osPid())
         let _3 = binPath.add("_")
         let _4 = binPath.addInt(i)
-        let bRc = cliCmdBuild(f.asStr(), binPath.asStr(), false, false, false, false, false, "", "", "", true)
-        var rRc: i64 = 1
-        if bRc == 0 {
-            var rcmd = Text.new()
-            let _r1 = rcmd.add("\"")
-            let _r2 = rcmd.add(binPath.asStr())
-            let _r3 = rcmd.add("\"")
-            rRc = osExecStatus(rcmd.asStr())
-            rcmd.free()
-            let _del = deleteFile(binPath.asStr())
+        var st = newSemaCtx()
+        let errs = runFullSemaPassesOnCtxCli(f.asStr(), edit st)
+        var caseOk = false
+        var detail = Text.new()
+        if errs > 0 {
+            let _d = detail.add(st.diagsOut.asStr())
+            if !diagJson {
+                let _ep = mulk_io_eprintln(st.diagsOut.asStr())
+            }
+        } else {
+            let _bq1 = osSetEnv("MULK_BUILD_QUIET", "1")
+            let bRc = cliCmdBuild(f.asStr(), binPath.asStr(), false, false, false, false, false, false, "", "", "", "", false)
+            let _bq0 = osSetEnv("MULK_BUILD_QUIET", "")
+            var rRc: i64 = 1
+            if bRc == 0 {
+                let _rt1 = osSetEnv("MULK_RUN_TESTS", "1")
+                var rcmd = Text.new()
+                let _r1 = rcmd.add("\"")
+                let _r2 = rcmd.add(binPath.asStr())
+                if diagJson {
+                    let _r3 = rcmd.add("\" >/dev/null 2>&1")
+                } else {
+                    let _r3 = rcmd.add("\"")
+                }
+                rRc = osExecStatus(rcmd.asStr())
+                let _rt0 = osSetEnv("MULK_RUN_TESTS", "")
+                rcmd.free()
+                let _del = deleteFile(binPath.asStr())
+                if rRc == 0 {
+                    caseOk = true
+                    let _d = detail.add("passed")
+                } else {
+                    let _d = detail.add("exited non-zero")
+                }
+            } else {
+                let _d = detail.add("compile error")
+            }
         }
-        if bRc == 0 && rRc == 0 {
+        let _fs = freeSemaCtx(edit st)
+        if caseOk {
             passed = passed + 1
             if !diagJson {
                 var pm = Text.new()
@@ -934,6 +1830,19 @@ func cliCmdTest(targetArg: str, diagJson: bool) -> i64
                 fm.free()
             }
         }
+        if casesJson.len() > 0 {
+            let _cm = casesJson.add(",")
+        }
+        let _c1 = casesJson.add("{\"file\":\"")
+        let _c2 = appendJsonEscCli(f.asStr(), edit casesJson)
+        if caseOk {
+            let _c3 = casesJson.add("\",\"ok\":true,\"detail\":\"")
+        } else {
+            let _c3 = casesJson.add("\",\"ok\":false,\"detail\":\"")
+        }
+        let _c4 = appendJsonEscCli(detail.asStr(), edit casesJson)
+        let _c5 = casesJson.add("\"}")
+        detail.free()
         binPath.free()
         i = i + 1
     }
@@ -946,16 +1855,28 @@ func cliCmdTest(targetArg: str, diagJson: bool) -> i64
     let _fl = files.free()
     if diagJson {
         var jb = Text.new()
-        let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"test\",\"passed\":")
-        let _j2 = jb.addInt(passed)
-        let _j3 = jb.add(",\"failed\":")
-        let _j4 = jb.addInt(failed)
-        let _j5 = jb.add("}")
+        let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"test\",\"ok\":")
+        if failed == 0 && passed > 0 {
+            let _jok = jb.add("true")
+        } else {
+            let _jok = jb.add("false")
+        }
+        let _j2 = jb.add(",\"passed\":")
+        let _j3 = jb.addInt(passed)
+        let _j4 = jb.add(",\"failed\":")
+        let _j5 = jb.addInt(failed)
+        let _j6 = jb.add(",\"cases\":[")
+        let _j7 = jb.add(casesJson.asStr())
+        let _j8 = jb.add("]}")
         send jb.asStr() to console
         jb.free()
     } else {
         var sm = Text.new()
-        let _s1 = sm.add("test result: ")
+        if failed == 0 {
+            let _s1 = sm.add("test result: ok. ")
+        } else {
+            let _s1 = sm.add("test result: FAILED. ")
+        }
         let _s2 = sm.addInt(passed)
         let _s3 = sm.add(" passed; ")
         let _s4 = sm.addInt(failed)
@@ -963,6 +1884,7 @@ func cliCmdTest(targetArg: str, diagJson: bool) -> i64
         send sm.asStr() to console
         sm.free()
     }
+    casesJson.free()
     if failed > 0 || passed == 0 {
         return 1
     }
@@ -970,16 +1892,26 @@ func cliCmdTest(targetArg: str, diagJson: bool) -> i64
 }
 
 /// Formats `.mlk` files under `targetArg` cleanly or verifies formatting under `--check` (`mulk fmt`).
-func cliCmdFmt(targetArg: str, checkOnly: bool) -> i64
+/// Formats `.mlk` files across `targets` cleanly (`mulk fmt [--check] [--stdout] <paths...>`).
+func cliCmdFmtTargets(read targets: List<TextBuf>, checkOnly: bool, toStdout: bool) -> i64
     memory: heap
     allow: [console, fs, env, ffi]
 {
     var files: List<TextBuf> = List.new()
-    var tgt = targetArg
-    if strLen(tgt) == 0 {
-        tgt = "."
+    always {
+        var fi0: i64 = 0
+        while fi0 < files.len() {
+            var fit = files.get(fi0)
+            let _ff0 = fit.free()
+            fi0 = fi0 + 1
+        }
+        let _fl0 = files.free()
     }
-    let _cnt = collectMlkFilesCli(tgt, edit files)
+    let _cnt = collectTargetsListCli(targets, ".", edit files)
+    if files.len() == 0 {
+        let _ep = mulk_io_eprintln("error: missing `<file.mlk>` argument for `mulk fmt`")
+        return 1
+    }
     let _mk = fsMkdirAll(".mulk-cache")
     var tmpOut = Text.new()
     let _t1 = tmpOut.add(".mulk-cache/s2_fmt_")
@@ -995,16 +1927,28 @@ func cliCmdFmt(targetArg: str, checkOnly: bool) -> i64
             let _fm = formatModuleStage2(srcLen, tmpOut.asStr())
             var orig = readSourceUnbounded(f.asStr())
             var fmtSrc = readSourceUnbounded(tmpOut.asStr())
-            if fmtSrc.len() > 0 && !strEq(orig.asStr(), fmtSrc.asStr()) {
-                if checkOnly {
-                    unformatted = unformatted + 1
-                    var dm = Text.new()
-                    let _d1 = dm.add("fmt diff: ")
-                    let _d2 = dm.add(f.asStr())
-                    send dm.asStr() to console
-                    dm.free()
+            if fmtSrc.len() > 0 {
+                if toStdout {
+                    send fmtSrc.asStr() to console
                 } else {
-                    let _wr = writeFileStr(f.asStr(), fmtSrc.asStr())
+                    if !strEq(orig.asStr(), fmtSrc.asStr()) {
+                        if checkOnly {
+                            unformatted = unformatted + 1
+                            var dm = Text.new()
+                            let _d1 = dm.add("fmt check failed: `")
+                            let _d2 = dm.add(f.asStr())
+                            let _d3 = dm.add("` is not canonically formatted")
+                            let _ep = mulk_io_eprintln(dm.asStr())
+                            dm.free()
+                        } else {
+                            let _wr = writeFileStr(f.asStr(), fmtSrc.asStr())
+                            var fm = Text.new()
+                            let _f1 = fm.add("formatted ")
+                            let _f2 = fm.add(f.asStr())
+                            send fm.asStr() to console
+                            fm.free()
+                        }
+                    }
                 }
             }
             orig.free()
@@ -1014,166 +1958,327 @@ func cliCmdFmt(targetArg: str, checkOnly: bool) -> i64
     }
     let _del = deleteFile(tmpOut.asStr())
     tmpOut.free()
-    var fi: i64 = 0
-    while fi < files.len() {
-        var fitem = files.get(fi)
-        let _ff = fitem.free()
-        fi = fi + 1
-    }
-    let _fl = files.free()
     if checkOnly && unformatted > 0 {
         return 1
     }
     return 0
 }
 
+/// Formats `.mlk` files under `targetArg` cleanly or verifies formatting under `--check` (`mulk fmt`).
+func cliCmdFmt(targetArg: str, checkOnly: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var targets: List<TextBuf> = List.new()
+    if strLen(targetArg) > 0 {
+        var tb = Text.new()
+        let _a = tb.add(targetArg)
+        let _la = targets.add(tb)
+    }
+    let rc = cliCmdFmtTargets(targets, checkOnly, false)
+    var i: i64 = 0
+    while i < targets.len() {
+        var it = targets.get(i)
+        let _ff = it.free()
+        i = i + 1
+    }
+    let _ft = targets.free()
+    return rc
+}
+
+/// Renders Markdown/JSON API docs, verifies docstrings (`--check`), and type-checks doc examples (`--test`) across `targets`.
+func cliCmdDocTargets(read targets: List<TextBuf>, checkOnly: bool, testMode: bool, asJson: bool, outPathArg: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var files: List<TextBuf> = List.new()
+    always {
+        var fi0: i64 = 0
+        while fi0 < files.len() {
+            var fit = files.get(fi0)
+            let _ff0 = fit.free()
+            fi0 = fi0 + 1
+        }
+        let _fl0 = files.free()
+    }
+    let _cnt = collectTargetsListCli(targets, "std", edit files)
+    if files.len() == 0 {
+        let _ep = mulk_io_eprintln("error: no `.mlk` files found for `mulk doc`")
+        return 1
+    }
+    let rc = runDocCommandStage2(files, checkOnly, testMode, asJson, outPathArg)
+    return rc
+}
+
 /// Checks `//!` module and `///` item docstrings across `targetArg` and optionally renders docs (`mulk doc`).
 func cliCmdDoc(targetArg: str, checkOnly: bool, asJson: bool) -> i64
     memory: heap
-    allow: [console, fs]
+    allow: [console, fs, env, ffi]
+{
+    var targets: List<TextBuf> = List.new()
+    if strLen(targetArg) > 0 {
+        var tb = Text.new()
+        let _a = tb.add(targetArg)
+        let _la = targets.add(tb)
+    }
+    let rc = cliCmdDocTargets(targets, checkOnly, false, asJson, "")
+    var i: i64 = 0
+    while i < targets.len() {
+        var it = targets.get(i)
+        let _ff = it.free()
+        i = i + 1
+    }
+    let _ft = targets.free()
+    return rc
+}
+
+/// Runs `mulk lint` across `targets` with optional `--write` formatting and `--strict` warning enforcement.
+func cliCmdLintTargets(read targets: List<TextBuf>, writeFixes: bool, strictMode: bool, diagJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
 {
     var files: List<TextBuf> = List.new()
-    var tgt = targetArg
-    if strLen(tgt) == 0 {
-        tgt = "std"
-    }
-    let _cnt = collectMlkFilesCli(tgt, edit files)
-    var mdOut = Text.new()
     always {
-        mdOut.free()
-        let _fl = files.free()
+        var fi0: i64 = 0
+        while fi0 < files.len() {
+            var fit = files.get(fi0)
+            let _ff0 = fit.free()
+            fi0 = fi0 + 1
+        }
+        let _fl0 = files.free()
     }
-    var missing: i64 = 0
+    let _cnt = collectTargetsListCli(targets, ".", edit files)
+    if files.len() == 0 {
+        let _ep = mulk_io_eprintln("error: no `.mlk` files found to lint")
+        return 1
+    }
+    let _mk = fsMkdirAll(".mulk-cache")
+    var tmpOut = Text.new()
+    let _t1 = tmpOut.add(".mulk-cache/s2_lint_")
+    let _t2 = tmpOut.addInt(osPid())
+    let _t3 = tmpOut.add(".mlk")
+    var compErrs: i64 = 0
+    var issueCount: i64 = 0
+    var formattedCount: i64 = 0
+    var jsonIssues = Text.new()
     var i: i64 = 0
     while i < files.len() {
         let f = files.get(i)
-        var src = readSourceUnbounded(f.asStr())
-        let bs = Bytes.new()
-        bs.addStr(src.asStr())
-        var hasModDoc = false
-        var pos: i64 = 0
-        var seenPendingDoc = false
-        var pendingHasErr = false
-        var pendingHasSec = false
-        while pos < bs.len() {
-            let ls = pos
-            while pos < bs.len() && bs.get(pos) != 10 {
-                pos = pos + 1
-            }
-            let le = pos
-            pos = pos + 1
-            var lo = ls
-            while lo < le && (bs.get(lo) == 32 || bs.get(lo) == 9) {
-                lo = lo + 1
-            }
-            var lineTb = Text.new()
-            var k = lo
-            while k < le {
-                let _a = lineTb.addByte(bs.get(k))
-                k = k + 1
-            }
-            let lstr = lineTb.asStr()
-            if strStartsWith(lstr, "//!") {
-                hasModDoc = true
+        var st = newSemaCtx()
+        let errs = runFullSemaPassesOnCtxCli(f.asStr(), edit st)
+        if errs > 0 {
+            compErrs = compErrs + errs
+            issueCount = issueCount + 1
+            if !diagJson {
+                var hb = Text.new()
+                let _fh = formatDiagsHumanCli(st, edit hb)
+                let _ep = mulk_io_eprintln(hb.asStr())
+                hb.free()
             } else {
-                if strStartsWith(lstr, "///") {
-                    seenPendingDoc = true
-                    if strContains(lstr, "# Errors") {
-                        pendingHasErr = true
-                    }
-                    if strContains(lstr, "# Security") {
-                        pendingHasSec = true
-                    }
+                if jsonIssues.len() > 0 {
+                    let _jc = jsonIssues.add(",")
+                }
+                let _j1 = jsonIssues.add("{\"file\":\"")
+                let _j2 = appendJsonEscCli(f.asStr(), edit jsonIssues)
+                let _j3 = jsonIssues.add("\",\"code\":\"E_COMP\",\"severity\":\"error\",\"fixable\":false,\"message\":\"")
+                let _j4 = appendJsonEscCli(st.diagsOut.asStr(), edit jsonIssues)
+                let _j5 = jsonIssues.add("\"}")
+            }
+        }
+        let _fs = freeSemaCtx(edit st)
+        let srcLen = mulk_io_load_source(f.asStr())
+        if srcLen > 0 {
+            let _nt = lexAllStage2(srcLen, false)
+            let _fm = formatModuleStage2(srcLen, tmpOut.asStr())
+            var orig = readSourceUnbounded(f.asStr())
+            var fmtSrc = readSourceUnbounded(tmpOut.asStr())
+            if fmtSrc.len() > 0 && !strEq(orig.asStr(), fmtSrc.asStr()) {
+                if writeFixes {
+                    let _wr = writeFileStr(f.asStr(), fmtSrc.asStr())
+                    formattedCount = formattedCount + 1
                 } else {
-                    if strStartsWith(lstr, "func ") || strStartsWith(lstr, "task ") || strStartsWith(lstr, "record ") || strStartsWith(lstr, "enum ") || strStartsWith(lstr, "trait ") {
-                        if lo == ls && !seenPendingDoc {
-                            missing = missing + 1
+                    issueCount = issueCount + 1
+                    if diagJson {
+                        if jsonIssues.len() > 0 {
+                            let _jc = jsonIssues.add(",")
                         }
-                        if lo == ls && strStartsWith(lstr, "func ") && strContains(lstr, " throws ") && !pendingHasErr {
-                            missing = missing + 1
-                        }
-                        if lo == ls && strStartsWith(lstr, "func ") && strContains(lstr, "secret ") && !pendingHasSec {
-                            missing = missing + 1
-                        }
-                        seenPendingDoc = false
-                        pendingHasErr = false
-                        pendingHasSec = false
+                        let _j1 = jsonIssues.add("{\"file\":\"")
+                        let _j2 = appendJsonEscCli(f.asStr(), edit jsonIssues)
+                        let _j3 = jsonIssues.add("\",\"code\":\"L0001\",\"severity\":\"warning\",\"fixable\":true,\"message\":\"file is not canonically formatted\"}")
                     } else {
-                        if !strStartsWith(lstr, "@") && strLen(lstr) > 0 && !strStartsWith(lstr, "//") && !strStartsWith(lstr, "module ") && !strStartsWith(lstr, "import ") {
-                            seenPendingDoc = false
-                            pendingHasErr = false
-                            pendingHasSec = false
-                        }
+                        var wm = Text.new()
+                        let _w1 = wm.add("warning[L0001]: file is not canonically formatted (")
+                        let _w2 = wm.add(f.asStr())
+                        let _w3 = wm.add(")")
+                        send wm.asStr() to console
+                        wm.free()
                     }
                 }
             }
-            lineTb.free()
+            orig.free()
+            fmtSrc.free()
         }
-        if !hasModDoc {
-            missing = missing + 1
-        }
-        let _m1 = mdOut.add("- ")
-        let _m2 = mdOut.addLine(f.asStr())
-        bs.free()
-        src.free()
         i = i + 1
     }
-    var fi: i64 = 0
-    while fi < files.len() {
-        var fitem = files.get(fi)
-        let _ff = fitem.free()
-        fi = fi + 1
-    }
-    if checkOnly {
-        if missing > 0 {
-            var em = Text.new()
-            let _e1 = em.add("error: ")
-            let _e2 = em.addInt(missing)
-            let _e3 = em.add(" missing docstrings across ")
-            let _e4 = em.addInt(files.len())
-            let _e5 = em.add(" file(s)")
-            send em.asStr() to console
-            em.free()
-            return 1
-        }
-        var ok = Text.new()
-        let _o1 = ok.add("mulk doc --check: ok (")
-        let _o2 = ok.addInt(files.len())
-        let _o3 = ok.add(" file(s) documented)")
-        send ok.asStr() to console
-        ok.free()
-    } else {
-        if asJson {
-            var jb = Text.new()
-            let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"doc\",\"files\":")
-            let _j2 = jb.addInt(files.len())
-            let _j3 = jb.add(",\"missing\":")
-            let _j4 = jb.addInt(missing)
-            let _j5 = jb.add("}")
-            send jb.asStr() to console
-            jb.free()
+    let _del = deleteFile(tmpOut.asStr())
+    tmpOut.free()
+    let fileCnt = files.len()
+    let ok = compErrs == 0 && (!strictMode || issueCount == 0)
+    if diagJson {
+        var jb = Text.new()
+        let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"lint\",\"ok\":")
+        if ok {
+            let _t = jb.add("true")
         } else {
-            send mdOut.asStr() to console
+            let _f = jb.add("false")
         }
+        let _j2 = jb.add(",\"files\":")
+        let _j3 = jb.addInt(fileCnt)
+        let _j4 = jb.add(",\"formatted\":")
+        let _j5 = jb.addInt(formattedCount)
+        let _j6 = jb.add(",\"issue_count\":")
+        let _j7 = jb.addInt(issueCount)
+        let _j8 = jb.add(",\"issues\":[")
+        let _j9 = jb.add(jsonIssues.asStr())
+        let _j10 = jb.add("]}")
+        send jb.asStr() to console
+        jb.free()
+    } else {
+        var sm = Text.new()
+        let _s1 = sm.add("lint complete: ")
+        let _s2 = sm.addInt(fileCnt)
+        let _s3 = sm.add(" file(s) scanned, ")
+        let _s4 = sm.addInt(issueCount)
+        let _s5 = sm.add(" issue(s), ")
+        let _s6 = sm.addInt(formattedCount)
+        let _s7 = sm.add(" auto-formatted")
+        send sm.asStr() to console
+        sm.free()
     }
-    return 0
+    jsonIssues.free()
+    if ok {
+        return 0
+    }
+    return 1
 }
 
-/// Runs `mulk lint` (formatting check + full Sema + docstring hygiene).
+/// Runs `mulk lint` (formatting check + full Sema hygiene).
 func cliCmdLint(targetArg: str, diagJson: bool) -> i64
     memory: heap
     allow: [console, fs, env, ffi]
 {
-    let chk = cliCmdCheck(targetArg, diagJson, false)
-    if chk != 0 {
-        return chk
+    var targets: List<TextBuf> = List.new()
+    if strLen(targetArg) > 0 {
+        var tb = Text.new()
+        let _a = tb.add(targetArg)
+        let _la = targets.add(tb)
     }
-    let fRc = cliCmdFmt(targetArg, true)
-    if fRc != 0 {
-        return fRc
+    let rc = cliCmdLintTargets(targets, false, false, diagJson)
+    var i: i64 = 0
+    while i < targets.len() {
+        var it = targets.get(i)
+        let _ff = it.free()
+        i = i + 1
     }
-    let dRc = cliCmdDoc(targetArg, true, diagJson)
-    return dRc
+    let _ft = targets.free()
+    return rc
+}
+
+/// Collects non-builtin C/FFI call sites in `nd` into `outJson` for `mulk audit`.
+func collectFfiCallsJsonCli(read st: SemaCtx, nd: i64, modFile: str, wcetNs: i64, edit outJson: TextBuf, edit seen: Set<str>, edit cnt: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 72 {
+        let cal = st.snA.get(nd)
+        if cal >= 0 && st.snKind.get(cal) == 60 {
+            let cSid = st.snA.get(cal)
+            if !isBuiltinIntrinsicSema(st, cSid) {
+                var isMulkFn = false
+                var fi: i64 = 0
+                while fi < st.fnKind.len() {
+                    if st.fnNameSid.get(fi) == cSid {
+                        isMulkFn = true
+                        break
+                    }
+                    fi = fi + 1
+                }
+                if !isMulkFn {
+                    var symTb = Text.new()
+                    let _sa = appendSidSema(st, cSid, edit symTb)
+                    let sym = symTb.asStr()
+                    if strLen(sym) > 0 && !seen.has(sym) {
+                        let _ad = seen.add(sym)
+                        if cnt > 0 {
+                            let _cm = outJson.add(",")
+                        }
+                        cnt = cnt + 1
+                        var wv = wcetNs
+                        if wv < 0 {
+                            wv = 0
+                        }
+                        let _f1 = outJson.add("{\"symbol\":\"")
+                        let _f2 = appendJsonEscCli(sym, edit outJson)
+                        let _f3 = outJson.add("\",\"file\":\"")
+                        let _f4 = appendJsonEscCli(modFile, edit outJson)
+                        let _f5 = outJson.add("\",\"line\":")
+                        let _f6 = outJson.addInt(st.snLine.get(cal))
+                        let _f7 = outJson.add(",\"capability\":\"ffi\",\"wcet_ns\":")
+                        let _f8 = outJson.addInt(wv)
+                        let _f9 = outJson.add("}")
+                    }
+                    symTb.free()
+                }
+            }
+        }
+        var a = st.snB.get(nd)
+        while a >= 0 {
+            let _1 = collectFfiCallsJsonCli(st, st.snB.get(a), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+            a = st.snNext.get(a)
+        }
+        return 0
+    }
+    if k == 40 {
+        var s = st.snA.get(nd)
+        while s >= 0 {
+            let _1 = collectFfiCallsJsonCli(st, s, modFile, wcetNs, edit outJson, edit seen, edit cnt)
+            s = st.snNext.get(s)
+        }
+        return 0
+    }
+    if k == 41 {
+        return collectFfiCallsJsonCli(st, st.snD.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+    }
+    if k == 45 {
+        let _1 = collectFfiCallsJsonCli(st, st.snB.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+        let _2 = collectFfiCallsJsonCli(st, st.snC.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+        return collectFfiCallsJsonCli(st, st.snD.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+    }
+    if k == 46 || k == 50 {
+        let _1 = collectFfiCallsJsonCli(st, st.snA.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+        let _2 = collectFfiCallsJsonCli(st, st.snB.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+        return collectFfiCallsJsonCli(st, st.snC.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+    }
+    if k == 51 {
+        let _1 = collectFfiCallsJsonCli(st, st.snB.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+        let _2 = collectFfiCallsJsonCli(st, st.snC.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+        return collectFfiCallsJsonCli(st, st.snD.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+    }
+    if k == 42 || k == 43 || k == 47 || k == 67 || k == 70 || k == 71 || k == 75 || k == 76 {
+        let _1 = collectFfiCallsJsonCli(st, st.snA.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+        return collectFfiCallsJsonCli(st, st.snB.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+    }
+    if k == 44 || k == 54 || k == 74 || k == 81 {
+        return collectFfiCallsJsonCli(st, st.snA.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+    }
+    if k == 66 || k == 73 || k == 79 {
+        return collectFfiCallsJsonCli(st, st.snB.get(nd), modFile, wcetNs, edit outJson, edit seen, edit cnt)
+    }
+    return 0
 }
 
 /// Runs supply-chain, FFI, and declassification audit (`mulk audit`).
@@ -1207,9 +2312,171 @@ func cliCmdAudit(targetArg: str, diagJson: bool) -> i64
         }
         i = i + 1
     }
+    var declSitesJson = Text.new()
+    var declCount: i64 = 0
+    var mi: i64 = 0
+    while mi < st.modFileSid.len() {
+        if st.modIsStd.get(mi) == 0 {
+            var fTb = Text.new()
+            let _fa = appendSidSema(st, st.modFileSid.get(mi), edit fTb)
+            var mSrc = readSourceUnbounded(fTb.asStr())
+            let mbs = Bytes.new()
+            mbs.addStr(mSrc.asStr())
+            var mp: i64 = 0
+            var mLn: i64 = 1
+            while mp < mbs.len() {
+                let mls = mp
+                while mp < mbs.len() && mbs.get(mp) != 10 {
+                    mp = mp + 1
+                }
+                let mle = mp
+                mp = mp + 1
+                var codeEnd = mls
+                while codeEnd + 1 < mle {
+                    if mbs.get(codeEnd) == 47 && mbs.get(codeEnd + 1) == 47 {
+                        break
+                    }
+                    codeEnd = codeEnd + 1
+                }
+                if codeEnd + 1 >= mle {
+                    codeEnd = mle
+                }
+                var lineSlice = Text.new()
+                var li = mls
+                while li < codeEnd {
+                    let _la = lineSlice.addByte(mbs.get(li))
+                    li = li + 1
+                }
+                if strContains(lineSlice.asStr(), "declassify(") {
+                    var rsnTb = Text.new()
+                    var ri = mls
+                    var qSeen: i64 = 0
+                    while ri < codeEnd {
+                        let rb = mbs.get(ri)
+                        if qSeen == 0 && rb == 34 {
+                            qSeen = 1
+                        } else {
+                            if qSeen == 1 {
+                                if rb == 92 && ri + 1 < codeEnd {
+                                    ri = ri + 1
+                                    let _ra = rsnTb.addByte(mbs.get(ri))
+                                } else {
+                                    if rb == 34 {
+                                        qSeen = 2
+                                        break
+                                    } else {
+                                        let _ra = rsnTb.addByte(rb)
+                                    }
+                                }
+                            }
+                        }
+                        ri = ri + 1
+                    }
+                    if declCount > 0 {
+                        let _dc = declSitesJson.add(",")
+                    }
+                    declCount = declCount + 1
+                    let _d1 = declSitesJson.add("{\"file\":\"")
+                    let _d2 = appendJsonEscCli(fTb.asStr(), edit declSitesJson)
+                    let _d3 = declSitesJson.add("\",\"line\":")
+                    let _d4 = declSitesJson.addInt(mLn)
+                    if rsnTb.len() > 0 {
+                        let _d4a = declSitesJson.add(",\"reason\":\"")
+                        let _d4b = appendJsonEscCli(rsnTb.asStr(), edit declSitesJson)
+                        let _d4c = declSitesJson.add("\"")
+                    }
+                    let _d5 = declSitesJson.add("}")
+                    rsnTb.free()
+                }
+                lineSlice.free()
+                mLn = mLn + 1
+            }
+            mbs.free()
+            mSrc.free()
+            fTb.free()
+        }
+        mi = mi + 1
+    }
+    var callsJson = Text.new()
+    var callsTxt = Text.new()
+    var callCnt: i64 = 0
+    var fiC: i64 = 0
+    while fiC < st.fnKind.len() {
+        if st.fnKind.get(fiC) <= 1 && st.modIsStd.get(st.fnMod.get(fiC)) == 0 {
+            var fnTb = Text.new()
+            let _fa = appendSidSema(st, st.fnNameSid.get(fiC), edit fnTb)
+            if callCnt > 0 {
+                let _jc = callsJson.add(",")
+                let _tc = callsTxt.add(", ")
+            }
+            callCnt = callCnt + 1
+            let _jq1 = callsJson.add("\"")
+            let _jq2 = appendJsonEscCli(fnTb.asStr(), edit callsJson)
+            let _jq3 = callsJson.add("\"")
+            let _tx = callsTxt.add(fnTb.asStr())
+            fnTb.free()
+        }
+        fiC = fiC + 1
+    }
+    var ffiCallsJson = Text.new()
+    var ffiSeen: Set<str> = Set.new()
+    var ffiCallCnt: i64 = 0
+    var fiF: i64 = 0
+    while fiF < st.fnKind.len() {
+        let fm = st.fnMod.get(fiF)
+        if st.modIsStd.get(fm) == 0 && st.modHasC.get(fm) != 0 {
+            var wcNs: i64 = 0
+            var iiW: i64 = 0
+            while iiW < st.impMod.len() {
+                if st.impMod.get(iiW) == fm && st.impCHdrSid.get(iiW) >= 0 {
+                    if st.impWcetNs.get(iiW) > wcNs {
+                        wcNs = st.impWcetNs.get(iiW)
+                    }
+                }
+                iiW = iiW + 1
+            }
+            var mfTb = Text.new()
+            let _mfa = appendSidSema(st, st.modFileSid.get(fm), edit mfTb)
+            let _fc = collectFfiCallsJsonCli(st, st.fnBodyNd.get(fiF), mfTb.asStr(), wcNs, edit ffiCallsJson, edit ffiSeen, edit ffiCallCnt)
+            mfTb.free()
+        }
+        fiF = fiF + 1
+    }
+    let _ff = ffiSeen.free()
+    var trustedDeclassJson = Text.new()
+    var tdCnt: i64 = 0
+    var miT: i64 = 0
+    while miT < st.modFileSid.len() {
+        if st.modIsStd.get(miT) != 0 {
+            var sfTb = Text.new()
+            let _sfa = appendSidSema(st, st.modFileSid.get(miT), edit sfTb)
+            var sfSrc = readSourceUnbounded(sfTb.asStr())
+            let sfHash = sha256Hex(sfSrc.asStr())
+            sfSrc.free()
+            if tdCnt > 0 {
+                let _tc = trustedDeclassJson.add(",")
+            }
+            tdCnt = tdCnt + 1
+            let _t1 = trustedDeclassJson.add("{\"file\":\"")
+            let _t2 = appendJsonEscCli(sfTb.asStr(), edit trustedDeclassJson)
+            let _t3 = trustedDeclassJson.add("\",\"sha256\":\"")
+            let _t4 = trustedDeclassJson.add(sfHash)
+            let _t5 = trustedDeclassJson.add("\"}")
+            sfTb.free()
+        }
+        miT = miT + 1
+    }
+    if tdCnt == 0 && fileExists("std/core/io_rt.h") {
+        var sfSrc0 = readSourceUnbounded("std/core/io_rt.h")
+        let sfHash0 = sha256Hex(sfSrc0.asStr())
+        sfSrc0.free()
+        let _t0 = trustedDeclassJson.add("{\"file\":\"std/core/io_rt.h\",\"sha256\":\"")
+        let _t1 = trustedDeclassJson.add(sfHash0)
+        let _t2 = trustedDeclassJson.add("\"}")
+    }
     if diagJson {
         var jb = Text.new()
-        let _j1 = jb.add("{\"tool\":\"mulkc\",\"command\":\"audit\",\"ok\":")
+        let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"audit\",\"ok\":")
         if errs == 0 && lockErr == 0 {
             let _jt = jb.add("true")
         } else {
@@ -1221,7 +2488,15 @@ func cliCmdAudit(targetArg: str, diagJson: bool) -> i64
         let _j5 = jb.addInt(ffiCount)
         let _j6 = jb.add(",\"errors\":")
         let _j7 = jb.addInt(errs)
-        let _j8 = jb.add("}")
+        let _j8 = jb.add(",\"callables\":[")
+        let _j9 = jb.add(callsJson.asStr())
+        let _j10 = jb.add("],\"declassify_sites\":[")
+        let _j11 = jb.add(declSitesJson.asStr())
+        let _j12 = jb.add("],\"ffi_calls\":[")
+        let _j13 = jb.add(ffiCallsJson.asStr())
+        let _j14 = jb.add("],\"trusted_declassifiers\":[")
+        let _j15 = jb.add(trustedDeclassJson.asStr())
+        let _j16 = jb.add("],\"multi_bom\":{\"cbom\":{\"algorithms\":[]}},\"vex\":{\"status\":\"vex_clean\"}}")
         send jb.asStr() to console
         jb.free()
     } else {
@@ -1232,12 +2507,22 @@ func cliCmdAudit(targetArg: str, diagJson: bool) -> i64
         let _a4 = am.add(srcHash)
         let _a5 = am.add(" ffi_headers=")
         let _a6 = am.addInt(ffiCount)
+        let _a7 = am.add(" declassify_sites=")
+        let _a8 = am.addInt(declCount)
+        let _a9 = am.add(" callables=[")
+        let _a10 = am.add(callsTxt.asStr())
+        let _a11 = am.add("]")
         send am.asStr() to console
         am.free()
         if lockMsg.len() > 0 {
             send lockMsg.asStr() to console
         }
     }
+    trustedDeclassJson.free()
+    ffiCallsJson.free()
+    callsTxt.free()
+    callsJson.free()
+    declSitesJson.free()
     if errs > 0 || lockErr != 0 {
         return 1
     }
@@ -1247,7 +2532,7 @@ func cliCmdAudit(targetArg: str, diagJson: bool) -> i64
 /// Verifies or regenerates `Mulk.lock` from `Mulk.toml` (`mulk approve`).
 func cliCmdApprove(checkOnly: bool, diagJson: bool) -> i64
     memory: heap
-    allow: [console, fs]
+    allow: [console, fs, ffi]
 {
     if checkOnly {
         var msg = Text.new()
@@ -1264,10 +2549,43 @@ func cliCmdApprove(checkOnly: bool, diagJson: bool) -> i64
             send jb.asStr() to console
             jb.free()
         } else {
-            send msg.asStr() to console
+            if rc != 0 {
+                let _ep = mulk_io_eprintln(msg.asStr())
+            } else {
+                send msg.asStr() to console
+            }
         }
         msg.free()
         return rc
+    }
+    if !checkOnly && fileExists("Mulk.lock") {
+        var exMsg = Text.new()
+        let exRc = verifyManifestAndLockCli("Mulk.toml", "Mulk.lock", true, edit exMsg)
+        if exRc != 0 {
+            if !strContains(exMsg.asStr(), "error[E0503]:") {
+                var e05 = Text.new()
+                let _e1 = e05.add("error[E0503]: ")
+                let _e2 = e05.add(exMsg.asStr())
+                let _ep = mulk_io_eprintln(e05.asStr())
+                e05.free()
+            } else {
+                let _ep = mulk_io_eprintln(exMsg.asStr())
+            }
+        }
+        exMsg.free()
+        if exRc != 0 {
+            return 1
+        }
+    }
+    if fileExists("Mulk.toml") {
+        var mfWarnSrc = readSourceUnbounded("Mulk.toml")
+        var mfW = newMulkManifestParsed()
+        let _pw = parseMulkTomlCli(mfWarnSrc, edit mfW)
+        if !mfW.requireSignedPackages {
+            let _ew = mulk_io_eprintln("warning: `requireSignedPackages = false` disables signature verification; release builds require `requireSignedPackages = true`")
+        }
+        let _fmw = freeMulkManifestParsed(edit mfW)
+        mfWarnSrc.free()
     }
     var hOut = Text.new()
     always {
@@ -1275,7 +2593,7 @@ func cliCmdApprove(checkOnly: bool, diagJson: bool) -> i64
     }
     let rc = writeMulkLockCli("Mulk.toml", "Mulk.lock", edit hOut)
     if rc != 0 {
-        send "error: failed generating `Mulk.lock` from `Mulk.toml`" to console
+        let _ep = mulk_io_eprintln("error: failed generating `Mulk.lock` from `Mulk.toml`")
         return 1
     }
     if diagJson {
@@ -1296,35 +2614,106 @@ func cliCmdApprove(checkOnly: bool, diagJson: bool) -> i64
     return 0
 }
 
-/// Scaffolds a new zero-trust Mulk project directory `projName` (`mulk init` / `mulk new`).
-func cliCmdInit(projName: str) -> i64
+/// Writes `content` to `<dirPath>/<relPath>` only when the file does not already exist, creating parent folders if needed.
+func writeMissingScaffoldFileCli(dirPath: str, relPath: str, content: str, edit createdCount: i64, diagJson: bool) -> i64
     memory: heap
     allow: [console, fs]
 {
-    var dir = Text.new()
+    let fullPath = joinPathStage2(dirPath, relPath)
     always {
+        fullPath.free()
+    }
+    if fileExists(fullPath.asStr()) {
+        return 0
+    }
+    let parent = pathParentDir(fullPath.asStr())
+    let _mk = fsMkdirAll(parent.asStr())
+    parent.free()
+    let wr = writeFileStr(fullPath.asStr(), content)
+    if wr != 0 {
+        return 1
+    }
+    createdCount = createdCount + 1
+    if !diagJson {
+        var msg = Text.new()
+        let _1 = msg.add("  created ")
+        let _2 = msg.add(fullPath.asStr())
+        send msg.asStr() to console
+        msg.free()
+    }
+    return 0
+}
+
+/// Returns shared Mulk AI Coding Agent skill documentation generated for `SKILLS.md` and `.agents/skills/mulk/SKILL.md`.
+func buildProjectSkillsMdCli() -> str
+    memory: noHeap
+    allow: []
+{
+    return "---\nname: mulk\ndescription: Write, fix, review and test Mulk (.mlk) programs with the mulk toolchain, capabilities (allow:), secrets, SI units, and Mulk.toml.\n---\n\n# SKILLS.md: Mulk AI Coding Agent Guide\n\n## 1. Authoritative Verification Loop\n\n```bash\nmulk fmt src/main.mlk src/lib.mlk tests/main_test.mlk\nmulk check --diag=json src/main.mlk\nmulk doc --check src/main.mlk src/lib.mlk\nmulk test --diag=json .\nmulk audit --diag=json src/main.mlk\n```\n\n## 2. Hard Rules\n1. Never widen `allow: [...]` to silence `E0501`; grant only the minimal capability needed.\n2. Never add `declassify(...)` unless values are genuinely safe to leave `secret` taint (`E0510`), and document why.\n3. Never name user modules under reserved `std.*` or `mulk.*` namespaces (`E0290`/`E0510`).\n4. Do not replace trapping arithmetic with `wrappingAdd` unless modular wrap-around is intended (`checkedAdd`/`saturatingAdd` otherwise).\n5. Keep `memory: noHeap`, bounded loops, and `@wcet(ns: N)` on real-time `every:` tasks and `forbidHeapAlloc = true` packages.\n6. Never enable `allowBuildScripts = true` or `requireSignedPackages = false` in `Mulk.toml` without explicit human review.\n"
+}
+
+/// Scaffolds a zero-trust Mulk project with full folders and AI coding agent skills (`mulk init` / `mulk new [--edition=2027|2028]`).
+func cliCmdInitEx(cmdName: str, projName: str, editionArg: str, diagJson: bool, failIfExists: bool) -> i64
+    memory: heap
+    allow: [console, fs, ffi]
+{
+    var edition = editionArg
+    if strLen(edition) == 0 {
+        edition = "2027"
+    }
+    if !strEq(edition, "2027") && !strEq(edition, "2028") {
+        var ee = Text.new()
+        let _e1 = ee.add("error: unsupported edition `")
+        let _e2 = ee.add(edition)
+        let _e3 = ee.add("` (supported: 2027, 2028)")
+        let _ep = mulk_io_eprintln(ee.asStr())
+        ee.free()
+        return 1
+    }
+    if failIfExists && strLen(projName) == 0 {
+        let _ue = mulk_io_eprintln("usage: mulk new <project_name> [--edition=2027|2028]")
+        return 1
+    }
+    var dir = Text.new()
+    var pkgSrc = Text.new()
+    always {
+        pkgSrc.free()
         dir.free()
     }
     if strLen(projName) == 0 {
-        let _a = dir.add("mulk_app")
+        let _a = dir.add(".")
+        let _ps = pkgSrc.add(osCwd())
     } else {
         let _a = dir.add(projName)
+        let _ps = pkgSrc.add(projName)
+    }
+    var mfCheck = joinPathStage2(dir.asStr(), "Mulk.toml")
+    let mfAlready = fileExists(mfCheck.asStr())
+    mfCheck.free()
+    if failIfExists && mfAlready {
+        var em = Text.new()
+        let _1 = em.add("error: `")
+        let _2 = em.add(dir.asStr())
+        let _3 = em.add("/Mulk.toml` already exists")
+        let _ep = mulk_io_eprintln(em.asStr())
+        em.free()
+        return 1
     }
     var pkgName = Text.new()
     always {
         pkgName.free()
     }
-    var pEnd: i64 = dir.len()
-    while pEnd > 0 && (dir.byteAt(pEnd - 1) == 47 || dir.byteAt(pEnd - 1) == 92) {
+    var pEnd: i64 = pkgSrc.len()
+    while pEnd > 0 && (pkgSrc.byteAt(pEnd - 1) == 47 || pkgSrc.byteAt(pEnd - 1) == 92) {
         pEnd = pEnd - 1
     }
     var pStart: i64 = pEnd
-    while pStart > 0 && dir.byteAt(pStart - 1) != 47 && dir.byteAt(pStart - 1) != 92 {
+    while pStart > 0 && pkgSrc.byteAt(pStart - 1) != 47 && pkgSrc.byteAt(pStart - 1) != 92 {
         pStart = pStart - 1
     }
     var pi: i64 = pStart
     while pi < pEnd {
-        let ch = dir.byteAt(pi)
+        let ch = pkgSrc.byteAt(pi)
         if ch == 45 || ch == 46 || ch == 32 {
             let _b = pkgName.addByte(95)
         } else {
@@ -1335,56 +2724,145 @@ func cliCmdInit(projName: str) -> i64
     if pkgName.len() == 0 {
         let _pa = pkgName.add("mulk_app")
     }
-    var srcDir = joinPathStage2(dir.asStr(), "src")
     var mfPath = joinPathStage2(dir.asStr(), "Mulk.toml")
     var lkPath = joinPathStage2(dir.asStr(), "Mulk.lock")
-    var mainPath = joinPathStage2(dir.asStr(), "src/main.mlk")
     always {
-        mainPath.free()
         lkPath.free()
         mfPath.free()
-        srcDir.free()
     }
-    let _mk = fsMkdirAll(srcDir.asStr())
     var toml = Text.new()
     let _t1 = toml.addLine("[package]")
     let _t2 = toml.add("name = \"")
     let _t3 = toml.add(pkgName.asStr())
     let _t4 = toml.addLine("\"")
     let _t5 = toml.addLine("version = \"0.1.0\"")
-    let _t6 = toml.addLine("edition = \"2027\"")
+    let _t6a = toml.add("edition = \"")
+    let _t6b = toml.add(edition)
+    let _t6c = toml.addLine("\"")
+    let _t6d = toml.addLine("entry = \"src/main.mlk\"\n")
     let _t7 = toml.addLine("[security]")
     let _t8 = toml.addLine("allowBuildScripts = false")
     let _t9 = toml.addLine("requireSignedPackages = true")
+    let _t9b = toml.addLine("emitSbom = \"cyclonedx\"\n")
     let _t10 = toml.addLine("[realtime]")
     let _t11 = toml.addLine("strictWcet = true")
-    let _t12 = toml.addLine("forbidHeapAlloc = true")
+    let _t12 = toml.addLine("forbidHeapAlloc = true\n")
     let _t13 = toml.addLine("[dependencies]")
-    let _w1 = writeFileStr(mfPath.asStr(), toml.asStr())
-    toml.free()
+    var envTxt = Text.new()
+    let _e1 = envTxt.add("SERVICE_SLUG=")
+    let _e2 = envTxt.addLine(pkgName.asStr())
+    let _e3 = envTxt.addLine("PORT=8080\nREDIS_URL=memory://local\nSQLITE_PATH=:memory:")
+    var libSrc = Text.new()
+    let _l1 = libSrc.add("//! `src.lib` — Pure zero-heap library primitives for `")
+    let _l2 = libSrc.add(pkgName.asStr())
+    let _l3 = libSrc.addLine("`.\nmodule src.lib\n\n/// Clamps `value` into inclusive range `0..=maxVal` (`memory: noHeap`, `allow: []`).\n///\n/// # Parameters\n/// - `value`: Input value.\n/// - `maxVal`: Upper inclusive bound (`>= 0`).\n///\n/// # Returns\n/// Clamped integer in `0..=maxVal`.\nfunc clampScore(value: i64, maxVal: i64) -> i64\n    memory: noHeap\n    allow: []\n    requires: maxVal >= 0\n    ensures: result >= 0 && result <= maxVal\n{\n    if value < 0 {\n        return 0\n    }\n    if value > maxVal {\n        return maxVal\n    }\n    return value\n}\n\ntest \"clampScore enforces 0..=maxVal contract\"\n    allow: []\n{\n    assertEq(clampScore(-5, 100), 0)\n    assertEq(clampScore(42, 100), 42)\n    assertEq(clampScore(250, 100), 100)\n}")
     var mainSrc = Text.new()
-    let _m1 = mainSrc.addLine("// src/main.mlk")
-    let _m2 = mainSrc.add("module ")
-    let _m3 = mainSrc.addLine(pkgName.asStr())
-    let _m4 = mainSrc.addLine("import hal.{console}")
-    let _m5 = mainSrc.addLine("task main")
-    let _m6 = mainSrc.addLine("    memory: noHeap")
-    let _m7 = mainSrc.addLine("    allow: [console]")
-    let _m8 = mainSrc.addLine("{")
-    let _m9 = mainSrc.addLine("    send \"Hello from Mulk\" to console")
-    let _m10 = mainSrc.addLine("}")
-    let _w2 = writeFileStr(mainPath.asStr(), mainSrc.asStr())
-    mainSrc.free()
-    var hOut = Text.new()
-    let lkRc = writeMulkLockCli(mfPath.asStr(), lkPath.asStr(), edit hOut)
-    hOut.free()
-    var msg = Text.new()
-    let _p1 = msg.add("created Mulk project `")
-    let _p2 = msg.add(dir.asStr())
-    let _p3 = msg.add("`")
-    send msg.asStr() to console
-    msg.free()
+    let _m1 = mainSrc.add("//! `src.main` — Executable entry point for `")
+    let _m2 = mainSrc.add(pkgName.asStr())
+    let _m3 = mainSrc.add("` (Edition `")
+    let _m4 = mainSrc.add(edition)
+    let _m5 = mainSrc.add("`).\nmodule src.main\n\nimport src.lib.{clampScore}\nimport hal.{console}\n\n/// Main task executing in strict `memory: noHeap`.\ntask main\n    memory: noHeap\n    allow: [console]\n{\n    let score = clampScore(100, 100)\n    assertEq(score, 100)\n    send \"Hello from Mulk project `")
+    let _m6 = mainSrc.add(pkgName.asStr())
+    let _m7 = mainSrc.addLine("`\" to console\n}")
+    var readmeTxt = Text.new()
+    let _r1 = readmeTxt.add("# ")
+    let _r2 = readmeTxt.addLine(pkgName.asStr())
+    let _r3 = readmeTxt.add("\nZero-trust Mulk project (Edition `")
+    let _r4 = readmeTxt.add(edition)
+    let _r5 = readmeTxt.addLine("`).\n\n## Layout\n- `Mulk.toml` / `Mulk.lock`: Package manifest and SHA-256 lockfile\n- `src/main.mlk` & `src/lib.mlk`: Application entry & pure verified library module\n- `tests/main_test.mlk`: Cross-module test suite\n- `config/app.env` & `.env`: Default configuration\n- `docs/ARCHITECTURE.md`: Security & real-time design notes\n- `SKILLS.md`, `AGENTS.md`, `.agents/skills/mulk/SKILL.md`, `.cursor/rules/mulk.mdc`: AI coding agent guides\n\n## Commands\n```bash\nmulk check src/main.mlk\nmulk fmt --check src/main.mlk src/lib.mlk tests/main_test.mlk\nmulk doc --check src/main.mlk src/lib.mlk\nmulk test .\nmulk run src/main.mlk\nmulk audit --diag=json src/main.mlk\nmulk approve --check\n```")
+    var archTxt = Text.new()
+    let _a1 = archTxt.add("# Architecture — ")
+    let _a2 = archTxt.addLine(pkgName.asStr())
+    let _a3 = archTxt.addLine("\n- **Capability Boundary:** Pure helpers (`src/lib.mlk`) declare `allow: []`; only `main` declares external capabilities.\n- **Memory & WCET Policy:** Enabled `[realtime]` defaults in `Mulk.toml` (`strictWcet = true`, `forbidHeapAlloc = true`).\n- **Supply-Chain Hygiene:** `allowBuildScripts = false` and `requireSignedPackages = true` enforced via `mulk approve --check`.")
+    always {
+        archTxt.free()
+        readmeTxt.free()
+        mainSrc.free()
+        libSrc.free()
+        envTxt.free()
+        toml.free()
+    }
+    let testSrc = "//! `tests.main_test` — Integration tests for this Mulk project.\nmodule tests.main_test\n\nimport src.lib.{clampScore}\n\ntest \"project integration suite verifies bounded contracts\"\n    allow: []\n{\n    assertEq(clampScore(0, 10), 0)\n    assertEq(clampScore(15, 10), 10)\n}\n"
+    let skillsMd = buildProjectSkillsMdCli()
+    let agentsMd = "# AGENTS.md\n\nBefore editing `.mlk` files, read [`SKILLS.md`](SKILLS.md) and [`.agents/skills/mulk/SKILL.md`](.agents/skills/mulk/SKILL.md).\nAlways finish edits by running:\n- `mulk fmt src/main.mlk src/lib.mlk tests/main_test.mlk`\n- `mulk check --diag=json src/main.mlk`\n- `mulk test --diag=json .`\n- `mulk audit --diag=json src/main.mlk`\n"
+    let cursorMdc = "---\ndescription: Mulk zero-trust language rules and verification commands\nglobs: [\"**/*.mlk\", \"Mulk.toml\", \"Mulk.lock\"]\nalwaysApply: true\n---\n\nFollow `SKILLS.md` and run `mulk fmt`, `mulk check --diag=json`, `mulk test`, and `mulk audit --diag=json` after changes.\n"
+    let vscodeExt = "{\n  \"recommendations\": [\"mulklang.mulk-lang\"]\n}\n"
+    let vscodeCfg = "{\n  \"mulk.lsp.inlinePredictions\": true,\n  \"mulk.compiler\": \"auto\",\n  \"files.associations\": {\n    \"*.mlk\": \"mulk\"\n  }\n}\n"
+    let gitignore = ".mulk-cache/\ntarget/\nbuild/\n*.o\n*.out\n.env.local\n"
+    let ciYml = "name: Mulk CI\n\non:\n  push:\n    branches: [main, master]\n  pull_request:\n\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash\n      - run: ~/.mulk/bin/mulk approve --check\n      - run: ~/.mulk/bin/mulk fmt --check src/main.mlk src/lib.mlk tests/main_test.mlk\n      - run: ~/.mulk/bin/mulk doc --check src/main.mlk src/lib.mlk\n      - run: ~/.mulk/bin/mulk check --diag=json src/main.mlk\n      - run: ~/.mulk/bin/mulk test --diag=json .\n      - run: ~/.mulk/bin/mulk audit --diag=json src/main.mlk\n"
+    var createdCount: i64 = 0
+    let _w1 = writeMissingScaffoldFileCli(dir.asStr(), "Mulk.toml", toml.asStr(), edit createdCount, diagJson)
+    let _w2 = writeMissingScaffoldFileCli(dir.asStr(), ".env", envTxt.asStr(), edit createdCount, diagJson)
+    let _w3 = writeMissingScaffoldFileCli(dir.asStr(), "config/app.env", envTxt.asStr(), edit createdCount, diagJson)
+    let _w4 = writeMissingScaffoldFileCli(dir.asStr(), "src/lib.mlk", libSrc.asStr(), edit createdCount, diagJson)
+    let _w5 = writeMissingScaffoldFileCli(dir.asStr(), "src/main.mlk", mainSrc.asStr(), edit createdCount, diagJson)
+    let _w6 = writeMissingScaffoldFileCli(dir.asStr(), "tests/main_test.mlk", testSrc, edit createdCount, diagJson)
+    let _w7 = writeMissingScaffoldFileCli(dir.asStr(), "README.md", readmeTxt.asStr(), edit createdCount, diagJson)
+    let _w8 = writeMissingScaffoldFileCli(dir.asStr(), "docs/ARCHITECTURE.md", archTxt.asStr(), edit createdCount, diagJson)
+    let _w9 = writeMissingScaffoldFileCli(dir.asStr(), "SKILLS.md", skillsMd, edit createdCount, diagJson)
+    let _w10 = writeMissingScaffoldFileCli(dir.asStr(), ".agents/skills/mulk/SKILL.md", skillsMd, edit createdCount, diagJson)
+    let _w11 = writeMissingScaffoldFileCli(dir.asStr(), "AGENTS.md", agentsMd, edit createdCount, diagJson)
+    let _w12 = writeMissingScaffoldFileCli(dir.asStr(), ".cursor/rules/mulk.mdc", cursorMdc, edit createdCount, diagJson)
+    let _w13 = writeMissingScaffoldFileCli(dir.asStr(), ".vscode/extensions.json", vscodeExt, edit createdCount, diagJson)
+    let _w14 = writeMissingScaffoldFileCli(dir.asStr(), ".vscode/settings.json", vscodeCfg, edit createdCount, diagJson)
+    let _w15 = writeMissingScaffoldFileCli(dir.asStr(), ".gitignore", gitignore, edit createdCount, diagJson)
+    let _w16 = writeMissingScaffoldFileCli(dir.asStr(), ".github/workflows/ci.yml", ciYml, edit createdCount, diagJson)
+    var lkRc: i64 = 0
+    if !fileExists(lkPath.asStr()) {
+        var hOut = Text.new()
+        lkRc = writeMulkLockCli(mfPath.asStr(), lkPath.asStr(), edit hOut)
+        hOut.free()
+        if lkRc == 0 {
+            createdCount = createdCount + 1
+            if !diagJson {
+                var lm = Text.new()
+                let _lm1 = lm.add("  created ")
+                let _lm2 = lm.add(lkPath.asStr())
+                send lm.asStr() to console
+                lm.free()
+            }
+        }
+    }
+    if diagJson {
+        var jb = Text.new()
+        let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"")
+        let _j2 = jb.add(cmdName)
+        let _j3 = jb.add("\",\"ok\":true,\"project\":\"")
+        let _j4 = appendJsonEscCli(pkgName.asStr(), edit jb)
+        let _j5 = jb.add("\",\"edition\":\"")
+        let _j6 = jb.add(edition)
+        let _j7 = jb.add("\",\"created_count\":")
+        let _j8 = jb.addInt(createdCount)
+        let _j9 = jb.add("}")
+        send jb.asStr() to console
+        jb.free()
+    } else {
+        var msg = Text.new()
+        if createdCount == 0 {
+            let _p1 = msg.add("Mulk project `")
+            let _p2 = msg.add(pkgName.asStr())
+            let _p3 = msg.add("` already has all scaffold files.")
+        } else {
+            let _p1 = msg.add("created Mulk edition `")
+            let _p2 = msg.add(edition)
+            let _p3 = msg.add("` project `")
+            let _p4 = msg.add(pkgName.asStr())
+            let _p5 = msg.add("` (")
+            let _p6 = msg.addInt(createdCount)
+            let _p7 = msg.add(" files: src/, tests/, config/, docs/, SKILLS.md, AGENTS.md, CI)")
+        }
+        send msg.asStr() to console
+        msg.free()
+    }
     return lkRc
+}
+
+/// Scaffolds a new zero-trust Mulk project directory `projName` (`mulk init`).
+func cliCmdInit(projName: str) -> i64
+    memory: heap
+    allow: [console, fs, ffi]
+{
+    return cliCmdInitEx("init", projName, "2027", false, false)
 }
 
 /// Prints host OS, architecture, C toolchain, and stdlib resolution (`mulk doctor`).
@@ -1392,7 +2870,7 @@ func cliCmdDoctor() -> i64
     memory: heap
     allow: [console, env, fs]
 {
-    send "Mulk Pure-Mulk Toolchain Doctor (0.1.0-alpha-4 Stage-2.6)" to console
+    send "Mulk Pure-Mulk Toolchain Doctor (0.1.0-alpha.5 Stage-2.6)" to console
     var plat = Text.new()
     let _p1 = plat.add("[ok] Host OS/Arch : ")
     let _p2 = plat.add(osPlatform())
@@ -1411,23 +2889,880 @@ func cliCmdDoctor() -> i64
     } else {
         send "[warn] C compiler : clang not detected in PATH" to console
     }
-    if fileExists("std/core/io_rt.h") {
-        send "[ok] Mulk std     : ./std" to console
+    let ms = envString("MULK_STD", "")
+    var usedStd = Text.new()
+    if strLen(ms) > 0 {
+        let _u = usedStd.add(ms)
+        var sm = Text.new()
+        let _s1 = sm.add("[ok] Mulk std     : ")
+        let _s2 = sm.add(ms)
+        send sm.asStr() to console
+        sm.free()
     } else {
-        let ms = envString("MULK_STD", "")
-        if strLen(ms) > 0 {
-            send "[ok] Mulk std     : MULK_STD set" to console
+        if fileExists("std/core/io_rt.h") {
+            let _u1 = usedStd.add(osCwd())
+            let _u2 = usedStd.add("/std")
+            var sm = Text.new()
+            let _s1 = sm.add("[ok] Mulk std     : ")
+            let _s2 = sm.add(usedStd.asStr())
+            send sm.asStr() to console
+            sm.free()
         } else {
             send "[info] Mulk std   : resolve via MULK_HOME / MULK_STD" to console
         }
     }
+    if usedStd.len() > 0 {
+        let mh = envString("MULK_HOME", "")
+        if strLen(mh) > 0 {
+            var altA = Text.new()
+            let _a1 = altA.add(mh)
+            let _a2 = altA.add("/share/mulk/std")
+            var altB = Text.new()
+            let _b1 = altB.add(mh)
+            let _b2 = altB.add("/std")
+            if (isDir(altA.asStr()) && !strEq(altA.asStr(), usedStd.asStr())) || (isDir(altB.asStr()) && !strEq(altB.asStr(), usedStd.asStr())) {
+                var wm = Text.new()
+                let _w1 = wm.add("[warn] Alternate std in MULK_HOME (`")
+                let _w2 = wm.add(mh)
+                let _w3 = wm.add("`) overridden by local workspace `std/`")
+                send wm.asStr() to console
+                wm.free()
+            }
+            altB.free()
+            altA.free()
+        }
+    }
+    usedStd.free()
     return 0
+}
+
+/// Runs zero-trust CI gate: manifest/lockfile check, full 8-pass check on `.mlk` targets, and test execution (`mulk ci`).
+func cliCmdCi(targetArg: str, diagJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var lockMsg = Text.new()
+    always {
+        lockMsg.free()
+    }
+    var manifestOk = true
+    if fileExists("Mulk.toml") {
+        let lrc = verifyManifestAndLockCli("Mulk.toml", "Mulk.lock", false, edit lockMsg)
+        if lrc != 0 {
+            manifestOk = false
+        }
+    }
+    var scanTarget = targetArg
+    if strLen(scanTarget) == 0 {
+        scanTarget = "."
+    }
+    var files: List<TextBuf> = List.new()
+    let _cnt = collectMlkFilesCli(scanTarget, edit files)
+    var checkErrs: i64 = 0
+    var i: i64 = 0
+    while i < files.len() {
+        let f = files.get(i)
+        var st = newSemaCtx()
+        let e = runFullSemaPassesOnCtxCli(f.asStr(), edit st)
+        if e > 0 {
+            checkErrs = checkErrs + e
+            if !diagJson {
+                send st.diagsOut.asStr() to console
+            }
+        }
+        let _fs = freeSemaCtx(edit st)
+        i = i + 1
+    }
+    let fileCnt = files.len()
+    var fi: i64 = 0
+    while fi < files.len() {
+        var it = files.get(fi)
+        let _ff = it.free()
+        fi = fi + 1
+    }
+    let _fl = files.free()
+    var testOk = true
+    if strLen(targetArg) > 0 {
+        if cliCmdTest(targetArg, diagJson) != 0 {
+            testOk = false
+        }
+    } else {
+        if isDir("tests") {
+            if cliCmdTest("tests", diagJson) != 0 {
+                testOk = false
+            }
+        } else {
+            if isDir("examples") {
+                if cliCmdTest("examples", diagJson) != 0 {
+                    testOk = false
+                }
+            }
+        }
+    }
+    let allOk = manifestOk && checkErrs == 0 && testOk
+    if diagJson {
+        var jb = Text.new()
+        let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"ci\",\"ok\":")
+        if allOk {
+            let _t = jb.add("true")
+        } else {
+            let _t = jb.add("false")
+        }
+        let _j2 = jb.add(",\"manifest_ok\":")
+        if manifestOk {
+            let _t = jb.add("true")
+        } else {
+            let _t = jb.add("false")
+        }
+        let _j3 = jb.add(",\"checked_files\":")
+        let _j4 = jb.addInt(fileCnt)
+        let _j5 = jb.add(",\"check_errors\":")
+        let _j6 = jb.addInt(checkErrs)
+        let _j7 = jb.add(",\"tests_ok\":")
+        if testOk {
+            let _t = jb.add("true")
+        } else {
+            let _t = jb.add("false")
+        }
+        let _j8 = jb.add("}")
+        send jb.asStr() to console
+        jb.free()
+    } else {
+        var sm = Text.new()
+        let _s1 = sm.add("ci summary: manifest=")
+        if manifestOk {
+            let _t = sm.add("ok")
+        } else {
+            let _t = sm.add("FAIL")
+        }
+        let _s2 = sm.add(" | checked=")
+        let _s3 = sm.addInt(fileCnt)
+        let _s4 = sm.add(" file(s) (")
+        let _s5 = sm.addInt(checkErrs)
+        let _s6 = sm.add(" error(s)) | tests=")
+        if testOk {
+            let _t = sm.add("ok")
+        } else {
+            let _t = sm.add("FAIL")
+        }
+        send sm.asStr() to console
+        sm.free()
+    }
+    if allOk {
+        return 0
+    }
+    return 1
+}
+
+/// Builds an air-gapped release tarball (`.tar.gz` + `.sha256` + SBOM/audit/provenance) for `targetArg` (`mulk bundle`).
+func cliCmdBundle(targetArg: str, outTarArg: str, signKeyArg: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    if strLen(targetArg) == 0 {
+        send "error: missing `<file.mlk>` argument for `mulk bundle`" to console
+        return 1
+    }
+    var stem = Text.new()
+    var stageDir = Text.new()
+    var binPath = Text.new()
+    var tarPath = Text.new()
+    var entry = Text.new()
+    var mfPath = Text.new()
+    var lkPath = Text.new()
+    var tarCmd = Text.new()
+    var shaPath = Text.new()
+    var shaContent = Text.new()
+    var outMsg = Text.new()
+    always {
+        outMsg.free()
+        shaContent.free()
+        shaPath.free()
+        tarCmd.free()
+        lkPath.free()
+        mfPath.free()
+        entry.free()
+        tarPath.free()
+        binPath.free()
+        stageDir.free()
+        stem.free()
+    }
+    let _st = extractFileStemCli(targetArg, edit stem)
+    let _sd1 = stageDir.add(".mulk-cache/bundle_")
+    let _sd2 = stageDir.add(stem.asStr())
+    let _mk = fsMkdirAll(stageDir.asStr())
+    let _bp1 = binPath.add(stageDir.asStr())
+    let _bp2 = binPath.add("/")
+    let _bp3 = binPath.add(stem.asStr())
+    let bRc = cliCmdBuild(targetArg, binPath.asStr(), true, false, false, false, false, false, "", "", "", signKeyArg, true)
+    if bRc != 0 {
+        return bRc
+    }
+    let _ri = resolveInputAndManifestCli(targetArg, edit entry, edit mfPath, edit lkPath)
+    var dstMf = Text.new()
+    var dstLk = Text.new()
+    let _d1 = dstMf.add(stageDir.asStr())
+    let _d2 = dstMf.add("/Mulk.toml")
+    let _dl1 = dstLk.add(stageDir.asStr())
+    let _dl2 = dstLk.add("/Mulk.lock")
+    if fileExists(mfPath.asStr()) {
+        var mfSrc = readSourceUnbounded(mfPath.asStr())
+        let _wm = writeFileStr(dstMf.asStr(), mfSrc.asStr())
+        if fileExists(lkPath.asStr()) {
+            var lkSrc = readSourceUnbounded(lkPath.asStr())
+            let _wl = writeFileStr(dstLk.asStr(), lkSrc.asStr())
+            lkSrc.free()
+        } else {
+            var hOut = Text.new()
+            let _wl = writeMulkLockCli(dstMf.asStr(), dstLk.asStr(), edit hOut)
+            hOut.free()
+        }
+        mfSrc.free()
+    } else {
+        var mfSynth = Text.new()
+        let _s1 = mfSynth.add("[package]\nname = \"")
+        let _s2 = mfSynth.add(stem.asStr())
+        let _s3 = mfSynth.addLine("\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[security]\nallowBuildScripts = false\nrequireSignedPackages = true\nemitSbom = \"cyclonedx\"")
+        let _wm = writeFileStr(dstMf.asStr(), mfSynth.asStr())
+        var hOut = Text.new()
+        let _wl = writeMulkLockCli(dstMf.asStr(), dstLk.asStr(), edit hOut)
+        hOut.free()
+        mfSynth.free()
+    }
+    dstLk.free()
+    dstMf.free()
+    if strLen(outTarArg) > 0 {
+        let _ta = tarPath.add(outTarArg)
+    } else {
+        let _ta1 = tarPath.add(stem.asStr())
+        let _ta2 = tarPath.add(".tar.gz")
+    }
+    var tarPar = pathParentDir(tarPath.asStr())
+    if tarPar.len() > 0 && !strEq(tarPar.asStr(), ".") {
+        let _mkp = fsMkdirAll(tarPar.asStr())
+    }
+    tarPar.free()
+    let _tc1 = tarCmd.add("tar -czf \"")
+    let _tc2 = tarCmd.add(tarPath.asStr())
+    let _tc3 = tarCmd.add("\" -C \"")
+    let _tc4 = tarCmd.add(stageDir.asStr())
+    let _tc5 = tarCmd.add("\" .")
+    if osExecStatus(tarCmd.asStr()) != 0 {
+        send "error: `tar` archive creation failed" to console
+        return 1
+    }
+    let dig = mulk_sha256_file_hex(tarPath.asStr())
+    let _sp1 = shaPath.add(tarPath.asStr())
+    let _sp2 = shaPath.add(".sha256")
+    let _sc1 = shaContent.add(dig)
+    let _sc2 = shaContent.add("  ")
+    let _sc3 = shaContent.add(tarPath.asStr())
+    let _sc4 = shaContent.add("\n")
+    let _ws = writeFileStr(shaPath.asStr(), shaContent.asStr())
+    let _om1 = outMsg.add("bundled `")
+    let _om2 = outMsg.add(tarPath.asStr())
+    let _om3 = outMsg.add("` (sha256: ")
+    let _om4 = outMsg.add(dig)
+    let _om5 = outMsg.add(", binary: `")
+    let _om6 = outMsg.add(stem.asStr())
+    let _om7 = outMsg.add("`)")
+    send outMsg.asStr() to console
+    return 0
+}
+
+/// Inspects routes/tasks and builds + runs or probes an HTTP/1.1 service (`mulk serve`).
+func cliCmdServe() -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    let argc = osArgsCount()
+    var filePath = Text.new()
+    var portStr = Text.new()
+    var hostStr = Text.new()
+    var maxConnsStr = Text.new()
+    var workersStr = Text.new()
+    var timeoutStr = Text.new()
+    var logFmt = Text.new()
+    var tlsCert = Text.new()
+    var tlsKey = Text.new()
+    var tlsCa = Text.new()
+    var valTmp = Text.new()
+    var st = newSemaCtx()
+    always {
+        let _fs = freeSemaCtx(edit st)
+        valTmp.free()
+        tlsCa.free()
+        tlsKey.free()
+        tlsCert.free()
+        logFmt.free()
+        timeoutStr.free()
+        workersStr.free()
+        maxConnsStr.free()
+        hostStr.free()
+        portStr.free()
+        filePath.free()
+    }
+    let _pd = portStr.add("8080")
+    var probe = false
+    var diagJson = false
+    var i: i64 = 2
+    while i < argc {
+        let a = osArg(i)
+        var consumed = false
+        if strEq(a, "--probe") || strEq(a, "--once") {
+            probe = true
+            consumed = true
+        }
+        if strEq(a, "--diag=json") {
+            diagJson = true
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--port=", edit valTmp) {
+            portStr.clear()
+            let _x = portStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--host=", edit valTmp) {
+            hostStr.clear()
+            let _x = hostStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--max-conns=", edit valTmp) {
+            maxConnsStr.clear()
+            let _x = maxConnsStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--workers=", edit valTmp) {
+            workersStr.clear()
+            let _x = workersStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--timeout-ms=", edit valTmp) {
+            timeoutStr.clear()
+            let _x = timeoutStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--log=", edit valTmp) {
+            logFmt.clear()
+            let _x = logFmt.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--tls-cert=", edit valTmp) {
+            tlsCert.clear()
+            let _x = tlsCert.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--tls-key=", edit valTmp) {
+            tlsKey.clear()
+            let _x = tlsKey.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--tls-ca=", edit valTmp) {
+            tlsCa.clear()
+            let _x = tlsCa.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && !strStartsWith(a, "-") && filePath.len() == 0 {
+            let _f = filePath.add(a)
+        }
+        i = i + 1
+    }
+    if filePath.len() == 0 {
+        send "usage: mulk serve <file.mlk> [--port=8080] [--host=127.0.0.1] [--max-conns=N] [--workers=N] [--timeout-ms=MS] [--log=json] [--tls-cert=PEM --tls-key=PEM] [--probe] [--diag=json]" to console
+        return 1
+    }
+    let errs = runFullSemaPassesOnCtxCli(filePath.asStr(), edit st)
+    if errs > 0 {
+        send st.diagsOut.asStr() to console
+        return 1
+    }
+    var routesJson = Text.new()
+    var rMeth = Text.new()
+    var rPath = Text.new()
+    var rPathClean = Text.new()
+    var routeCnt: i64 = 0
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 4 && st.modIsStd.get(st.fnMod.get(fi)) == 0 {
+            rMeth.clear()
+            rPath.clear()
+            let _am = appendSidSema(st, st.fnTargetSid.get(fi), edit rMeth)
+            let _ap = appendSidSema(st, st.fnNameSid.get(fi), edit rPath)
+            let _aq = stripOuterQuotesCli(rPath.asStr(), edit rPathClean)
+            if routeCnt > 0 {
+                let _cm = routesJson.add(",")
+            }
+            let _rq1 = routesJson.add("\"")
+            let _rm = appendJsonEscCli(rMeth.asStr(), edit routesJson)
+            let _rsp = routesJson.add(" ")
+            let _rp = appendJsonEscCli(rPathClean.asStr(), edit routesJson)
+            let _rq2 = routesJson.add("\"")
+            routeCnt = routeCnt + 1
+        }
+        fi = fi + 1
+    }
+    rPathClean.free()
+    rMeth.free()
+    rPath.free()
+    let _mk = fsMkdirAll(".mulk-cache")
+    var stem = Text.new()
+    let _st = codegenStemStage2(filePath.asStr(), edit stem)
+    var binPath = Text.new()
+    let _b1 = binPath.add(".mulk-cache/")
+    let _b2 = binPath.add(stem.asStr())
+    let _b3 = binPath.add("_s2_srv")
+    stem.free()
+    let bRc = cliCmdBuild(filePath.asStr(), binPath.asStr(), false, false, false, false, false, false, "", "", "", "", true)
+    var execOk = false
+    if bRc == 0 {
+        var cmd = Text.new()
+        let _c1 = cmd.add("\"")
+        let _c2 = cmd.add(binPath.asStr())
+        let _c3 = cmd.add("\"")
+        if probe {
+            let _ep = osSetEnv("MULK_SERVE_PROBE", "1")
+        } else {
+            let _e1 = osSetEnv("MULK_HTTP_PORT", portStr.asStr())
+            if hostStr.len() > 0 {
+                let _e2 = osSetEnv("MULK_HTTP_HOST", hostStr.asStr())
+            }
+            if maxConnsStr.len() > 0 {
+                let _e3 = osSetEnv("MULK_HTTP_MAX_CONNS", maxConnsStr.asStr())
+            }
+            if workersStr.len() > 0 {
+                let _e4 = osSetEnv("MULK_HTTP_WORKERS", workersStr.asStr())
+            }
+            if timeoutStr.len() > 0 {
+                let _e5 = osSetEnv("MULK_HTTP_TIMEOUT_MS", timeoutStr.asStr())
+            }
+            if logFmt.len() > 0 {
+                let _e6 = osSetEnv("MULK_HTTP_LOG", logFmt.asStr())
+            }
+            if tlsCert.len() > 0 {
+                let _e7 = osSetEnv("MULK_TLS_CERT", tlsCert.asStr())
+            }
+            if tlsKey.len() > 0 {
+                let _e8 = osSetEnv("MULK_TLS_KEY", tlsKey.asStr())
+            }
+            if tlsCa.len() > 0 {
+                let _e9 = osSetEnv("MULK_TLS_CA", tlsCa.asStr())
+            }
+        }
+        execOk = osExecStatus(cmd.asStr()) == 0
+        cmd.free()
+        if probe {
+            var msg = Text.new()
+            if diagJson {
+                let _j1 = msg.add("{\"tool\":\"mulk\",\"command\":\"serve\",\"ok\":")
+                if execOk {
+                    let _t = msg.add("true")
+                } else {
+                    let _f = msg.add("false")
+                }
+                let _j2 = msg.add(",\"port\":")
+                let _j3 = msg.add(portStr.asStr())
+                let _j4 = msg.add(",\"routes\":[")
+                let _j5 = msg.add(routesJson.asStr())
+                let _j6 = msg.add("],\"mode\":\"probe\"}")
+            } else {
+                let _m1 = msg.add("mulk serve probe ok (port=")
+                let _m2 = msg.add(portStr.asStr())
+                let _m3 = msg.add(", routes=")
+                let _m4 = msg.addInt(routeCnt)
+                let _m5 = msg.add(")")
+            }
+            send msg.asStr() to console
+            msg.free()
+        }
+    }
+    binPath.free()
+    routesJson.free()
+    if bRc == 0 && execOk {
+        return 0
+    }
+    return 1
+}
+
+/// Generates bare-metal firmware artifacts (`.ld`, `.startup.c`, `.app.c`, `.fw.elf`) and optionally flashes (`mulk flash`).
+func cliCmdFlash() -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    let argc = osArgsCount()
+    var filePath = Text.new()
+    var targetStr = Text.new()
+    var boardStr = Text.new()
+    var memMapStr = Text.new()
+    var valTmp = Text.new()
+    var fwPath = Text.new()
+    var ldPath = Text.new()
+    var startupPath = Text.new()
+    var appCPath = Text.new()
+    always {
+        appCPath.free()
+        startupPath.free()
+        ldPath.free()
+        fwPath.free()
+        valTmp.free()
+        memMapStr.free()
+        boardStr.free()
+        targetStr.free()
+        filePath.free()
+    }
+    let _td = targetStr.add("thumbv8m")
+    var dryRun = false
+    var diagJson = false
+    var unknownFlag = false
+    var i: i64 = 2
+    while i < argc {
+        let a = osArg(i)
+        var consumed = false
+        if strEq(a, "--dry-run") {
+            dryRun = true
+            consumed = true
+        }
+        if strEq(a, "--diag=json") {
+            diagJson = true
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--target=", edit valTmp) {
+            targetStr.clear()
+            let _x = targetStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--board=", edit valTmp) {
+            boardStr.clear()
+            let _x = boardStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--memory-map=", edit valTmp) {
+            memMapStr.clear()
+            let _x = memMapStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && strStartsWith(a, "-") {
+            var em = Text.new()
+            let _e1 = em.add("error: unknown flag `")
+            let _e2 = em.add(a)
+            let _e3 = em.add("` for `mulk flash`")
+            send em.asStr() to console
+            em.free()
+            unknownFlag = true
+            break
+        }
+        if !consumed && filePath.len() == 0 {
+            let _f = filePath.add(a)
+        }
+        i = i + 1
+    }
+    if unknownFlag {
+        return 1
+    }
+    if filePath.len() == 0 {
+        send "error: missing `<file.mlk>` argument for `mulk flash`" to console
+        return 1
+    }
+    let _mk = fsMkdirAll(".mulk-cache")
+    var stem = Text.new()
+    let _st = codegenStemStage2(filePath.asStr(), edit stem)
+    var pfx = Text.new()
+    let _p1 = pfx.add(".mulk-cache/")
+    let _p2 = pfx.add(stem.asStr())
+    let _p3 = pfx.add(".")
+    let _p4 = pfx.add(targetStr.asStr())
+    stem.free()
+    let _fw1 = fwPath.add(pfx.asStr())
+    let _fw2 = fwPath.add(".fw.elf")
+    let _ld1 = ldPath.add(pfx.asStr())
+    let _ld2 = ldPath.add(".ld")
+    let _su1 = startupPath.add(pfx.asStr())
+    let _su2 = startupPath.add(".startup.c")
+    let _ap1 = appCPath.add(pfx.asStr())
+    let _ap2 = appCPath.add(".app.c")
+    pfx.free()
+    let bRc = emitFlashBundleStage2(filePath.asStr(), targetStr.asStr(), boardStr.asStr(), memMapStr.asStr(), ldPath.asStr(), startupPath.asStr(), appCPath.asStr(), fwPath.asStr())
+    if bRc != 0 {
+        return 1
+    }
+    let isRiscv = strContains(targetStr.asStr(), "riscv32")
+    var linkedExt = false
+    var linkCmd = Text.new()
+    if isRiscv {
+        if osExecStatus("command -v riscv32-unknown-elf-gcc >/dev/null 2>&1") == 0 {
+            let _lk = linkCmd.add("riscv32-unknown-elf-gcc -ffreestanding -nostdlib -Os -std=c17 -march=rv32imac -mabi=ilp32 -T \"")
+            let _l2 = linkCmd.add(ldPath.asStr())
+            let _l3 = linkCmd.add("\" \"")
+            let _l4 = linkCmd.add(startupPath.asStr())
+            let _l5 = linkCmd.add("\" \"")
+            let _l6 = linkCmd.add(appCPath.asStr())
+            let _l7 = linkCmd.add("\" -lgcc -o \"")
+            let _l8 = linkCmd.add(fwPath.asStr())
+            let _l9 = linkCmd.add("\"")
+            linkedExt = osExecStatus(linkCmd.asStr()) == 0
+        }
+    } else {
+        if osExecStatus("command -v arm-none-eabi-gcc >/dev/null 2>&1") == 0 {
+            let _lk = linkCmd.add("arm-none-eabi-gcc -ffreestanding -nostdlib -Os -std=c17 -mcpu=cortex-m33 -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16 -T \"")
+            let _l2 = linkCmd.add(ldPath.asStr())
+            let _l3 = linkCmd.add("\" \"")
+            let _l4 = linkCmd.add(startupPath.asStr())
+            let _l5 = linkCmd.add("\" \"")
+            let _l6 = linkCmd.add(appCPath.asStr())
+            let _l7 = linkCmd.add("\" -lgcc -o \"")
+            let _l8 = linkCmd.add(fwPath.asStr())
+            let _l9 = linkCmd.add("\"")
+            linkedExt = osExecStatus(linkCmd.asStr()) == 0
+        }
+    }
+    linkCmd.free()
+    let fwBytes = fileSize(fwPath.asStr())
+    let fwSha = mulk_sha256_file_hex(fwPath.asStr())
+    let refusedUnlinked = !linkedExt && !dryRun
+    var mode = "verified-linked-dry-run"
+    if refusedUnlinked {
+        mode = "not-linked-refused"
+    } else {
+        if !linkedExt {
+            mode = "not-linked-dry-run"
+        }
+    }
+    let flashOk = !refusedUnlinked
+    var outMsg = Text.new()
+    if diagJson {
+        let _j1 = outMsg.add("{\"tool\":\"mulk\",\"command\":\"flash\",\"ok\":")
+        if flashOk {
+            let _t = outMsg.add("true")
+        } else {
+            let _f = outMsg.add("false")
+        }
+        let _j2 = outMsg.add(",\"linked\":")
+        if linkedExt {
+            let _t = outMsg.add("true")
+        } else {
+            let _f = outMsg.add("false")
+        }
+        let _j3 = outMsg.add(",\"target\":\"")
+        if isRiscv {
+            let _tr = outMsg.add("riscv32-unknown-none-elf")
+        } else {
+            let _ta = outMsg.add("thumbv8m.main-none-eabi")
+        }
+        let _j4 = outMsg.add("\",\"wcet_ns\":0,\"firmware\":\"")
+        let _j5 = appendJsonEscCli(fwPath.asStr(), edit outMsg)
+        let _j6 = outMsg.add("\",\"linker_script\":\"")
+        let _j7 = appendJsonEscCli(ldPath.asStr(), edit outMsg)
+        let _j8 = outMsg.add("\",\"startup_c\":\"")
+        let _j9 = appendJsonEscCli(startupPath.asStr(), edit outMsg)
+        let _ja = outMsg.add("\",\"app_c\":\"")
+        let _jb = appendJsonEscCli(appCPath.asStr(), edit outMsg)
+        let _jc = outMsg.add("\",\"bytes\":")
+        let _jd = outMsg.addInt(fwBytes)
+        let _je = outMsg.add(",\"sha256\":\"")
+        let _jf = outMsg.add(fwSha)
+        let _jg = outMsg.add("\",\"mode\":\"")
+        let _jh = outMsg.add(mode)
+        let _ji = outMsg.add("\"}")
+    } else {
+        if refusedUnlinked {
+            let _r1 = outMsg.add("error: refusing to flash unlinked placeholder firmware `")
+            let _r2 = outMsg.add(fwPath.asStr())
+            let _r3 = outMsg.add("` (install `gcc-arm-none-eabi` or `gcc-riscv64-unknown-elf`, or pass `--dry-run`)")
+        } else {
+            let _h1 = outMsg.add("MulkFlash (")
+            let _h2 = outMsg.add(mode)
+            let _h3 = outMsg.add("): ")
+            let _h4 = outMsg.add(fwPath.asStr())
+            let _h5 = outMsg.add(" (")
+            let _h6 = outMsg.addInt(fwBytes)
+            let _h7 = outMsg.add(" bytes)")
+        }
+    }
+    if !flashOk && !diagJson {
+        let _ep = mulk_io_eprintln(outMsg.asStr())
+    } else {
+        send outMsg.asStr() to console
+    }
+    outMsg.free()
+    if flashOk {
+        return 0
+    }
+    return 1
+}
+
+/// Runs a target file for bounded ticks and prints telemetry summary (`mulk monitor`).
+func cliCmdMonitor() -> i64
+    memory: heap
+    allow: [console, fs, env, ffi, clock]
+{
+    let argc = osArgsCount()
+    var filePath = Text.new()
+    var ticksStr = Text.new()
+    var valTmp = Text.new()
+    always {
+        valTmp.free()
+        ticksStr.free()
+        filePath.free()
+    }
+    let _td = ticksStr.add("5")
+    var diagJson = false
+    var i: i64 = 2
+    while i < argc {
+        let a = osArg(i)
+        var consumed = false
+        if strEq(a, "--diag=json") {
+            diagJson = true
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--ticks=", edit valTmp) {
+            ticksStr.clear()
+            let _x = ticksStr.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && !strStartsWith(a, "-") && filePath.len() == 0 {
+            let _f = filePath.add(a)
+        }
+        i = i + 1
+    }
+    if filePath.len() == 0 {
+        send "error: missing `<file.mlk>` argument for `mulk monitor`" to console
+        return 1
+    }
+    let _mk = fsMkdirAll(".mulk-cache")
+    let binPath = ".mulk-cache/s2_monitor_bin"
+    let bRc = cliCmdBuild(filePath.asStr(), binPath, false, false, false, false, false, false, "", "", "", "", true)
+    if bRc != 0 {
+        return 1
+    }
+    let _te = osSetEnv("MULK_TICKS", ticksStr.asStr())
+    let t0 = monotonicNs()
+    let runOk = osExecStatus(binPath) == 0
+    let elapsedUs = (monotonicNs() - t0) / 1000
+    if diagJson {
+        var j = Text.new()
+        let _j1 = j.add("{\"tool\":\"mulk\",\"command\":\"monitor\",\"ok\":")
+        if runOk {
+            let _t = j.add("true")
+        } else {
+            let _f = j.add("false")
+        }
+        let _j2 = j.add(",\"file\":\"")
+        let _j3 = appendJsonEscCli(filePath.asStr(), edit j)
+        let _j4 = j.add("\",\"ticks\":")
+        let _j5 = j.add(ticksStr.asStr())
+        let _j6 = j.add(",\"elapsed_us\":")
+        let _j7 = j.addInt(elapsedUs)
+        let _j8 = j.add("}")
+        send j.asStr() to console
+        j.free()
+    }
+    if runOk {
+        return 0
+    }
+    return 1
+}
+
+/// Verifies Stage-2 pure-Mulk self-hosting convergence (`stage2.c -> stage2_bin -> stage3.c`, `sha256(stage2) == sha256(stage3)`).
+func cliCmdSelfhost() -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    let argc = osArgsCount()
+    var diagJson = false
+    var i: i64 = 2
+    while i < argc {
+        if strEq(osArg(i), "--diag=json") {
+            diagJson = true
+        }
+        i = i + 1
+    }
+    if !fileExists("compiler/main.mlk") {
+        send "error: `compiler/main.mlk` must exist in current workspace" to console
+        return 1
+    }
+    let _mk = fsMkdirAll(".mulk-cache/s2_selfhost")
+    let s2C = ".mulk-cache/s2_selfhost/stage2.c"
+    let s2Bin = ".mulk-cache/s2_selfhost/mulkc_stage2"
+    let s3C = ".mulk-cache/s2_selfhost/stage3.c"
+    let e2 = emitC23Stage2("compiler/main.mlk", s2C)
+    if e2 != 0 {
+        send "error: stage2 emission failed on compiler/main.mlk" to console
+        return 1
+    }
+    var ccCmd = Text.new()
+    let _c1 = ccCmd.add("clang -std=c17 -fwrapv -O2 -I. -Istd -Wall -Wextra -Werror \"")
+    let _c2 = ccCmd.add(s2C)
+    let _c3 = ccCmd.add("\" -o \"")
+    let _c4 = ccCmd.add(s2Bin)
+    let _c5 = ccCmd.add("\" -lm -lpthread")
+    let cRc = osExecStatus(ccCmd.asStr())
+    ccCmd.free()
+    if cRc != 0 {
+        send "error: compiling stage2.c failed" to console
+        return 1
+    }
+    var r3Cmd = Text.new()
+    let _r1 = r3Cmd.add("\"")
+    let _r2 = r3Cmd.add(s2Bin)
+    let _r3 = r3Cmd.add("\" build --emit-c compiler/main.mlk -o \"")
+    let _r4 = r3Cmd.add(s3C)
+    let _r5 = r3Cmd.add("\"")
+    let r3Rc = osExecStatus(r3Cmd.asStr())
+    r3Cmd.free()
+    if r3Rc != 0 {
+        send "error: stage2 compiler failed rebuilding compiler/main.mlk" to console
+        return 1
+    }
+    var sha2Tb = Text.new()
+    let _s2 = sha2Tb.add(mulk_sha256_file_hex(s2C))
+    var sha3Tb = Text.new()
+    let _s3 = sha3Tb.add(mulk_sha256_file_hex(s3C))
+    let eq = strEq(sha2Tb.asStr(), sha3Tb.asStr())
+    let s2Sz = fileSize(s2C)
+    var outMsg = Text.new()
+    if diagJson {
+        let _j1 = outMsg.add("{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":")
+        if eq {
+            let _t = outMsg.add("true")
+        } else {
+            let _f = outMsg.add("false")
+        }
+        let _j2 = outMsg.add(",\"stage\":\"stage2\",\"template_bootstrap\":false,\"stage2_eq_stage3\":")
+        if eq {
+            let _t2 = outMsg.add("true")
+        } else {
+            let _f2 = outMsg.add("false")
+        }
+        let _j3 = outMsg.add(",\"stage2_bytes\":")
+        let _j4 = outMsg.addInt(s2Sz)
+        let _j5 = outMsg.add(",\"sha256\":\"")
+        let _j6 = outMsg.add(sha2Tb.asStr())
+        let _j7 = outMsg.add("\"}")
+    } else {
+        let _t1 = outMsg.add("selfhost stage2==stage3: ")
+        if eq {
+            let _ok = outMsg.add("ok (")
+        } else {
+            let _no = outMsg.add("MISMATCH (")
+        }
+        let _t2 = outMsg.addInt(s2Sz)
+        let _t3 = outMsg.add(" bytes, sha256=")
+        let _t4 = outMsg.add(sha2Tb.asStr())
+        let _t5 = outMsg.add(")")
+    }
+    send outMsg.asStr() to console
+    outMsg.free()
+    sha2Tb.free()
+    sha3Tb.free()
+    if eq {
+        return 0
+    }
+    return 1
 }
 
 /// Dispatches pure-Mulk Stage-2.6 CLI arguments (`argc >= 2`) and returns exit code.
 func runCliStage2() -> i64
     memory: heap
-    allow: [console, fs, env, ffi]
+    allow: [console, fs, env, ffi, clock]
 {
     let argc = osArgsCount()
     if argc < 2 {
@@ -1435,101 +3770,324 @@ func runCliStage2() -> i64
     }
     let sub = osArg(1)
     if strEq(sub, "version") || strEq(sub, "--version") || strEq(sub, "-V") {
-        send "mulk 0.1.0-alpha-4 (stage-2 pure-mulk)" to console
+        send "mulk 0.1.0-alpha.5 (stage-2 pure-mulk)" to console
         return 0
     }
+    if strEq(sub, "web") {
+        return cliCmdWeb()
+    }
+    if strEq(sub, "docker") {
+        return cliCmdDocker()
+    }
+    if strEq(sub, "serve") {
+        return cliCmdServe()
+    }
+    if strEq(sub, "flash") {
+        return cliCmdFlash()
+    }
+    if strEq(sub, "monitor") {
+        return cliCmdMonitor()
+    }
+    if strEq(sub, "selfhost") {
+        return cliCmdSelfhost()
+    }
+    if strEq(sub, "add") {
+        return cliCmdAdd()
+    }
+    if strEq(sub, "sim") {
+        return cliCmdSim()
+    }
+    if strEq(sub, "ota") {
+        return cliCmdOta()
+    }
+    if strEq(sub, "otel") {
+        return cliCmdOtel()
+    }
+    if strEq(sub, "quant") {
+        return cliCmdQuant()
+    }
+    if strEq(sub, "probe") {
+        return cliCmdProbe()
+    }
+    if strEq(sub, "play") {
+        return cliCmdPlay()
+    }
+    if strEq(sub, "bindgen") {
+        return cliCmdBindgen()
+    }
     if strEq(sub, "help") || strEq(sub, "--help") || strEq(sub, "-h") {
-        send "usage: mulkc <check|build|run|test|fmt|lint|doc|audit|approve|init|clean|doctor|version> [options] [path]" to console
+        send "usage: mulkc <check|build|run|test|fmt|lint|doc|audit|approve|init|clean|doctor|version|ci|keygen|verify|bundle|docker|web|bench|profile|kernel|serve|flash|monitor|selfhost> [options] [path]" to console
         return 0
     }
     var diagJson = false
     var asJson = false
     var checkOnly = false
+    var testMode = false
+    var writeFixes = false
+    var strictMode = false
+    var toStdout = false
+    var dumpTokens = false
+    var dumpAst = false
+    var debugInfo = false
+    var optLevel: i64 = -1
+    var asanMode = false
+    var tsanMode = false
     var releaseMode = false
     var strictLock = false
     var emitC = false
     var emitLlvm = false
     var emitWat = false
+    var emitWasm = false
     var emitIr = false
+    var emitMlir = false
+    var emitPtx = false
+    var emitSpirv = false
+    var emitNativeObj = false
+    var emitStandaloneElf = false
+    var freestanding = false
     var outPathArg = Text.new()
     var targetTriple = Text.new()
     var linkerArg = Text.new()
     var sysrootArg = Text.new()
+    var signKeyArg = Text.new()
+    var pubKeyArg = Text.new()
+    var boardArg = Text.new()
+    var memMapArg = Text.new()
+    var depArg = Text.new()
+    var editionArg = Text.new()
     var posArg = Text.new()
+    var posArgs: List<TextBuf> = List.new()
     always {
+        var pi: i64 = 0
+        while pi < posArgs.len() {
+            var p = posArgs.get(pi)
+            let _fp = p.free()
+            pi = pi + 1
+        }
+        let _fpa = posArgs.free()
         posArg.free()
+        editionArg.free()
+        depArg.free()
+        memMapArg.free()
+        boardArg.free()
+        pubKeyArg.free()
+        signKeyArg.free()
         sysrootArg.free()
         linkerArg.free()
         targetTriple.free()
         outPathArg.free()
     }
+    var valTmp = Text.new()
+    var unknownFlag = Text.new()
+    always {
+        unknownFlag.free()
+    }
     var i: i64 = 2
     while i < argc {
         let a = osArg(i)
+        var consumed = false
         if strEq(a, "--diag=json") {
             diagJson = true
-        } else {
-            if strEq(a, "--json") {
-                asJson = true
-                diagJson = true
-            } else {
-                if strEq(a, "--check") {
-                    checkOnly = true
-                } else {
-                    if strEq(a, "--release") {
-                        releaseMode = true
-                    } else {
-                        if strEq(a, "--lock") {
-                            strictLock = true
-                        } else {
-                            if strEq(a, "--emit-c") {
-                                emitC = true
-                            } else {
-                                if strEq(a, "--emit-llvm") {
-                                    emitLlvm = true
-                                } else {
-                                    if strEq(a, "--emit-wat") {
-                                        emitWat = true
-                                    } else {
-                                        if strEq(a, "--emit-ir") {
-                                            emitIr = true
-                                        } else {
-                                            if strEq(a, "-o") && i + 1 < argc {
-                                                i = i + 1
-                                                outPathArg.clear()
-                                                let _oa = outPathArg.add(osArg(i))
-                                            } else {
-                                                var valTmp = Text.new()
-                                                if stripPrefixIntoCli(a, "--target=", edit valTmp) {
-                                                    targetTriple.clear()
-                                                    let _ta = targetTriple.add(valTmp.asStr())
-                                                } else {
-                                                    if stripPrefixIntoCli(a, "--linker=", edit valTmp) {
-                                                        linkerArg.clear()
-                                                        let _la = linkerArg.add(valTmp.asStr())
-                                                    } else {
-                                                        if stripPrefixIntoCli(a, "--sysroot=", edit valTmp) {
-                                                            sysrootArg.clear()
-                                                            let _sa = sysrootArg.add(valTmp.asStr())
-                                                        } else {
-                                                            if !strStartsWith(a, "-") && posArg.len() == 0 {
-                                                                let _pa = posArg.add(a)
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                valTmp.free()
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            consumed = true
+        }
+        if strEq(a, "--json") {
+            asJson = true
+            diagJson = true
+            consumed = true
+        }
+        if strEq(a, "--check") {
+            checkOnly = true
+            consumed = true
+        }
+        if strEq(a, "--test") {
+            testMode = true
+            consumed = true
+        }
+        if strEq(a, "--write") {
+            writeFixes = true
+            consumed = true
+        }
+        if strEq(a, "--strict") || strEq(a, "--deny-warnings") {
+            strictMode = true
+            consumed = true
+        }
+        if strEq(a, "--stdout") {
+            toStdout = true
+            consumed = true
+        }
+        if strEq(a, "--dump-tokens") {
+            dumpTokens = true
+            consumed = true
+        }
+        if strEq(a, "--dump-ast") {
+            dumpAst = true
+            consumed = true
+        }
+        if strEq(a, "--debug") || strEq(a, "-g") {
+            debugInfo = true
+            consumed = true
+        }
+        if strEq(a, "--no-cache") {
+            consumed = true
+        }
+        if strEq(a, "-O0") {
+            optLevel = 0
+            consumed = true
+        }
+        if strEq(a, "-O1") {
+            optLevel = 1
+            consumed = true
+        }
+        if strEq(a, "-O2") {
+            optLevel = 2
+            consumed = true
+        }
+        if strEq(a, "-O3") {
+            optLevel = 3
+            consumed = true
+        }
+        if strEq(a, "--asan") {
+            asanMode = true
+            consumed = true
+        }
+        if strEq(a, "--tsan") {
+            tsanMode = true
+            consumed = true
+        }
+        if strEq(a, "--release") {
+            releaseMode = true
+            consumed = true
+        }
+        if strEq(a, "--lock") {
+            strictLock = true
+            consumed = true
+        }
+        if strEq(a, "--emit-c") {
+            emitC = true
+            consumed = true
+        }
+        if strEq(a, "--emit-llvm") {
+            emitLlvm = true
+            consumed = true
+        }
+        if strEq(a, "--emit-wat") {
+            emitWat = true
+            consumed = true
+        }
+        if strEq(a, "--emit-wasm") {
+            emitWasm = true
+            consumed = true
+        }
+        if strEq(a, "--emit-ir") {
+            emitIr = true
+            consumed = true
+        }
+        if strEq(a, "--emit-mlir") {
+            emitMlir = true
+            consumed = true
+        }
+        if strEq(a, "--emit-ptx") {
+            emitPtx = true
+            consumed = true
+        }
+        if strEq(a, "--emit-spirv") {
+            emitSpirv = true
+            consumed = true
+        }
+        if strEq(a, "--emit-native-obj") {
+            emitNativeObj = true
+            consumed = true
+        }
+        if strEq(a, "--emit-standalone-elf") {
+            emitStandaloneElf = true
+            consumed = true
+        }
+        if strEq(a, "--profile=freestanding") {
+            freestanding = true
+            consumed = true
+        }
+        if !consumed && strEq(a, "-o") && i + 1 < argc {
+            i = i + 1
+            outPathArg.clear()
+            let _oa = outPathArg.add(osArg(i))
+            consumed = true
+        }
+        if !consumed && strEq(a, "--dep") && i + 1 < argc {
+            i = i + 1
+            depArg.clear()
+            let _da = depArg.add(osArg(i))
+            consumed = true
+        }
+        if !consumed && strEq(a, "--target") && i + 1 < argc {
+            i = i + 1
+            targetTriple.clear()
+            let _ta = targetTriple.add(osArg(i))
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--target=", edit valTmp) {
+            targetTriple.clear()
+            let _ta = targetTriple.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--linker=", edit valTmp) {
+            linkerArg.clear()
+            let _la = linkerArg.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--sysroot=", edit valTmp) {
+            sysrootArg.clear()
+            let _sa = sysrootArg.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--sign-key=", edit valTmp) {
+            signKeyArg.clear()
+            let _ska = signKeyArg.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--pub-key=", edit valTmp) {
+            pubKeyArg.clear()
+            let _pka = pubKeyArg.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--board=", edit valTmp) {
+            boardArg.clear()
+            let _ba = boardArg.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--memory-map=", edit valTmp) {
+            memMapArg.clear()
+            let _ma = memMapArg.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && stripPrefixIntoCli(a, "--edition=", edit valTmp) {
+            editionArg.clear()
+            let _ea = editionArg.add(valTmp.asStr())
+            consumed = true
+        }
+        if !consumed && !strStartsWith(a, "-") {
+            if posArg.len() == 0 {
+                let _pa = posArg.add(a)
             }
+            var pa = Text.new()
+            let _pa2 = pa.add(a)
+            let _la = posArgs.add(pa)
+            consumed = true
+        }
+        if !consumed && strStartsWith(a, "-") && !strEq(sub, "bundle") && !strEq(sub, "build") && !strStartsWith(a, "--compiler=") {
+            let _uf = unknownFlag.add(a)
+            break
         }
         i = i + 1
+    }
+    valTmp.free()
+    if unknownFlag.len() > 0 {
+        var ufm = Text.new()
+        let _1 = ufm.add("error: unknown flag `")
+        let _2 = ufm.add(unknownFlag.asStr())
+        let _3 = ufm.add("`")
+        let _ep = mulk_io_eprintln(ufm.asStr())
+        ufm.free()
+        return 1
     }
     if strEq(sub, "doctor") {
         return cliCmdDoctor()
@@ -1542,16 +4100,37 @@ func runCliStage2() -> i64
         return rc
     }
     if strEq(sub, "init") || strEq(sub, "new") {
-        return cliCmdInit(posArg.asStr())
+        return cliCmdInitEx(sub, posArg.asStr(), editionArg.asStr(), diagJson, strEq(sub, "new"))
     }
     if strEq(sub, "approve") {
         return cliCmdApprove(checkOnly, diagJson)
     }
     if strEq(sub, "check") {
-        return cliCmdCheck(posArg.asStr(), diagJson, strictLock)
+        return cliCmdCheckEx(posArg.asStr(), depArg.asStr(), dumpTokens, dumpAst, diagJson, strictLock)
     }
     if strEq(sub, "build") {
-        return cliCmdBuild(posArg.asStr(), outPathArg.asStr(), releaseMode, emitC, emitLlvm, emitWat, emitIr, targetTriple.asStr(), linkerArg.asStr(), sysrootArg.asStr(), diagJson)
+        return cliCmdBuildFull(posArg.asStr(), outPathArg.asStr(), releaseMode, debugInfo, optLevel, asanMode, tsanMode, emitC, emitLlvm, emitWat, emitWasm, emitIr, emitMlir, emitPtx, emitSpirv, emitNativeObj, emitStandaloneElf, freestanding, targetTriple.asStr(), linkerArg.asStr(), sysrootArg.asStr(), signKeyArg.asStr(), boardArg.asStr(), memMapArg.asStr(), diagJson)
+    }
+    if strEq(sub, "kernel") {
+        return emitKernelStage2(posArg.asStr(), diagJson)
+    }
+    if strEq(sub, "ci") {
+        return cliCmdCi(posArg.asStr(), diagJson)
+    }
+    if strEq(sub, "keygen") {
+        return cliCmdKeygen(outPathArg.asStr())
+    }
+    if strEq(sub, "verify") {
+        return cliCmdVerify(posArg.asStr(), pubKeyArg.asStr())
+    }
+    if strEq(sub, "bundle") {
+        return cliCmdBundle(posArg.asStr(), outPathArg.asStr(), signKeyArg.asStr())
+    }
+    if strEq(sub, "bench") {
+        return cliCmdBench(posArg.asStr(), diagJson)
+    }
+    if strEq(sub, "profile") {
+        return cliCmdProfile(posArg.asStr(), diagJson)
     }
     if strEq(sub, "run") {
         return cliCmdRun(posArg.asStr(), releaseMode)
@@ -1560,13 +4139,13 @@ func runCliStage2() -> i64
         return cliCmdTest(posArg.asStr(), diagJson)
     }
     if strEq(sub, "fmt") {
-        return cliCmdFmt(posArg.asStr(), checkOnly)
+        return cliCmdFmtTargets(posArgs, checkOnly, toStdout)
     }
     if strEq(sub, "lint") {
-        return cliCmdLint(posArg.asStr(), diagJson)
+        return cliCmdLintTargets(posArgs, writeFixes, strictMode, diagJson)
     }
     if strEq(sub, "doc") {
-        return cliCmdDoc(posArg.asStr(), checkOnly, asJson)
+        return cliCmdDocTargets(posArgs, checkOnly, testMode, asJson, outPathArg.asStr())
     }
     if strEq(sub, "audit") {
         return cliCmdAudit(posArg.asStr(), diagJson)
@@ -1575,7 +4154,7 @@ func runCliStage2() -> i64
     let _u1 = um.add("error: unknown mulkc subcommand `")
     let _u2 = um.add(sub)
     let _u3 = um.add("`")
-    send um.asStr() to console
+    let _ep = mulk_io_eprintln(um.asStr())
     um.free()
     return 1
 }

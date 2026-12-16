@@ -78,6 +78,8 @@ record CGenCtx {
     curThrowsValC: TextBuf
     /// Enclosing function return canonical CType (empty if void/none).
     curReturnC: TextBuf
+    /// Current binding/target expected CType (e.g. from `let x: Ty = ...`) for generic enum constructor inference.
+    curExpectedC: TextBuf
     /// Last emitted `#line` directive line number in current callable.
     lastEmittedLine: i64
     /// True when emitting `#line` directives for main module callables.
@@ -134,7 +136,7 @@ func newCGenCtx(sourcePath: str) -> CGenCtx
     let l5: List<TextBuf> = List.new()
     let l6: List<TextBuf> = List.new()
     let l7: List<i64> = List.new()
-    return CGenCtx { out: Text.new(), preRecBuf: Text.new(), fnTyBuf: Text.new(), fnThunksBuf: Text.new(), threadThunksBuf: Text.new(), emittedDefs: s1, recordSet: s2, recNodes: m1, enumNodes: m2, genericEnumNodes: m3, payloadEnums: s3, enumNames: s4, varTypes: m4, varUnits: m5, funcRetTypes: m6, funcRetUnits: m7, cFnNames: m8, funcThrows: m9, funcParamEdit: m10, funcParamNames: m11, implMethodIdx: m12, activeTparams: s5, tparamSubst: m13, activeEditVars: s6, cleanupKinds: l1, cleanupBlocks: l2, frameStarts: l3, loopFrameDepths: l4, tmpCounter: 0, needsParallelPool: false, curThrowsStruct: Text.new(), curThrowsValC: Text.new(), curReturnC: Text.new(), lastEmittedLine: 0, emitLines: false, sourcePath: sp, monoKeys: s7, tensorShapes: s8, sealedVars: s9, vtUndoKeys: l5, vtUndoOldVals: l6, vtUndoHad: l7 }
+    return CGenCtx { out: Text.new(), preRecBuf: Text.new(), fnTyBuf: Text.new(), fnThunksBuf: Text.new(), threadThunksBuf: Text.new(), emittedDefs: s1, recordSet: s2, recNodes: m1, enumNodes: m2, genericEnumNodes: m3, payloadEnums: s3, enumNames: s4, varTypes: m4, varUnits: m5, funcRetTypes: m6, funcRetUnits: m7, cFnNames: m8, funcThrows: m9, funcParamEdit: m10, funcParamNames: m11, implMethodIdx: m12, activeTparams: s5, tparamSubst: m13, activeEditVars: s6, cleanupKinds: l1, cleanupBlocks: l2, frameStarts: l3, loopFrameDepths: l4, tmpCounter: 0, needsParallelPool: false, curThrowsStruct: Text.new(), curThrowsValC: Text.new(), curReturnC: Text.new(), curExpectedC: Text.new(), lastEmittedLine: 0, emitLines: false, sourcePath: sp, monoKeys: s7, tensorShapes: s8, sealedVars: s9, vtUndoKeys: l5, vtUndoOldVals: l6, vtUndoHad: l7 }
 }
 
 /// Releases all heap buffers held inside `g`.
@@ -204,6 +206,8 @@ func freeCGenCtx(edit g: CGenCtx) -> i64
     let _30 = b7.free()
     var b8 = g.curReturnC
     let _31 = b8.free()
+    var b8e = g.curExpectedC
+    let _31e = b8e.free()
     var b9 = g.sourcePath
     let _32 = b9.free()
     var s7 = g.monoKeys
@@ -416,6 +420,7 @@ func scanTypeNodeDeclsC(read st: SemaCtx, edit g: CGenCtx, tyNd: i64) -> i64
     if tyNd < 0 {
         return 0
     }
+    let _rg = registerTypeNodeF1C(st, edit g, tyNd)
     var cty = Text.new()
     let _c = cTypeFromSemaNode(st, tyNd, g.activeTparams, g.tparamSubst, g.recordSet, false, edit cty)
     let cs = cty.asStr()
@@ -688,6 +693,17 @@ func emitCEnumNode(read st: SemaCtx, edit g: CGenCtx, enumName: str, nd: i64) ->
                 var cty = Text.new()
                 var ctC = Text.new()
                 let _tc = cTypeFromSemaNode(st, st.snB.get(vf), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+                var efKey = Text.new()
+                let _ef1 = efKey.add("__ef::")
+                let _ef2 = efKey.add(enumName)
+                let _ef3 = efKey.add("::")
+                let _ef4 = efKey.add(vtb.asStr())
+                let _ef5 = efKey.add("::f")
+                let _ef6 = efKey.addInt(fi)
+                var frt = g.funcRetTypes
+                let _efs = frt.set(efKey.asStr(), cty.asStr())
+                g.funcRetTypes = frt
+                efKey.free()
                 let _ac = appendCTypeAsC(cty.asStr(), edit ctC)
                 let _f1 = g.out.add("            ")
                 let _f2 = g.out.add(ctC.asStr())
@@ -746,6 +762,17 @@ func emitCEnumNode(read st: SemaCtx, edit g: CGenCtx, enumName: str, nd: i64) ->
                 var cty = Text.new()
                 var ctC = Text.new()
                 let _tc = cTypeFromSemaNode(st, st.snB.get(vf), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
+                var efKey = Text.new()
+                let _ef1 = efKey.add("__ef::")
+                let _ef2 = efKey.add(enumName)
+                let _ef3 = efKey.add("::")
+                let _ef4 = efKey.add(vtb.asStr())
+                let _ef5 = efKey.add("::f")
+                let _ef6 = efKey.addInt(fi)
+                var frt = g.funcRetTypes
+                let _efs = frt.set(efKey.asStr(), cty.asStr())
+                g.funcRetTypes = frt
+                efKey.free()
                 let _ac = appendCTypeAsC(cty.asStr(), edit ctC)
                 let _p1 = g.out.add(ctC.asStr())
                 let _p2 = g.out.add(" f")
@@ -842,6 +869,14 @@ func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, bas
         let a0 = args.get(0)
         var tC = Text.new()
         let _ac = appendCTypeAsC(a0.asStr(), edit tC)
+        var efKeyO = Text.new()
+        let _eo1 = efKeyO.add("__ef::")
+        let _eo2 = efKeyO.add(mangled)
+        let _eo3 = efKeyO.add("::Some::f0")
+        var frtO = g.funcRetTypes
+        let _eos = frtO.set(efKeyO.asStr(), a0.asStr())
+        g.funcRetTypes = frtO
+        efKeyO.free()
         let _1 = g.fnTyBuf.add("typedef enum { ")
         let _2 = g.fnTyBuf.add(mangled)
         let _3 = g.fnTyBuf.add("_Tag_Some, ")
@@ -888,6 +923,22 @@ func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, bas
         var eC = Text.new()
         let _ac0 = appendCTypeAsC(a0.asStr(), edit tC)
         let _ac1 = appendCTypeAsC(a1.asStr(), edit eC)
+        var efKeyR1 = Text.new()
+        let _er1 = efKeyR1.add("__ef::")
+        let _er2 = efKeyR1.add(mangled)
+        let _er3 = efKeyR1.add("::Ok::f0")
+        var frtR1 = g.funcRetTypes
+        let _ers1 = frtR1.set(efKeyR1.asStr(), a0.asStr())
+        g.funcRetTypes = frtR1
+        efKeyR1.free()
+        var efKeyR2 = Text.new()
+        let _er4 = efKeyR2.add("__ef::")
+        let _er5 = efKeyR2.add(mangled)
+        let _er6 = efKeyR2.add("::Err::f0")
+        var frtR2 = g.funcRetTypes
+        let _ers2 = frtR2.set(efKeyR2.asStr(), a1.asStr())
+        g.funcRetTypes = frtR2
+        efKeyR2.free()
         let _1 = g.fnTyBuf.add("typedef enum { ")
         let _2 = g.fnTyBuf.add(mangled)
         let _3 = g.fnTyBuf.add("_Tag_Ok, ")
@@ -1057,9 +1108,13 @@ func emitRecordSchemaFuncsC(read st: SemaCtx, edit g: CGenCtx, recName: str, nd:
     memory: heap
     allow: []
 {
-    var allowUnknown = false
+    var allowUnknown = ((st.snB.get(nd) / 2) % 2) != 0
     let recAux = st.snD.get(nd)
+    var hasEnsure = false
     if recAux >= 0 {
+        if st.snA.get(recAux) >= 0 {
+            hasEnsure = true
+        }
         var ann = st.snB.get(recAux)
         while ann >= 0 {
             var atb = Text.new()
@@ -1071,12 +1126,26 @@ func emitRecordSchemaFuncsC(read st: SemaCtx, edit g: CGenCtx, recName: str, nd:
             ann = st.snNext.get(ann)
         }
     }
+    if hasEnsure {
+        let _ef1 = g.out.add("MULK_UNUSED static inline bool mulk_schema_ensure_")
+        let _ef2 = g.out.add(recName)
+        let _ef3 = g.out.add("(const ")
+        let _ef4 = g.out.add(recName)
+        let _ef5 = g.out.addLine("* _r);")
+    }
     let _h1 = g.out.add("MULK_UNUSED static inline bool mulk_schema_validate_src_")
     let _h2 = g.out.add(recName)
     let _h3 = g.out.add("(int mode, const char* src, ")
     let _h4 = g.out.add(recName)
     let _h5 = g.out.addLine("* out_rec, size_t max_bytes, size_t max_depth) {")
-    let _h6 = g.out.addLine("    (void)out_rec;\n    mulk_schema_clear_err();")
+    if hasEnsure {
+        let _h5a = g.out.add("    ")
+        let _h5b = g.out.add(recName)
+        let _h5c = g.out.addLine(" _inv_buf = {0};\n    if (!out_rec) out_rec = &_inv_buf;")
+    } else {
+        let _h5a = g.out.addLine("    (void)out_rec;")
+    }
+    let _h6 = g.out.addLine("    mulk_schema_clear_err();")
     let _h7 = g.out.addLine("    if (mode == 0 && !mulk_schema_scan_bounds(src, max_bytes, max_depth)) return false;")
     // Count fields for allowUnknown guard
     var fieldCnt: i64 = 0
@@ -1337,6 +1406,11 @@ func emitRecordSchemaFuncsC(read st: SemaCtx, edit g: CGenCtx, recName: str, nd:
         cty.free()
         ctyC.free()
         fl = st.snNext.get(fl)
+    }
+    if hasEnsure {
+        let _en1 = g.out.add("    if (!mulk_schema_ensure_")
+        let _en2 = g.out.add(recName)
+        let _en3 = g.out.addLine("(out_rec)) return false;")
     }
     let _endF = g.out.addLine("    return true;\n}\n")
     // Emit validate / check / parse / tryParse wrappers
@@ -1811,10 +1885,36 @@ func emitCRecordNode(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -
     memory: heap
     allow: []
 {
+    var alignBytes = Text.new()
+    let recAuxA = st.snD.get(nd)
+    if recAuxA >= 0 {
+        var annA = st.snB.get(recAuxA)
+        while annA >= 0 {
+            var atb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(annA), edit atb)
+            let as = atb.asStr()
+            if strStartsWith(as, "@aligned(") {
+                let abs = Bytes.new()
+                abs.addStr(as)
+                var ak: i64 = 9
+                while ak < abs.len() {
+                    let ch = abs.get(ak)
+                    if ch >= 48 && ch <= 57 {
+                        let _ab = alignBytes.addByte(ch)
+                    }
+                    ak = ak + 1
+                }
+                abs.free()
+            }
+            atb.free()
+            annA = st.snNext.get(annA)
+        }
+    }
     let _s1 = g.out.add("typedef struct ")
     let _s2 = g.out.add(recName)
     let _s3 = g.out.addLine(" {")
     var fl = st.snC.get(nd)
+    var firstField = true
     while fl >= 0 {
         var ftb = Text.new()
         let _fa = appendSidSema(st, st.snA.get(fl), edit ftb)
@@ -1823,6 +1923,12 @@ func emitCRecordNode(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -
         let _ct = cTypeFromSemaNode(st, st.snB.get(fl), g.activeTparams, g.tparamSubst, g.recordSet, true, edit cty)
         let _cc = appendCTypeAsC(cty.asStr(), edit ctyC)
         let _f1 = g.out.add("    ")
+        if firstField && alignBytes.len() > 0 {
+            let _al1 = g.out.add("_Alignas(")
+            let _al2 = g.out.add(alignBytes.asStr())
+            let _al3 = g.out.add(") ")
+        }
+        firstField = false
         let _f2 = g.out.add(ctyC.asStr())
         let _f3 = g.out.add(" ")
         let _f4 = appendCSafeField(ftb.asStr(), edit g.out)
@@ -1832,6 +1938,7 @@ func emitCRecordNode(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -
         ctyC.free()
         fl = st.snNext.get(fl)
     }
+    alignBytes.free()
     let _s4 = g.out.add("} ")
     let _s5 = g.out.add(recName)
     let _s6 = g.out.addLine(";\n")
@@ -1852,7 +1959,7 @@ func emitCRecordNode(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -
     let _u8 = g.out.add(recName)
     let _u9 = g.out.addLine(" fb) { return o.has_value ? o.value : fb; }\n")
     let _sc = emitRecordSchemaFuncsC(st, edit g, recName, nd)
-    if st.snB.get(nd) == 1 {
+    if (st.snB.get(nd) % 2) != 0 {
         let _db = emitRecordDbFuncsC(st, edit g, recName, nd)
     }
     return 0

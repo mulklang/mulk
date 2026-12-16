@@ -480,3 +480,20 @@ func webReqBody() -> str
 {
     return mulk_web_req_body()
 }
+
+/// Reads an HTTP request header `name` (case-insensitive) inside an active `mulk.web` route handler.
+func webReqHeader(name: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_req_header(name)
+}
+
+/// Sets the per-request HTTP response status code (`100..599`) for the current `mulk.web` handler thread.
+func webSetRespStatus(status: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    mulk_web_set_resp_status(status)
+    return status
+}

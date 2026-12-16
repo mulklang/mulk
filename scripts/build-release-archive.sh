@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-0.1.0-alpha-4}"
+VERSION="${1:-0.1.0-alpha.5}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
@@ -31,6 +31,7 @@ cp "$ROOT_DIR/stage0/target/release/mulk-lsp" "$STAGE_DIR/bin/mulk-lsp"
 chmod 755 "$STAGE_DIR/bin/mulk" "$STAGE_DIR/bin/mulk-lsp"
 
 cp -R "$ROOT_DIR/std" "$STAGE_DIR/share/mulk/std"
+cp -R "$ROOT_DIR/compiler" "$STAGE_DIR/share/mulk/compiler"
 cp "$ROOT_DIR/LICENSE-APACHE" "$STAGE_DIR/LICENSE-APACHE"
 cp "$ROOT_DIR/LICENSE-MIT" "$STAGE_DIR/LICENSE-MIT"
 cp "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"

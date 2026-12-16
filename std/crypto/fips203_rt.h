@@ -897,13 +897,11 @@ MULK_PQ3_UNUSED static inline void mulk_mlkem768_tls_wipe(void) {
 }
 
 MULK_PQ3_UNUSED static inline bool mulk_pq_bytes_ct_eq(MulkBytes a, MulkBytes b) {
-    if (a.len < 0 || b.len < 0) return false;
+    if (a.len <= 0 || b.len <= 0 || !a.data || !b.data) return false;
     uint8_t diff = (a.len == b.len) ? 0u : 1u;
     int64_t n = (a.len < b.len) ? a.len : b.len;
     for (int64_t i = 0; i < n; ++i) {
-        uint8_t ab = a.data ? a.data[i] : 0u;
-        uint8_t bb = b.data ? b.data[i] : 0u;
-        diff |= (uint8_t)(ab ^ bb);
+        diff |= (uint8_t)(a.data[i] ^ b.data[i]);
     }
     return diff == 0u;
 }

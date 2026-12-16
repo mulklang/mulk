@@ -1,0 +1,1371 @@
+//! `compiler.cli_extra` — Release provenance, CycloneDX SBOM, Ed25519 signing/verification, and extended Stage-2 CLI handlers.
+module compiler.cli_extra
+
+import compiler.sema.{SemaCtx, newSemaCtx, freeSemaCtx, loadProgramSema, checkCapabilitiesSema, appendSidSema, pushErrorSema}
+import compiler.sema_flow.{checkSecretTaintSema, checkOwnershipSema}
+import compiler.sema_types.{checkTypesContractsSema, checkUnitsAndTensorsSema}
+import compiler.sema_rt_db.{checkRealtimeSema, checkDbSema}
+import compiler.loader.{readSourceUnbounded, joinPathStage2}
+import std.core.str.{strLen, strEq, strStartsWith, strContains}
+import std.crypto.{sha256Hex}
+import std.fs.file.{fileExists, isDir, fsMkdirAll, writeFileStr}
+import std.os.os.{osArgsCount, osArg}
+import c "std/core/io_rt.h"
+import c "std/crypto/ed25519_rt.h"
+import hal.{console, fs, env, ffi}
+
+/// Escapes `s` for double-quoted JSON string output into `out`.
+func appendJsonEscCli(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        if ch == 34 {
+            let _a = out.add("\\\"")
+        } else {
+            if ch == 92 {
+                let _a = out.add("\\\\")
+            } else {
+                if ch == 10 {
+                    let _a = out.add("\\n")
+                } else {
+                    let _a = out.addByte(ch)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/// Extracts string value for JSON `"key": "value"` in `src` into `outVal`; returns `true` when found.
+func extractJsonFieldCli(src: str, key: str, edit outVal: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    outVal.clear()
+    let bs = Bytes.new()
+    let kb = Bytes.new()
+    always {
+        kb.free()
+        bs.free()
+    }
+    bs.addStr(src)
+    kb.addStr(key)
+    var i: i64 = 0
+    var found = false
+    while i + kb.len() + 3 < bs.len() && !found {
+        if bs.get(i) == 34 {
+            var ok = true
+            var j: i64 = 0
+            while j < kb.len() {
+                if bs.get(i + 1 + j) != kb.get(j) {
+                    ok = false
+                    break
+                }
+                j = j + 1
+            }
+            if ok && bs.get(i + 1 + kb.len()) == 34 {
+                var p = i + 2 + kb.len()
+                while p < bs.len() && (bs.get(p) == 32 || bs.get(p) == 9 || bs.get(p) == 10 || bs.get(p) == 13) {
+                    p = p + 1
+                }
+                if p < bs.len() && bs.get(p) == 58 {
+                    p = p + 1
+                    while p < bs.len() && (bs.get(p) == 32 || bs.get(p) == 9 || bs.get(p) == 10 || bs.get(p) == 13) {
+                        p = p + 1
+                    }
+                    if p < bs.len() && bs.get(p) == 34 {
+                        p = p + 1
+                        while p < bs.len() && bs.get(p) != 34 {
+                            let _ab = outVal.addByte(bs.get(p))
+                            p = p + 1
+                        }
+                        if p < bs.len() && bs.get(p) == 34 {
+                            found = true
+                        } else {
+                            outVal.clear()
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return found
+}
+
+/// Extracts base filename stem from `path` (without directory or `.mlk` suffix) into `outStem`.
+func extractFileStemCli(path: str, edit outStem: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    outStem.clear()
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(path)
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < bs.len() {
+        if bs.get(i) == 47 || bs.get(i) == 92 {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var stop = bs.len()
+    if stop - start > 4 && bs.get(stop - 4) == 46 && bs.get(stop - 3) == 109 && bs.get(stop - 2) == 108 && bs.get(stop - 1) == 107 {
+        stop = stop - 4
+    }
+    var k = start
+    while k < stop {
+        let _a = outStem.addByte(bs.get(k))
+        k = k + 1
+    }
+    if outStem.len() == 0 {
+        let _d = outStem.add("mulk_app")
+    }
+    return 0
+}
+
+/// Emits CycloneDX SBOM (`.cdx.json`), capability audit (`.audit.json`), and `mulk-provenance-v1` (`.provenance.json`) sidecars.
+func emitReleaseSidecarsCli(read st: SemaCtx, entryPath: str, binPath: str, signKeyPath: str) -> i64
+    memory: heap
+    allow: [console, fs, ffi]
+{
+    var stem = Text.new()
+    var sbomPath = Text.new()
+    var auditPath = Text.new()
+    var provPath = Text.new()
+    var sbomJson = Text.new()
+    var auditJson = Text.new()
+    var provJson = Text.new()
+    var bundleIn = Text.new()
+    always {
+        bundleIn.free()
+        provJson.free()
+        auditJson.free()
+        sbomJson.free()
+        provPath.free()
+        auditPath.free()
+        sbomPath.free()
+        stem.free()
+    }
+    let _st = extractFileStemCli(entryPath, edit stem)
+    let _s1 = sbomPath.add(binPath)
+    let _s2 = sbomPath.add(".cdx.json")
+    let _a1 = auditPath.add(binPath)
+    let _a2 = auditPath.add(".audit.json")
+    let _p1 = provPath.add(binPath)
+    let _p2 = provPath.add(".provenance.json")
+    let binHash = mulk_sha256_file_hex(binPath)
+    if strLen(binHash) == 0 {
+        let _ep = mulk_io_eprintln("error[E0504]: failed computing SHA-256 of release binary")
+        return 1
+    }
+    var modName = Text.new()
+    if st.modNameSid.len() > 0 {
+        let _mn = appendSidSema(st, st.modNameSid.get(0), edit modName)
+    } else {
+        let _mn = modName.add(stem.asStr())
+    }
+    var mbPath = Text.new()
+    var mbJson = Text.new()
+    let _mb1 = mbPath.add(binPath)
+    let _mb2 = mbPath.add(".multi-bom.json")
+    let _c1 = sbomJson.add("{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{\"component\":{\"type\":\"application\",\"name\":\"")
+    let _c2 = appendJsonEscCli(stem.asStr(), edit sbomJson)
+    let _c3 = sbomJson.add("\",\"version\":\"0.1.0\",\"properties\":[{\"name\":\"mulk:module\",\"value\":\"")
+    let _c4m = appendJsonEscCli(modName.asStr(), edit sbomJson)
+    let _c4p = sbomJson.add("\"},{\"name\":\"mulk:heapPolicy\",\"value\":\"noHeap\"}],\"hashes\":[{\"alg\":\"SHA-256\",\"content\":\"")
+    let _c4 = sbomJson.add(binHash)
+    let _c5 = sbomJson.add("\"}]}},\"components\":[]}\n")
+    let _ws = writeFileStr(sbomPath.asStr(), sbomJson.asStr())
+    let _m1 = mbJson.add("{\"bomFormat\":\"CycloneDX\",\"specVersion\": \"1.6\",\"version\":1,\"metadata\":{\"component\":{\"type\":\"application\",\"name\":\"")
+    let _m2 = appendJsonEscCli(stem.asStr(), edit mbJson)
+    let _m3 = mbJson.add("\",\"version\":\"0.1.0-alpha.5\"}},\"sbom\":{\"module\":\"")
+    let _m4 = appendJsonEscCli(modName.asStr(), edit mbJson)
+    let _m5 = mbJson.add("\",\"heapPolicy\":\"noHeap\"},\"cbom\":{\"binary_sha256\":\"")
+    let _m6 = mbJson.add(binHash)
+    let _m7 = mbJson.add("\"},\"mlbom\":{\"tensors\":[]},\"hbom\":{\"peripherals\":[]}}\n")
+    let _wmb = writeFileStr(mbPath.asStr(), mbJson.asStr())
+    mbJson.free()
+    mbPath.free()
+    modName.free()
+    let _u1 = auditJson.add("{\"tool\":\"mulkc\",\"command\":\"audit\",\"schema\":\"mulk.audit.v1\",\"entry\":\"")
+    let _u2 = appendJsonEscCli(entryPath, edit auditJson)
+    let _u3 = auditJson.add("\",\"ok\":true,\"binary_sha256\":\"")
+    let _u4 = auditJson.add(binHash)
+    let _u5 = auditJson.add("\",\"modules\":")
+    let _u6 = auditJson.addInt(st.modNameSid.len())
+    let _u7 = auditJson.add(",\"items\":")
+    let _u8 = auditJson.addInt(st.fnKind.len() + st.declNodes.len())
+    let _u9 = auditJson.add(",\"ffi_imports\":")
+    let _u10 = auditJson.addInt(st.impCHdrSid.len())
+    let _u11 = auditJson.add("}\n")
+    let _wa = writeFileStr(auditPath.asStr(), auditJson.asStr())
+    let sbomHash = sha256Hex(sbomJson.asStr())
+    let auditHash = sha256Hex(auditJson.asStr())
+    let _bi1 = bundleIn.add(binHash)
+    let _bi2 = bundleIn.add(":")
+    let _bi3 = bundleIn.add(sbomHash)
+    let _bi4 = bundleIn.add(":")
+    let _bi5 = bundleIn.add(auditHash)
+    let bundleDigest = sha256Hex(bundleIn.asStr())
+    if strLen(signKeyPath) > 0 {
+        let pkHex = mulk_ed25519_pub_from_keyfile(signKeyPath)
+        let sigHex = mulk_ed25519_sign_msg(signKeyPath, bundleDigest)
+        if strLen(pkHex) != 64 || strLen(sigHex) != 128 {
+            let _ep = mulk_io_eprintln("error[E0504]: failed reading/signing with Ed25519 signing key")
+            return 1
+        }
+        let _j1 = provJson.add("{\n  \"format\": \"mulk-provenance-v1\",\n  \"algorithm\": \"sha256+ed25519\",\n  \"binary_sha256\": \"")
+        let _j2 = provJson.add(binHash)
+        let _j3 = provJson.add("\",\n  \"sbom_sha256\": \"")
+        let _j4 = provJson.add(sbomHash)
+        let _j5 = provJson.add("\",\n  \"audit_sha256\": \"")
+        let _j6 = provJson.add(auditHash)
+        let _j7 = provJson.add("\",\n  \"bundle_sha256\": \"")
+        let _j8 = provJson.add(bundleDigest)
+        let _j9 = provJson.add("\",\n  \"ed25519_pubkey\": \"")
+        let _j10 = provJson.add(pkHex)
+        let _j11 = provJson.add("\",\n  \"ed25519_sig\": \"")
+        let _j12 = provJson.add(sigHex)
+        let _j13 = provJson.add("\"\n}\n")
+    } else {
+        let _j1 = provJson.add("{\n  \"format\": \"mulk-provenance-v1\",\n  \"algorithm\": \"sha256\",\n  \"binary_sha256\": \"")
+        let _j2 = provJson.add(binHash)
+        let _j3 = provJson.add("\",\n  \"sbom_sha256\": \"")
+        let _j4 = provJson.add(sbomHash)
+        let _j5 = provJson.add("\",\n  \"audit_sha256\": \"")
+        let _j6 = provJson.add(auditHash)
+        let _j7 = provJson.add("\",\n  \"bundle_sha256\": \"")
+        let _j8 = provJson.add(bundleDigest)
+        let _j9 = provJson.add("\"\n}\n")
+    }
+    let _wp = writeFileStr(provPath.asStr(), provJson.asStr())
+    return 0
+}
+
+/// Generates an Ed25519 release signing keypair (`<prefix>.key` / `<prefix>.pub`) in pure Mulk/C17 (`mulk keygen`).
+func cliCmdKeygen(prefixArg: str) -> i64
+    memory: heap
+    allow: [console, fs, ffi]
+{
+    var pfx = prefixArg
+    if strLen(pfx) == 0 {
+        pfx = "mulk_release"
+    }
+    let rc = mulk_ed25519_keygen_files(pfx)
+    if rc != 0 {
+        send "error: failed generating Ed25519 keypair" to console
+        return 1
+    }
+    var msg = Text.new()
+    let _1 = msg.add("generated Ed25519 keypair: `")
+    let _2 = msg.add(pfx)
+    let _3 = msg.add(".key` / `")
+    let _4 = msg.add(pfx)
+    let _5 = msg.add(".pub`")
+    send msg.asStr() to console
+    msg.free()
+    return 0
+}
+
+/// Verifies release binary SHA-256, CycloneDX SBOM, audit sidecar, and optional Ed25519 signature (`mulk verify`).
+func cliCmdVerify(binPath: str, pubKeyPath: str) -> i64
+    memory: heap
+    allow: [console, fs, ffi]
+{
+    if strLen(binPath) == 0 {
+        let _ep = mulk_io_eprintln("error: missing `<binary>` argument for `mulk verify`")
+        return 1
+    }
+    var sbomPath = Text.new()
+    var auditPath = Text.new()
+    var provPath = Text.new()
+    var provSrc = Text.new()
+    var pBin = Text.new()
+    var pSbom = Text.new()
+    var pAudit = Text.new()
+    var pBundle = Text.new()
+    var pkHex = Text.new()
+    var sigHex = Text.new()
+    var bundleIn = Text.new()
+    var expPkRaw = Text.new()
+    always {
+        expPkRaw.free()
+        bundleIn.free()
+        sigHex.free()
+        pkHex.free()
+        pBundle.free()
+        pAudit.free()
+        pSbom.free()
+        pBin.free()
+        provSrc.free()
+        provPath.free()
+        auditPath.free()
+        sbomPath.free()
+    }
+    let _s1 = sbomPath.add(binPath)
+    let _s2 = sbomPath.add(".cdx.json")
+    let _a1 = auditPath.add(binPath)
+    let _a2 = auditPath.add(".audit.json")
+    let _p1 = provPath.add(binPath)
+    let _p2 = provPath.add(".provenance.json")
+    if !fileExists(binPath) || !fileExists(sbomPath.asStr()) || !fileExists(auditPath.asStr()) || !fileExists(provPath.asStr()) {
+        let _ep = mulk_io_eprintln("error: missing binary or `.cdx.json`/`.audit.json`/`.provenance.json` sidecar")
+        return 1
+    }
+    let binHash = mulk_sha256_file_hex(binPath)
+    let sbomHash = mulk_sha256_file_hex(sbomPath.asStr())
+    let auditHash = mulk_sha256_file_hex(auditPath.asStr())
+    let _bi1 = bundleIn.add(binHash)
+    let _bi2 = bundleIn.add(":")
+    let _bi3 = bundleIn.add(sbomHash)
+    let _bi4 = bundleIn.add(":")
+    let _bi5 = bundleIn.add(auditHash)
+    let bundleDigest = sha256Hex(bundleIn.asStr())
+    var provTmp = readSourceUnbounded(provPath.asStr())
+    let _pt = provSrc.add(provTmp.asStr())
+    provTmp.free()
+    if !extractJsonFieldCli(provSrc.asStr(), "binary_sha256", edit pBin) || !extractJsonFieldCli(provSrc.asStr(), "sbom_sha256", edit pSbom) || !extractJsonFieldCli(provSrc.asStr(), "audit_sha256", edit pAudit) || !extractJsonFieldCli(provSrc.asStr(), "bundle_sha256", edit pBundle) {
+        let _ep = mulk_io_eprintln("error[E0504]: missing provenance SHA-256 fields")
+        return 1
+    }
+    if !strEq(pBin.asStr(), binHash) || !strEq(pSbom.asStr(), sbomHash) || !strEq(pAudit.asStr(), auditHash) || !strEq(pBundle.asStr(), bundleDigest) {
+        let _ep = mulk_io_eprintln("error[E0504]: release provenance SHA-256 mismatch (binary, SBOM, or audit modified)")
+        return 1
+    }
+    let hasPk = extractJsonFieldCli(provSrc.asStr(), "ed25519_pubkey", edit pkHex)
+    let hasSig = extractJsonFieldCli(provSrc.asStr(), "ed25519_sig", edit sigHex)
+    if hasPk && hasSig {
+        if strLen(pubKeyPath) > 0 {
+            let _ek = appendTrimmedFileCli(pubKeyPath, edit expPkRaw)
+            if !strEq(expPkRaw.asStr(), pkHex.asStr()) {
+                let _ep = mulk_io_eprintln("error[E0504]: Ed25519 signer public key does not match `--pub-key`")
+                return 1
+            }
+        }
+        if !mulk_ed25519_verify_hex(pkHex.asStr(), bundleDigest, sigHex.asStr()) {
+            let _ep = mulk_io_eprintln("error[E0504]: Ed25519 release signature verification failed")
+            return 1
+        }
+    } else {
+        if strLen(pubKeyPath) > 0 {
+            let _ep = mulk_io_eprintln("error[E0504]: `--pub-key` provided, but provenance is unsigned")
+            return 1
+        }
+    }
+    var okMsg = Text.new()
+    let _o1 = okMsg.add("ok: verified `")
+    let _o2 = okMsg.add(binPath)
+    let _o3 = okMsg.add("` (binary + CycloneDX SBOM + audit SHA-256")
+    if hasSig {
+        let _o4 = okMsg.add(" + Ed25519 signature")
+    }
+    let _o5 = okMsg.add(" match)")
+    send okMsg.asStr() to console
+    okMsg.free()
+    return 0
+}
+
+/// Trims ASCII whitespace/newlines from `path` content into `out` cleanly.
+func appendTrimmedFileCli(path: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: [fs]
+{
+    var raw = readSourceUnbounded(path)
+    let bs = Bytes.new()
+    bs.addStr(raw.asStr())
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        if ch != 32 && ch != 10 && ch != 13 && ch != 9 {
+            let _a = out.addByte(ch)
+        }
+        i = i + 1
+    }
+    bs.free()
+    raw.free()
+    return 0
+}
+
+/// Strips prefix `pfx` from `s` into `out`; returns `true` when matched.
+func stripPrefixIntoCli(s: str, pfx: str, edit out: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    if !strStartsWith(s, pfx) {
+        return false
+    }
+    let _cl = out.clear()
+    let bs = Bytes.new()
+    let pb = Bytes.new()
+    always {
+        bs.free()
+        pb.free()
+    }
+    bs.addStr(s)
+    pb.addStr(pfx)
+    var i = pb.len()
+    while i < bs.len() {
+        let _a = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    return true
+}
+
+/// Runs full 8-pass `SemaCtx` verification over `entryPath`, writing errors to `st`.
+func runFullSemaPassesOnCtxCli(entryPath: str, edit st: SemaCtx) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    let _lm = loadProgramSema(entryPath, edit st)
+    let _p1 = checkCapabilitiesSema(edit st)
+    let _p2 = checkSecretTaintSema(edit st)
+    let _p3 = checkOwnershipSema(edit st)
+    let _p4 = checkTypesContractsSema(edit st)
+    let _p5 = checkUnitsAndTensorsSema(edit st)
+    let _p7 = checkRealtimeSema(edit st)
+    let _p8 = checkDbSema(edit st)
+    return st.errCount
+}
+
+/// Formats `st.diagsOut` lines (`code:file:line:col:msg`) into `error[code]: msg (file:line:col)` lines.
+func formatDiagsHumanCli(read st: SemaCtx, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(st.diagsOut.asStr())
+    var pos: i64 = 0
+    while pos < bs.len() {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        let le = pos
+        pos = pos + 1
+        if le > ls {
+            var c1: i64 = -1
+            var c2: i64 = -1
+            var c3: i64 = -1
+            var c4: i64 = -1
+            var p = ls
+            while p < le {
+                if bs.get(p) == 58 {
+                    if c1 < 0 {
+                        c1 = p
+                    } else {
+                        if c2 < 0 {
+                            c2 = p
+                        } else {
+                            if c3 < 0 {
+                                c3 = p
+                            } else {
+                                if c4 < 0 {
+                                    c4 = p
+                                }
+                            }
+                        }
+                    }
+                }
+                p = p + 1
+            }
+            if c1 > ls && c4 > c3 {
+                let _1 = out.add("error[")
+                var k = ls
+                while k < c1 {
+                    let _b = out.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _2 = out.add("]: ")
+                k = c4 + 1
+                while k < le {
+                    let _b = out.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _3 = out.add(" (")
+                k = c1 + 1
+                while k < c4 {
+                    let _b = out.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _4 = out.addLine(")")
+            } else {
+                var k = ls
+                while k < le {
+                    let _b = out.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _nl = out.addByte(10)
+            }
+        }
+    }
+    return 0
+}
+
+/// Renders structured JSON diagnostics matching Stage-0 `format_diagnostics_json` schema (`--diag=json`).
+func formatDiagsJsonCli(read st: SemaCtx, entryPath: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let ok = st.errCount == 0
+    let _1 = out.add("{\n  \"tool\": \"mulk\",\n  \"version\": \"0.1.0-alpha.5\",\n  \"ok\":")
+    if ok {
+        let _t = out.add("true")
+    } else {
+        let _f = out.add(" false")
+    }
+    let _2 = out.add(",\n  \"file\": \"")
+    let _3 = appendJsonEscCli(entryPath, edit out)
+    let _4 = out.add("\",\n  \"diagnostics\": [")
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(st.diagsOut.asStr())
+    var pos: i64 = 0
+    var dCount: i64 = 0
+    while pos < bs.len() {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        let le = pos
+        pos = pos + 1
+        if le > ls {
+            var c1: i64 = -1
+            var c2: i64 = -1
+            var c3: i64 = -1
+            var c4: i64 = -1
+            var p = ls
+            while p < le {
+                if bs.get(p) == 58 {
+                    if c1 < 0 {
+                        c1 = p
+                    } else {
+                        if c2 < 0 {
+                            c2 = p
+                        } else {
+                            if c3 < 0 {
+                                c3 = p
+                            } else {
+                                if c4 < 0 {
+                                    c4 = p
+                                }
+                            }
+                        }
+                    }
+                }
+                p = p + 1
+            }
+            if dCount > 0 {
+                let _cm = out.add(",")
+            }
+            dCount = dCount + 1
+            var codeTb = Text.new()
+            var fileTb = Text.new()
+            var lnTb = Text.new()
+            var clTb = Text.new()
+            var msgTb = Text.new()
+            if c1 > ls && c4 > c3 {
+                var k = ls
+                while k < c1 {
+                    let _b = codeTb.addByte(bs.get(k))
+                    k = k + 1
+                }
+                k = c1 + 1
+                while k < c2 {
+                    let _b = fileTb.addByte(bs.get(k))
+                    k = k + 1
+                }
+                k = c2 + 1
+                while k < c3 {
+                    let _b = lnTb.addByte(bs.get(k))
+                    k = k + 1
+                }
+                k = c3 + 1
+                while k < c4 {
+                    let _b = clTb.addByte(bs.get(k))
+                    k = k + 1
+                }
+                k = c4 + 1
+                while k < le {
+                    let _b = msgTb.addByte(bs.get(k))
+                    k = k + 1
+                }
+            } else {
+                let _cd = codeTb.add("E0000")
+                let _fl = fileTb.add(entryPath)
+                let _ln = lnTb.add("1")
+                let _cl = clTb.add("1")
+                var k = ls
+                while k < le {
+                    let _b = msgTb.addByte(bs.get(k))
+                    k = k + 1
+                }
+            }
+            if fileTb.len() == 0 {
+                let _fl = fileTb.add(entryPath)
+            }
+            if lnTb.len() == 0 {
+                let _ln = lnTb.add("1")
+            }
+            if clTb.len() == 0 {
+                let _cl = clTb.add("1")
+            }
+            let _d1 = out.add("\n    {\"code\":\"")
+            let _d2 = appendJsonEscCli(codeTb.asStr(), edit out)
+            let _d3 = out.add("\",\"severity\":\"error\",\"message\":\"")
+            let _d4 = appendJsonEscCli(msgTb.asStr(), edit out)
+            let _d5 = out.add("\",\"file\":\"")
+            let _d6 = appendJsonEscCli(fileTb.asStr(), edit out)
+            let _d7 = out.add("\",\"line\":")
+            let _d8 = out.add(lnTb.asStr())
+            let _d9 = out.add(",\"col\":")
+            let _d10 = out.add(clTb.asStr())
+            let _d11 = out.add("}")
+            codeTb.free()
+            fileTb.free()
+            lnTb.free()
+            clTb.free()
+            msgTb.free()
+        }
+    }
+    let _end = out.addLine("]\n}")
+    return 0
+}
+
+/// Checks `Mulk.toml` `[dependencies]` policy for `depKey` (`mulk check --dep <key>`), pushing `[E0502]` on capability violation.
+func checkDepPolicyCli(depKey: str, edit st: SemaCtx) -> i64
+    memory: heap
+    allow: [fs, ffi]
+{
+    if strLen(depKey) == 0 {
+        return 0
+    }
+    if !fileExists("Mulk.toml") {
+        let _e = mulk_io_eprintln("error: `Mulk.toml` not found for `--dep` check")
+        return 1
+    }
+    var mfSrc = readSourceUnbounded("Mulk.toml")
+    let bs = Bytes.new()
+    let kb = Bytes.new()
+    always {
+        kb.free()
+        bs.free()
+        mfSrc.free()
+    }
+    bs.addStr(mfSrc.asStr())
+    kb.addStr(depKey)
+    var pos: i64 = 0
+    var inDeps = false
+    var foundDep = false
+    var allowLine = Text.new()
+    while pos < bs.len() {
+        let ls = pos
+        while pos < bs.len() && bs.get(pos) != 10 {
+            pos = pos + 1
+        }
+        let le = pos
+        pos = pos + 1
+        var lo = ls
+        while lo < le && (bs.get(lo) == 32 || bs.get(lo) == 9) {
+            lo = lo + 1
+        }
+        if lo < le && bs.get(lo) == 91 {
+            var hdr = Text.new()
+            var k = lo
+            while k < le && bs.get(k) != 93 {
+                let _a = hdr.addByte(bs.get(k))
+                k = k + 1
+            }
+            inDeps = strEq(hdr.asStr(), "[dependencies")
+            hdr.free()
+        } else {
+            if inDeps && lo + kb.len() < le {
+                var m = true
+                var j: i64 = 0
+                while j < kb.len() {
+                    if bs.get(lo + j) != kb.get(j) {
+                        m = false
+                        break
+                    }
+                    j = j + 1
+                }
+                if m && (bs.get(lo + kb.len()) == 32 || bs.get(lo + kb.len()) == 61) {
+                    foundDep = true
+                    var k = lo
+                    while k < le {
+                        let _a = allowLine.addByte(bs.get(k))
+                        k = k + 1
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if !foundDep {
+        var em = Text.new()
+        let _1 = em.add("error: dependency `")
+        let _2 = em.add(depKey)
+        let _3 = em.add("` not declared in `Mulk.toml`")
+        let _e = mulk_io_eprintln(em.asStr())
+        em.free()
+    } else {
+        var fi: i64 = 0
+        while fi < st.fnKind.len() {
+            let mIdx = st.fnMod.get(fi)
+            if st.modIsStd.get(mIdx) == 0 {
+                var ac = st.fnAllowHead.get(fi)
+                while ac >= 0 {
+                    var capTb = Text.new()
+                    let _ca = appendSidSema(st, st.snA.get(ac), edit capTb)
+                    var quotedCap = Text.new()
+                    let _q1 = quotedCap.add("\"")
+                    let _q2 = quotedCap.add(capTb.asStr())
+                    let _q3 = quotedCap.add("\"")
+                    if !strContains(allowLine.asStr(), quotedCap.asStr()) {
+                        var msg = Text.new()
+                        let _m1 = msg.add("dependency `")
+                        let _m2 = msg.add(depKey)
+                        let _m3 = msg.add("` requests capability `")
+                        let _m4 = msg.add(capTb.asStr())
+                        let _m5 = msg.add("` not granted by `Mulk.toml`")
+                        let _pe = pushErrorSema(edit st, "E0502", mIdx, st.snLine.get(ac), st.snCol.get(ac), msg.asStr())
+                        msg.free()
+                    }
+                    quotedCap.free()
+                    capTb.free()
+                    ac = st.snNext.get(ac)
+                }
+            }
+            fi = fi + 1
+        }
+    }
+    allowLine.free()
+    if !foundDep {
+        return 1
+    }
+    return 0
+}
+
+/// Parses unsigned positive decimal string `s` (`-1` on invalid).
+func parsePosIntStrCli(s: str) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    var ok = bs.len() > 0
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        if ch < 48 || ch > 57 {
+            ok = false
+            break
+        }
+        acc = acc * 10 + (ch - 48)
+        i = i + 1
+    }
+    if !ok {
+        return -1
+    }
+    return acc
+}
+
+/// Appends ASCII lowercased `s` into `out`.
+func appendLowerAsciiCli(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    var i: i64 = 0
+    while i < bs.len() {
+        var ch = bs.get(i)
+        if ch >= 65 && ch <= 90 {
+            ch = ch + 32
+        }
+        let _a = out.addByte(ch)
+        i = i + 1
+    }
+    return 0
+}
+
+/// Strips optional surrounding double quotes (`"..."`) from `s` into `out`.
+func stripOuterQuotesCli(s: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    out.clear()
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    var lo: i64 = 0
+    var hi = bs.len()
+    if hi - lo >= 2 && bs.get(lo) == 34 && bs.get(hi - 1) == 34 {
+        lo = lo + 1
+        hi = hi - 1
+    }
+    var i = lo
+    while i < hi {
+        let _a = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    return 0
+}
+
+/// Appends normalized route slug (`/` trimmed and replaced with `_`) into `out`.
+func appendMcpSlugCli(path: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(path)
+    var lo: i64 = 0
+    var hi = bs.len()
+    if hi - lo >= 2 && bs.get(lo) == 34 && bs.get(hi - 1) == 34 {
+        lo = lo + 1
+        hi = hi - 1
+    }
+    while lo < hi && bs.get(lo) == 47 {
+        lo = lo + 1
+    }
+    while hi > lo && bs.get(hi - 1) == 47 {
+        hi = hi - 1
+    }
+    var i = lo
+    while i < hi {
+        var ch = bs.get(i)
+        if ch == 47 {
+            ch = 95
+        }
+        let _a = out.addByte(ch)
+        i = i + 1
+    }
+    return 0
+}
+
+/// Emits static OpenAPI 3.1, MCP tool schemas, or A2A Agent Card JSON from `mulk web <mode> <file.mlk>`.
+func cliCmdWeb() -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    let argc = osArgsCount()
+    if argc < 3 {
+        send "usage: mulk web <openapi|mcp|a2a> <file.mlk> [-o out.json]" to console
+        return 1
+    }
+    let mode = osArg(2)
+    if strEq(mode, "help") || strEq(mode, "--help") || strEq(mode, "-h") {
+        send "USAGE: mulk web <openapi|mcp|a2a> <file.mlk> [-o out.json]" to console
+        return 0
+    }
+    if !strEq(mode, "openapi") && !strEq(mode, "mcp") && !strEq(mode, "a2a") {
+        send "error: unknown `mulk web` subcommand (expected openapi, mcp, or a2a)" to console
+        return 1
+    }
+    var filePath = Text.new()
+    var outPath = Text.new()
+    var jsonOut = Text.new()
+    var st = newSemaCtx()
+    always {
+        let _fs = freeSemaCtx(edit st)
+        jsonOut.free()
+        outPath.free()
+        filePath.free()
+    }
+    var i: i64 = 3
+    while i < argc {
+        let a = osArg(i)
+        if strEq(a, "-o") && i + 1 < argc {
+            i = i + 1
+            outPath.clear()
+            let _oa = outPath.add(osArg(i))
+        } else {
+            if !strStartsWith(a, "-") && filePath.len() == 0 {
+                let _fa = filePath.add(a)
+            }
+        }
+        i = i + 1
+    }
+    if filePath.len() == 0 {
+        send "error: missing `<file.mlk>` argument for `mulk web`" to console
+        return 1
+    }
+    let errs = runFullSemaPassesOnCtxCli(filePath.asStr(), edit st)
+    if errs > 0 {
+        send st.diagsOut.asStr() to console
+        return 1
+    }
+    var mTb = Text.new()
+    var pTb = Text.new()
+    var lowM = Text.new()
+    var slug = Text.new()
+    var first = true
+    if strEq(mode, "openapi") {
+        let _h1 = jsonOut.add("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"")
+        let _h2 = appendJsonEscCli(filePath.asStr(), edit jsonOut)
+        let _h3 = jsonOut.add("\",\"version\":\"0.1.0\"},\"paths\":{")
+    } else {
+        if strEq(mode, "mcp") {
+            let _h = jsonOut.add("{\"transports\":[\"stdio\",\"http+sse\"],\"endpoints\":{\"sse\":\"/sse\",\"messages\":\"/messages\"},\"tools\":[")
+        } else {
+            let _h = jsonOut.add("{\"name\":\"mulk-agent\",\"version\":\"0.1.0\",\"protocol\":\"A2A/1.0\",\"transports\":[\"http+sse\"],\"capabilities\":{\"scitt\":true,\"rfc9421\":true,\"streaming\":true,\"rateLimitPerMin\":120,\"tokenBudget\":100000},\"skills\":[")
+        }
+    }
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 4 {
+            mTb.clear()
+            pTb.clear()
+            lowM.clear()
+            slug.clear()
+            var pClean = Text.new()
+            let _am = appendSidSema(st, st.fnTargetSid.get(fi), edit mTb)
+            let _ap = appendSidSema(st, st.fnNameSid.get(fi), edit pClean)
+            let _pq = stripOuterQuotesCli(pClean.asStr(), edit pTb)
+            pClean.free()
+            let meta = st.fnMetaNd.get(fi)
+            var dur = false
+            var idemp = false
+            if meta >= 0 && st.snD.get(meta) >= 0 {
+                let flags = st.snC.get(st.snD.get(meta))
+                dur = flags % 2 == 1
+                idemp = (flags / 2) % 2 == 1
+            }
+            if !first {
+                let _cm = jsonOut.add(",")
+            }
+            first = false
+            if strEq(mode, "openapi") {
+                let _lm = appendLowerAsciiCli(mTb.asStr(), edit lowM)
+                let _o1 = jsonOut.add("\"")
+                let _o2 = appendJsonEscCli(pTb.asStr(), edit jsonOut)
+                let _o3 = jsonOut.add("\":{\"")
+                let _o4 = jsonOut.add(lowM.asStr())
+                let _o5 = jsonOut.add("\":{\"summary\":\"Mulk ")
+                let _o6 = jsonOut.add(mTb.asStr())
+                let _o7 = jsonOut.add(" route\",\"x-durable\":")
+                if dur {
+                    let _d = jsonOut.add("true")
+                } else {
+                    let _d = jsonOut.add("false")
+                }
+                let _o8 = jsonOut.add(",\"x-idempotent\":")
+                if idemp {
+                    let _d = jsonOut.add("true")
+                } else {
+                    let _d = jsonOut.add("false")
+                }
+                let _o9 = jsonOut.add(",\"responses\":{\"200\":{\"description\":\"OK\"}}}}")
+            } else {
+                if strEq(mode, "mcp") {
+                    let _lm = appendLowerAsciiCli(mTb.asStr(), edit lowM)
+                    let _ms = appendMcpSlugCli(pTb.asStr(), edit slug)
+                    let _m1 = jsonOut.add("{\"name\":\"")
+                    let _m2 = jsonOut.add(lowM.asStr())
+                    let _m3 = jsonOut.add("_")
+                    let _m4 = appendJsonEscCli(slug.asStr(), edit jsonOut)
+                    let _m5 = jsonOut.add("\",\"description\":\"Mulk ")
+                    let _m6 = jsonOut.add(mTb.asStr())
+                    let _m7 = jsonOut.add(" endpoint `")
+                    let _m8 = appendJsonEscCli(pTb.asStr(), edit jsonOut)
+                    let _m9 = jsonOut.add("`\",\"durable\":")
+                    if dur {
+                        let _d = jsonOut.add("true")
+                    } else {
+                        let _d = jsonOut.add("false")
+                    }
+                    let _m10 = jsonOut.add(",\"rateLimit\":{\"requestsPerMinute\":120},\"tokenBudget\":{\"maxTokens\":100000}}")
+                } else {
+                    let _a1 = jsonOut.add("{\"id\":\"")
+                    let _a2 = appendJsonEscCli(pTb.asStr(), edit jsonOut)
+                    let _a3 = jsonOut.add("\",\"method\":\"")
+                    let _a4 = jsonOut.add(mTb.asStr())
+                    let _a5 = jsonOut.add("\",\"path\":\"")
+                    let _a6 = appendJsonEscCli(pTb.asStr(), edit jsonOut)
+                    let _a7 = jsonOut.add("\",\"receipt\":\"none\"}")
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    mTb.free()
+    pTb.free()
+    lowM.free()
+    slug.free()
+    if strEq(mode, "openapi") {
+        let _t = jsonOut.add("}}")
+    } else {
+        let _t = jsonOut.add("]}")
+    }
+    if outPath.len() > 0 {
+        let _w = writeFileStr(outPath.asStr(), jsonOut.asStr())
+        var wm = Text.new()
+        let _w1 = wm.add("wrote ")
+        let _w2 = wm.add(mode)
+        let _w3 = wm.add(" -> ")
+        let _w4 = wm.add(outPath.asStr())
+        send wm.asStr() to console
+        wm.free()
+    } else {
+        send jsonOut.asStr() to console
+    }
+    return 0
+}
+
+/// Generates Dockerfile, `.dockerignore`, and optional `compose.yml` / systemd unit (`mulk docker`).
+func cliCmdDocker() -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    let argc = osArgsCount()
+    var diagJson = false
+    var useCuda = false
+    var useStatic = false
+    var withCompose = false
+    var withSystemd = false
+    var port: i64 = 8080
+    var baseImage = Text.new()
+    var builderImage = Text.new()
+    var outDir = Text.new()
+    var rawTarget = Text.new()
+    var entryPath = Text.new()
+    var entryRel = Text.new()
+    var appName = Text.new()
+    var runtimeBase = Text.new()
+    var dfText = Text.new()
+    var composeText = Text.new()
+    var unitText = Text.new()
+    var genPaths = Text.new()
+    always {
+        genPaths.free()
+        unitText.free()
+        composeText.free()
+        dfText.free()
+        runtimeBase.free()
+        appName.free()
+        entryRel.free()
+        entryPath.free()
+        rawTarget.free()
+        outDir.free()
+        builderImage.free()
+        baseImage.free()
+    }
+    let _bd = builderImage.add("mulk-toolchain:latest")
+    let _od = outDir.add(".")
+    var valTmp = Text.new()
+    var i: i64 = 2
+    while i < argc {
+        let a = osArg(i)
+        if strEq(a, "--diag=json") {
+            diagJson = true
+        } else {
+            if strEq(a, "--cuda") {
+                useCuda = true
+            } else {
+                if strEq(a, "--static") {
+                    useStatic = true
+                } else {
+                    if strEq(a, "--compose") {
+                        withCompose = true
+                    } else {
+                        if strEq(a, "--systemd") {
+                            withSystemd = true
+                        } else {
+                            if (strEq(a, "-o") || strEq(a, "--out-dir")) && i + 1 < argc {
+                                i = i + 1
+                                outDir.clear()
+                                let _oa = outDir.add(osArg(i))
+                            } else {
+                                if stripPrefixIntoCli(a, "--port=", edit valTmp) {
+                                    let pv = parsePosIntStrCli(valTmp.asStr())
+                                    if pv > 0 && pv <= 65535 {
+                                        port = pv
+                                    }
+                                } else {
+                                    if stripPrefixIntoCli(a, "--base=", edit valTmp) {
+                                        baseImage.clear()
+                                        let _ba = baseImage.add(valTmp.asStr())
+                                    } else {
+                                        if stripPrefixIntoCli(a, "--builder=", edit valTmp) {
+                                            builderImage.clear()
+                                            let _bb = builderImage.add(valTmp.asStr())
+                                        } else {
+                                            if stripPrefixIntoCli(a, "--out-dir=", edit valTmp) {
+                                                outDir.clear()
+                                                let _bo = outDir.add(valTmp.asStr())
+                                            } else {
+                                                if !strStartsWith(a, "-") && rawTarget.len() == 0 {
+                                                    let _rt = rawTarget.add(a)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    valTmp.free()
+    if rawTarget.len() == 0 {
+        send "usage: mulk docker <file.mlk|dir> [-o dir] [--port=8080] [--base=ubuntu:24.04] [--builder=mulk-toolchain:latest] [--static] [--cuda] [--compose] [--systemd] [--diag=json]" to console
+        return 1
+    }
+    if isDir(rawTarget.asStr()) {
+        var foundCand = false
+        var c1 = joinPathStage2(rawTarget.asStr(), "main.mlk")
+        if fileExists(c1.asStr()) {
+            let _e = entryPath.add(c1.asStr())
+            let _er = entryRel.add("main.mlk")
+            foundCand = true
+        } else {
+            var c2 = joinPathStage2(rawTarget.asStr(), "app.mlk")
+            if fileExists(c2.asStr()) {
+                let _e = entryPath.add(c2.asStr())
+                let _er = entryRel.add("app.mlk")
+                foundCand = true
+            } else {
+                var c3 = joinPathStage2(rawTarget.asStr(), "src/main.mlk")
+                if fileExists(c3.asStr()) {
+                    let _e = entryPath.add(c3.asStr())
+                    let _er = entryRel.add("src/main.mlk")
+                    foundCand = true
+                }
+                c3.free()
+            }
+            c2.free()
+        }
+        c1.free()
+        if !foundCand {
+            send "error: no entrypoint (`main.mlk`, `app.mlk`, or `src/main.mlk`) found" to console
+            return 1
+        }
+    } else {
+        let _e = entryPath.add(rawTarget.asStr())
+        // Preserve relative path under project root (strip leading `./` only)
+        let rbs = Bytes.new()
+        rbs.addStr(rawTarget.asStr())
+        var fstart: i64 = 0
+        if rbs.len() >= 2 && rbs.get(0) == 46 && (rbs.get(1) == 47 || rbs.get(1) == 92) {
+            fstart = 2
+        }
+        var rj = fstart
+        while rj < rbs.len() {
+            var ch = rbs.get(rj)
+            if ch == 92 {
+                ch = 47
+            }
+            let _a = entryRel.addByte(ch)
+            rj = rj + 1
+        }
+        rbs.free()
+    }
+    if !fileExists(entryPath.asStr()) {
+        send "error: docker target file does not exist" to console
+        return 1
+    }
+    let _as = extractFileStemCli(entryPath.asStr(), edit appName)
+    var hasRoutes = false
+    var st = newSemaCtx()
+    let errs = runFullSemaPassesOnCtxCli(entryPath.asStr(), edit st)
+    if errs == 0 {
+        var fi: i64 = 0
+        while fi < st.fnKind.len() {
+            if st.fnKind.get(fi) == 4 {
+                hasRoutes = true
+                break
+            }
+            fi = fi + 1
+        }
+    }
+    let _fs = freeSemaCtx(edit st)
+    if baseImage.len() > 0 {
+        let _r = runtimeBase.add(baseImage.asStr())
+    } else {
+        if useStatic {
+            let _r = runtimeBase.add("scratch")
+        } else {
+            if useCuda {
+                let _r = runtimeBase.add("nvidia/cuda:12.6.0-runtime-ubuntu24.04")
+            } else {
+                let _r = runtimeBase.add("ubuntu:24.04")
+            }
+        }
+    }
+    let isScratch = strEq(runtimeBase.asStr(), "scratch")
+    let _mk = fsMkdirAll(outDir.asStr())
+    let _df1 = dfText.add("# syntax=docker/dockerfile:1\n# Generated by `mulk docker`\nARG MULK_BUILDER_IMAGE=")
+    let _df2 = dfText.add(builderImage.asStr())
+    let _df3 = dfText.add("\nFROM ${MULK_BUILDER_IMAGE} AS builder\nWORKDIR /app\nCOPY . .\nRUN mkdir -p /out && mulk build --release")
+    if useStatic || isScratch {
+        let _ds = dfText.add(" --target=$(uname -m)-unknown-linux-musl")
+    }
+    let _df4 = dfText.add(" \"")
+    let _df5 = dfText.add(entryRel.asStr())
+    let _df6 = dfText.add("\" -o /out/")
+    let _df7 = dfText.add(appName.asStr())
+    if isScratch {
+        let _s1 = dfText.add("\n\nFROM scratch AS runtime\nCOPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt\nCOPY --from=builder /out/")
+        let _s2 = dfText.add(appName.asStr())
+        let _s3 = dfText.add(" /usr/local/bin/")
+        let _s4 = dfText.add(appName.asStr())
+    } else {
+        let _u1 = dfText.add("\n\nFROM ")
+        let _u2 = dfText.add(runtimeBase.asStr())
+        let _u3 = dfText.add(" AS runtime\nENV DEBIAN_FRONTEND=noninteractive\nRUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 libcurl4 && rm -rf /var/lib/apt/lists/* && (id -u mulk >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nologin mulk)\nWORKDIR /app\nCOPY --from=builder /out/")
+        let _u4 = dfText.add(appName.asStr())
+        let _u5 = dfText.add(" /usr/local/bin/")
+        let _u6 = dfText.add(appName.asStr())
+        let _u7 = dfText.add("\nRUN chmod +x /usr/local/bin/")
+        let _u8 = dfText.add(appName.asStr())
+        let _u9 = dfText.add("\nUSER mulk")
+    }
+    let _de1 = dfText.add("\nENV MULK_HTTP_HOST=0.0.0.0\nENV MULK_HTTP_PORT=")
+    let _de2 = dfText.addInt(port)
+    let _de3 = dfText.add("\nEXPOSE ")
+    let _de4 = dfText.addInt(port)
+    if !isScratch && hasRoutes {
+        let _hc1 = dfText.add("\nHEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \\\n  CMD bash -c \"exec 3<>/dev/tcp/127.0.0.1/")
+        let _hc2 = dfText.addInt(port)
+        let _hc3 = dfText.add("\" || exit 1")
+    }
+    let _de5 = dfText.add("\nSTOPSIGNAL SIGTERM\nENTRYPOINT [\"/usr/local/bin/")
+    let _de6 = dfText.add(appName.asStr())
+    let _de7 = dfText.add("\"]\n")
+    var dfPath = joinPathStage2(outDir.asStr(), "Dockerfile")
+    var diPath = joinPathStage2(outDir.asStr(), ".dockerignore")
+    let _wdf = writeFileStr(dfPath.asStr(), dfText.asStr())
+    let _wdi = writeFileStr(diPath.asStr(), ".git/\n.gitignore\ntarget/\nstage0/target/\ndist/\n.mulk-cache/\n**/.mulk-cache/\n.mulk-stage1/\n*.o\n*.so\n*.dylib\n*.a\n*.sqlite\n*.sqlite3\n*.log\n.env\n.env.*\n")
+    let _gp1 = genPaths.add("\"")
+    let _gp2 = genPaths.add(dfPath.asStr())
+    let _gp3 = genPaths.add("\",\"")
+    let _gp4 = genPaths.add(diPath.asStr())
+    let _gp5 = genPaths.add("\"")
+    if !diagJson {
+        send dfPath.asStr() to console
+        send diPath.asStr() to console
+    }
+    dfPath.free()
+    diPath.free()
+    if withCompose {
+        let _c1 = composeText.add("# Generated by `mulk docker --compose`\nservices:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    ports:\n      - \"${PORT:-")
+        let _c2 = composeText.addInt(port)
+        let _c3 = composeText.add("}:")
+        let _c4 = composeText.addInt(port)
+        let _c5 = composeText.add("\"\n    environment:\n      MULK_HTTP_HOST: \"0.0.0.0\"\n      MULK_HTTP_PORT: \"")
+        let _c6 = composeText.addInt(port)
+        let _c7 = composeText.add("\"\n      DATABASE_URL: \"postgres://mulk:mulk@postgres:5432/mulk\"\n      REDIS_URL: \"redis://redis:6379\"\n    restart: unless-stopped\n")
+        if useCuda {
+            let _cg = composeText.add("    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [gpu]\n")
+        }
+        let _c8 = composeText.add("  postgres:\n    image: pgvector/pgvector:pg16\n    environment:\n      POSTGRES_USER: mulk\n      POSTGRES_PASSWORD: mulk\n      POSTGRES_DB: mulk\n    ports:\n      - \"5432:5432\"\n  redis:\n    image: redis:7-alpine\n    ports:\n      - \"6379:6379\"\n")
+        var cpPath = joinPathStage2(outDir.asStr(), "compose.yml")
+        let _wc = writeFileStr(cpPath.asStr(), composeText.asStr())
+        let _gc1 = genPaths.add(",\"")
+        let _gc2 = genPaths.add(cpPath.asStr())
+        let _gc3 = genPaths.add("\"")
+        if !diagJson {
+            send cpPath.asStr() to console
+        }
+        cpPath.free()
+    }
+    if withSystemd {
+        let _u1 = unitText.add("# Generated by `mulk docker --systemd`\n[Unit]\nDescription=")
+        let _u2 = unitText.add(appName.asStr())
+        let _u3 = unitText.add(" Mulk Service\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/")
+        let _u4 = unitText.add(appName.asStr())
+        let _u5 = unitText.add(" --host=0.0.0.0 --port=")
+        let _u6 = unitText.addInt(port)
+        let _u7 = unitText.add("\nRestart=on-failure\nDynamicUser=yes\nNoNewPrivileges=yes\nEnvironment=MULK_HTTP_HOST=0.0.0.0\nEnvironment=MULK_HTTP_PORT=")
+        let _u8 = unitText.addInt(port)
+        let _u9 = unitText.add("\n\n[Install]\nWantedBy=multi-user.target\n")
+        var unName = Text.new()
+        let _un1 = unName.add(appName.asStr())
+        let _un2 = unName.add(".service")
+        var unPath = joinPathStage2(outDir.asStr(), unName.asStr())
+        let _wu = writeFileStr(unPath.asStr(), unitText.asStr())
+        let _gu1 = genPaths.add(",\"")
+        let _gu2 = genPaths.add(unPath.asStr())
+        let _gu3 = genPaths.add("\"")
+        if !diagJson {
+            send unPath.asStr() to console
+        }
+        unPath.free()
+        unName.free()
+    }
+    if diagJson {
+        var jb = Text.new()
+        let _j1 = jb.add("{\"schema\":\"mulk.docker.v1\",\"app\":\"")
+        let _j2 = jb.add(appName.asStr())
+        let _j3 = jb.add("\",\"entry\":\"")
+        let _j4 = jb.add(entryRel.asStr())
+        let _j5 = jb.add("\",\"runtime_base\":\"")
+        let _j6 = jb.add(runtimeBase.asStr())
+        let _j7 = jb.add("\",\"builder_image\":\"")
+        let _j8 = jb.add(builderImage.asStr())
+        let _j9 = jb.add("\",\"port\":")
+        let _j10 = jb.addInt(port)
+        let _j11 = jb.add(",\"cuda\":")
+        if useCuda {
+            let _b = jb.add("true")
+        } else {
+            let _b = jb.add("false")
+        }
+        let _j12 = jb.add(",\"compose\":")
+        if withCompose {
+            let _b = jb.add("true")
+        } else {
+            let _b = jb.add("false")
+        }
+        let _j13 = jb.add(",\"systemd\":")
+        if withSystemd {
+            let _b = jb.add("true")
+        } else {
+            let _b = jb.add("false")
+        }
+        let _j14 = jb.add(",\"has_routes\":")
+        if hasRoutes {
+            let _b = jb.add("true")
+        } else {
+            let _b = jb.add("false")
+        }
+        let _j15 = jb.add(",\"files\":[")
+        let _j16 = jb.add(genPaths.asStr())
+        let _j17 = jb.add("]}")
+        send jb.asStr() to console
+        jb.free()
+    }
+    return 0
+}

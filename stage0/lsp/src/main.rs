@@ -7,8 +7,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use intel::{
     DocState, handle_code_actions, handle_code_lens, handle_completion, handle_definition,
     handle_document_symbols, handle_folding_ranges, handle_formatting, handle_hover,
-    handle_inlay_hints, handle_prepare_rename, handle_references, handle_rename,
-    handle_semantic_tokens, handle_signature_help, handle_workspace_symbols, json_escape,
+    handle_inlay_hints, handle_inline_prediction, handle_prepare_rename, handle_references,
+    handle_rename, handle_semantic_tokens, handle_signature_help, handle_workspace_symbols,
+    json_escape,
 };
 use mulk_ast::{Diagnostic, Module, ModuleDocs, Severity, SourceFile, extract_module_docs};
 use mulk_lexer::tokenize;
@@ -39,7 +40,7 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
             "initialize" => {
                 if let Some(req_id) = id {
                     let body = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"keyword\",\"modifier\",\"number\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"secret\",\"unit\"]}},\"full\":true}}}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"inlineCompletionProvider\":true,\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"keyword\",\"modifier\",\"number\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"secret\",\"unit\"]}},\"full\":true}}}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"{}\"}}}}}}",
                         req_id, mulk_ast::MULK_VERSION
                     );
                     write_lsp_message(writer, &body)?;
@@ -238,6 +239,19 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
                         .get(&uri)
                         .map(handle_semantic_tokens)
                         .unwrap_or_else(|| "{\"data\":[]}".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/inlineCompletion" | "mulk/predictCompletion" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_inline_prediction(d, line, ch))
+                        .unwrap_or_else(|| "{\"items\":[]}".to_string());
                     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
                     write_lsp_message(writer, &body)?;
                 }
@@ -924,5 +938,115 @@ task tick
             actions.contains("@wcet(ns: 1000) "),
             "expected E0407 @wcet(ns: 1000) quickfix when unannotated import c fails WCET: {actions}"
         );
+    }
+
+    #[test]
+    fn lsp_predictive_intelligence_and_milestone3_coverage() {
+        let src = "\
+module m3.predict
+
+import std.crypto.pq.{mlkem768KeyGen, mldsa65Sign}
+
+enum ConnState {
+    Ready(i64)
+    Empty
+    Failed(str)
+}
+
+record TelemetryReq {
+    id: Uuid
+    port: Port
+}
+
+func matLayer(read a: Tensor<[2, 2], f16>, read b: Tensor<[2, 2], f16>) -> Tensor<[2, 2], f16>
+    allow: []
+{
+    return matmul(a, b)
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let secret deviceKey = \"dev-secret-32-bytes-key-material!\"
+    let kp = mlkem768KeyGen()
+    let cdeg = toCelsius(25.0.degC)
+    let buf = Text.new()
+    
+    let s = encrypt(
+    let stVal: ConnState = ConnState.Ready(1)
+    match stVal {
+    
+    let r = parse(
+}";
+        let doc = build_doc_state("file:///m3_predict.mlk", src);
+        let line_of = |needle: &str| {
+            src.lines()
+                .position(|l| l.contains(needle))
+                .expect(needle)
+        };
+
+        // 1. Predictive resource cleanup (`always { buf.free() }`) right after `let buf = Text.new()`
+        let buf_line = line_of("let buf = Text.new()") + 1;
+        let pred_always = handle_inline_prediction(&doc, buf_line, 4);
+        assert!(
+            pred_always.contains("always {") && pred_always.contains("buf.free()"),
+            "expected predictive always cleanup: {pred_always}"
+        );
+
+        // 2. Predictive AEAD secret key inside `encrypt(`
+        let enc_line = line_of("let s = encrypt(");
+        let pred_enc = handle_inline_prediction(&doc, enc_line, 20);
+        assert!(
+            pred_enc.contains("using: deviceKey"),
+            "expected predictive encrypt key completion: {pred_enc}"
+        );
+
+        // 3. Predictive exhaustive enum `match` arms
+        let match_line = line_of("match stVal {") + 1;
+        let pred_match = handle_inline_prediction(&doc, match_line, 4);
+        assert!(
+            pred_match.contains("Ready(") && pred_match.contains("Empty") && pred_match.contains("Failed("),
+            "expected exhaustive enum match arm prediction: {pred_match}"
+        );
+
+        // 4. Contextual record name completion inside `parse(`
+        let parse_line = line_of("let r = parse(");
+        let parse_comp = handle_completion(&doc, parse_line, 18);
+        assert!(
+            parse_comp.contains("\"label\":\"TelemetryReq\""),
+            "expected contextual TelemetryReq completion inside parse(: {parse_comp}"
+        );
+
+        // 5. PQC & Unit inlay hints (`MlKem768KeyPair`, `f64` for `toCelsius`)
+        let hints = handle_inlay_hints(&doc);
+        assert!(hints.contains(": MlKem768KeyPair"), "expected MlKem768KeyPair hint: {hints}");
+        assert!(hints.contains(": f64"), "expected f64 hint for toCelsius: {hints}");
+
+        // 6. CodeLens includes GPU Kernels on matLayer and Play WASI / Bench on task main
+        let lenses = handle_code_lens(&doc);
+        assert!(lenses.contains("\"command\":\"mulk.playWasi\""), "expected Play WASI lens: {lenses}");
+        assert!(lenses.contains("\"command\":\"mulk.kernelInspect\""), "expected GPU Kernels lens: {lenses}");
+
+        // 7. Quick fixes for E0510 secret leak & E0402 while in realtime
+        let qf_src = "\
+module m3.qffix
+import hal.{console}
+
+task loop_rt
+    every: 500.us
+    memory: noHeap
+    allow: [console]
+{
+    let secret tok = \"tok_secret\"
+    send tok to console
+    while true {
+        break
+    }
+}";
+        let qf_doc = build_doc_state("file:///m3_qf.mlk", qf_src);
+        let actions = handle_code_actions(&qf_doc);
+        assert!(actions.contains("declassify("), "expected E0510 quick fix: {actions}");
+        assert!(actions.contains("for _i in 0..<"), "expected E0402 quick fix: {actions}");
     }
 }

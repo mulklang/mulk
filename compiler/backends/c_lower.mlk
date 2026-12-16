@@ -163,6 +163,78 @@ func splitNumLitUnitC(raw: str, edit numOut: TextBuf, edit unitOut: TextBuf) -> 
     return hasUnit
 }
 
+/// Returns `true` when an underscore-stripped integer literal exceeds `INT64_MAX`
+/// (`9223372036854775807`) and requires a C17 `ULL` suffix for `-Werror`.
+func intLitNeedsUllSuffixC(lit: str) -> bool
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    let maxDec = Bytes.new()
+    bs.addStr(lit)
+    let n = bs.len()
+    var res = false
+    if n > 0 {
+        var isPrefixed = false
+        var p: i64 = 0
+        if n >= 2 && bs.get(0) == 48 {
+            p = bs.get(1)
+            if p == 120 || p == 88 || p == 98 || p == 66 || p == 111 || p == 79 {
+                isPrefixed = true
+            }
+        }
+        if isPrefixed {
+            var i: i64 = 2
+            while i < n && bs.get(i) == 48 {
+                i = i + 1
+            }
+            let rem = n - i
+            if p == 120 || p == 88 {
+                if rem > 16 {
+                    res = true
+                } else {
+                    if rem == 16 && bs.get(i) >= 56 {
+                        res = true
+                    }
+                }
+            } else {
+                if p == 98 || p == 66 {
+                    res = rem >= 64
+                } else {
+                    res = rem > 21
+                }
+            }
+        } else {
+            var i: i64 = 0
+            while i < n && bs.get(i) == 48 {
+                i = i + 1
+            }
+            let rem = n - i
+            if rem > 19 {
+                res = true
+            } else {
+                if rem == 19 {
+                    maxDec.addStr("9223372036854775807")
+                    var j: i64 = 0
+                    var decided = false
+                    while j < 19 && !decided {
+                        let a = bs.get(i + j)
+                        let b = maxDec.get(j)
+                        if a != b {
+                            res = a > b
+                            decided = true
+                        }
+                        j = j + 1
+                    }
+                }
+            }
+        }
+    }
+    bs.free()
+    maxDec.free()
+    return res
+}
+
 /// Infers affine temperature display unit (`degC`, `degF`, `DeltaC`, `K`, etc.) for `send ... to console`.
 func inferTempUnitExprC(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf) -> bool
     memory: heap
@@ -854,9 +926,29 @@ func inferExprCTypeExtra(read st: SemaCtx, read g: CGenCtx, nd: i64, read extra:
         return 0
     }
     if k == 77 {
-        let arm = st.snB.get(nd)
-        if arm >= 0 {
-            return inferExprCTypeExtra(st, g, st.snC.get(arm), extra, edit out)
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            if st.snB.get(arm) < 0 {
+                return inferExprCTypeExtra(st, g, st.snC.get(arm), extra, edit out)
+            }
+            arm = st.snNext.get(arm)
+        }
+        let firstArm = st.snB.get(nd)
+        if firstArm >= 0 {
+            var armExtra: Map<str, str> = Map.new()
+            var bs = st.snB.get(firstArm)
+            while bs >= 0 {
+                var btb = Text.new()
+                let _ba = appendSidSema(st, st.snA.get(bs), edit btb)
+                if !strEq(btb.asStr(), "_") {
+                    let _as = armExtra.set(btb.asStr(), extra.getOr(btb.asStr(), "i64"))
+                }
+                btb.free()
+                bs = st.snNext.get(bs)
+            }
+            let _ir = inferExprCTypeExtra(st, g, st.snC.get(firstArm), armExtra, edit out)
+            let _af = armExtra.free()
+            return _ir
         }
         let _1 = out.add("i64")
         return 0
@@ -1628,6 +1720,20 @@ func emitBinaryWithOperandsC(read st: SemaCtx, read g: CGenCtx, op: i64, leftNd:
     let _rt = inferExprCType(st, g, rightNd, edit rty)
     let lt = lty.asStr()
     let rt = rty.asStr()
+    if (op == 6 || op == 7) && (strEq(ls, "nil") || strEq(rs, "nil")) {
+        var optExpr = ls
+        if strEq(ls, "nil") {
+            optExpr = rs
+        }
+        if op == 6 {
+            let _1 = out.add("(!(")
+        } else {
+            let _1 = out.add("((")
+        }
+        let _2 = out.add(optExpr)
+        let _3 = out.add(").has_value)")
+        return 0
+    }
     if (op == 6 || op == 7) && strEq(lt, "str") && strEq(rt, "str") {
         let _1 = out.add("(strcmp((")
         let _2 = out.add(ls)
@@ -2358,6 +2464,9 @@ func emitCExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf) ->
             return appendSiScaleOffsetExprC(num.asStr(), unit.asStr(), edit out)
         }
         let _1 = out.add(num.asStr())
+        if intLitNeedsUllSuffixC(num.asStr()) {
+            let _2 = out.add("ULL")
+        }
         return 0
     }
     if k == 62 {
@@ -2943,6 +3052,104 @@ func emitCExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf) ->
     return 0
 }
 
+/// Orders call argument AST nodes into declaration parameter order when named labels are used (`n56`).
+func collectOrderedCallArgsC(read st: SemaCtx, fnName: str, argHead: i64, edit outArgs: List<i64>) -> i64
+    memory: heap
+    allow: []
+{
+    var hasLabels = false
+    var a = argHead
+    while a >= 0 {
+        if st.snA.get(a) >= 0 {
+            hasLabels = true
+            break
+        }
+        a = st.snNext.get(a)
+    }
+    if !hasLabels || strLen(fnName) == 0 {
+        a = argHead
+        while a >= 0 {
+            let _aa = outArgs.add(a)
+            a = st.snNext.get(a)
+        }
+        return 0
+    }
+    var targetFi: i64 = -1
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) <= 1 {
+            var ftb = Text.new()
+            let _fa = appendSidSema(st, st.fnNameSid.get(fi), edit ftb)
+            let eq = strEq(ftb.asStr(), fnName)
+            ftb.free()
+            if eq {
+                targetFi = fi
+                break
+            }
+        }
+        fi = fi + 1
+    }
+    if targetFi < 0 {
+        a = argHead
+        while a >= 0 {
+            let _aa = outArgs.add(a)
+            a = st.snNext.get(a)
+        }
+        return 0
+    }
+    var used: List<i64> = List.new()
+    var pm = st.fnParamsHead.get(targetFi)
+    var pIdx: i64 = 0
+    while pm >= 0 {
+        let pSid = st.snA.get(pm)
+        var picked: i64 = -1
+        a = argHead
+        while a >= 0 {
+            if st.snA.get(a) == pSid {
+                picked = a
+                break
+            }
+            a = st.snNext.get(a)
+        }
+        if picked < 0 {
+            var curIdx: i64 = 0
+            a = argHead
+            while a >= 0 {
+                if st.snA.get(a) < 0 && curIdx == pIdx {
+                    picked = a
+                    break
+                }
+                curIdx = curIdx + 1
+                a = st.snNext.get(a)
+            }
+        }
+        if picked >= 0 {
+            let _ua = outArgs.add(picked)
+            let _uu = used.add(picked)
+        }
+        pIdx = pIdx + 1
+        pm = st.snNext.get(pm)
+    }
+    a = argHead
+    while a >= 0 {
+        var wasUsed = false
+        var ui: i64 = 0
+        while ui < used.len() {
+            if used.get(ui) == a {
+                wasUsed = true
+                break
+            }
+            ui = ui + 1
+        }
+        if !wasUsed {
+            let _ua = outArgs.add(a)
+        }
+        a = st.snNext.get(a)
+    }
+    let _fu = used.free()
+    return 0
+}
+
 /// Emits pure expression `Call` (`snKind == 72`) into `out`.
 func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf) -> i64
     memory: heap
@@ -3129,6 +3336,29 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
                     }
                     prefix.free()
                     retNm.free()
+                }
+                if resolvedGen.len() == 0 && g.curExpectedC.len() > 0 {
+                    var expNm = Text.new()
+                    if strStartsWith(g.curExpectedC.asStr(), "Named:") {
+                        let ebs = Bytes.new()
+                        ebs.addStr(g.curExpectedC.asStr())
+                        var ei: i64 = 6
+                        while ei < ebs.len() {
+                            let _ea = expNm.addByte(ebs.get(ei))
+                            ei = ei + 1
+                        }
+                        ebs.free()
+                    } else {
+                        let _ea = expNm.add(g.curExpectedC.asStr())
+                    }
+                    var expPrefix = Text.new()
+                    let _p1 = expPrefix.add(cls)
+                    let _p2 = expPrefix.add("_")
+                    if strStartsWith(expNm.asStr(), expPrefix.asStr()) && g.enumNames.has(expNm.asStr()) {
+                        let _ra = resolvedGen.add(expNm.asStr())
+                    }
+                    expPrefix.free()
+                    expNm.free()
                 }
                 if resolvedGen.len() == 0 && g.enumNames.has(mang.asStr()) {
                     let _ra = resolvedGen.add(mang.asStr())
@@ -3664,12 +3894,17 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
                 }
             }
             let isStrK = strEq(kTy.asStr(), "str")
+            let isBytesK = strEq(kTy.asStr(), "Bytes")
             let _1 = out.add("mulk_encrypt_")
             let _2 = out.add(vKind)
             if isStrK {
                 let _3 = out.add("_str(")
             } else {
-                let _3 = out.add("_u64(")
+                if isBytesK {
+                    let _3 = out.add("_bytes(")
+                } else {
+                    let _3 = out.add("_u64(")
+                }
             }
             if strEq(vKind, "f64") {
                 let _v = out.add("(double)(")
@@ -3685,7 +3920,7 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
                 }
             }
             let _cm = out.add(", ")
-            if isStrK {
+            if isStrK || isBytesK {
                 let _ka = emitCExpr(st, g, st.snB.get(a1), edit out)
             } else {
                 let _k1 = out.add("(uint64_t)(")
@@ -3723,16 +3958,21 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
                 }
             }
             let isStrK = strEq(kTy.asStr(), "str")
+            let isBytesK = strEq(kTy.asStr(), "Bytes")
             let _1 = out.add("mulk_decrypt_")
             let _2 = out.add(vKind)
             if isStrK {
                 let _3 = out.add("_str((")
             } else {
-                let _3 = out.add("_u64((")
+                if isBytesK {
+                    let _3 = out.add("_bytes((")
+                } else {
+                    let _3 = out.add("_u64((")
+                }
             }
             let _va = emitCExpr(st, g, st.snB.get(argHead), edit out)
             let _cm = out.add("), ")
-            if isStrK {
+            if isStrK || isBytesK {
                 let _ka = emitCExpr(st, g, st.snB.get(a1), edit out)
             } else {
                 let _k1 = out.add("(uint64_t)(")
@@ -3989,10 +4229,12 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
     ebs.addStr(editFlags)
     let _1 = out.add(calleeName.asStr())
     let _2 = out.add("(")
-    var a = argHead
+    var ordArgs: List<i64> = List.new()
+    let _oc = collectOrderedCallArgsC(st, origName.asStr(), argHead, edit ordArgs)
     var idx: i64 = 0
     var ePos: i64 = 0
-    while a >= 0 {
+    while idx < ordArgs.len() {
+        let a = ordArgs.get(idx)
         if idx > 0 {
             let _cm = out.add(", ")
         }
@@ -4034,8 +4276,8 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
             let _ae = emitCExpr(st, g, valNd, edit out)
         }
         idx = idx + 1
-        a = st.snNext.get(a)
     }
+    let _foa = ordArgs.free()
     let _3 = out.add(")")
     ebs.free()
     calleeName.free()
@@ -4142,7 +4384,7 @@ func emitCMatchExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBu
                         var btb = Text.new()
                         let _ba = appendSidSema(st, st.snA.get(bn), edit btb)
                         if !strEq(btb.asStr(), "_") {
-                            let _bd = out.add("int64_t ")
+                            let _bd = out.add("MULK_UNUSED int64_t ")
                             let _bn = appendCSafeVar(btb.asStr(), edit out)
                             let _be = out.add(" = __ms.data.")
                             let _bv = out.add(vnm.asStr())
@@ -4300,7 +4542,7 @@ func appendJsonSchemaStrC(read st: SemaCtx, read g: CGenCtx, recName: str, edit 
         let _1 = out.add("{\"type\":\"object\"}")
         return 0
     }
-    var allowUnknown = false
+    var allowUnknown = ((st.snB.get(nd) / 2) % 2) != 0
     let recAux = st.snD.get(nd)
     if recAux >= 0 {
         var ann = st.snB.get(recAux)
@@ -6367,6 +6609,35 @@ func emitExprPrepC(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64, edit 
         let _3 = out.add(")")
         return 0
     }
+    if k == 65 && exprNeedsPrepC(st, g, nd) {
+        var rName = Text.new()
+        let _ra = appendSidSema(st, st.snA.get(nd), edit rName)
+        let _1 = out.add("((")
+        let _2 = out.add(rName.asStr())
+        let _3 = out.add("){ ")
+        var rf = st.snB.get(nd)
+        var first = true
+        while rf >= 0 {
+            var fnm = Text.new()
+            let _fa = appendSidSema(st, st.snA.get(rf), edit fnm)
+            var valS = Text.new()
+            let _vp = emitExprPrepC(st, edit g, st.snB.get(rf), level, edit valS)
+            if !first {
+                let _cm = out.add(", ")
+            }
+            first = false
+            let _d1 = out.add(".")
+            let _d2 = appendCSafeField(fnm.asStr(), edit out)
+            let _d3 = out.add(" = ")
+            let _d4 = out.add(valS.asStr())
+            valS.free()
+            fnm.free()
+            rf = st.snNext.get(rf)
+        }
+        let _4 = out.add(" })")
+        rName.free()
+        return 0
+    }
     return emitCExpr(st, g, nd, edit out)
 }
 
@@ -6826,11 +7097,23 @@ func emitCMatchStmt(read st: SemaCtx, edit g: CGenCtx, subjNd: i64, armHead: i64
                     if !strEq(bName, "_") {
                         var fCty = Text.new()
                         var fC = Text.new()
-                        if vf >= 0 {
-                            let _ft = cTypeFromSemaNode(st, st.snB.get(vf), g.activeTparams, g.tparamSubst, g.recordSet, true, edit fCty)
+                        var efKey = Text.new()
+                        let _ek1 = efKey.add("__ef::")
+                        let _ek2 = efKey.add(en)
+                        let _ek3 = efKey.add("::")
+                        let _ek4 = efKey.add(vnm.asStr())
+                        let _ek5 = efKey.add("::f")
+                        let _ek6 = efKey.addInt(fi)
+                        if g.funcRetTypes.has(efKey.asStr()) {
+                            let _ft = fCty.add(g.funcRetTypes.getOr(efKey.asStr(), "i64"))
                         } else {
-                            let _ft = fCty.add("i64")
+                            if vf >= 0 {
+                                let _ft = cTypeFromSemaNode(st, st.snB.get(vf), g.activeTparams, g.tparamSubst, g.recordSet, true, edit fCty)
+                            } else {
+                                let _ft = fCty.add("i64")
+                            }
                         }
+                        efKey.free()
                         // Fallback if generic variant payload matches `str`/`Reading<i64>` etc.
                         if strEq(fCty.asStr(), "Named:T") {
                             fCty.clear()
@@ -7493,7 +7776,22 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
                     }
                     argValS.free()
                 } else {
+                    var prevExp = Text.new()
+                    let _pe1 = prevExp.add(g.curExpectedC.asStr())
+                    var curExp = g.curExpectedC
+                    curExp.clear()
+                    if strLen(cs) > 0 {
+                        let _ce1 = curExp.add(cs)
+                    }
+                    g.curExpectedC = curExp
                     let _ep = emitExprPrepC(st, edit g, valNd, level, edit rhs)
+                    var curExpR = g.curExpectedC
+                    curExpR.clear()
+                    if prevExp.len() > 0 {
+                        let _ce2 = curExpR.add(prevExp.asStr())
+                    }
+                    g.curExpectedC = curExpR
+                    prevExp.free()
                 }
             }
         }
@@ -7594,6 +7892,59 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
     if k == 42 {
         let lhsNd = st.snA.get(nd)
         let rhsNd = st.snB.get(nd)
+        if lhsNd >= 0 && st.snKind.get(lhsNd) == 71 {
+            var idxTgtTy = Text.new()
+            let _it = inferExprCType(st, g, st.snA.get(lhsNd), edit idxTgtTy)
+            let itStr = idxTgtTy.asStr()
+            var handledIdx = false
+            if strEq(itStr, "Bytes") || strStartsWith(itStr, "List<") {
+                var tS = Text.new()
+                var iS = Text.new()
+                var rhsS = Text.new()
+                let _ts = emitCExpr(st, g, st.snA.get(lhsNd), edit tS)
+                let _is = emitCExpr(st, g, st.snB.get(lhsNd), edit iS)
+                let _rp = emitExprPrepC(st, edit g, rhsNd, level, edit rhsS)
+                var sp: i64 = 0
+                while sp < level {
+                    let _s = g.out.add("    ")
+                    sp = sp + 1
+                }
+                if strEq(itStr, "Bytes") {
+                    let _b1 = g.out.add("mulk_bytes_set(&(")
+                    let _b2 = g.out.add(tS.asStr())
+                    let _b3 = g.out.add("), (int64_t)(")
+                    let _b4 = g.out.add(iS.asStr())
+                    let _b5 = g.out.add("), (int64_t)(")
+                    let _b6 = g.out.add(rhsS.asStr())
+                    let _b7 = g.out.add("), ")
+                    let _b8 = g.out.addInt(st.snLine.get(nd))
+                    let _b9 = g.out.addLine(");")
+                } else {
+                    var mTb = Text.new()
+                    let _m = appendCTypeMangle(itStr, edit mTb)
+                    let _l1 = g.out.add("mulk_")
+                    let _l2 = g.out.add(mTb.asStr())
+                    let _l3 = g.out.add("_set(&(")
+                    let _l4 = g.out.add(tS.asStr())
+                    let _l5 = g.out.add("), (int64_t)(")
+                    let _l6 = g.out.add(iS.asStr())
+                    let _l7 = g.out.add("), ")
+                    let _l8 = g.out.add(rhsS.asStr())
+                    let _l9 = g.out.add(", ")
+                    let _l10 = g.out.addInt(st.snLine.get(nd))
+                    let _l11 = g.out.addLine(");")
+                    mTb.free()
+                }
+                tS.free()
+                iS.free()
+                rhsS.free()
+                handledIdx = true
+            }
+            idxTgtTy.free()
+            if handledIdx {
+                return 0
+            }
+        }
         var lhsS = Text.new()
         var rhsS = Text.new()
         var lhsTy = Text.new()
@@ -8147,7 +8498,7 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
     if k == 52 {
         let sk = st.snA.get(nd)
         let blk = st.snC.get(nd)
-        if sk == 3 {
+        if sk == 2 {
             var sVar = Text.new()
             let _nt = nextTmpNameC(edit g, "within_t0", edit sVar)
             var dNs = parsePeriodNsIr(st, st.snB.get(nd), true)
@@ -8188,7 +8539,7 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
             sVar.free()
             return 0
         }
-        if sk == 2 {
+        if sk == 3 {
             var sp: i64 = 0
             while sp < level {
                 let _s = g.out.add("    ")
@@ -8542,7 +8893,11 @@ func emitCFuncProto(read st: SemaCtx, edit g: CGenCtx, fi: i64, cName: str) -> i
         let _5 = g.out.add(paramsC.asStr())
         let _6 = g.out.addLine(");")
     } else {
-        let _1 = g.out.add("MULK_UNUSED static inline ")
+        if st.fnMod.get(fi) == 0 && st.fnKind.get(fi) == 1 {
+            let _1 = g.out.add("MULK_FUNC_VIS ")
+        } else {
+            let _1 = g.out.add("MULK_UNUSED static inline ")
+        }
         let _2 = g.out.add(retC.asStr())
         let _3 = g.out.add(" ")
         let _4 = g.out.add(cName)
@@ -8595,7 +8950,11 @@ func emitCFuncBody(read st: SemaCtx, edit g: CGenCtx, fi: i64, cName: str) -> i6
         let _6 = g.out.add(paramsC.asStr())
         let _7 = g.out.addLine(") {")
     } else {
-        let _1 = g.out.add("MULK_UNUSED static inline ")
+        if st.fnMod.get(fi) == 0 && st.fnKind.get(fi) == 1 {
+            let _1 = g.out.add("MULK_FUNC_VIS ")
+        } else {
+            let _1 = g.out.add("MULK_UNUSED static inline ")
+        }
         let _2 = g.out.add(retC.asStr())
         let _3 = g.out.add(" ")
         let _4 = g.out.add(cName)
@@ -8710,6 +9069,160 @@ func seedCRetTypesC(edit g: CGenCtx, cRetTypes: str) -> i64
     return 0
 }
 
+/// Recursively collects generic function call monomorphizations inside expression `nd` with active lexical `g.varTypes`.
+func collectMonoExprCallsC(read st: SemaCtx, edit g: CGenCtx, nd: i64, read genFuncIdx: Map<str, i64>, edit monoSpecFns: List<i64>, edit monoSpecNames: List<TextBuf>, edit monoSpecTpSids: List<TextBuf>, edit monoSpecSubstTys: List<TextBuf>) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 72 {
+        let cal = st.snA.get(nd)
+        let arg0 = st.snB.get(nd)
+        if cal >= 0 && st.snKind.get(cal) == 60 && arg0 >= 0 {
+            var cnm = Text.new()
+            let _ca = appendSidSema(st, st.snA.get(cal), edit cnm)
+            let gFi = genFuncIdx.getOr(cnm.asStr(), -1)
+            if gFi >= 0 {
+                let meta = st.fnMetaNd.get(gFi)
+                var a0Ty = Text.new()
+                var spec = Text.new()
+                let _at = inferExprCType(st, g, st.snB.get(arg0), edit a0Ty)
+                let _s1 = spec.add(cnm.asStr())
+                let _s2 = spec.add("_")
+                let _s3 = appendCTypeMangle(a0Ty.asStr(), edit spec)
+                if !g.monoKeys.has(spec.asStr()) {
+                    var mkSet = g.monoKeys
+                    let _mks = mkSet.add(spec.asStr())
+                    g.monoKeys = mkSet
+                    var tpNm = Text.new()
+                    if meta >= 0 && st.snD.get(meta) >= 0 {
+                        let tp = st.snA.get(st.snD.get(meta))
+                        if tp >= 0 {
+                            let _tpa = appendSidSema(st, st.snA.get(tp), edit tpNm)
+                        }
+                    }
+                    if meta >= 0 && st.snB.get(meta) >= 0 {
+                        var subMap: Map<str, str> = Map.new()
+                        let _sm = subMap.set(tpNm.asStr(), a0Ty.asStr())
+                        var rTy = Text.new()
+                        let _rt = cTypeFromSemaNode(st, st.snB.get(meta), g.activeTparams, subMap, g.recordSet, false, edit rTy)
+                        var frt = g.funcRetTypes
+                        let _frts = frt.set(spec.asStr(), rTy.asStr())
+                        g.funcRetTypes = frt
+                        rTy.free()
+                        var fSub = subMap
+                        let _fs = fSub.free()
+                    }
+                    let _a1 = monoSpecFns.add(gFi)
+                    let _a2 = monoSpecNames.add(spec)
+                    let _a3 = monoSpecTpSids.add(tpNm)
+                    let _a4 = monoSpecSubstTys.add(a0Ty)
+                } else {
+                    a0Ty.free()
+                    spec.free()
+                }
+            }
+            cnm.free()
+        }
+        let _rc = collectMonoExprCallsC(st, edit g, cal, genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        var a = arg0
+        while a >= 0 {
+            let _ra = collectMonoExprCallsC(st, edit g, st.snB.get(a), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+            a = st.snNext.get(a)
+        }
+        return 0
+    }
+    if k == 67 {
+        let _l = collectMonoExprCallsC(st, edit g, st.snB.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        return collectMonoExprCallsC(st, edit g, st.snC.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 66 {
+        return collectMonoExprCallsC(st, edit g, st.snB.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 68 || k == 69 || k == 70 || k == 81 {
+        return collectMonoExprCallsC(st, edit g, st.snA.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 73 || k == 74 {
+        let _a = collectMonoExprCallsC(st, edit g, st.snA.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        return collectMonoExprCallsC(st, edit g, st.snB.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 77 {
+        let _s = collectMonoExprCallsC(st, edit g, st.snA.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        var arm = st.snB.get(nd)
+        while arm >= 0 {
+            let _b = collectMonoExprCallsC(st, edit g, st.snC.get(arm), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+            arm = st.snNext.get(arm)
+        }
+        return 0
+    }
+    return 0
+}
+
+/// Walks statement block `nd` tracking lexical `let`/`var` types and scanning call sites for monomorphization.
+func collectMonoBlockCallsC(read st: SemaCtx, edit g: CGenCtx, nd: i64, read genFuncIdx: Map<str, i64>, edit monoSpecFns: List<i64>, edit monoSpecNames: List<TextBuf>, edit monoSpecTpSids: List<TextBuf>, edit monoSpecSubstTys: List<TextBuf>) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 40 {
+        let mark = g.vtUndoKeys.len()
+        var s = st.snA.get(nd)
+        while s >= 0 {
+            let _r = collectMonoBlockCallsC(st, edit g, s, genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+            s = st.snNext.get(s)
+        }
+        let _p = popVarTypesScopeC(edit g, mark)
+        return 0
+    }
+    if k == 41 {
+        let _r = collectMonoExprCallsC(st, edit g, st.snD.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        var nm = Text.new()
+        var cty = Text.new()
+        let _na = appendSidSema(st, st.snA.get(nd), edit nm)
+        if st.snC.get(nd) >= 0 {
+            let _ct = cTypeFromSemaNode(st, st.snC.get(nd), g.activeTparams, g.tparamSubst, g.recordSet, false, edit cty)
+        } else {
+            let _ct = inferExprCType(st, g, st.snD.get(nd), edit cty)
+        }
+        let _sv = setVarTypeC(edit g, nm.asStr(), cty.asStr())
+        nm.free()
+        cty.free()
+        return 0
+    }
+    if k == 44 || k == 54 {
+        return collectMonoExprCallsC(st, edit g, st.snA.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 42 || k == 43 {
+        let _1 = collectMonoExprCallsC(st, edit g, st.snA.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        return collectMonoExprCallsC(st, edit g, st.snB.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 50 {
+        let _1 = collectMonoExprCallsC(st, edit g, st.snA.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        let _2 = collectMonoBlockCallsC(st, edit g, st.snB.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        return collectMonoBlockCallsC(st, edit g, st.snC.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 45 {
+        return collectMonoBlockCallsC(st, edit g, st.snD.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 46 || k == 52 {
+        return collectMonoBlockCallsC(st, edit g, st.snC.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 47 || k == 53 {
+        return collectMonoBlockCallsC(st, edit g, st.snB.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    if k == 51 {
+        let _1 = collectMonoBlockCallsC(st, edit g, st.snC.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        return collectMonoBlockCallsC(st, edit g, st.snD.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
+    return 0
+}
+
 /// Lowers checked `SemaCtx` + `modOrder` into complete zero-GC C23 source inside `outC`.
 func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath: str, cRetTypes: str, edit outC: TextBuf) -> i64
     memory: heap
@@ -8724,11 +9237,24 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
     // 1. Detect heap & record usage across all modules
     var hasHeap = false
     var hasRecords = false
+    var gEnumPre = g.genericEnumNodes
+    let _gOp = gEnumPre.set("Option", -1)
+    let _gRp = gEnumPre.set("Result", -1)
+    g.genericEnumNodes = gEnumPre
     var d: i64 = 0
     while d < st.declNodes.len() {
         let nd = st.declNodes.get(d)
-        if st.snKind.get(nd) == 22 {
+        let dk = st.snKind.get(nd)
+        if dk == 22 {
             hasRecords = true
+        }
+        if dk == 23 && st.snB.get(nd) >= 0 {
+            var ntb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(nd), edit ntb)
+            var gen = g.genericEnumNodes
+            let _gs = gen.set(ntb.asStr(), nd)
+            g.genericEnumNodes = gen
+            ntb.free()
         }
         d = d + 1
     }
@@ -8769,11 +9295,7 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
         }
     }
     let _pr = emitC23PreludeAndShims(st, sourcePath, hasHeap, hasRecords, edit g.out)
-    // 2. Register generic Option/Result and collect concrete enums + forward record decls
-    var gEnum1 = g.genericEnumNodes
-    let _gO = gEnum1.set("Option", -1)
-    let _gR = gEnum1.set("Result", -1)
-    g.genericEnumNodes = gEnum1
+    // 2. Collect concrete enums + forward record decls
     let emittedTypes: Set<str> = Set.new()
     var mStep: i64 = 0
     while mStep < modOrder.len() {
@@ -8975,6 +9497,50 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
                 if !emittedTypes.has(ntb.asStr()) {
                     let _ea = emittedTypes.add(ntb.asStr())
                     let _er = emitCRecordNode(st, edit g, ntb.asStr(), nd)
+                    let recAuxE = st.snD.get(nd)
+                    if recAuxE >= 0 && st.snA.get(recAuxE) >= 0 {
+                        let ensVtMark = g.vtUndoKeys.len()
+                        let _e1 = g.out.add("MULK_UNUSED static inline bool mulk_schema_ensure_")
+                        let _e2 = g.out.add(ntb.asStr())
+                        let _e3 = g.out.add("(const ")
+                        let _e4 = g.out.add(ntb.asStr())
+                        let _e5 = g.out.addLine("* _r) {")
+                        var efl = st.snC.get(nd)
+                        while efl >= 0 {
+                            var fnm = Text.new()
+                            let _fa = appendSidSema(st, st.snA.get(efl), edit fnm)
+                            var fty = Text.new()
+                            var ftyC = Text.new()
+                            let _fct = cTypeFromSemaNode(st, st.snB.get(efl), g.activeTparams, g.tparamSubst, g.recordSet, true, edit fty)
+                            let _fcc = appendCTypeAsC(fty.asStr(), edit ftyC)
+                            let _svt = setVarTypeC(edit g, fnm.asStr(), fty.asStr())
+                            let _d1 = g.out.add("    ")
+                            let _d2 = g.out.add(ftyC.asStr())
+                            let _d3 = g.out.add(" ")
+                            let _d4 = appendCSafeVar(fnm.asStr(), edit g.out)
+                            let _d5 = g.out.add(" = _r->")
+                            let _d6 = appendCSafeField(fnm.asStr(), edit g.out)
+                            let _d7 = g.out.add(";\n    (void)")
+                            let _d8 = appendCSafeVar(fnm.asStr(), edit g.out)
+                            let _d9 = g.out.addLine(";")
+                            fnm.free()
+                            fty.free()
+                            ftyC.free()
+                            efl = st.snNext.get(efl)
+                        }
+                        var en = st.snA.get(recAuxE)
+                        while en >= 0 {
+                            var condTxt = Text.new()
+                            let _ep = emitExprPrepC(st, edit g, en, 1, edit condTxt)
+                            let _c1 = g.out.add("    if (!(")
+                            let _c2 = g.out.add(condTxt.asStr())
+                            let _c3 = g.out.addLine(")) { mulk_schema_set_err(\"ensure\", \"cross-field invariant failed\"); return false; }")
+                            condTxt.free()
+                            en = st.snNext.get(en)
+                        }
+                        let _ef = g.out.addLine("    return true;\n}\n")
+                        let _pe = popVarTypesScopeC(edit g, ensVtMark)
+                    }
                 }
                 ntb.free()
             }
@@ -9176,62 +9742,33 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
         mStep = mStep + 1
     }
     let _fer = emittedRes.free()
-    // Collect generic function monomorphizations from call expressions across non-generic bodies
-    let monoSpecFns: List<i64> = List.new()
-    let monoSpecNames: List<TextBuf> = List.new()
-    let monoSpecTpSids: List<TextBuf> = List.new()
-    let monoSpecSubstTys: List<TextBuf> = List.new()
+    // Collect generic function monomorphizations from call expressions with lexical `varTypes` active
+    var monoSpecFns: List<i64> = List.new()
+    var monoSpecNames: List<TextBuf> = List.new()
+    var monoSpecTpSids: List<TextBuf> = List.new()
+    var monoSpecSubstTys: List<TextBuf> = List.new()
     fi = 0
-    while fi < st.snKind.len() {
-        if st.snKind.get(fi) == 72 {
-            let cal = st.snA.get(fi)
-            let arg0 = st.snB.get(fi)
-            if cal >= 0 && st.snKind.get(cal) == 60 && arg0 >= 0 {
-                var cnm = Text.new()
-                let _ca = appendSidSema(st, st.snA.get(cal), edit cnm)
-                let gFi = genFuncIdx.getOr(cnm.asStr(), -1)
-                if gFi >= 0 {
-                    let meta = st.fnMetaNd.get(gFi)
-                    var a0Ty = Text.new()
-                    var spec = Text.new()
-                    let _at = inferExprCType(st, g, st.snB.get(arg0), edit a0Ty)
-                    let _s1 = spec.add(cnm.asStr())
-                    let _s2 = spec.add("_")
-                    let _s3 = appendCTypeMangle(a0Ty.asStr(), edit spec)
-                    if !g.monoKeys.has(spec.asStr()) && !strEq(a0Ty.asStr(), "i64") || (!g.monoKeys.has(spec.asStr()) && strEq(a0Ty.asStr(), "i64")) {
-                        var mkSet = g.monoKeys
-                        let _mks = mkSet.add(spec.asStr())
-                        g.monoKeys = mkSet
-                        var tpNm = Text.new()
-                        if meta >= 0 && st.snD.get(meta) >= 0 {
-                            let tp = st.snA.get(st.snD.get(meta))
-                            if tp >= 0 {
-                                let _tpa = appendSidSema(st, st.snA.get(tp), edit tpNm)
-                            }
-                        }
-                        if meta >= 0 && st.snB.get(meta) >= 0 {
-                            var subMap: Map<str, str> = Map.new()
-                            let _sm = subMap.set(tpNm.asStr(), a0Ty.asStr())
-                            var rTy = Text.new()
-                            let _rt = cTypeFromSemaNode(st, st.snB.get(meta), g.activeTparams, subMap, g.recordSet, false, edit rTy)
-                            var frt = g.funcRetTypes
-                            let _frts = frt.set(spec.asStr(), rTy.asStr())
-                            g.funcRetTypes = frt
-                            rTy.free()
-                            var fSub = subMap
-                            let _fs = fSub.free()
-                        }
-                        let _a1 = monoSpecFns.add(gFi)
-                        let _a2 = monoSpecNames.add(spec)
-                        let _a3 = monoSpecTpSids.add(tpNm)
-                        let _a4 = monoSpecSubstTys.add(a0Ty)
-                    } else {
-                        a0Ty.free()
-                        spec.free()
-                    }
+    while fi < st.fnKind.len() {
+        let fkM = st.fnKind.get(fi)
+        let bodyM = st.fnBodyNd.get(fi)
+        if bodyM >= 0 && (fkM == 0 || fkM == 1 || fkM == 2 || fkM == 3) {
+            let vtM = g.vtUndoKeys.len()
+            let metaM = st.fnMetaNd.get(fi)
+            if metaM >= 0 {
+                var pmM = st.snA.get(metaM)
+                while pmM >= 0 {
+                    var pnmM = Text.new()
+                    var ptyM = Text.new()
+                    let _pa = appendSidSema(st, st.snC.get(pmM), edit pnmM)
+                    let _pt = cTypeFromSemaNode(st, st.snD.get(pmM), g.activeTparams, g.tparamSubst, g.recordSet, false, edit ptyM)
+                    let _sv = setVarTypeC(edit g, pnmM.asStr(), ptyM.asStr())
+                    pnmM.free()
+                    ptyM.free()
+                    pmM = st.snNext.get(pmM)
                 }
-                cnm.free()
             }
+            let _cm = collectMonoBlockCallsC(st, edit g, bodyM, genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+            let _pm = popVarTypesScopeC(edit g, vtM)
         }
         fi = fi + 1
     }
@@ -9320,6 +9857,7 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
     var clrFt2 = g.fnTyBuf
     clrFt2.clear()
     g.fnTyBuf = clrFt2
+    let _fvM = g.out.addLine("#ifndef MULK_FUNC_VIS\n#define MULK_FUNC_VIS MULK_UNUSED static inline\n#endif")
     let _po = g.out.add(protosOut.asStr())
     protosOut.free()
     // Emit function bodies into fnBodiesTmp buffer so closure thunks (`g.fnThunksBuf`) and late `fnTyBuf` splice cleanly BEFORE function bodies!
@@ -9442,6 +9980,26 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
                     }
                     let _bd = g.out.add(tOut.asStr())
                     tOut.free()
+                } else {
+                    if fk == 4 {
+                        let savedO3 = g.out
+                        g.out = Text.new()
+                        let _r1 = g.out.add("MULK_UNUSED static void mulk_route_")
+                        let _r2 = g.out.addInt(fi)
+                        let _r3 = g.out.addLine("(void) {")
+                        let _rb = emitCBlock(st, edit g, st.fnBodyNd.get(fi), 1)
+                        let _rc = g.out.addLine("}\n")
+                        var rOut = g.out
+                        g.out = savedO3
+                        if g.threadThunksBuf.len() > 0 {
+                            let _th = g.out.add(g.threadThunksBuf.asStr())
+                            var tt = g.threadThunksBuf
+                            tt.clear()
+                            g.threadThunksBuf = tt
+                        }
+                        let _bd = g.out.add(rOut.asStr())
+                        rOut.free()
+                    }
                 }
             }
         }
@@ -9455,10 +10013,87 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
     let _fk2 = g.out.add(g.fnThunksBuf.asStr())
     let _lb = g.out.add(lateBodies.asStr())
     lateBodies.free()
-    // Emit C `main()` entrypoint
+    // Emit C `main()` entrypoint (only guard with MULK_OMIT_MAIN when no tasks/tests exist so library stubs can link)
+    let omitMainGuard = taskIdxList.len() == 0 && testIdxList.len() == 0
+    if omitMainGuard {
+        let _om = g.out.addLine("#ifndef MULK_OMIT_MAIN")
+    }
     let _m1 = g.out.addLine("int main(int __mulk_argc, char** __mulk_argv) {\n#if defined(_WIN32)\n    (void)_setmode(_fileno(stdout), _O_BINARY);\n    (void)_setmode(_fileno(stderr), _O_BINARY);\n#endif\n    mulk_os_argc = __mulk_argc;\n    mulk_os_argv = __mulk_argv;\n#ifdef MULK_DEBUG\n    mulk_install_crash_handler();\n#endif")
     if g.needsParallelPool {
         let _pw = g.out.addLine("    mulk_pool_warm();")
+    }
+    var routeCntM: i64 = 0
+    var fiR: i64 = 0
+    while fiR < st.fnKind.len() {
+        if st.fnKind.get(fiR) == 4 && st.modIsStd.get(st.fnMod.get(fiR)) == 0 {
+            routeCntM = routeCntM + 1
+            var rMeth = Text.new()
+            var rPathRaw = Text.new()
+            var rPathClean = Text.new()
+            let _am = appendSidSema(st, st.fnTargetSid.get(fiR), edit rMeth)
+            let _ap = appendSidSema(st, st.fnNameSid.get(fiR), edit rPathRaw)
+            let rbs = Bytes.new()
+            rbs.addStr(rPathRaw.asStr())
+            var rs: i64 = 0
+            var re = rbs.len()
+            if re >= 2 && rbs.get(0) == 34 && rbs.get(re - 1) == 34 {
+                rs = 1
+                re = re - 1
+            }
+            var rk = rs
+            while rk < re {
+                let _ra = rPathClean.addByte(rbs.get(rk))
+                rk = rk + 1
+            }
+            rbs.free()
+            var defBody = Text.new()
+            let _db1 = defBody.add("{\"route\":\"")
+            let _db2 = defBody.add(rMeth.asStr())
+            let _db3 = defBody.add(" ")
+            let _db4 = defBody.add(rPathClean.asStr())
+            let _db5 = defBody.add("\",\"ok\":true}")
+            let metaR = st.fnMetaNd.get(fiR)
+            var isDur: i64 = 0
+            var isIdem: i64 = 0
+            if metaR >= 0 && st.snD.get(metaR) >= 0 {
+                let flagsR = st.snC.get(st.snD.get(metaR))
+                isDur = flagsR % 2
+                isIdem = (flagsR / 2) % 2
+            }
+            var isWs: i64 = 0
+            if strEq(rMeth.asStr(), "WS") {
+                isWs = 1
+            }
+            var isSse: i64 = 0
+            if strEq(rMeth.asStr(), "SSE") {
+                isSse = 1
+            }
+            let _rc1 = g.out.add("    mulk_web_register_native_route(")
+            let _rc2 = appendCQuotedStr(rMeth.asStr(), edit g.out)
+            let _rc3 = g.out.add(", ")
+            let _rc4 = appendCQuotedStr(rPathClean.asStr(), edit g.out)
+            let _rc5 = g.out.add(", 200, ")
+            let _rc6 = appendCQuotedStr(defBody.asStr(), edit g.out)
+            let _rc7 = g.out.add(", ")
+            let _rc8 = g.out.addInt(isWs)
+            let _rc9 = g.out.add(", ")
+            let _rc10 = g.out.addInt(isSse)
+            let _rc11 = g.out.add(", ")
+            let _rc12 = g.out.addInt(isDur)
+            let _rc13 = g.out.add(", ")
+            let _rc14 = g.out.addInt(isIdem)
+            let _rc15 = g.out.add(", 0, mulk_route_")
+            let _rc16 = g.out.addInt(fiR)
+            let _rc17 = g.out.addLine(");")
+            defBody.free()
+            rPathClean.free()
+            rPathRaw.free()
+            rMeth.free()
+        }
+        fiR = fiR + 1
+    }
+    if routeCntM > 0 {
+        let _sr = g.out.addLine("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {\n        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n    }")
     }
     if testIdxList.len() > 0 && taskIdxList.len() == 0 {
         var ti: i64 = 0
@@ -9608,7 +10243,11 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
                 let _pf2 = periodicNs.free()
             }
         }
-        let _endM = g.out.addLine("    return 0;\n}\n\n/* [MULK_CT_AUDIT] verified branchless CMOV/CSEL lowering on secret/ct paths */")
+        let _endM = g.out.addLine("    return 0;\n}\n")
+        if omitMainGuard {
+            let _ome = g.out.addLine("#endif")
+        }
+        let _ctA = g.out.addLine("\n/* [MULK_CT_AUDIT] verified branchless CMOV/CSEL lowering on secret/ct paths */")
         let _ztf = zeroTasks.free()
     }
     let _tlf = taskIdxList.free()

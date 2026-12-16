@@ -1,7 +1,7 @@
 class Mulk < Formula
   desc "Memory-safe systems language for robotics, real-time and zero-trust code"
   homepage "https://github.com/mulklang/mulk"
-  version "0.1.0-alpha-4"
+  version "0.1.0-alpha.5"
   license any_of: ["Apache-2.0", "MIT"]
 
   on_macos do

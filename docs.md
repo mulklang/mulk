@@ -103,7 +103,7 @@ Supported by **[SadaSend](https://www.sadasend.com)** and **[DataDaur](https://w
 
 ### 1.2 Build the Toolchain & Run Full Verification
 
-From the repository root (`/Users/mac/Desktop/mulk`):
+From the repository root:
 
 ```bash
 # 1. Build the unified CLI (`mulk`) and language server (`mulk-lsp`)
@@ -155,7 +155,7 @@ docker compose -f docker/compose.yml run --rm dev mulk serve examples/05_domains
 
 ### 1.3 Run and Test All Built-In Example Files, Multi-Module Demos, Guarantee Rover & Native Test Suites
 
-See [examples/README.md](examples/README.md) for the complete categorized index, or run directly via installed `mulk` (after running `./scripts/install.sh --from-source` and sourcing `/Users/mac/.mulk/env`) or `./stage0/target/release/mulk`.
+See [examples/README.md](examples/README.md) for the complete categorized index, or run directly via installed `mulk` (after running `./scripts/install.sh --from-source` and sourcing `~/.mulk/env`) or `./stage0/target/release/mulk`.
 
 ```bash
 # Run all 9 native Mulk unit suites (incl. crypto_sync_test.mlk, formats_test.mlk, ws_sse_test.mlk, nosql_vector_db_test.mlk)
@@ -778,19 +778,33 @@ The SPIR-V output is a SPIR-V 1.5 compute module for **Vulkan 1.2 or newer** (Vu
 
 ### 5.2a Backend support: read before shipping a non-C build
 
-The **C backend** (`mulk build`, `mulk run`, `--release`) is the supported path. The other emitters cover only part of the language, and in `0.1.0-alpha-4` **they do not reject what they cannot lower**: the build succeeds and the program prints `0`, or skips the statement ([`P0-28`](feedback.md#2-p0--release-blockers)).
+The **C backend** (`mulk build`, `mulk run`, `--release`) covers the full language. LLVM, WebAssembly and standalone ELF cover a subset. Built normally, they refuse anything else with `error[E0801]`, naming the construct and line. Most programs in `examples/` are still refused.
 
 | Construct | C | `--emit-llvm` | `wasm32-wasip3` |
 | :--- | :---: | :---: | :---: |
 | `i64` arithmetic, loops, `if`, unit enums with `match` | ✅ | ✅ | ✅ |
-| Trap on `i64` overflow | ✅ | ✅ | ❌ wraps |
-| `f64` arithmetic | ✅ | ✅ | ❌ `0` |
-| `[T; N]` indexing and its bounds trap | ✅ | ❌ `0`, no trap | ❌ `0`, no trap |
-| `wrappingAdd` / `wrappingSub` / `wrappingMul` / `saturatingAdd` | ✅ | ❌ `0` | ❌ `0` |
-| `send … to canBus` | ✅ | ❌ dropped | ❌ dropped |
-| `rtTicks()` | ✅ | not tested | ❌ always `0` |
+| Trap on `i64` overflow and division by zero | ✅ | ✅ | ✅ (`unreachable`) |
+| `f64` arithmetic | ✅ | ✅ | ✅ |
+| `[T; N]` indexing and bounds trap | ✅ | ✅ | ✅ |
+| `wrappingAdd` | ✅ | ❌ `E0801` | ❌ `E0801` |
+| `send … to canBus` and other non-`console` sinks | ✅ | ❌ `E0801` | ❌ `E0801` |
+| `rtTicks()` | ✅ | ❌ `E0801` | ✅ |
 
-`--emit-standalone-elf` currently produces a program that exits 0 without printing anything, including for `examples/hello.mlk`. Until `P0-28` is fixed, compare the output of any non-C build with `mulk run` on the same program.
+`--emit-standalone-elf` supports printing constant strings on Linux, such as `examples/hello.mlk`.
+
+**Do not add `--compiler=stage2` to these builds.** That path still produces wrong output without an error: a `canBus` send becomes `[console] 0`, and overflow wraps ([`P0-28`](feedback.md#2-p0--release-blockers)).
+
+### 5.2b Which compiler runs your command
+
+Mulk has two compilers: `stage0` (Rust) and `stage2` (written in Mulk). Choose one with `--compiler=stage0`, `--compiler=stage2` or `MULK_COMPILER`.
+
+* **Source builds** use `stage2` by default when they find the `compiler/` folder. The first command builds it, which can take about a minute. LLVM, wasm and `selfhost` commands still use `stage0`.
+* **Release archives** do not include `compiler/`, so they use `stage0` unless the current folder has one.
+
+Known problems with the current default:
+
+* **Use `--compiler=stage0` for `mulk serve` and `mulk flash`.** With `stage2`, `serve` ignores your route handlers (`P0-30`) and `flash` omits your program (`P1-47`).
+* **Set `MULK_COMPILER=stage0` before running `mulk` in code you do not trust.** Otherwise even `mulk check` can run a `compiler/main.mlk` found in that folder (`P0-29`). This also affects installed binaries built from the current code.
 
 ### 5.3 Colorless Structured Concurrency & Target-Calibrated WCET
 
@@ -838,7 +852,7 @@ supervise {
   rm -f /tmp/hello_wasi.wasm /tmp/hello_wasi.wat
   ```
 
-* **Firmware status (`mulk flash`, `[preview]`):** `--dry-run` writes the linker script, startup C and app C to `.mulk-cache/`. Without `--dry-run`, an image that could not be linked is refused (`not-linked-refused`, exit 1). Programs that use 64-bit division, `f64` math or `rtTicks()` do not link yet, and the RISC-V startup code is not ready for hardware ([`P1-33`](feedback.md#8-handover-p1-33-firmware-linking-2026-12-15)).
+* **Firmware status (`mulk flash`, `[preview]`):** `--dry-run` writes the linker script (`--board=stm32u575|stm32f4|netduinoplus2|rp2350|nrf5340|esp32c3|sifive_e` or `--memory-map=FLASH_ORIGIN,FLASH_LEN,RAM_ORIGIN,RAM_LEN`), startup C (including Cortex-M33 `CPACR` FPU unlock, weak interrupt-masked 64-bit `__atomic_*_8` shims, and naked RV32 `_start` setting `sp` + `mtvec`), and freestanding app C to `.mulk-cache/`. Without `--dry-run`, `mulk flash` links with `-lgcc`/hard-float or verified `compiler-rt`, and refuses unlinked images (`not-linked-refused`, exit 1, recommending `gcc-arm-none-eabi` / `gcc-riscv64-unknown-elf` or `--dry-run`). On a source build pass `--compiler=stage0`, because the default compiler leaves your program out of the image ([`P1-47`](feedback.md#3-p1--correctness-of-what-already-exists)). Firmware built that way boots in QEMU; it has not been tested on real hardware. Cross-linkers are not bundled in release archives.
 
 ### 5.4a Post-Quantum Keys and Signatures (`std.crypto.pq`)
 
@@ -850,31 +864,37 @@ module app.pq_demo
 import hal.{console}
 import std.crypto.pq.{mlkem768KeyGen, mlkem768Encaps, mlkem768Decaps, mldsa65KeyGen, mldsa65Sign, mldsa65Verify, pqBytesCtEq}
 
+func runPqDemo() -> bool throws(str)
+    memory: heap
+    allow: []
+{
+    // Key exchange: the peer sends `kp.publicKey`, we answer with `enc.ciphertext`.
+    let kp = mlkem768KeyGen() or fail "mlkem keygen failed"
+    let enc = mlkem768Encaps(kp.publicKey) or fail "bad peer key"
+    let shared = mlkem768Decaps(kp.secretKey, enc.ciphertext) or fail "bad ciphertext"
+    let sealed = encrypt(42, using: enc.sharedSecret)
+    let opened = declassify(decrypt(sealed, using: shared), "verified")
+    assert(opened == 42)
+    assert(pqBytesCtEq(enc.sharedSecret, shared))
+
+    // Signature
+    var msg = Bytes.new()
+    let _m = msg.addStr("firmware-v2")
+    let signer = mldsa65KeyGen() or fail "mldsa keygen failed"
+    let sig = mldsa65Sign(signer.secretKey, msg) or fail "mldsa sign failed"
+    return mldsa65Verify(signer.publicKey, msg, sig)
+}
+
 task main
     memory: heap
     allow: [console]
 {
-    // Key exchange: the peer sends `kp.publicKey`, we answer with `enc.ciphertext`.
-    let kp = mlkem768KeyGen()
-    let enc = mlkem768Encaps(kp.publicKey)
-    // A bad peer key returns empty values, not an error: always check the length.
-    if enc.ciphertext.len() != 1088 {
-        send "bad peer key" to console
-        return
-    }
-    let shared = mlkem768Decaps(kp.secretKey, enc.ciphertext)
-    send pqBytesCtEq(enc.sharedSecret, shared) to console
-    // Signature
-    var msg = Bytes.new()
-    msg.addStr("firmware-v2")
-    let signer = mldsa65KeyGen()
-    let sig = mldsa65Sign(signer.secretKey, msg)
-    send mldsa65Verify(signer.publicKey, msg, sig) to console
+    let ok = runPqDemo() ?? false
+    send ok to console
 }
 ```
 
-* **Check lengths yourself.** Malformed input returns **empty** `Bytes`, and two empty secrets compare equal in `pqBytesCtEq`. Check `enc.ciphertext.len() == 1088` after `mlkem768Encaps`, and check a received ciphertext is 1088 bytes before `mlkem768Decaps`. You cannot branch on the secret's own length (`E0510`).
-* **The shared secret does not work with `encrypt(v, using:)` yet.** It passes `mulk check`, then fails with `E9000` ([`P1-45`](feedback.md#3-p1--correctness-of-what-already-exists)).
+* **Explicit failure handling & `encrypt(..., using: Bytes)` (`P1-45` closed):** `mlkem768KeyGen`, `mlkem768Encaps`, `mlkem768Decaps`, `mldsa65KeyGen`, and `mldsa65Sign` return `throws(str)` on malformed input lengths, invalid keys, or CSPRNG errors; handle them with `or fail "..."` or `??`. `pqBytesCtEq(empty, empty)` returns `false`. Both `encrypt(v, using: ss)` and `decrypt(sealed, using: ss)` accept `Bytes` shared secrets directly via HKDF-SHA256 (`E0510` keeps decrypted output `secret`).
 * Sizes in bytes: ML-KEM public key 1184, secret key 2400, ciphertext 1088, shared secret 32. ML-DSA public key 1952, secret key 4032, signature 3309.
 * `mlkem768DeriveShared`, `sealPostQuantum`, `mldsa65SignVerify` and `mldsa65SignDigest` take 64-bit seeds and are **for tests only**.
 
@@ -1302,7 +1322,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `mulk kernel <file.mlk> [--diag=json]` | Emit & verify GPU/NPU compute kernels (`MLIR`/`PTX`/`SPIR-V`) |
 | `mulk db <diff\|migrate\|rollback\|verify\|pull\|seed>` | Snapshot column/index schema diff (`ALTER TABLE ADD COLUMN`), live `--db=` SQLite migrate/rollback/pull, `[DB01]`/`[DB02]` guardrails |
 | `mulk web <openapi\|mcp\|a2a> <file.mlk>` | Static OpenAPI 3.1, MCP tool schemas & A2A Agent Card projections |
-| `mulk serve <file.mlk> [--port=8080] [--host=0.0.0.0] [--workers=N] [--tls-cert=...] [--log=json] [--probe]` | Build & run/probe declared `mulk.web` HTTP/TLS 1.3 server (keep-alive, graceful `SIGTERM`/`SIGINT`, `/healthz`, `/readyz`) |
+| `mulk serve <file.mlk> [--port=8080] [--host=0.0.0.0] [--workers=N] [--tls-cert=...] [--log=json] [--probe]` | Build & run/probe declared `mulk.web` HTTP/TLS 1.3 server (keep-alive, `/healthz`, `/readyz`). On a source build add `--compiler=stage0`, or route handlers do not run (`P0-30`) |
 | `mulk docker <file.mlk\|dir> [-o dir] [--port=8080] [--cuda] [--compose] [--systemd]` | Generate multi-stage Ubuntu 24.04 `Dockerfile`, `.dockerignore`, `compose.yml` & hardened `systemd` unit |
 | `mulk otel <file.mlk> [--service=...] [--endpoint=URL] [--diag=json]` | Emit and optionally export vendor-neutral OTLP/HTTP traces & metrics (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `mulk probe [--diag=json]` | Probe host GPU/NPU, SocketCAN-FD, SWD/JTAG (`probe-rs`), and RTT channels |

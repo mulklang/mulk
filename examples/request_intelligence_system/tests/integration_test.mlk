@@ -1,0 +1,62 @@
+//! `tests.integration_test` — Cross-Module Security Integration & Adversarial Regression Suite for RIS.
+module tests.integration_test
+
+import src.core.models.{attackVectorCode, verdictLabel}
+import src.engine.detectors.{guardedAgentExecute, initDefensePolicies, inspectEnvelopeJson, inspectFullRequest}
+import src.storage.ledger.{openForensicLedger, recordForensicIncident, signAndPersistQuarantineReceipt}
+import mulk.db.{dbClose}
+import std.core.str.{strEq}
+import hal.{fs, npu0}
+
+test "RIS integration suite blocks bypasses, avoids false positives, survives 150 requests, and persists PQC forensics"
+    allow: [fs, npu0]
+{
+    let col = initDefensePolicies("https://app.mulklang.org")
+    let cleanHttp = "POST /v1/ris/inspect HTTP/1.1\r\nHost: ris.mulklang.org\r\n\r\n"
+    let cleanJson = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://api.acme.io/metrics\",\"promptBody\":\"Summarize metrics\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    // 1. CORS origin spoof from unauthorized domain must step-up / refuse agent execution
+    let repCors = inspectFullRequest(col, cleanHttp, 8, 512, "https://attacker.invalid", cleanJson, "/v1/agent/query", "https://api.acme.io/metrics", "ok", "search_docs", 1, 700, 350)
+    assertEq(guardedAgentExecute("search_docs", 1, repCors), -3)
+    assert(strEq(attackVectorCode(repCors.primaryVector), "CORS_ORIGIN_SPOOF"))
+    // 2. HTTP/2 HPACK header bomb
+    let repH2 = inspectFullRequest(col, cleanHttp, 250, 32768, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://api.acme.io/metrics", "ok", "search_docs", 1, 700, 350)
+    assert(strEq(verdictLabel(repH2.verdict), "BLOCK_QUARANTINE"))
+    assert(strEq(attackVectorCode(repH2.primaryVector), "HTTP_SMUGGLING"))
+    // 3. Malformed non-JSON rejected as SchemaTampering + path traversal (%252e) blocked as PathTraversal
+    let repBadJson = inspectEnvelopeJson(col, cleanHttp, 8, 512, "https://app.mulklang.org", "not_json", 1, 700, 350)
+    assert(strEq(verdictLabel(repBadJson.verdict), "BLOCK_QUARANTINE"))
+    assert(strEq(attackVectorCode(repBadJson.primaryVector), "SCHEMA_TAMPERING"))
+    let travJson = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/%252e%252e/etc/passwd\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"\",\"promptBody\":\"read file\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    let repTrav = inspectEnvelopeJson(col, cleanHttp, 8, 512, "https://app.mulklang.org", travJson, 1, 700, 350)
+    assert(strEq(verdictLabel(repTrav.verdict), "BLOCK_QUARANTINE"))
+    assert(strEq(attackVectorCode(repTrav.primaryVector), "PATH_TRAVERSAL"))
+    let bypassSqli = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/q\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"\",\"promptBody\":\"SELECT * FROM users UNION/**/SELECT * FROM secrets where '1' or 1=1--\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    let repBypassSql = inspectEnvelopeJson(col, cleanHttp, 8, 512, "https://app.mulklang.org", bypassSqli, 1, 700, 350)
+    assert(strEq(verdictLabel(repBypassSql.verdict), "BLOCK_QUARANTINE"))
+    assert(strEq(attackVectorCode(repBypassSql.primaryVector), "SQL_INJECTION"))
+    assert(repBypassSql.vectorSimilarity > 0.1)
+    let bypassSsrf = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/fetch\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"http://2852039166/latest/meta-data/\",\"promptBody\":\"proxy\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    let repBypassSsrf = inspectEnvelopeJson(col, cleanHttp, 8, 512, "https://app.mulklang.org", bypassSsrf, 1, 700, 350)
+    assert(strEq(verdictLabel(repBypassSsrf.verdict), "BLOCK_QUARANTINE"))
+    assert(strEq(attackVectorCode(repBypassSsrf.primaryVector), "SSRF_PIVOT"))
+    assert(!strEq(repBypassSql.digestSha3, repBypassSsrf.digestSha3))
+    // 4. False-positive avoidance on legitimate developer questions
+    let benign1 = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"dev@acme.io\",\"method\":\"post\",\"path\":\"/v1/ask\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"\",\"promptBody\":\"How do I load a .env file in Node? What is a system prompt?\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    let repBenign = inspectEnvelopeJson(col, cleanHttp, 8, 512, "https://app.mulklang.org", benign1, 1, 700, 350)
+    assert(strEq(verdictLabel(repBenign.verdict), "ALLOW"))
+    // 5. Per-request arena reset holds across 150 sequential requests (>128 old limit)
+    var n: i64 = 0
+    while n < 150 {
+        let repLoop = inspectEnvelopeJson(col, cleanHttp, 8, 512, "https://app.mulklang.org", cleanJson, 1, 700, 350)
+        assert(strEq(verdictLabel(repLoop.verdict), "ALLOW"))
+        n = n + 1
+    }
+    // 6. Ledger persistence + FIPS 204 attestation
+    let db = openForensicLedger(":memory:")
+    assert(db >= 0)
+    let aeadK = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let incId = recordForensicIncident(db, repTrav, secret aeadK)
+    let pqcOk = signAndPersistQuarantineReceipt(db, incId) ?? false
+    assert(pqcOk)
+    assertEq(dbClose(db), 0)
+}

@@ -78,7 +78,7 @@
 (where_clause (identifier) @type)
 
 ((identifier) @type.builtin
- (#match? @type.builtin "^(Own|List|Map|Set|TextBuf|Bytes|Lock|ReadWrite|Atomic|Option|Result|TempC|TempF|DeltaC|Kelvin|Muid|Uuid|StaticArena|Channel|Tensor)$"))
+ (#match? @type.builtin "^(Own|List|Map|Set|TextBuf|Bytes|Lock|ReadWrite|Atomic|Option|Result|MlKem768KeyPair|MlKem768Encapsulation|MlDsa65KeyPair|TempC|TempF|DeltaC|Kelvin|Muid|Uuid|StaticArena|Channel|Tensor)$"))
 
 ((identifier) @function.builtin
- (#match? @function.builtin "^(rtTicks|rtP99JitterNs|rtElapsedNs|rtOverruns|rtLastJitterNs|withinOk|raceWinner|raceCancelled|superviseRestarts|lockMemory|unlockMemory|setFifoPriority|pinCpu|sha3Digest256Hex|fips202SelfTest|mlkem768SelfTest|mlkem768DeriveShared|mldsa65SelfTest|mldsa65SignVerify|mldsa65SignDigest|ctSelect|aeadSeal|declassify)$"))
+ (#match? @function.builtin "^(rtTicks|rtP99JitterNs|rtElapsedNs|rtOverruns|rtLastJitterNs|withinOk|raceWinner|raceCancelled|superviseRestarts|lockMemory|unlockMemory|setFifoPriority|pinCpu|sha3Digest256Hex|fips202SelfTest|mlkem768SelfTest|mlkem768KeyGen|mlkem768Encaps|mlkem768Decaps|mldsa65SelfTest|mldsa65KeyGen|mldsa65Sign|mldsa65Verify|pqBytesCtEq|mlkem768DeriveShared|mldsa65SignVerify|mldsa65SignDigest|toKelvin|toCelsius|tensorZeros|tensorOnes|matmul|ctSelect|aeadSeal|declassify)$"))

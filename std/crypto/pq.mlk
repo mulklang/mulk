@@ -76,20 +76,25 @@ record MlDsa65KeyPair {
 ///
 /// # Returns
 /// `MlKem768KeyPair` with 1184-byte `publicKey` and 2400-byte `secret secretKey`.
-func mlkem768KeyGen() -> MlKem768KeyPair
+///
+/// # Errors
+/// Throws `str` if OS CSPRNG entropy generation fails.
+func mlkem768KeyGen() -> MlKem768KeyPair throws(str)
     memory: heap
     allow: []
 {
     var pk = Bytes.new()
     var secret sk = Bytes.new()
     let rc = mulk_mlkem768_tls_keygen()
-    if rc == 0 {
-        for i in 0..<1184 {
-            let _a = pk.addByte(mulk_mlkem768_tls_read_ek(i))
-        }
-        for i in 0..<2400 {
-            let _b = sk.addByte(mulk_mlkem768_tls_read_dk(i))
-        }
+    if rc != 0 {
+        mulk_mlkem768_tls_wipe()
+        let _fail = none() or fail "FIPS 203 ML-KEM-768 keygen failed"
+    }
+    for i in 0..<1184 {
+        let _a = pk.addByte(mulk_mlkem768_tls_read_ek(i))
+    }
+    for i in 0..<2400 {
+        let _b = sk.addByte(mulk_mlkem768_tls_read_dk(i))
     }
     mulk_mlkem768_tls_wipe()
     return MlKem768KeyPair { publicKey: pk, secretKey: sk }
@@ -105,21 +110,26 @@ func mlkem768KeyGen() -> MlKem768KeyPair
 /// and wipes thread-local shared-secret scratch buffers before returning. `sharedSecret` stays `secret`.
 ///
 /// # Returns
-/// `MlKem768Encapsulation` (`ciphertext` 1088 bytes, `sharedSecret` 32 bytes; empty on malformed `publicKey`).
-func mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation
+/// `MlKem768Encapsulation` (`ciphertext` 1088 bytes, `sharedSecret` 32 bytes).
+///
+/// # Errors
+/// Throws `str` if `publicKey` length/coefficients are invalid or OS CSPRNG entropy fails.
+func mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation throws(str)
     memory: heap
     allow: []
 {
     var ct = Bytes.new()
     var secret ss = Bytes.new()
     let rc = mulk_mlkem768_tls_encaps_bytes(publicKey)
-    if rc == 0 {
-        for i in 0..<1088 {
-            let _a = ct.addByte(mulk_mlkem768_tls_read_ct(i))
-        }
-        for i in 0..<32 {
-            let _b = ss.addByte(mulk_mlkem768_tls_read_ss(i))
-        }
+    if rc != 0 {
+        mulk_mlkem768_tls_wipe()
+        let _fail = none() or fail "FIPS 203 ML-KEM-768 encapsulation failed"
+    }
+    for i in 0..<1088 {
+        let _a = ct.addByte(mulk_mlkem768_tls_read_ct(i))
+    }
+    for i in 0..<32 {
+        let _b = ss.addByte(mulk_mlkem768_tls_read_ss(i))
     }
     mulk_mlkem768_tls_wipe()
     return MlKem768Encapsulation { ciphertext: ct, sharedSecret: ss }
@@ -136,17 +146,22 @@ func mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation
 /// pseudorandom rejection secret and the returned `Bytes` stays tainted as `secret` (`E0510`).
 ///
 /// # Returns
-/// 32-byte `secret` shared secret (empty on malformed key/ciphertext length).
-func mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Bytes
+/// 32-byte `secret` shared secret.
+///
+/// # Errors
+/// Throws `str` if `secretKey` or `ciphertext` length is malformed.
+func mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Bytes throws(str)
     memory: heap
     allow: []
 {
     var secret ss = Bytes.new()
     let rc = declassify(mulk_mlkem768_tls_decaps_bytes(secretKey, ciphertext), "FIPS 203 length check only")
-    if rc == 0 {
-        for i in 0..<32 {
-            let _b = ss.addByte(mulk_mlkem768_tls_read_ss(i))
-        }
+    if rc != 0 {
+        mulk_mlkem768_tls_wipe()
+        let _fail = none() or fail "FIPS 203 ML-KEM-768 decapsulation failed"
+    }
+    for i in 0..<32 {
+        let _b = ss.addByte(mulk_mlkem768_tls_read_ss(i))
     }
     mulk_mlkem768_tls_wipe()
     return ss
@@ -159,20 +174,25 @@ func mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Byt
 ///
 /// # Returns
 /// `MlDsa65KeyPair` with 1952-byte `publicKey` and 4032-byte `secret secretKey`.
-func mldsa65KeyGen() -> MlDsa65KeyPair
+///
+/// # Errors
+/// Throws `str` if OS CSPRNG entropy generation fails.
+func mldsa65KeyGen() -> MlDsa65KeyPair throws(str)
     memory: heap
     allow: []
 {
     var pk = Bytes.new()
     var secret sk = Bytes.new()
     let rc = mulk_mldsa65_tls_keygen()
-    if rc == 0 {
-        for i in 0..<1952 {
-            let _a = pk.addByte(mulk_mldsa65_tls_read_pk(i))
-        }
-        for i in 0..<4032 {
-            let _b = sk.addByte(mulk_mldsa65_tls_read_sk(i))
-        }
+    if rc != 0 {
+        mulk_mldsa65_tls_wipe()
+        let _fail = none() or fail "FIPS 204 ML-DSA-65 keygen failed"
+    }
+    for i in 0..<1952 {
+        let _a = pk.addByte(mulk_mldsa65_tls_read_pk(i))
+    }
+    for i in 0..<4032 {
+        let _b = sk.addByte(mulk_mldsa65_tls_read_sk(i))
     }
     mulk_mldsa65_tls_wipe()
     return MlDsa65KeyPair { publicKey: pk, secretKey: sk }
@@ -189,18 +209,23 @@ func mldsa65KeyGen() -> MlDsa65KeyPair
 /// and drawing fresh 32-byte `rnd` hedged randomness from the OS CSPRNG.
 ///
 /// # Returns
-/// 3309-byte ML-DSA-65 signature (empty on malformed signing key).
+/// 3309-byte ML-DSA-65 signature.
+///
+/// # Errors
+/// Throws `str` if `secretKey` length/format is invalid or OS CSPRNG entropy fails.
 @declassifies
-func mldsa65Sign(read secret secretKey: Bytes, read msg: Bytes) -> Bytes
+func mldsa65Sign(read secret secretKey: Bytes, read msg: Bytes) -> Bytes throws(str)
     memory: heap
     allow: []
 {
     var sig = Bytes.new()
     let rc = declassify(mulk_mldsa65_tls_sign_bytes(secretKey, msg), "FIPS 204 key length check only")
-    if rc == 0 {
-        for i in 0..<3309 {
-            let _s = sig.addByte(mulk_mldsa65_tls_read_sig(i))
-        }
+    if rc != 0 {
+        mulk_mldsa65_tls_wipe()
+        let _fail = none() or fail "FIPS 204 ML-DSA-65 signing failed"
+    }
+    for i in 0..<3309 {
+        let _s = sig.addByte(mulk_mldsa65_tls_read_sig(i))
     }
     mulk_mldsa65_tls_wipe()
     return sig
@@ -222,10 +247,10 @@ func mldsa65Verify(read publicKey: Bytes, read msg: Bytes, read sig: Bytes) -> b
     return mulk_mldsa65_verify_bytes(publicKey, msg, sig)
 }
 
-/// Compares two byte buffers in constant time without branching on secret contents.
+/// Compares two non-empty byte buffers in constant time without branching on secret contents.
 ///
 /// # Security
-/// `@declassifies`: returns only the boolean equality decision (`true` when lengths and all bytes match).
+/// `@declassifies`: returns only the boolean equality decision (`false` if either input is empty, mismatched in length, or differs in any byte).
 @declassifies
 func pqBytesCtEq(read secret a: Bytes, read secret b: Bytes) -> bool
     memory: noHeap

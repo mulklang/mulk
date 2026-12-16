@@ -55,6 +55,10 @@ record FmtArena {
     out: TextBuf
     /// First top-level unexpected token index (`-1` when none).
     synErrTok: i64
+    /// Syntax error codes collected during parsing (`200`–`209`).
+    errCodes: List<i64>
+    /// Token indices corresponding to `errCodes`.
+    errToks: List<i64>
 }
 
 /// Allocates and initializes a blank `FmtArena` for `srcLen` source bytes and `ntoks` tokens.
@@ -62,7 +66,7 @@ func newFmtArena(srcLen: i64, ntoks: i64) -> FmtArena
     memory: heap
     allow: []
 {
-    return FmtArena { pos: 0, ntoks: ntoks, srcLen: srcLen, noTrailing: 0, inLatest: 0, inMatchArm: 0, cmtOff: List.new(), cmtStart: List.new(), cmtEnd: List.new(), nextCmt: 0, ndKind: List.new(), ndOff: List.new(), ndEnd: List.new(), ndA: List.new(), ndB: List.new(), ndC: List.new(), ndD: List.new(), ndE: List.new(), ndNext: List.new(), strPool: Text.new(), out: Text.new(), synErrTok: -1 }
+    return FmtArena { pos: 0, ntoks: ntoks, srcLen: srcLen, noTrailing: 0, inLatest: 0, inMatchArm: 0, cmtOff: List.new(), cmtStart: List.new(), cmtEnd: List.new(), nextCmt: 0, ndKind: List.new(), ndOff: List.new(), ndEnd: List.new(), ndA: List.new(), ndB: List.new(), ndC: List.new(), ndD: List.new(), ndE: List.new(), ndNext: List.new(), strPool: Text.new(), out: Text.new(), synErrTok: -1, errCodes: List.new(), errToks: List.new() }
 }
 
 /// Releases all heap lists and buffers owned by `a`.
@@ -98,6 +102,24 @@ func freeFmtArena(edit a: FmtArena) -> i64
     let _13 = f13.free()
     var f14 = a.out
     let _14 = f14.free()
+    var f15 = a.errCodes
+    let _15 = f15.free()
+    var f16 = a.errToks
+    let _16 = f16.free()
+    return 0
+}
+
+/// Records syntax error code `code` at token index `tokIdx` inside `a`.
+func pushSynErrFmt(edit a: FmtArena, code: i64, tokIdx: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var ec = a.errCodes
+    let _c = ec.add(code)
+    a.errCodes = ec
+    var et = a.errToks
+    let _t = et.add(tokIdx)
+    a.errToks = et
     return 0
 }
 
@@ -929,6 +951,14 @@ func parsePrattFmt(edit a: FmtArena, minBp: i64) -> i64
             break
         }
         if eatTagFmt(edit a, 12) {
+            if curTagFmt(a) != 2 && curTagFmt(a) != 1 && curTagFmt(a) != 3 {
+                let _se = pushSynErrFmt(edit a, 207, a.pos)
+                let nd = allocFmtNode(edit a, 68, a.ndOff.get(lhs), curOffFmt(a))
+                let _1 = a.ndA.set(nd, lhs)
+                let _2 = a.ndB.set(nd, a.pos)
+                lhs = nd
+                continue
+            }
             let mTok = a.pos
             a.pos = a.pos + 1
             let nd = allocFmtNode(edit a, 68, a.ndOff.get(lhs), tokEndFmt(mTok))
@@ -1237,6 +1267,9 @@ func parsePrefixFmt(edit a: FmtArena) -> i64
         let nd = allocFmtNode(edit a, 64, startOff, endOff)
         let _1 = a.ndA.set(nd, iHead)
         return nd
+    }
+    if startTok < a.ntoks {
+        let _se = pushSynErrFmt(edit a, 208, startTok)
     }
     a.pos = a.pos + 1
     let fb = allocFmtNode(edit a, 60, startOff, tokEndFmt(startTok))
@@ -1571,7 +1604,9 @@ func parseStmtFmt(edit a: FmtArena) -> i64
         if eatTagFmt(edit a, 17) {
             ty = parseTypeExprFmt(edit a)
         }
-        let _eq = eatTagFmt(edit a, 30)
+        if !eatTagFmt(edit a, 30) {
+            let _se = pushSynErrFmt(edit a, 202, a.pos)
+        }
         let val = parseExprFmt(edit a)
         let st = allocFmtNode(edit a, 41, startOff, a.ndEnd.get(val))
         let _1 = a.ndA.set(st, nmTok)
@@ -1617,7 +1652,9 @@ func parseStmtFmt(edit a: FmtArena) -> i64
         if eatTagFmt(edit a, 15) {
             inc = 1
         } else {
-            let _lt = eatTagFmt(edit a, 14)
+            if !eatTagFmt(edit a, 14) {
+                let _se = pushSynErrFmt(edit a, 206, a.pos)
+            }
         }
         let rEnd = parseHeaderExprFmt(edit a)
         let blk = parseBlockFmt(edit a)
@@ -1847,7 +1884,9 @@ func parseFuncAfterKwFmt(edit a: FmtArena, startOff: i64) -> i64
         }
         let pnTok = a.pos
         a.pos = a.pos + 1
-        let _c = eatTagFmt(edit a, 17)
+        if !eatTagFmt(edit a, 17) && a.synErrTok < 0 {
+            a.synErrTok = a.pos
+        }
         let pty = parseTypeExprFmt(edit a)
         let pm = allocFmtNode(edit a, 210, pOff, a.ndEnd.get(pty))
         let _1 = a.ndA.set(pm, pnTok)
@@ -1858,7 +1897,9 @@ func parseFuncAfterKwFmt(edit a: FmtArena, startOff: i64) -> i64
             break
         }
     }
-    let _rp = eatTagFmt(edit a, 9)
+    if !eatTagFmt(edit a, 9) && a.synErrTok < 0 {
+        a.synErrTok = a.pos
+    }
     var retTy: i64 = -1
     if eatTagFmt(edit a, 23) {
         retTy = parseTypeExprFmt(edit a)
@@ -2584,6 +2625,9 @@ func parseImportDeclFmt(edit a: FmtArena, startOff: i64, wcetTok: i64) -> i64
         return im
     }
     let pBox = newListBoxFmt(edit a)
+    if curTagFmt(a) != 2 && curTagFmt(a) != 1 {
+        let _se = pushSynErrFmt(edit a, 201, a.pos)
+    }
     let firstTok = a.pos
     var endOff = tokEndFmt(firstTok)
     a.pos = a.pos + 1

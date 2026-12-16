@@ -46,7 +46,7 @@ Every `func` and `task` declares in its signature what it may do: its timing bud
 | **Real-time** | `every:` periodic tasks, `memory: noHeap` / `arena` / `heap`, WCET contracts on FFI (`@wcet`) |
 | **Tooling** | Formatter, linter, test runner, LSP + VS Code extension, SBOM / audit output, MCP server for AI agents |
 | **Platforms** | Prebuilt for macOS arm64, Linux x86_64, Linux arm64. Builds from source elsewhere ([status](#platform-support)) |
-| **Status** | `0.1.0-alpha-4` — early alpha. Language and APIs may still change |
+| **Status** | `0.1.0-alpha.5` — early alpha. Language and APIs may still change |
 | **License** | Apache-2.0 or MIT, at your choice |
 
 ---
@@ -70,7 +70,7 @@ This downloads the latest release for your platform, **verifies its SHA-256 chec
 source ~/.mulk/env
 ```
 
-Pin a version with `MULK_VERSION=v0.1.0-alpha-4`, or install elsewhere with `--prefix <dir>`. Remove everything later with `mulk uninstall`.
+Pin a version with `MULK_VERSION=v0.1.0-alpha.5`, or install elsewhere with `--prefix <dir>`. Remove everything later with `mulk uninstall`.
 
 ### Option 2 — Download a release manually
 
@@ -85,9 +85,9 @@ Pick your file from the [latest release](https://github.com/mulklang/mulk/releas
 Each file has a matching `.sha256`. Verify, unpack and run — the archive works in place, no install step needed:
 
 ```bash
-shasum -a 256 -c mulk-0.1.0-alpha-4-aarch64-apple-darwin.tar.gz.sha256
-tar xzf mulk-0.1.0-alpha-4-aarch64-apple-darwin.tar.gz
-./mulk-0.1.0-alpha-4-aarch64-apple-darwin/bin/mulk --version
+shasum -a 256 -c mulk-0.1.0-alpha.5-aarch64-apple-darwin.tar.gz.sha256
+tar xzf mulk-0.1.0-alpha.5-aarch64-apple-darwin.tar.gz
+./mulk-0.1.0-alpha.5-aarch64-apple-darwin/bin/mulk --version
 ```
 
 On Debian or Ubuntu, install the `.deb` instead (puts `mulk` in `/usr/local/bin`):
@@ -117,7 +117,7 @@ cargo build --manifest-path stage0/Cargo.toml --workspace --release
 ### Check your setup
 
 ```bash
-mulk --version   # mulk 0.1.0-alpha-4
+mulk --version   # mulk 0.1.0-alpha.5
 mulk doctor      # reports C compiler, LLVM, std library and hardware tooling
 ```
 
@@ -125,7 +125,7 @@ mulk doctor      # reports C compiler, LLVM, std library and hardware tooling
 
 ## Kickstart: your first Mulk program in 10 minutes
 
-Every command and output below was run against the `0.1.0-alpha-4` release.
+Every command and output below was run against the `0.1.0-alpha.5` release.
 
 ### 1. Create a project
 
@@ -381,27 +381,28 @@ task main
 
 ---
 
-## Benchmarks (`arm64` / Darwin · Updated 2026-12-15)
+## Benchmarks (`arm64` / Darwin · Updated 2026-12-16)
 
-Measured with [`benchmarks/lang-suite/run_all.py`](benchmarks/lang-suite/run_all.py) on Apple Silicon (`arm64` / Darwin, 12 logical CPUs) using median ± 95% CI over ≥20 runs (`50` startup runs; `5` HTTP loadgen rounds, `err=0`), `-C target-cpu=native` / `-march=native`, and matched memory orderings. Full raw tables live in [`benchmarks/lang-suite/RESULTS.md`](benchmarks/lang-suite/RESULTS.md) and [`results.csv`](benchmarks/lang-suite/results.csv).
+Measured with [`benchmarks/lang-suite/run_all.py`](benchmarks/lang-suite/run_all.py) on Apple Silicon (`arm64` / Darwin, 12 logical CPUs) using median ± 95% CI (`50` startup runs, `5` runs per compute/workload suite, `3` runs for `10_realtime_2khz`, and `5` HTTP loadgen rounds, `err=0`), `-C target-cpu=native` / `-march=native`, and matched memory orderings under default pure-Mulk Stage-2 compilation. Full raw tables live in [`benchmarks/lang-suite/RESULTS.md`](benchmarks/lang-suite/RESULTS.md) and [`results.csv`](benchmarks/lang-suite/results.csv); cross-OS Linux `x86_64`, Linux `arm64`, and macOS Apple Silicon runs are automated via [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml).
 
 | Workload | `mulk_c23` Median | Peak RSS | Throughput / Metric | Comparison Baselines |
 | :--- | ---: | ---: | :--- | :--- |
-| **`01_startup_cli`** (cold CLI, 33.0 KB bin) | **`2.793 ms`** | `1.66 MB` | `2.793 ± 0.196 ms` | `c` `2.684`, `rust` `3.080`, `go` `4.462`, `bun` `10.232`, `node` `63.395 ms` |
-| **`02_compute_math`** (primes + 160x160 matmul) | **`241.637 ms`** | `3.30 MB` | `mulk_llvm`: `245.792 ms` | `go` `204.718`, `c` `241.311`, `rust` `257.909`, `node` `456.492 ms` |
-| **`03_collections_map`** (350x Map + List sum) | **`203.519 ms`** | `5.92 MB` | `mulk_llvm`: `225.741 ms` | `c` `230.478`, `rust` `287.816`, `bun` `310.456`, `go` `394.015 ms` |
-| **`04_json_parse`** (2.5M JSON payloads) | **`207.213 ms`** | `1.83 MB` | **`12.06M ops/s`** | `rust` `213.184`, `c` `261.654`, `bun` `333.098`, `node` `1349.715`, `go` `3765.152 ms` |
-| **`05_crypto_jwt`** (400k HS256 JWT + SHA-256) | **`217.143 ms`** | `1.66 MB` | **`1.84M ops/s`** | `go` `422.235`, `c` `437.356`, `bun` `531.884`, `node` `1466.850`, std `rust` `1652.924 ms` |
-| **`06_sqlite_wal`** (100k inserts + 50k lookups) | **`321.560 ms`** | `7.78 MB` | `466.5k ops/s` | `node` `234.523`, `python` `294.681`, `c` `316.977`, `rust` `319.117 ms` |
-| **`07_http_server`** (keep-alive + open@10k) | **`0.460 ms`** | `3.11 MB` | **`137,839.0 req/s`** (`p99 4.110 ms`) | `c` `137,882.2`, `rust` `136,563.0`, `go` `133,324.0`, `bun` `117,165.3`, `node` `100,040.0 req/s` |
-| **`08_parallel_sync`** (8 workers x 4M relaxed) | **`234.862 ms`** | `1.80 MB` | **`34.06M ops/s`** | `rust` `234.969`, `c` `252.339`, `go` `380.349`, `python` `1810.909 ms` |
-| **`09_vector_ai`** (850k cosine + 4M int8 dot) | **`198.792 ms`** | `1.98 MB` | **`24.40M ops/s`** | `rust` `216.484`, `c` `232.889`, `go` `237.731`, `node` `543.961 ms` |
-| **`10_realtime_2khz`** (400 ticks @ 500 us) | **`199.501 ms`** | `1.66 MB` | **`0.0 us` p99 jitter** (runtime default) | `c_rt` `0.0 us` (`THREAD_TIME_CONSTRAINT_POLICY`), `go` `113.2`, `rust` `131.1`, `c` `191.5 us` |
-| **`11_text_pipeline`** (10M formatted rows) | **`215.976 ms`** | `1.92 MB` | **`46.30M ops/s`** | `c` `212.001`, `rust` `351.119`, `go` `480.866`, `node` `619.902 ms` |
-| **`12_file_io_hash`** (89.6 MB I/O + SHA-256) | **`237.657 ms`** | `2.00 MB` | `11,781.7 ops/s` | `bun` `174.279`, `c` `230.135`, `python` `237.426`, `go` `238.931`, std `rust` `618.410 ms` |
+| **`01_startup_cli`** (cold CLI, 33.0 KB bin) | **`6.533 ms`** | `1.66 MB` | `6.533 ± 0.885 ms` | `rust` `7.078`, `go` `8.288`, `c` `10.234`, `bun` `42.664`, `node` `151.365 ms` |
+| **`02_compute_math`** (primes + 160x160 matmul) | **`441.576 ms`** | `3.72 MB` | `mulk_llvm`: `502.965 ms` | `rust` `436.709`, `bun` `446.903`, `go` `623.270`, `c` `639.374`, `node` `789.604 ms` |
+| **`03_collections_map`** (350x Map + List sum) | **`332.777 ms`** | `7.92 MB` | `mulk_llvm`: `373.625 ms` | `c` `374.990`, `rust` `455.642`, `bun` `935.708`, `node` `1792.450`, `go` `1852.089 ms` |
+| **`04_json_parse`** (2.5M JSON payloads) | **`314.129 ms`** | `1.83 MB` | **`7.96M ops/s`** | `rust` `395.622`, `bun` `569.081`, `c` `618.995`, `node` `2217.195`, `go` `9855.466 ms` |
+| **`05_crypto_jwt`** (400k HS256 JWT + SHA-256) | **`370.617 ms`** | `1.67 MB` | **`1.08M ops/s`** | `c` `597.442`, `bun` `824.287`, std `rust` `2462.290`, `go` `2493.122`, `node` `2747.766 ms` |
+| **`06_sqlite_wal`** (100k inserts + 50k lookups) | **`539.164 ms`** | `7.83 MB` | `278.2k ops/s` | `node` `316.432`, `python` `446.629`, `c` `495.434`, `bun` `514.240`, `rust` `519.864 ms` |
+| **`07_http_server`** (keep-alive + open@10k) | **`0.689 ms`** | `3.06 MB` | **`29,723.5 req/s`** (`p99 17.971 ms`) | `c` `29,412.1`, `rust` `27,811.3`, `bun` `22,858.1`, `node` `22,513.1`, `go` `16,082.1 req/s` |
+| **`08_parallel_sync`** (8 workers x 4M relaxed) | **`101.845 ms`** | `1.78 MB` | **`78.55M ops/s`** | `c` `97.503`, `rust` `100.804`, `go` `206.936`, `python` `4596.123 ms` |
+| **`09_vector_ai`** (850k cosine + 4M int8 dot) | **`305.470 ms`** | `2.00 MB` | **`15.88M ops/s`** | `rust` `339.585`, `c` `383.006`, `go` `432.520`, `node` `792.144`, `bun` `891.363 ms` |
+| **`10_realtime_2khz`** (400 ticks @ 500 us) | **`199.501 ms`** | `1.67 MB` | **`0.0 us` p99 jitter** (runtime default) | `c_rt` `0.0 us` (`THREAD_TIME_CONSTRAINT_POLICY`), `go` `621.8`, `c` `941.0`, `rust` `1509.6 us` |
+| **`11_text_pipeline`** (10M formatted rows) | **`288.618 ms`** | `1.91 MB` | **`34.65M ops/s`** | `c` `289.073`, `rust` `579.124`, `node` `1275.214`, `bun` `1929.269`, `go` `2373.704 ms` |
+| **`12_file_io_hash`** (89.6 MB I/O + SHA-256) | **`398.197 ms`** | `1.97 MB` | `7,031.7 ops/s` | `bun` `322.881`, `c` `424.752`, `python` `467.246`, `node` `484.701`, `go` `603.586`, std `rust` `925.952 ms` |
 
+- **These numbers are provisional (`P1-49`).** The machine was busy during this run: every language slowed down, HTTP by about 4x. Do not quote them; a rerun on an idle machine is pending.
 - **Notes:** In `05` and `12`, `rust` uses standard-library scalar SHA-256 without external `sha2`/HW-SHA crates; in `10_realtime_2khz`, `mulk_c23` activates XNU `THREAD_TIME_CONSTRAINT_POLICY` + spin by default (matched by `c_rt`), whereas `c`/`rust`/`go` measure default sleeps.
-- **Built-in Control Loop (`mulk bench --diag=json`, 2,000 ticks @ 500 us):** `mulk` zero-heap wait-free `P50 0 ns | P99 42 ns | Max 42 ns` vs heap+mutex baseline `P50 42 ns | P99 84 ns | Max 4167 ns`.
+- **Built-in Control Loop (`mulk bench --diag=json`, 1,000,000 iterations):** `mulkc` completed in `647,000 ns` (`checksum=47999055`).
 
 ---
 
@@ -468,9 +469,10 @@ Every pull request and release must pass all of these; the exact results for eac
 - **Release pipeline:** every tagged release runs clippy, the full test suite and the deep CI script on each platform before publishing archives, `.deb` packages and SHA-256 checksums.
 - **Maturity notes:**
   - Simulated host fallbacks (`mulk_canbus_joint_angles`, `mulk_aipolicy_predict`) print explicit `simulated` notices on `stderr`.
-  - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are **`[preview]`** features. `mulk flash` refuses images it could not link, and real control programs do not link yet (`P1-33`).
-  - **Ship from the C backend.** The LLVM, WebAssembly and standalone-ELF emitters support part of the language and do not yet reject the rest: an unsupported expression can become `0`, and `send … to canBus` is dropped (`P0-28`). See [Backend support](docs.md#52a-backend-support-read-before-shipping-a-non-c-build).
-  - `mulk selfhost` executes triple-stage pure-Mulk self-hosting (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`, with positive, negative and run-output parity in [`compiler/`](compiler/README.md)); `stage0/` (Rust) remains the primary toolchain.
+  - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are **`[preview]`** features. `mulk flash` links with `--board=`/`--memory-map=` presets when a cross-toolchain is installed (otherwise refuses unlinked images). On a source build, use `--compiler=stage0` with `mulk flash` (`P1-47`).
+  - **C backend is the primary production target.** `--emit-llvm`, `--target=wasm32-wasip3`, and `--emit-standalone-elf` support part of the language and refuse the rest with `error[E0801]`. Do not combine them with `--compiler=stage2` (`P0-28`); see [Backend support](docs.md#52a-backend-support-read-before-shipping-a-non-c-build).
+  - `mulk selfhost` executes triple-stage pure-Mulk self-hosting (`stage0 -> stage1 -> stage2 == stage3`, `template_bootstrap: false`, with positive, negative and run-output parity in [`compiler/`](compiler/README.md)); source builds currently run stage 2 by default, with known problems in `mulk serve`, `mulk flash` and untrusted folders (`P0-29`, `P0-30`, `P1-47`). Set `MULK_COMPILER=stage0` to avoid them; see [Which compiler runs your command](docs.md#52b-which-compiler-runs-your-command).
+  - The [Request Intelligence System](examples/request_intelligence_system/) example is a **demo**: its HTTP endpoints do not inspect requests yet (`P0-31`). Do not put it in front of a real service.
   - `mulk bench` runs a synthetic C loop harness (`benchmarks/lang-suite/` holds the 12-suite cross-language benchmark harness and [`RESULTS.md`](benchmarks/lang-suite/RESULTS.md)).
 
 The full review ledger, including open issues, is in [feedback.md](feedback.md).
@@ -518,7 +520,7 @@ Browse every checked `.mlk` example in [examples/README.md](examples/README.md):
 Mulk is an open-source, compiled systems language (`.mlk`) for robotics, real-time control, edge AI and zero-trust services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities, timing budgets, memory policies, physical units and secret data flow at compile time.
 
 **Is Mulk ready for production?**
-Not yet. Mulk is at `0.1.0-alpha-4`. The compiler, standard library and tooling are tested continuously (see the [verification gates](#how-mulk-is-verified)), but syntax and APIs can still change before `1.0`. It is ready for learning, prototypes and evaluation.
+Not yet. Mulk is at `0.1.0-alpha.5`. The compiler, standard library and tooling are tested continuously (see the [verification gates](#how-mulk-is-verified)), but syntax and APIs can still change before `1.0`. It is ready for learning, prototypes and evaluation.
 
 **How is Mulk different from Rust?**
 Both are memory-safe without a garbage collector. Mulk adds language-level capabilities (`allow: [...]`, so a function cannot do I/O it did not declare), real-time contracts (`every:`, `memory: noHeap`, `@wcet`), built-in SI units and coordinate frames, and compile-time `secret` taint tracking. Mulk avoids macros and lifetime annotations to keep code short and easy to review. Rust has a far larger ecosystem today.

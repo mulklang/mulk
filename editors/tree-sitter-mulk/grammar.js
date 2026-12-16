@@ -61,7 +61,8 @@ module.exports = grammar({
       '(',
       optional(sep1($.parameter, ',')),
       ')',
-      optional(seq('->', $.type_expr, optional(seq(choice('throws', 'or'), $.type_expr)))),
+      optional(seq('->', $.type_expr)),
+      optional(seq(choice('throws', 'or'), choice(seq('(', $.type_expr, ')'), $.type_expr))),
       optional($.where_clause),
       repeat($.header_clause),
       $.block,
@@ -102,6 +103,7 @@ module.exports = grammar({
       optional(sep1($.parameter, ',')),
       ')',
       optional(seq('->', $.type_expr)),
+      optional(seq(choice('throws', 'or'), choice(seq('(', $.type_expr, ')'), $.type_expr))),
     ),
 
     impl_decl: $ => seq(

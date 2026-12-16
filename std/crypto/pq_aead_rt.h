@@ -28,6 +28,11 @@
 #define MULK_PQ_UNUSED
 #endif
 
+#ifndef MULK_BYTES_DEFINED
+#define MULK_BYTES_DEFINED 1
+typedef struct MulkBytes { uint8_t* data; int64_t len; int64_t cap; } MulkBytes;
+#endif
+
 #define MULK_ROTL32(v, n) (((v) << (n)) | ((v) >> (32u - (n))))
 #define MULK_QR(a, b, c, d) \
     do {                    \
@@ -555,6 +560,24 @@ MULK_PQ_UNUSED static inline void mulk_aead_derive_key_u64(uint64_t key_u64, uin
     mulk_sha256(in, sizeof(in), k32);
 }
 
+/* RFC 5869 HKDF-SHA256 Extract + Expand for raw Bytes keys (e.g. ML-KEM-768 sharedSecret) */
+MULK_PQ_UNUSED static inline void mulk_aead_derive_key_bytes(MulkBytes key_bytes, uint8_t k32[32]) {
+    if (!key_bytes.data || key_bytes.len <= 0) {
+        fprintf(stderr, "panic: AEAD key Bytes must be non-empty\n");
+        exit(1);
+    }
+    uint8_t prk[32];
+    const uint8_t salt[] = "mulk-aead-hkdf-bytes-salt-v2";
+    const uint8_t info[] = "mulk-xchacha20-poly1305-bytes-v2";
+    mulk_hmac_sha256(salt, sizeof(salt) - 1u, key_bytes.data, (size_t)key_bytes.len, prk);
+    uint8_t expand_in[sizeof(info)];
+    memcpy(expand_in, info, sizeof(info) - 1u);
+    expand_in[sizeof(info) - 1u] = 0x01u;
+    mulk_hmac_sha256(prk, sizeof(prk), expand_in, sizeof(expand_in), k32);
+    volatile uint8_t* vp = prk;
+    for (size_t i = 0; i < sizeof(prk); ++i) vp[i] = 0u;
+}
+
 MULK_PQ_UNUSED static inline MulkSealed mulk_aead_seal_bytes(
     const uint8_t* pt, uint16_t len, uint8_t kind, const uint8_t k32[32]
 ) {
@@ -616,6 +639,18 @@ MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_f64_u64(double val, uint64_
     return mulk_aead_seal_bytes(pt, 8u, 0u, k32);
 }
 
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_f64_bytes(double val, MulkBytes key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_bytes(key, k32);
+    uint64_t bits = 0;
+    memcpy(&bits, &val, sizeof(bits));
+    mulk_store_le64(pt, bits);
+    MulkSealed s = mulk_aead_seal_bytes(pt, 8u, 0u, k32);
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
+    return s;
+}
+
 MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_i64_str(int64_t val, const char* key) {
     uint8_t k32[32], pt[8];
     mulk_aead_derive_key_str(key, k32);
@@ -630,6 +665,16 @@ MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_i64_u64(int64_t val, uint64
     return mulk_aead_seal_bytes(pt, 8u, 1u, k32);
 }
 
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_i64_bytes(int64_t val, MulkBytes key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_bytes(key, k32);
+    mulk_store_le64(pt, (uint64_t)val);
+    MulkSealed s = mulk_aead_seal_bytes(pt, 8u, 1u, k32);
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
+    return s;
+}
+
 MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_bool_str(bool val, const char* key) {
     uint8_t k32[32], pt[1];
     mulk_aead_derive_key_str(key, k32);
@@ -642,6 +687,16 @@ MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_bool_u64(bool val, uint64_t
     mulk_aead_derive_key_u64(key, k32);
     pt[0] = val ? 1u : 0u;
     return mulk_aead_seal_bytes(pt, 1u, 3u, k32);
+}
+
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_bool_bytes(bool val, MulkBytes key) {
+    uint8_t k32[32], pt[1];
+    mulk_aead_derive_key_bytes(key, k32);
+    pt[0] = val ? 1u : 0u;
+    MulkSealed s = mulk_aead_seal_bytes(pt, 1u, 3u, k32);
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
+    return s;
 }
 
 MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_str_str(const char* val, const char* key) {
@@ -668,6 +723,21 @@ MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_str_u64(const char* val, ui
     return mulk_aead_seal_bytes((const uint8_t*)s, (uint16_t)slen, 4u, k32);
 }
 
+MULK_PQ_UNUSED static inline MulkSealed mulk_encrypt_str_bytes(const char* val, MulkBytes key) {
+    uint8_t k32[32];
+    mulk_aead_derive_key_bytes(key, k32);
+    const char* s = val ? val : "";
+    size_t slen = strlen(s);
+    if (slen > 511u) {
+        fprintf(stderr, "panic: AEAD string plaintext length %zu exceeds max 511 bytes\n", slen);
+        exit(1);
+    }
+    MulkSealed out = mulk_aead_seal_bytes((const uint8_t*)s, (uint16_t)slen, 4u, k32);
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
+    return out;
+}
+
 MULK_PQ_UNUSED static inline double mulk_decrypt_f64_str(MulkSealed s, const char* key) {
     uint8_t k32[32], pt[8];
     mulk_aead_derive_key_str(key, k32);
@@ -683,6 +753,19 @@ MULK_PQ_UNUSED static inline double mulk_decrypt_f64_u64(MulkSealed s, uint64_t 
     uint8_t k32[32], pt[8];
     mulk_aead_derive_key_u64(key, k32);
     mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    uint64_t bits = 0;
+    for (int i = 0; i < 8; ++i) bits |= ((uint64_t)pt[i]) << (i * 8);
+    double out = 0.0;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+MULK_PQ_UNUSED static inline double mulk_decrypt_f64_bytes(MulkSealed s, MulkBytes key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_bytes(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
     uint64_t bits = 0;
     for (int i = 0; i < 8; ++i) bits |= ((uint64_t)pt[i]) << (i * 8);
     double out = 0.0;
@@ -708,6 +791,17 @@ MULK_PQ_UNUSED static inline int64_t mulk_decrypt_i64_u64(MulkSealed s, uint64_t
     return (int64_t)v;
 }
 
+MULK_PQ_UNUSED static inline int64_t mulk_decrypt_i64_bytes(MulkSealed s, MulkBytes key) {
+    uint8_t k32[32], pt[8];
+    mulk_aead_derive_key_bytes(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= ((uint64_t)pt[i]) << (i * 8);
+    return (int64_t)v;
+}
+
 MULK_PQ_UNUSED static inline bool mulk_decrypt_bool_str(MulkSealed s, const char* key) {
     uint8_t k32[32], pt[1];
     mulk_aead_derive_key_str(key, k32);
@@ -719,6 +813,15 @@ MULK_PQ_UNUSED static inline bool mulk_decrypt_bool_u64(MulkSealed s, uint64_t k
     uint8_t k32[32], pt[1];
     mulk_aead_derive_key_u64(key, k32);
     mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    return pt[0] != 0u;
+}
+
+MULK_PQ_UNUSED static inline bool mulk_decrypt_bool_bytes(MulkSealed s, MulkBytes key) {
+    uint8_t k32[32], pt[1];
+    mulk_aead_derive_key_bytes(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
     return pt[0] != 0u;
 }
 
@@ -741,6 +844,20 @@ MULK_PQ_UNUSED static inline const char* mulk_decrypt_str_u64(MulkSealed s, uint
     uint8_t k32[32], pt[512];
     mulk_aead_derive_key_u64(key, k32);
     mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    memcpy(out, pt, s.len);
+    out[s.len] = '\0';
+    return out;
+}
+
+MULK_PQ_UNUSED static inline const char* mulk_decrypt_str_bytes(MulkSealed s, MulkBytes key) {
+    static char out_slots[8][513];
+    static _Atomic uint32_t out_idx = 0;
+    char* out = out_slots[atomic_fetch_add_explicit(&out_idx, 1u, memory_order_relaxed) & 7u];
+    uint8_t k32[32], pt[512];
+    mulk_aead_derive_key_bytes(key, k32);
+    mulk_aead_open_bytes(s, k32, pt, sizeof(pt));
+    volatile uint8_t* vk = k32;
+    for (size_t i = 0; i < sizeof(k32); ++i) vk[i] = 0u;
     memcpy(out, pt, s.len);
     out[s.len] = '\0';
     return out;

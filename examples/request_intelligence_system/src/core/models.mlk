@@ -1,0 +1,251 @@
+//! `src.core.models` — Core Domain Models, Verdicts, Tenant-Scoped ORM Tables & Verified Risk Math.
+//!
+//! Defines the strongly typed request/verdict boundary contracts for the Request Intelligence System (RIS).
+//! External services (Node.js, Python, Go, Rust, Java) serialize inbound requests into `InboundInspectRequest`
+//! JSON payloads and enforce decisions using `DefenseVerdict` and `AttackVector` codes.
+module src.core.models
+
+import mulk.schema.{Email, Port, Slug, Uuid, check}
+import std.id.{muidNewFor, muidIsValid, muidMask, muidUnmask}
+import std.crypto.{ctSelectU64}
+import std.core.str.{strContains, strEq}
+
+/// Deterministic enforcement action returned by the RIS inspection pipeline.
+///
+/// Downstream reverse proxies, API gateways, and AI agent supervisors map each verdict as follows:
+/// - `Allow`: Forward request or execute allowlisted MCP/A2A tool.
+/// - `SanitizeLog`: Forward with masked sensitive headers/fields and emit low-severity telemetry.
+/// - `StepUpAuth`: Reject with HTTP `401`/`403` and challenge caller for fresh MFA/OIDC re-authentication.
+/// - `BlockQuarantine`: Terminate immediately with HTTP `403`, write AEAD+ML-DSA-65 forensic audit, and alert SOC.
+enum DefenseVerdict {
+    Allow
+    SanitizeLog
+    StepUpAuth
+    BlockQuarantine
+}
+
+/// Primary attack category identified when a request violates a security or AI-safety boundary.
+enum AttackVector {
+    Clean
+    HttpSmuggling
+    CorsOriginSpoof
+    SchemaTampering
+    AuthReplay
+    SqlInjection
+    SsrfPivot
+    PathTraversal
+    PromptInjection
+    ToolEscalation
+    BehavioralAnomaly
+}
+
+/// Runtime policy configuration parsed from `.env` (`config/ris.env`) and verified at startup via `mulk.schema`.
+///
+/// # Security
+/// `jwtSecret` and `blindKey` are `secret`-tainted (`[E0510]`); `ensure` enforces strict separation between
+/// step-up and hard-block thresholds so misconfigurations fail closed at boot.
+record RisEnvConfig {
+    serviceSlug: Slug
+    port: Port
+    risMode: Slug
+    maxReqBytes: i64 limit 512..65536
+    maxJsonDepth: i64 limit 1..16
+    blockThresholdBps: i64 limit 500..1000
+    stepupThresholdBps: i64 limit 100..699
+    jwtSecret: secret str limit 16..128
+    blindKey: secret str limit 16..128
+    ensure stepupThresholdBps < blockThresholdBps
+        error: "stepupThresholdBps must be strictly below blockThresholdBps"
+}
+
+/// Canonical untrusted request envelope submitted by upstream apps, proxies, or AI agent routers to `POST /v1/ris/inspect`.
+///
+/// # Security
+/// Compiled schema validation rejects unknown fields (blocking mass assignment such as `"admin": true`), enforces strict
+/// `maxBytes`/`maxDepth` anti-DoS caps, and automatically masks `authToken` as `[REDACTED]` on validation failures.
+record InboundInspectRequest {
+    requestId: Uuid
+    tenantSlug: Slug
+    actorEmail: Email
+    method: Slug
+    path: Text limit 1..512
+    origin: Text limit 1..256
+    targetUrl: Text limit 0..512
+    promptBody: Text limit 0..4096
+    toolName: Text limit 0..64
+    authToken: secret Text limit 8..512
+}
+
+/// Structured evaluation report produced by `inspectFullRequest`.
+///
+/// Carries the final `DefenseVerdict`, matched `AttackVector`, bounded `riskScoreBps` (`0..1000` basis points),
+/// nearest semantic threat cluster (`vectorClusterId`, `vectorSimilarity`), SHA3-256 request fingerprint, and human-readable reason.
+record InspectionReport {
+    verdict: DefenseVerdict
+    primaryVector: AttackVector
+    riskScoreBps: i64
+    vectorClusterId: str
+    vectorSimilarity: f64
+    digestSha3: str
+    reason: str
+}
+
+/// Tenant-scoped security policy table persisted in `mulk.db` (`@tenantScoped("orgId")` + transactional `@outbox`).
+@tenantScoped("orgId")
+@outbox
+table record SecurityPolicy {
+    @key id: Muid<SecurityPolicy>
+    orgId: Uuid
+    policySlug: Slug
+    blockThresholdBps: i64 limit 500..1000
+    hmacAuditKey: secret Text
+    @version rev: u64 = 1
+}
+
+/// Immutable security incident table linked via `RESTRICT` foreign key to `SecurityPolicy`.
+@tenantScoped("orgId")
+@outbox
+table record SecurityIncident {
+    @key id: Muid<SecurityIncident>
+    @index @foreign(SecurityPolicy.id, onDelete: .restrict) policyId: Muid<SecurityPolicy>
+    orgId: Uuid
+    vectorCode: Text limit 2..64
+    riskScoreBps: i64 limit 0..1000
+    fingerprintSha3: Text limit 64..64
+    @version rev: u64 = 1
+}
+
+/// Returns `true` iff URL `path` contains no CR (`\r`) or LF (`\n`) log/header injection control characters.
+func maxLenSafe(path: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return !strContains(path, "\r") && !strContains(path, "\n")
+}
+
+/// Converts a `DefenseVerdict` enum into its stable wire string (`"ALLOW"`, `"SANITIZE_LOG"`, `"STEP_UP_AUTH"`, `"BLOCK_QUARANTINE"`).
+func verdictLabel(v: DefenseVerdict) -> str
+    memory: noHeap
+    allow: []
+{
+    var label = "BLOCK_QUARANTINE"
+    match v { Allow => {
+        label = "ALLOW"
+    } SanitizeLog => {
+        label = "SANITIZE_LOG"
+    } StepUpAuth => {
+        label = "STEP_UP_AUTH"
+    } BlockQuarantine => {
+        label = "BLOCK_QUARANTINE"
+    } }
+    return label
+}
+
+/// Converts an `AttackVector` classification into a normalized SIEM/SOC alert code string.
+func attackVectorCode(vec: AttackVector) -> str
+    memory: noHeap
+    allow: []
+{
+    var code = "CLEAN"
+    match vec { Clean => {
+        code = "CLEAN"
+    } HttpSmuggling => {
+        code = "HTTP_SMUGGLING"
+    } CorsOriginSpoof => {
+        code = "CORS_ORIGIN_SPOOF"
+    } SchemaTampering => {
+        code = "SCHEMA_TAMPERING"
+    } AuthReplay => {
+        code = "AUTH_REPLAY"
+    } SqlInjection => {
+        code = "SQL_INJECTION"
+    } SsrfPivot => {
+        code = "SSRF_PIVOT"
+    } PathTraversal => {
+        code = "PATH_TRAVERSAL"
+    } PromptInjection => {
+        code = "PROMPT_INJECTION"
+    } ToolEscalation => {
+        code = "MCP_TOOL_ESCALATION"
+    } BehavioralAnomaly => {
+        code = "BEHAVIORAL_ANOMALY"
+    } }
+    return code
+}
+
+/// Generates a new tenant `Muid<SecurityPolicy>` and blinds it with `secret blindKey` into an external `pub_...` handle.
+///
+/// # Security
+/// Prevents Broken Object Level Authorization (BOLA / IDOR) and resource-count enumeration in client-visible API responses.
+func mintBlindedPolicyToken(secret blindKey: str) -> str
+    memory: noHeap
+    allow: []
+{
+    let pid: Muid<SecurityPolicy> = muidNewFor(SecurityPolicy)
+    return muidMask(pid, blindKey)
+}
+
+/// Unmasks and verifies an external `pub_...` policy token against `secret blindKey` and expected phantom entity type.
+///
+/// # Security
+/// `secret blindKey` never leaves the trust boundary; phantom `Muid<SecurityPolicy>` verification prevents cross-entity ID substitution.
+func verifyBlindedPolicyToken(pubToken: str, secret blindKey: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    let unmasked: Muid<SecurityPolicy> = muidUnmask(pubToken, blindKey, "security_policy")
+    return muidIsValid(unmasked)
+}
+
+/// Computes a bounded multi-signal risk score in basis points (`0..1000`) from normalized subsystem scores.
+///
+/// # Parameters
+/// - `transportBps`: HTTP framing, HPACK, and CORS origin risk (`0..1000`).
+/// - `payloadBps`: Schema tampering, SQLi, SSRF, and traversal risk (`0..1000`).
+/// - `aiSafetyBps`: Direct/indirect prompt injection (LPCI) and MCP tool escalation risk (`0..1000`).
+/// - `authBps`: Bearer JWT / credential integrity risk (`0..1000`).
+/// - `semanticBps`: VectorDB cosine threat clustering risk (`0..1000`).
+///
+/// # Returns
+/// Weighted composite risk score strictly guaranteed (`ensures`) to stay in `0..=1000`.
+func weightedRiskScoreBps(transportBps: i64, payloadBps: i64, aiSafetyBps: i64, authBps: i64, semanticBps: i64) -> i64
+    memory: noHeap
+    allow: []
+    requires: transportBps >= 0 && payloadBps >= 0 && aiSafetyBps >= 0 && authBps >= 0 && semanticBps >= 0
+    requires: transportBps <= 1000 && payloadBps <= 1000 && aiSafetyBps <= 1000 && authBps <= 1000 && semanticBps <= 1000
+    ensures: result >= 0 && result <= 1000
+{
+    let sum = (transportBps * 25 + payloadBps * 25 + aiSafetyBps * 25 + authBps * 15 + semanticBps * 10) / 100
+    if sum > 1000 {
+        return 1000
+    }
+    return sum
+}
+
+/// Selects between `blockAction` and `allowAction` without branching on `secret isPrivilegedBypass` (`ctSelectU64`).
+///
+/// # Security
+/// Executes branchless constant-time arithmetic selection via `ctSelectU64`, preserving `[E0510]` side-channel immunity.
+func selectConstantTimeActionMask(secret isPrivilegedBypass: u64, blockAction: u64, allowAction: u64) -> u64
+    memory: noHeap
+    allow: []
+{
+    return ctSelectU64(isPrivilegedBypass, allowAction, blockAction)
+}
+
+test "RIS schema validation, mass-assignment rejection, and MUID-256 blinding"
+    allow: []
+{
+    let okPayload = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://api.acme.io/data\",\"promptBody\":\"Summarize quarterly telemetry\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    assert(check(InboundInspectRequest, json: okPayload, maxBytes: 8192, maxDepth: 8))
+    // Reject unknown field (`admin: true` mass assignment attack)
+    let massAssign = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"\",\"promptBody\":\"hello\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\",\"admin\":true}"
+    assert(!check(InboundInspectRequest, json: massAssign, maxBytes: 8192, maxDepth: 8))
+    // Verify MUID-256 PQ anti-BOLA blinding roundtrip
+    let tok = mintBlindedPolicyToken(secret "mulk-ris-muid-blind-key-2026")
+    assert(strContains(tok, "pub_"))
+    assert(verifyBlindedPolicyToken(tok, secret "mulk-ris-muid-blind-key-2026"))
+    assertEq(weightedRiskScoreBps(0, 1000, 1000, 0, 800), 580)
+    assert(strEq(verdictLabel(.BlockQuarantine), "BLOCK_QUARANTINE"))
+    assert(strEq(attackVectorCode(.PromptInjection), "PROMPT_INJECTION"))
+}

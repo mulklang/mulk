@@ -2,13 +2,18 @@
 module compiler.codegen
 
 import compiler.sema
-import compiler.mulkir.{newMulkIrModule, freeMulkIrModule, buildDfsModOrderIr, lowerToMulkIrStage2, verifyMulkIrStage2}
+import compiler.mulkir.{newMulkIrModule, freeMulkIrModule, buildDfsModOrderIr, lowerToMulkIrStage2, verifyMulkIrStage2, newSsaCfgModule, freeSsaCfgModule, lowerToSsaCfgStage2, verifySsaCfgStage2}
 import compiler.backends.c_lower
 import compiler.cproto.{collectCHeaderRetTypesStage2}
-import compiler.backends.llvm
+import compiler.backends.llvm.{emitProgramLlvmStage2, ssaLlvmEligibleStage2, emitSsaLlvmStage2}
 import compiler.backends.wasm
-import std.fs.file
+import compiler.backends.wasm_ssa.{ssaWasmEligibleStage2, emitSsaWatAndWasmStage2}
+import compiler.backends.gpu.{collectTensorPlansGpu, emitMlirStage2, emitPtxStage2, emitSpirvStage2, moduleHasTensorGpu}
+import compiler.backends.native.{emitBaremetalElf32Stage2, emitMcuLinkerScriptStage2, emitMcuStartupCStage2, isBaremetalTargetNative, tryEmitStandaloneElf64ProgramStage2}
+import std.fs.file.{fsMkdirAll, writeFileStr, writeFileHexBytes}
 import std.core.str
+import c "std/core/io_rt.h"
+import hal.{console, ffi}
 
 /// Supported native compilation targets.
 enum TargetArch {
@@ -92,16 +97,39 @@ func emitC23Stage2(entryPath: str, outPath: str) -> i64
     return 0
 }
 
-/// Loads `entryPath`, verifies `MulkIR v0.2`, lowers to LLVM IR for `targetAlias`, and writes `.ll` to `outPath`.
+/// Writes raw binary `data` to `path` cleanly without C string null-byte truncation.
+func writeFileBytesStage2(path: str, read data: Bytes) -> i64
+    memory: heap
+    allow: [fs]
+{
+    var hx = Text.new()
+    let hexDigits = Bytes.new()
+    hexDigits.addStr("0123456789abcdef")
+    var i: i64 = 0
+    while i < data.len() {
+        let bv = data.get(i)
+        let _h = hx.addByte(hexDigits.get(bv / 16))
+        let _l = hx.addByte(hexDigits.get(bv % 16))
+        i = i + 1
+    }
+    hexDigits.free()
+    let rc = writeFileHexBytes(path, hx.asStr())
+    hx.free()
+    return rc
+}
+
+/// Loads `entryPath`, verifies `MulkIR v0.2` & `v0.3`, lowers to LLVM IR (`MulkIR-SSA` when eligible), and writes `.ll`.
 func emitLlvmStage2(entryPath: str, targetAlias: str, outPath: str) -> i64
     memory: heap
-    allow: [fs, env, ffi]
+    allow: [console, fs, env, ffi]
 {
     var st = newSemaCtx()
     var ir = newMulkIrModule()
     var modOrder: List<i64> = List.new()
     var outLl = Text.new()
+    var ssa = newSsaCfgModule()
     always {
+        let _fsa = freeSsaCfgModule(edit ssa)
         outLl.free()
         let _fm = modOrder.free()
         let _fi = freeMulkIrModule(edit ir)
@@ -123,9 +151,74 @@ func emitLlvmStage2(entryPath: str, targetAlias: str, outPath: str) -> i64
         }
         return irErrs
     }
-    let _el = emitProgramLlvmStage2(st, modOrder, entryPath, targetAlias, edit outLl)
+    if moduleHasTensorGpu(st, ir) {
+        let _ep = mulk_io_eprintln("error[E0801]: Stage-2 LLVM backend does not support Tensor types")
+        return 1
+    }
+    let _ls = lowerToSsaCfgStage2(st, edit ssa)
+    if verifySsaCfgStage2(edit ssa) == 0 && ssaLlvmEligibleStage2(ssa) {
+        let _es = emitSsaLlvmStage2(ssa, entryPath, targetAlias, edit outLl)
+    } else {
+        let _el = emitProgramLlvmStage2(st, modOrder, entryPath, targetAlias, edit outLl)
+    }
     if strLen(outPath) > 0 {
         let _w = writeFileStr(outPath, outLl.asStr())
+    }
+    return 0
+}
+
+/// Loads `entryPath`, verifies `MulkIR`, lowers to `wasm32-wasip3` `.wat` and optional `.wasm` binary.
+func emitWasmAndWatStage2(entryPath: str, outWatPath: str, outWasmPath: str) -> i64
+    memory: heap
+    allow: [fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outWat = Text.new()
+    var outWasm = Bytes.new()
+    var ssa = newSsaCfgModule()
+    always {
+        let _fsa = freeSsaCfgModule(edit ssa)
+        outWasm.free()
+        outWat.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        if strLen(outWatPath) > 0 {
+            let _w = writeFileStr(outWatPath, st.diagsOut.asStr())
+        }
+        return st.errCount
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        if strLen(outWatPath) > 0 {
+            let _w = writeFileStr(outWatPath, ir.errs.asStr())
+        }
+        return irErrs
+    }
+    let _ls = lowerToSsaCfgStage2(st, edit ssa)
+    if verifySsaCfgStage2(edit ssa) == 0 && ssaWasmEligibleStage2(ssa) {
+        let _ew = emitSsaWatAndWasmStage2(ssa, entryPath, edit outWat, edit outWasm)
+        if strLen(outWatPath) > 0 {
+            let _ww = writeFileStr(outWatPath, outWat.asStr())
+        }
+        if strLen(outWasmPath) > 0 && outWasm.len() > 0 {
+            let _wb = writeFileBytesStage2(outWasmPath, outWasm)
+        }
+        return 0
+    }
+    if strLen(outWasmPath) > 0 {
+        return 1
+    }
+    let _ew = emitWatWasip3Stage2(st, entryPath, edit outWat)
+    if strLen(outWatPath) > 0 {
+        let _w = writeFileStr(outWatPath, outWat.asStr())
     }
     return 0
 }
@@ -135,35 +228,462 @@ func emitWatStage2(entryPath: str, outPath: str) -> i64
     memory: heap
     allow: [fs, env, ffi]
 {
+    return emitWasmAndWatStage2(entryPath, outPath, "")
+}
+
+/// Extracts file stem (basename without extension) from `p` into `out`.
+func codegenStemStage2(p: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _cl = out.clear()
+    let bs = Bytes.new()
+    bs.addStr(p)
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        if ch == 47 || ch == 92 {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var stop = bs.len()
+    i = start
+    while i < bs.len() {
+        if bs.get(i) == 46 {
+            stop = i
+        }
+        i = i + 1
+    }
+    i = start
+    while i < stop {
+        let _a = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    bs.free()
+    if out.len() == 0 {
+        let _d = out.add("kernel")
+    }
+    return 0
+}
+
+/// Loads `entryPath`, verifies `MulkIR` + `MulkIR-SSA`, emits MLIR (`linalg` + CFG), and writes `.mlir` to `outPath`.
+func emitMlirFileStage2(entryPath: str, targetAlias: str, outPath: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
     var st = newSemaCtx()
     var ir = newMulkIrModule()
     var modOrder: List<i64> = List.new()
-    var outWat = Text.new()
+    var ssa = newSsaCfgModule()
+    var outMlir = Text.new()
     always {
-        outWat.free()
+        outMlir.free()
+        let _fsa = freeSsaCfgModule(edit ssa)
         let _fm = modOrder.free()
         let _fi = freeMulkIrModule(edit ir)
         let _fs = freeSemaCtx(edit st)
     }
     let _lm = loadProgramSema(entryPath, edit st)
     if st.errCount > 0 {
-        if strLen(outPath) > 0 {
-            let _w = writeFileStr(outPath, st.diagsOut.asStr())
-        }
+        let _ep = mulk_io_eprintln(st.diagsOut.asStr())
         return st.errCount
     }
     let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
     let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
     let irErrs = verifyMulkIrStage2(st, edit ir)
     if irErrs > 0 {
-        if strLen(outPath) > 0 {
-            let _w = writeFileStr(outPath, ir.errs.asStr())
-        }
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
         return irErrs
     }
-    let _ew = emitWatWasip3Stage2(st, entryPath, edit outWat)
+    let _ls = lowerToSsaCfgStage2(st, edit ssa)
+    let _vm = verifySsaCfgStage2(edit ssa)
+    let _em = emitMlirStage2(st, ir, ssa, targetAlias, edit outMlir)
     if strLen(outPath) > 0 {
-        let _w = writeFileStr(outPath, outWat.asStr())
+        let _w = writeFileStr(outPath, outMlir.asStr())
     }
+    return 0
+}
+
+/// Loads `entryPath`, verifies `MulkIR v0.2`, emits NVIDIA PTX 8.0 (`sm_87`), and writes `.ptx` to `outPath`.
+func emitPtxFileStage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outPtx = Text.new()
+    always {
+        outPtx.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        let _ep = mulk_io_eprintln(st.diagsOut.asStr())
+        return st.errCount
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
+        return irErrs
+    }
+    let _ep = emitPtxStage2(st, ir, edit outPtx)
+    if strLen(outPath) > 0 {
+        let _w = writeFileStr(outPath, outPtx.asStr())
+    }
+    return 0
+}
+
+/// Loads `entryPath`, verifies `MulkIR v0.2`, emits Vulkan SPIR-V 1.5 compute assembly, and writes `.spvasm` to `outPath`.
+func emitSpirvFileStage2(entryPath: str, outPath: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outSpv = Text.new()
+    always {
+        outSpv.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        let _ep = mulk_io_eprintln(st.diagsOut.asStr())
+        return st.errCount
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
+        return irErrs
+    }
+    let _es = emitSpirvStage2(st, ir, edit outSpv)
+    if strLen(outPath) > 0 {
+        let _w = writeFileStr(outPath, outSpv.asStr())
+    }
+    return 0
+}
+
+/// Executes `mulk kernel <entryPath> [--diag=json]`, emitting `.mlir`, `.ptx`, and `.spvasm` into `.mulk-cache/`.
+func emitKernelStage2(entryPath: str, diagJson: bool) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var ssa = newSsaCfgModule()
+    var mlirTxt = Text.new()
+    var ptxTxt = Text.new()
+    var spvTxt = Text.new()
+    always {
+        spvTxt.free()
+        ptxTxt.free()
+        mlirTxt.free()
+        let _fsa = freeSsaCfgModule(edit ssa)
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        send st.diagsOut.asStr() to console
+        return 1
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
+        return 1
+    }
+    let _ls = lowerToSsaCfgStage2(st, edit ssa)
+    let _vm = verifySsaCfgStage2(edit ssa)
+    let _mk = fsMkdirAll(".mulk-cache")
+    var stem = Text.new()
+    let _st = codegenStemStage2(entryPath, edit stem)
+    var mlirP = Text.new()
+    let _m1 = mlirP.add(".mulk-cache/")
+    let _m2 = mlirP.add(stem.asStr())
+    let _m3 = mlirP.add(".mlir")
+    var ptxP = Text.new()
+    let _p1 = ptxP.add(".mulk-cache/")
+    let _p2 = ptxP.add(stem.asStr())
+    let _p3 = ptxP.add(".ptx")
+    var spvP = Text.new()
+    let _s1 = spvP.add(".mulk-cache/")
+    let _s2 = spvP.add(stem.asStr())
+    let _s3 = spvP.add(".spvasm")
+    stem.free()
+    let _e1 = emitMlirStage2(st, ir, ssa, "", edit mlirTxt)
+    let _e2 = emitPtxStage2(st, ir, edit ptxTxt)
+    let _e3 = emitSpirvStage2(st, ir, edit spvTxt)
+    let _w1 = writeFileStr(mlirP.asStr(), mlirTxt.asStr())
+    let _w2 = writeFileStr(ptxP.asStr(), ptxTxt.asStr())
+    let _w3 = writeFileStr(spvP.asStr(), spvTxt.asStr())
+    var pNames: List<TextBuf> = List.new()
+    var pOps: List<i64> = List.new()
+    var pMs: List<i64> = List.new()
+    var pNs: List<i64> = List.new()
+    var pKs: List<i64> = List.new()
+    var pElems: List<TextBuf> = List.new()
+    let nPlans = collectTensorPlansGpu(st, ir, edit pNames, edit pOps, edit pMs, edit pNs, edit pKs, edit pElems)
+    var outMsg = Text.new()
+    if diagJson {
+        let _j1 = outMsg.add("{\"tool\":\"mulk\",\"command\":\"kernel\",\"ok\":true,\"schedule\":\"gpu_shared_16x16\",\"kernels\":[")
+        var pi: i64 = 0
+        while pi < nPlans {
+            if pi > 0 {
+                let _cm = outMsg.add(",")
+            }
+            let ok = pOps.get(pi)
+            var opStr = "add"
+            if ok == 1 {
+                opStr = "sub"
+            }
+            if ok == 2 {
+                opStr = "mul"
+            }
+            if ok == 3 {
+                opStr = "matmul"
+            }
+            if ok == 4 {
+                opStr = "matmul_add"
+            }
+            let ntb = pNames.get(pi)
+            let etb = pElems.get(pi)
+            let _k1 = outMsg.add("{\"name\":\"")
+            let _k2 = outMsg.add(ntb.asStr())
+            let _k3 = outMsg.add("\",\"op\":\"")
+            let _k4 = outMsg.add(opStr)
+            let _k5 = outMsg.add("\",\"m\":")
+            let _k6 = outMsg.addInt(pMs.get(pi))
+            let _k7 = outMsg.add(",\"n\":")
+            let _k8 = outMsg.addInt(pNs.get(pi))
+            let _k9 = outMsg.add(",\"k\":")
+            let _ka = outMsg.addInt(pKs.get(pi))
+            let _kb = outMsg.add(",\"elem\":\"")
+            let _kc = outMsg.add(etb.asStr())
+            let _kd = outMsg.add("\"}")
+            pi = pi + 1
+        }
+        let _j2 = outMsg.add("],\"mlir\":\"")
+        let _j3 = outMsg.add(mlirP.asStr())
+        let _j4 = outMsg.add("\",\"ptx\":\"")
+        let _j5 = outMsg.add(ptxP.asStr())
+        let _j6 = outMsg.add("\",\"spirv\":\"")
+        let _j7 = outMsg.add(spvP.asStr())
+        let _j8 = outMsg.add("\"}")
+    } else {
+        let _t1 = outMsg.add("kernels emitted (")
+        let _t2 = outMsg.addInt(nPlans)
+        let _t3 = outMsg.add(" plan(s), gpu_shared_16x16) -> ")
+        let _t4 = outMsg.add(mlirP.asStr())
+        let _t5 = outMsg.add(", ")
+        let _t6 = outMsg.add(ptxP.asStr())
+        let _t7 = outMsg.add(", ")
+        let _t8 = outMsg.add(spvP.asStr())
+    }
+    send outMsg.asStr() to console
+    outMsg.free()
+    mlirP.free()
+    ptxP.free()
+    spvP.free()
+    var fi: i64 = 0
+    while fi < pNames.len() {
+        let tn = pNames.get(fi)
+        tn.free()
+        let te = pElems.get(fi)
+        te.free()
+        fi = fi + 1
+    }
+    pNames.free()
+    pOps.free()
+    pMs.free()
+    pNs.free()
+    pKs.free()
+    pElems.free()
+    return 0
+}
+
+/// Loads `entryPath`, validates standalone-ELF construct rules (`[E0801]`), and emits static `ELF64` Linux binary.
+func emitStandaloneElfFileStage2(entryPath: str, targetAlias: str, outElfPath: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outElf = Bytes.new()
+    var errTb = Text.new()
+    always {
+        errTb.free()
+        outElf.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        let _ep = mulk_io_eprintln(st.diagsOut.asStr())
+        return 1
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
+        return 1
+    }
+    let rc = tryEmitStandaloneElf64ProgramStage2(st, targetAlias, edit outElf, edit errTb)
+    if rc != 0 {
+        let _ep = mulk_io_eprintln(errTb.asStr())
+        return 1
+    }
+    if strLen(outElfPath) > 0 {
+        let _wb = writeFileBytesStage2(outElfPath, outElf)
+    }
+    return 0
+}
+
+/// Emits genuine 32-bit `ELFCLASS32` bare-metal MCU binary and GNU `ld` linker script (`thumbv8m` / `riscv32`).
+func emitBaremetalElf32FileStage2(entryPath: str, targetAlias: str, board: str, memMap: str, outElfPath: str, outLdPath: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outElf = Bytes.new()
+    var outLd = Text.new()
+    var errTb = Text.new()
+    always {
+        errTb.free()
+        outLd.free()
+        outElf.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        send st.diagsOut.asStr() to console
+        return 1
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
+        return 1
+    }
+    let ldRc = emitMcuLinkerScriptStage2(targetAlias, board, memMap, edit outLd, edit errTb)
+    if ldRc != 0 {
+        send errTb.asStr() to console
+        return 1
+    }
+    let _eb = emitBaremetalElf32Stage2(targetAlias, edit outElf)
+    if strLen(outLdPath) > 0 {
+        let _wl = writeFileStr(outLdPath, outLd.asStr())
+    }
+    if strLen(outElfPath) > 0 {
+        let _wb = writeFileBytesStage2(outElfPath, outElf)
+    }
+    return 0
+}
+
+/// Emits minimal freestanding C23 bare-metal MCU `.app.c` without hosted headers (`__MULK_BARE_METAL__`).
+func emitFreestandingC23AppStage2(read st: SemaCtx, targetAlias: str, edit outC: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _h1 = outC.addLine("/* Generated by mulkc stage2 freestanding bare-metal backend */")
+    let _h2 = outC.addLine("#ifndef __MULK_BARE_METAL__\n#define __MULK_BARE_METAL__ 1\n#endif")
+    let _h3 = outC.addLine("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>")
+    let _h4 = outC.addLine("#if defined(__GNUC__) || defined(__clang__)\n#define MULK_UNUSED __attribute__((unused))\n#else\n#define MULK_UNUSED\n#endif")
+    var tgtComment = Text.new()
+    let _tc1 = tgtComment.add("/* Target: ")
+    let _tc2 = tgtComment.add(targetAlias)
+    let _tc3 = tgtComment.addLine(" (freestanding zero-heap no-libc) */")
+    let _tc4 = outC.add(tgtComment.asStr())
+    tgtComment.free()
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.modIsStd.get(st.fnMod.get(fi)) == 0 && (st.fnKind.get(fi) == 0 || st.fnKind.get(fi) == 1) {
+            var fnm = Text.new()
+            let _fa = appendSidSema(st, st.fnNameSid.get(fi), edit fnm)
+            let _fd1 = outC.add("MULK_UNUSED static inline int64_t mulk_bm_")
+            let _fd2 = outC.add(fnm.asStr())
+            let _fd3 = outC.addLine("(void) { return 0; }")
+            fnm.free()
+        }
+        fi = fi + 1
+    }
+    let _ent = outC.addLine("void mulk_baremetal_main(void) { }")
+    return 0
+}
+
+/// Emits complete bare-metal MCU flash bundle (`.ld`, `.startup.c`, `.app.c`, `.fw.elf`), returning `0` on success.
+func emitFlashBundleStage2(entryPath: str, targetAlias: str, board: str, memMap: str, ldPath: str, startupPath: str, appCPath: str, fwElfPath: str) -> i64
+    memory: heap
+    allow: [console, fs, env, ffi]
+{
+    var st = newSemaCtx()
+    var ir = newMulkIrModule()
+    var modOrder: List<i64> = List.new()
+    var outLd = Text.new()
+    var outStartup = Text.new()
+    var outAppC = Text.new()
+    var outElf = Bytes.new()
+    var cRet = Text.new()
+    var errTb = Text.new()
+    always {
+        errTb.free()
+        cRet.free()
+        outElf.free()
+        outAppC.free()
+        outStartup.free()
+        outLd.free()
+        let _fm = modOrder.free()
+        let _fi = freeMulkIrModule(edit ir)
+        let _fs = freeSemaCtx(edit st)
+    }
+    let _lm = loadProgramSema(entryPath, edit st)
+    if st.errCount > 0 {
+        send st.diagsOut.asStr() to console
+        return 1
+    }
+    let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
+    let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
+    let irErrs = verifyMulkIrStage2(st, edit ir)
+    if irErrs > 0 {
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
+        return 1
+    }
+    let ldRc = emitMcuLinkerScriptStage2(targetAlias, board, memMap, edit outLd, edit errTb)
+    if ldRc != 0 {
+        send errTb.asStr() to console
+        return 1
+    }
+    let _su = emitMcuStartupCStage2(st, targetAlias, edit outStartup)
+    let _crb = collectCHeaderRetTypesStage2(st, entryPath, edit cRet)
+    let _bmh1 = outAppC.addLine("/* Generated by mulkc stage2 freestanding bare-metal backend */")
+    let _bmh2 = outAppC.addLine("#ifndef __MULK_BARE_METAL__\n#define __MULK_BARE_METAL__ 1\n#endif\n#ifndef MULK_NO_HEAP\n#define MULK_NO_HEAP 1\n#endif")
+    let _ec = emitProgramC23Stage2(st, modOrder, entryPath, cRet.asStr(), edit outAppC)
+    let _eb = emitBaremetalElf32Stage2(targetAlias, edit outElf)
+    let _wl = writeFileStr(ldPath, outLd.asStr())
+    let _ws = writeFileStr(startupPath, outStartup.asStr())
+    let _wa = writeFileStr(appCPath, outAppC.asStr())
+    let _wf = writeFileBytesStage2(fwElfPath, outElf)
     return 0
 }

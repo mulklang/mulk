@@ -52,7 +52,7 @@ pub fn emit_native_object(main_module: &Module, target: Option<&str>) -> Vec<u8>
         }
     }
 
-    let (text, symbols) = encode_module_machine_code(main_module, arch, fmt);
+    let (text, symbols, _, _) = encode_module_machine_code(main_module, arch, fmt, false);
     match fmt {
         ObjFormat::MachO => build_macho_64(&text, &symbols, arch),
         ObjFormat::Elf => build_elf_64(&text, &symbols, arch),
@@ -60,17 +60,62 @@ pub fn emit_native_object(main_module: &Module, target: Option<&str>) -> Vec<u8>
     }
 }
 
+fn validate_native_sig(f: &FuncDecl, errors: &mut Vec<String>) {
+    if !f.type_params.is_empty() {
+        errors.push(format!(
+            "error[E0801]: standalone-ELF backend does not support generic function `{}` (line {})",
+            f.name, f.span.line
+        ));
+    }
+    let ok = |t: &TypeExpr| {
+        !t.optional
+            && matches!(
+                t.name.as_str(),
+                "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "bool" | "Void"
+                    | "void"
+                    | "()"
+            )
+    };
+    for p in &f.params {
+        if !ok(&p.ty) {
+            errors.push(format!(
+                "error[E0801]: standalone-ELF backend does not support parameter type `{}` in `{}` (line {})",
+                p.ty.name, f.name, f.span.line
+            ));
+        }
+    }
+    if let Some(rt) = &f.return_type {
+        if !ok(rt) {
+            errors.push(format!(
+                "error[E0801]: standalone-ELF backend does not support return type `{}` in `{}` (line {})",
+                rt.name, f.name, f.span.line
+            ));
+        }
+    }
+}
+
 /// Emits a zero-dependency static `ET_EXEC` ELF64 standalone Linux executable with `_start`
 /// invoking `main` / `mulk_task_*` and exiting via the OS `exit` syscall.
-pub fn emit_standalone_elf64(main_module: &Module, target: Option<&str>) -> Vec<u8> {
+pub fn try_emit_standalone_elf64(
+    main_module: &Module,
+    target: Option<&str>,
+) -> Result<Vec<u8>, Vec<String>> {
     let ir = crate::ir::verify_backend_ir(main_module, &[], target);
     let triple = ir.target_triple.as_str();
     let arch = detect_arch(triple);
 
-    let (mut text, symbols) = encode_module_machine_code(main_module, arch, ObjFormat::Elf);
+    let (mut text, symbols, str_patches, errors) =
+        encode_module_machine_code(main_module, arch, ObjFormat::Elf, true);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     let ir_main = ir.tasks.iter().find(|t| t.name == "main").map(|t| t.name.as_str());
     let entry_target = ir_main
-        .and_then(|nm| symbols.iter().find(|s| s.name == nm))
+        .and_then(|nm| {
+            let tsym = format!("mulk_task_{}", nm);
+            symbols.iter().find(|s| s.name == tsym || s.name == nm)
+        })
+        .or_else(|| symbols.iter().find(|s| s.name.starts_with("mulk_task_")))
         .or_else(|| symbols.iter().find(|s| s.name == "main"))
         .or_else(|| symbols.first())
         .map(|s| s.offset)
@@ -110,7 +155,39 @@ pub fn emit_standalone_elf64(main_module: &Module, target: Option<&str>) -> Vec<
         }
     }
 
-    build_elf_64_exec(&text, start_offset, arch)
+    for (patch_pos, msg_bytes) in str_patches {
+        let str_off = text.len();
+        text.extend_from_slice(&msg_bytes);
+        match arch {
+            Arch::Arm64 => {
+                let imm = (str_off as isize) - (patch_pos as isize);
+                let immlo = (imm as u32) & 0x3;
+                let immhi = ((imm as u32) >> 2) & 0x7_FFFF;
+                let word = 0x1000_0001 | (immlo << 29) | (immhi << 5);
+                text[patch_pos..patch_pos + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            Arch::X86_64 => {
+                let rel = (str_off as isize) - ((patch_pos + 4) as isize);
+                text[patch_pos..patch_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            }
+            Arch::RiscV64 => {
+                let rel = (str_off as isize) - (patch_pos as isize);
+                let hi = ((rel + 0x800) >> 12) as i32;
+                let lo = (rel as i32) - (hi << 12);
+                text[patch_pos..patch_pos + 4]
+                    .copy_from_slice(&rv_encode_u(0x17, 11, hi as u32).to_le_bytes());
+                text[patch_pos + 4..patch_pos + 8]
+                    .copy_from_slice(&rv_encode_i(0x13, 11, 0, 11, lo).to_le_bytes());
+            }
+        }
+    }
+
+    Ok(build_elf_64_exec(&text, start_offset, arch))
+}
+
+pub fn emit_standalone_elf64(main_module: &Module, target: Option<&str>) -> Vec<u8> {
+    try_emit_standalone_elf64(main_module, target)
+        .unwrap_or_else(|errs| panic!("standalone-ELF backend error:\n{}", errs.join("\n")))
 }
 
 fn detect_arch(triple: &str) -> Arch {
@@ -161,22 +238,43 @@ fn extract_first_console_string(module: &Module) -> Option<String> {
 struct Arm64Lowering<'a> {
     text: &'a mut Vec<u8>,
     slots: HashMap<String, usize>,
+    str_vars: HashMap<String, String>,
     next_slot: usize,
     frame_bytes: u32,
     epilogue_patches: Vec<usize>,
     call_patches: &'a mut Vec<(usize, String)>,
+    str_patches: &'a mut Vec<(usize, Vec<u8>)>,
+    allow_syscall_send: bool,
+    errors: &'a mut Vec<String>,
 }
 
 impl<'a> Arm64Lowering<'a> {
-    fn new(text: &'a mut Vec<u8>, call_patches: &'a mut Vec<(usize, String)>) -> Self {
+    fn new(
+        text: &'a mut Vec<u8>,
+        call_patches: &'a mut Vec<(usize, String)>,
+        str_patches: &'a mut Vec<(usize, Vec<u8>)>,
+        allow_syscall_send: bool,
+        errors: &'a mut Vec<String>,
+    ) -> Self {
         Self {
             text,
             slots: HashMap::new(),
+            str_vars: HashMap::new(),
             next_slot: 0,
             frame_bytes: 256,
             epilogue_patches: Vec::new(),
             call_patches,
+            str_patches,
+            allow_syscall_send,
+            errors,
         }
+    }
+
+    fn err(&mut self, line: usize, what: &str) {
+        self.errors.push(format!(
+            "error[E0801]: standalone-ELF backend does not support {} (line {})",
+            what, line
+        ));
     }
 
     fn emit_u32(&mut self, word: u32) {
@@ -280,17 +378,28 @@ impl<'a> Arm64Lowering<'a> {
     fn lower_stmt(&mut self, stmt: &Stmt, temp_base: usize) -> bool {
         match stmt {
             Stmt::Let { name, value, .. } => {
+                if let ExprKind::String(s) = &value.kind {
+                    if self.allow_syscall_send {
+                        self.str_vars.insert(name.clone(), s.clone());
+                        return false;
+                    }
+                }
+                self.str_vars.remove(name);
                 self.lower_expr(value, temp_base);
                 let slot = self.alloc_slot(name);
                 self.emit_str_sp(0, slot);
                 false
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, span } => {
                 self.lower_expr(value, temp_base);
                 if let ExprKind::Ident(name) = &target.kind {
                     if let Some(&slot) = self.slots.get(name) {
                         self.emit_str_sp(0, slot);
+                    } else {
+                        self.err(span.line, &format!("assignment to undefined `{}`", name));
                     }
+                } else {
+                    self.err(span.line, "non-variable assignment target");
                 }
                 false
             }
@@ -348,7 +457,10 @@ impl<'a> Arm64Lowering<'a> {
                 }
                 false
             }
-            Stmt::ForEach { .. } => false,
+            Stmt::ForEach { span, .. } => {
+                self.err(span.line, "`for .. in` iteration");
+                false
+            }
             Stmt::For {
                 var,
                 start,
@@ -411,8 +523,11 @@ impl<'a> Arm64Lowering<'a> {
                 self.patch_branch(cbz_end, end_pos, 0xB400_0000, true);
                 false
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } => false,
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } | Stmt::Cleanup { body: b, .. } => {
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                self.err(span.line, "`break`/`continue` in standalone ELF");
+                false
+            }
+            Stmt::Block(b) => {
                 for st in &b.stmts {
                     if self.lower_stmt(st, temp_base) {
                         return true;
@@ -420,40 +535,85 @@ impl<'a> Arm64Lowering<'a> {
                 }
                 false
             }
-            Stmt::IfLet {
-                then_block,
-                else_block,
-                ..
-            } => {
-                for st in &then_block.stmts {
-                    let _ = self.lower_stmt(st, temp_base);
-                }
-                if let Some(eb) = else_block {
-                    for st in &eb.stmts {
-                        let _ = self.lower_stmt(st, temp_base);
+            Stmt::Structured { kind, body, span, .. } => {
+                if *kind == ConcurrencyKind::Within {
+                    for st in &body.stmts {
+                        if self.lower_stmt(st, temp_base) {
+                            return true;
+                        }
                     }
+                } else {
+                    self.err(span.line, &format!("structured concurrency `{:?}`", kind));
                 }
+                false
+            }
+            Stmt::Cleanup { span, .. } => {
+                self.err(span.line, "`defer`/`cleanup` blocks");
+                false
+            }
+            Stmt::IfLet { span, .. } => {
+                self.err(span.line, "`if let` optional binding");
                 false
             }
             Stmt::Expr { expr, .. } => {
                 self.lower_expr(expr, temp_base);
                 false
             }
-            Stmt::Send { .. } => false,
+            Stmt::Send { target, value, span } => {
+                if self.allow_syscall_send {
+                    if let ExprKind::Ident(tn) = &target.kind {
+                        if tn == "console" || tn == "stdout" {
+                            let resolved = match &value.kind {
+                                ExprKind::String(s) => Some(s.clone()),
+                                ExprKind::Ident(v) => self.str_vars.get(v).cloned(),
+                                _ => None,
+                            };
+                            if let Some(s) = resolved {
+                                let mut bytes = s.into_bytes();
+                                bytes.push(b'\n');
+                                self.emit_u32(0xD280_0020); // MOVZ X0, #1
+                                let adr_pos = self.text.len();
+                                self.emit_u32(0x1000_0001); // ADR X1, #0 (patched)
+                                self.emit_mov_imm64(2, bytes.len() as i64);
+                                self.emit_u32(0xD280_0808); // MOVZ X8, #64 (__NR_write)
+                                self.emit_u32(0xD400_0001); // SVC #0
+                                self.str_patches.push((adr_pos, bytes));
+                                return false;
+                            }
+                            self.err(span.line, "non-literal value in standalone ELF `send to console`");
+                            return false;
+                        }
+                        self.err(span.line, &format!("`send ... to {}`", tn));
+                        return false;
+                    }
+                }
+                self.err(span.line, "`send` statement");
+                false
+            }
         }
     }
 
     fn lower_expr(&mut self, expr: &Expr, temp_base: usize) {
         match &expr.kind {
-            ExprKind::Int { raw, .. } => {
-                let v = raw.replace('_', "").parse::<i64>().unwrap_or(0);
-                self.emit_mov_imm64(0, v);
+            ExprKind::Int { raw, unit } => {
+                if let Some(u) = unit {
+                    self.err(expr.span.line, &format!("SI unit literal `{}`", u));
+                    self.emit_mov_imm64(0, 0);
+                    return;
+                }
+                if let Ok(v) = raw.replace('_', "").parse::<i64>() {
+                    self.emit_mov_imm64(0, v);
+                } else {
+                    self.err(expr.span.line, &format!("integer literal `{}` outside i64 range", raw));
+                    self.emit_mov_imm64(0, 0);
+                }
             }
             ExprKind::Bool(b) => self.emit_mov_imm64(0, i64::from(*b)),
             ExprKind::Ident(name) => {
                 if let Some(&slot) = self.slots.get(name) {
                     self.emit_ldr_sp(0, slot);
                 } else {
+                    self.err(expr.span.line, &format!("undefined identifier `{}`", name));
                     self.emit_mov_imm64(0, 0);
                 }
             }
@@ -510,11 +670,14 @@ impl<'a> Arm64Lowering<'a> {
                         self.emit_u32(0xEB01_001F);
                         self.emit_u32(0x9A9F_B7E0);
                     }
-                    _ => {}
+                    other => self.err(expr.span.line, &format!("binary operator `{:?}`", other)),
                 }
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if args.len() > 8 {
+                        self.err(expr.span.line, "calls with more than 8 arguments");
+                    }
                     let count = args.len().min(8);
                     for (idx, arg) in args.iter().take(count).enumerate() {
                         self.lower_expr(&arg.value, temp_base + idx * 8);
@@ -527,10 +690,14 @@ impl<'a> Arm64Lowering<'a> {
                     self.emit_u32(0x9400_0000); // BL <fn_name> (patched after all funcs)
                     self.call_patches.push((bl_pos, fn_name.clone()));
                 } else {
+                    self.err(expr.span.line, "method/indirect call");
                     self.emit_mov_imm64(0, 0);
                 }
             }
-            _ => self.emit_mov_imm64(0, 0),
+            _ => {
+                self.err(expr.span.line, "unsupported expression kind");
+                self.emit_mov_imm64(0, 0);
+            }
         }
     }
 }
@@ -542,20 +709,41 @@ impl<'a> Arm64Lowering<'a> {
 struct X86_64Lowering<'a> {
     text: &'a mut Vec<u8>,
     slots: HashMap<String, i32>,
+    str_vars: HashMap<String, String>,
     next_slot: i32,
     epilogue_patches: Vec<usize>,
     call_patches: &'a mut Vec<(usize, String)>,
+    str_patches: &'a mut Vec<(usize, Vec<u8>)>,
+    allow_syscall_send: bool,
+    errors: &'a mut Vec<String>,
 }
 
 impl<'a> X86_64Lowering<'a> {
-    fn new(text: &'a mut Vec<u8>, call_patches: &'a mut Vec<(usize, String)>) -> Self {
+    fn new(
+        text: &'a mut Vec<u8>,
+        call_patches: &'a mut Vec<(usize, String)>,
+        str_patches: &'a mut Vec<(usize, Vec<u8>)>,
+        allow_syscall_send: bool,
+        errors: &'a mut Vec<String>,
+    ) -> Self {
         Self {
             text,
             slots: HashMap::new(),
+            str_vars: HashMap::new(),
             next_slot: 8,
             epilogue_patches: Vec::new(),
             call_patches,
+            str_patches,
+            allow_syscall_send,
+            errors,
         }
+    }
+
+    fn err(&mut self, line: usize, what: &str) {
+        self.errors.push(format!(
+            "error[E0801]: standalone-ELF backend does not support {} (line {})",
+            what, line
+        ));
     }
 
     fn alloc_slot(&mut self, name: &str) -> i32 {
@@ -640,17 +828,28 @@ impl<'a> X86_64Lowering<'a> {
     fn lower_stmt(&mut self, stmt: &Stmt, temp_base: i32) -> bool {
         match stmt {
             Stmt::Let { name, value, .. } => {
+                if let ExprKind::String(s) = &value.kind {
+                    if self.allow_syscall_send {
+                        self.str_vars.insert(name.clone(), s.clone());
+                        return false;
+                    }
+                }
+                self.str_vars.remove(name);
                 self.lower_expr(value, temp_base);
                 let slot = self.alloc_slot(name);
                 self.emit_store_rax(slot);
                 false
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, span } => {
                 self.lower_expr(value, temp_base);
                 if let ExprKind::Ident(name) = &target.kind {
                     if let Some(&slot) = self.slots.get(name) {
                         self.emit_store_rax(slot);
+                    } else {
+                        self.err(span.line, &format!("assignment to undefined `{}`", name));
                     }
+                } else {
+                    self.err(span.line, "non-variable assignment target");
                 }
                 false
             }
@@ -712,7 +911,10 @@ impl<'a> X86_64Lowering<'a> {
                 }
                 false
             }
-            Stmt::ForEach { .. } => false,
+            Stmt::ForEach { span, .. } => {
+                self.err(span.line, "`for .. in` iteration");
+                false
+            }
             Stmt::For {
                 var,
                 start,
@@ -779,8 +981,11 @@ impl<'a> X86_64Lowering<'a> {
                 self.patch_rel32(jz_end, end_pos);
                 false
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } => false,
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } | Stmt::Cleanup { body: b, .. } => {
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                self.err(span.line, "`break`/`continue` in standalone ELF");
+                false
+            }
+            Stmt::Block(b) => {
                 for st in &b.stmts {
                     if self.lower_stmt(st, temp_base) {
                         return true;
@@ -788,40 +993,89 @@ impl<'a> X86_64Lowering<'a> {
                 }
                 false
             }
-            Stmt::IfLet {
-                then_block,
-                else_block,
-                ..
-            } => {
-                for st in &then_block.stmts {
-                    let _ = self.lower_stmt(st, temp_base);
-                }
-                if let Some(eb) = else_block {
-                    for st in &eb.stmts {
-                        let _ = self.lower_stmt(st, temp_base);
+            Stmt::Structured { kind, body, span, .. } => {
+                if *kind == ConcurrencyKind::Within {
+                    for st in &body.stmts {
+                        if self.lower_stmt(st, temp_base) {
+                            return true;
+                        }
                     }
+                } else {
+                    self.err(span.line, &format!("structured concurrency `{:?}`", kind));
                 }
+                false
+            }
+            Stmt::Cleanup { span, .. } => {
+                self.err(span.line, "`defer`/`cleanup` blocks");
+                false
+            }
+            Stmt::IfLet { span, .. } => {
+                self.err(span.line, "`if let` optional binding");
                 false
             }
             Stmt::Expr { expr, .. } => {
                 self.lower_expr(expr, temp_base);
                 false
             }
-            Stmt::Send { .. } => false,
+            Stmt::Send { target, value, span } => {
+                if self.allow_syscall_send {
+                    if let ExprKind::Ident(tn) = &target.kind {
+                        if tn == "console" || tn == "stdout" {
+                            let resolved = match &value.kind {
+                                ExprKind::String(s) => Some(s.clone()),
+                                ExprKind::Ident(v) => self.str_vars.get(v).cloned(),
+                                _ => None,
+                            };
+                            if let Some(s) = resolved {
+                                let mut bytes = s.into_bytes();
+                                bytes.push(b'\n');
+                                // mov eax, 1 (__NR_write); mov edi, 1 (stdout)
+                                self.text.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0xBF, 1, 0, 0, 0]);
+                                // lea rsi, [rip + disp32]
+                                self.text.extend_from_slice(&[0x48, 0x8D, 0x35]);
+                                let disp_pos = self.text.len();
+                                self.text.extend_from_slice(&0i32.to_le_bytes());
+                                // mov edx, len; syscall
+                                self.text.push(0xBA);
+                                self.text.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                                self.text.extend_from_slice(&[0x0F, 0x05]);
+                                self.str_patches.push((disp_pos, bytes));
+                                return false;
+                            }
+                            self.err(span.line, "non-literal value in standalone ELF `send to console`");
+                            return false;
+                        }
+                        self.err(span.line, &format!("`send ... to {}`", tn));
+                        return false;
+                    }
+                }
+                self.err(span.line, "`send` statement");
+                false
+            }
         }
     }
 
     fn lower_expr(&mut self, expr: &Expr, temp_base: i32) {
         match &expr.kind {
-            ExprKind::Int { raw, .. } => {
-                let v = raw.replace('_', "").parse::<i64>().unwrap_or(0);
-                self.emit_mov_rax_imm64(v);
+            ExprKind::Int { raw, unit } => {
+                if let Some(u) = unit {
+                    self.err(expr.span.line, &format!("SI unit literal `{}`", u));
+                    self.emit_mov_rax_imm64(0);
+                    return;
+                }
+                if let Ok(v) = raw.replace('_', "").parse::<i64>() {
+                    self.emit_mov_rax_imm64(v);
+                } else {
+                    self.err(expr.span.line, &format!("integer literal `{}` outside i64 range", raw));
+                    self.emit_mov_rax_imm64(0);
+                }
             }
             ExprKind::Bool(b) => self.emit_mov_rax_imm64(i64::from(*b)),
             ExprKind::Ident(name) => {
                 if let Some(&slot) = self.slots.get(name) {
                     self.emit_load_rax(slot);
                 } else {
+                    self.err(expr.span.line, &format!("undefined identifier `{}`", name));
                     self.emit_mov_rax_imm64(0);
                 }
             }
@@ -866,11 +1120,14 @@ impl<'a> X86_64Lowering<'a> {
                         self.text.extend_from_slice(&[0x0F, cc, 0xC0]);
                         self.text.extend_from_slice(&[0x48, 0x0F, 0xB6, 0xC0]);
                     }
-                    _ => {}
+                    other => self.err(expr.span.line, &format!("binary operator `{:?}`", other)),
                 }
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if args.len() > 6 {
+                        self.err(expr.span.line, "calls with more than 6 arguments");
+                    }
                     let count = args.len().min(6);
                     for (idx, arg) in args.iter().take(count).enumerate() {
                         self.lower_expr(&arg.value, temp_base + (idx as i32) * 8);
@@ -893,10 +1150,14 @@ impl<'a> X86_64Lowering<'a> {
                     self.text.extend_from_slice(&0i32.to_le_bytes());
                     self.call_patches.push((disp, fn_name.clone()));
                 } else {
+                    self.err(expr.span.line, "method/indirect call");
                     self.emit_mov_rax_imm64(0);
                 }
             }
-            _ => self.emit_mov_rax_imm64(0),
+            _ => {
+                self.err(expr.span.line, "unsupported expression kind");
+                self.emit_mov_rax_imm64(0);
+            }
         }
     }
 }
@@ -961,20 +1222,41 @@ fn rv_encode_u(opcode: u32, rd: u32, imm20: u32) -> u32 {
 struct RiscV64Lowering<'a> {
     text: &'a mut Vec<u8>,
     slots: HashMap<String, i32>,
+    str_vars: HashMap<String, String>,
     next_slot: i32,
     epilogue_patches: Vec<usize>,
     call_patches: &'a mut Vec<(usize, String)>,
+    str_patches: &'a mut Vec<(usize, Vec<u8>)>,
+    allow_syscall_send: bool,
+    errors: &'a mut Vec<String>,
 }
 
 impl<'a> RiscV64Lowering<'a> {
-    fn new(text: &'a mut Vec<u8>, call_patches: &'a mut Vec<(usize, String)>) -> Self {
+    fn new(
+        text: &'a mut Vec<u8>,
+        call_patches: &'a mut Vec<(usize, String)>,
+        str_patches: &'a mut Vec<(usize, Vec<u8>)>,
+        allow_syscall_send: bool,
+        errors: &'a mut Vec<String>,
+    ) -> Self {
         Self {
             text,
             slots: HashMap::new(),
+            str_vars: HashMap::new(),
             next_slot: 0,
             epilogue_patches: Vec::new(),
             call_patches,
+            str_patches,
+            allow_syscall_send,
+            errors,
         }
+    }
+
+    fn err(&mut self, line: usize, what: &str) {
+        self.errors.push(format!(
+            "error[E0801]: standalone-ELF backend does not support {} (line {})",
+            what, line
+        ));
     }
 
     fn emit_u32(&mut self, word: u32) {
@@ -1063,17 +1345,28 @@ impl<'a> RiscV64Lowering<'a> {
     fn lower_stmt(&mut self, stmt: &Stmt, temp_base: i32) -> bool {
         match stmt {
             Stmt::Let { name, value, .. } => {
+                if let ExprKind::String(s) = &value.kind {
+                    if self.allow_syscall_send {
+                        self.str_vars.insert(name.clone(), s.clone());
+                        return false;
+                    }
+                }
+                self.str_vars.remove(name);
                 self.lower_expr(value, temp_base);
                 let slot = self.alloc_slot(name);
                 self.emit_sd_sp(10, slot);
                 false
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, span } => {
                 self.lower_expr(value, temp_base);
                 if let ExprKind::Ident(name) = &target.kind {
                     if let Some(&slot) = self.slots.get(name) {
                         self.emit_sd_sp(10, slot);
+                    } else {
+                        self.err(span.line, &format!("assignment to undefined `{}`", name));
                     }
+                } else {
+                    self.err(span.line, "non-variable assignment target");
                 }
                 false
             }
@@ -1130,7 +1423,10 @@ impl<'a> RiscV64Lowering<'a> {
                 }
                 false
             }
-            Stmt::ForEach { .. } => false,
+            Stmt::ForEach { span, .. } => {
+                self.err(span.line, "`for .. in` iteration");
+                false
+            }
             Stmt::For {
                 var,
                 start,
@@ -1193,8 +1489,11 @@ impl<'a> RiscV64Lowering<'a> {
                 self.patch_b(beq_end, end_pos, 10);
                 false
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } => false,
-            Stmt::Block(b) | Stmt::Structured { body: b, .. } | Stmt::Cleanup { body: b, .. } => {
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                self.err(span.line, "`break`/`continue` in standalone ELF");
+                false
+            }
+            Stmt::Block(b) => {
                 for st in &b.stmts {
                     if self.lower_stmt(st, temp_base) {
                         return true;
@@ -1202,40 +1501,86 @@ impl<'a> RiscV64Lowering<'a> {
                 }
                 false
             }
-            Stmt::IfLet {
-                then_block,
-                else_block,
-                ..
-            } => {
-                for st in &then_block.stmts {
-                    let _ = self.lower_stmt(st, temp_base);
-                }
-                if let Some(eb) = else_block {
-                    for st in &eb.stmts {
-                        let _ = self.lower_stmt(st, temp_base);
+            Stmt::Structured { kind, body, span, .. } => {
+                if *kind == ConcurrencyKind::Within {
+                    for st in &body.stmts {
+                        if self.lower_stmt(st, temp_base) {
+                            return true;
+                        }
                     }
+                } else {
+                    self.err(span.line, &format!("structured concurrency `{:?}`", kind));
                 }
+                false
+            }
+            Stmt::Cleanup { span, .. } => {
+                self.err(span.line, "`defer`/`cleanup` blocks");
+                false
+            }
+            Stmt::IfLet { span, .. } => {
+                self.err(span.line, "`if let` optional binding");
                 false
             }
             Stmt::Expr { expr, .. } => {
                 self.lower_expr(expr, temp_base);
                 false
             }
-            Stmt::Send { .. } => false,
+            Stmt::Send { target, value, span } => {
+                if self.allow_syscall_send {
+                    if let ExprKind::Ident(tn) = &target.kind {
+                        if tn == "console" || tn == "stdout" {
+                            let resolved = match &value.kind {
+                                ExprKind::String(s) => Some(s.clone()),
+                                ExprKind::Ident(v) => self.str_vars.get(v).cloned(),
+                                _ => None,
+                            };
+                            if let Some(s) = resolved {
+                                let mut bytes = s.into_bytes();
+                                bytes.push(b'\n');
+                                self.emit_u32(rv_encode_i(0x13, 10, 0, 0, 1)); // ADDI a0, zero, 1
+                                let auipc_pos = self.text.len();
+                                self.emit_u32(rv_encode_u(0x17, 11, 0)); // AUIPC a1, 0 (patched)
+                                self.emit_u32(rv_encode_i(0x13, 11, 0, 11, 0)); // ADDI a1, a1, 0 (patched)
+                                self.emit_li(12, bytes.len() as i64); // a2 = len
+                                self.emit_u32(rv_encode_i(0x13, 17, 0, 0, 64)); // ADDI a7, zero, 64
+                                self.emit_u32(0x0000_0073); // ECALL
+                                self.str_patches.push((auipc_pos, bytes));
+                                return false;
+                            }
+                            self.err(span.line, "non-literal value in standalone ELF `send to console`");
+                            return false;
+                        }
+                        self.err(span.line, &format!("`send ... to {}`", tn));
+                        return false;
+                    }
+                }
+                self.err(span.line, "`send` statement");
+                false
+            }
         }
     }
 
     fn lower_expr(&mut self, expr: &Expr, temp_base: i32) {
         match &expr.kind {
-            ExprKind::Int { raw, .. } => {
-                let v = raw.replace('_', "").parse::<i64>().unwrap_or(0);
-                self.emit_li(10, v);
+            ExprKind::Int { raw, unit } => {
+                if let Some(u) = unit {
+                    self.err(expr.span.line, &format!("SI unit literal `{}`", u));
+                    self.emit_li(10, 0);
+                    return;
+                }
+                if let Ok(v) = raw.replace('_', "").parse::<i64>() {
+                    self.emit_li(10, v);
+                } else {
+                    self.err(expr.span.line, &format!("integer literal `{}` outside i64 range", raw));
+                    self.emit_li(10, 0);
+                }
             }
             ExprKind::Bool(b) => self.emit_li(10, i64::from(*b)),
             ExprKind::Ident(name) => {
                 if let Some(&slot) = self.slots.get(name) {
                     self.emit_ld_sp(10, slot);
                 } else {
+                    self.err(expr.span.line, &format!("undefined identifier `{}`", name));
                     self.emit_li(10, 0);
                 }
             }
@@ -1279,11 +1624,14 @@ impl<'a> RiscV64Lowering<'a> {
                         self.emit_u32(rv_encode_r(0x00, 11, 10, 2, 10, 0x33));
                         self.emit_u32(rv_encode_i(0x13, 10, 4, 10, 1));
                     }
-                    _ => {}
+                    other => self.err(expr.span.line, &format!("binary operator `{:?}`", other)),
                 }
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(fn_name) = &callee.kind {
+                    if args.len() > 8 {
+                        self.err(expr.span.line, "calls with more than 8 arguments");
+                    }
                     let count = args.len().min(8);
                     for (idx, arg) in args.iter().take(count).enumerate() {
                         self.lower_expr(&arg.value, temp_base + (idx as i32) * 8);
@@ -1296,10 +1644,14 @@ impl<'a> RiscV64Lowering<'a> {
                     self.emit_u32(rv_encode_j(1, 0)); // JAL ra, <target>
                     self.call_patches.push((jal_pos, fn_name.clone()));
                 } else {
+                    self.err(expr.span.line, "method/indirect call");
                     self.emit_li(10, 0);
                 }
             }
-            _ => self.emit_li(10, 0),
+            _ => {
+                self.err(expr.span.line, "unsupported expression kind");
+                self.emit_li(10, 0);
+            }
         }
     }
 }
@@ -1521,22 +1873,28 @@ fn push_macho_section(
     out.extend_from_slice(&0u32.to_le_bytes());
 }
 
+type EncodedModuleOutput = (Vec<u8>, Vec<CodeSymbol>, Vec<(usize, Vec<u8>)>, Vec<String>);
+
 fn encode_module_machine_code(
     module: &Module,
     arch: Arch,
     fmt: ObjFormat,
-) -> (Vec<u8>, Vec<CodeSymbol>) {
+    allow_syscall_send: bool,
+) -> EncodedModuleOutput {
     let mut text = Vec::new();
     let mut symbols = Vec::new();
     let mut func_offsets: HashMap<String, usize> = HashMap::new();
     let mut arm64_call_patches: Vec<(usize, String)> = Vec::new();
     let mut x86_call_patches: Vec<(usize, String)> = Vec::new();
     let mut rv_call_patches: Vec<(usize, String)> = Vec::new();
+    let mut str_patches: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     let prefix = if fmt == ObjFormat::MachO { "_" } else { "" };
 
     for item in &module.items {
         match item {
             Item::Func(f) => {
+                validate_native_sig(f, &mut errors);
                 let off = text.len();
                 func_offsets.insert(f.name.clone(), off);
                 symbols.push(CodeSymbol {
@@ -1547,15 +1905,33 @@ fn encode_module_machine_code(
                 });
                 match arch {
                     Arch::Arm64 => {
-                        let mut lowerer = Arm64Lowering::new(&mut text, &mut arm64_call_patches);
+                        let mut lowerer = Arm64Lowering::new(
+                            &mut text,
+                            &mut arm64_call_patches,
+                            &mut str_patches,
+                            allow_syscall_send,
+                            &mut errors,
+                        );
                         lowerer.lower_func(f);
                     }
                     Arch::X86_64 => {
-                        let mut lowerer = X86_64Lowering::new(&mut text, &mut x86_call_patches);
+                        let mut lowerer = X86_64Lowering::new(
+                            &mut text,
+                            &mut x86_call_patches,
+                            &mut str_patches,
+                            allow_syscall_send,
+                            &mut errors,
+                        );
                         lowerer.lower_func(f);
                     }
                     Arch::RiscV64 => {
-                        let mut lowerer = RiscV64Lowering::new(&mut text, &mut rv_call_patches);
+                        let mut lowerer = RiscV64Lowering::new(
+                            &mut text,
+                            &mut rv_call_patches,
+                            &mut str_patches,
+                            allow_syscall_send,
+                            &mut errors,
+                        );
                         lowerer.lower_func(f);
                     }
                 }
@@ -1589,18 +1965,42 @@ fn encode_module_machine_code(
                 };
                 match arch {
                     Arch::Arm64 => {
-                        let mut lowerer = Arm64Lowering::new(&mut text, &mut arm64_call_patches);
+                        let mut lowerer = Arm64Lowering::new(
+                            &mut text,
+                            &mut arm64_call_patches,
+                            &mut str_patches,
+                            allow_syscall_send,
+                            &mut errors,
+                        );
                         lowerer.lower_func(&synth);
                     }
                     Arch::X86_64 => {
-                        let mut lowerer = X86_64Lowering::new(&mut text, &mut x86_call_patches);
+                        let mut lowerer = X86_64Lowering::new(
+                            &mut text,
+                            &mut x86_call_patches,
+                            &mut str_patches,
+                            allow_syscall_send,
+                            &mut errors,
+                        );
                         lowerer.lower_func(&synth);
                     }
                     Arch::RiscV64 => {
-                        let mut lowerer = RiscV64Lowering::new(&mut text, &mut rv_call_patches);
+                        let mut lowerer = RiscV64Lowering::new(
+                            &mut text,
+                            &mut rv_call_patches,
+                            &mut str_patches,
+                            allow_syscall_send,
+                            &mut errors,
+                        );
                         lowerer.lower_func(&synth);
                     }
                 }
+            }
+            Item::Impl(im) => {
+                errors.push(format!(
+                    "error[E0801]: standalone-ELF backend does not support `impl {}` methods (line {})",
+                    im.target.name, im.span.line
+                ));
             }
             _ => {}
         }
@@ -1612,6 +2012,11 @@ fn encode_module_machine_code(
             let diff_words = ((target_off as isize) - (bl_pos as isize)) / 4;
             let word = 0x9400_0000u32 | ((diff_words as u32) & 0x03FF_FFFF);
             text[bl_pos..bl_pos + 4].copy_from_slice(&word.to_le_bytes());
+        } else {
+            errors.push(format!(
+                "error[E0801]: standalone-ELF backend cannot resolve call to `{}`",
+                target_name
+            ));
         }
     }
 
@@ -1620,6 +2025,11 @@ fn encode_module_machine_code(
         if let Some(&target_off) = func_offsets.get(&target_name) {
             let rel = (target_off as isize) - ((disp_pos + 4) as isize);
             text[disp_pos..disp_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        } else {
+            errors.push(format!(
+                "error[E0801]: standalone-ELF backend cannot resolve call to `{}`",
+                target_name
+            ));
         }
     }
 
@@ -1629,6 +2039,11 @@ fn encode_module_machine_code(
             let off = (target_off as isize) - (jal_pos as isize);
             let word = rv_encode_j(1, off as i32);
             text[jal_pos..jal_pos + 4].copy_from_slice(&word.to_le_bytes());
+        } else {
+            errors.push(format!(
+                "error[E0801]: standalone-ELF backend cannot resolve call to `{}`",
+                target_name
+            ));
         }
     }
 
@@ -1644,7 +2059,7 @@ fn encode_module_machine_code(
         encode_ret_imm(&mut text, arch, 0);
     }
 
-    (text, symbols)
+    (text, symbols, str_patches, errors)
 }
 
 fn encode_ret_imm(text: &mut Vec<u8>, arch: Arch, imm: u16) {

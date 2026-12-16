@@ -364,7 +364,7 @@ pub fn cmd_lint(args: &[String]) -> ExitCode {
 
     for file in &files {
         let p = file.to_string_lossy().into_owned();
-        let Ok((src, module, diags)) = check_pipeline(&p) else {
+        let Ok((src, module, imported, diags)) = crate::check_pipeline_with_imports(&p) else {
             return ExitCode::FAILURE;
         };
         let errs = diags.iter().filter(|d| d.severity == Severity::Error).count();
@@ -380,8 +380,6 @@ pub fn cmd_lint(args: &[String]) -> ExitCode {
                 });
             }
         }
-        let roots = crate::collect_search_roots(Path::new("."));
-        let imported = crate::resolve_module_imports(&p, &roots, &module);
         let (issues, wrote) = lint_module(&p, &src, &module, &imported, write_fixes);
         if wrote {
             formatted_files += 1;
@@ -1377,6 +1375,8 @@ pub(crate) fn cmd_probe(args: &[String]) -> ExitCode {
 pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
     let mut file_path: Option<String> = None;
     let mut target = "thumbv8m".to_string();
+    let mut board: Option<String> = None;
+    let mut memory_map: Option<mulk_codegen::McuBoardMemoryMap> = None;
     let mut dry_run = false;
     let mut diag_json = false;
 
@@ -1386,6 +1386,25 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
             "--diag=json" => diag_json = true,
             a if a.starts_with("--target=") => {
                 target = a["--target=".len()..].to_string();
+            }
+            a if a.starts_with("--board=") => {
+                board = Some(a["--board=".len()..].to_string());
+            }
+            a if a.starts_with("--memory-map=") => {
+                let raw = &a["--memory-map=".len()..];
+                let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
+                if parts.len() != 4 || parts.iter().any(|s| s.is_empty()) {
+                    eprintln!(
+                        "error: `--memory-map` expects `<flash_origin>,<flash_len>,<ram_origin>,<ram_len>` (for example `0x08000000,512K,0x20000000,128K`)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                memory_map = Some(mulk_codegen::McuBoardMemoryMap {
+                    flash_origin: parts[0].to_string(),
+                    flash_length: parts[1].to_string(),
+                    ram_origin: parts[2].to_string(),
+                    ram_length: parts[3].to_string(),
+                });
             }
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown flag `{}` for `mulk flash`", flag);
@@ -1430,7 +1449,17 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let ld_script = mulk_codegen::emit_mcu_linker_script(Some(&target));
+    let ld_script = match mulk_codegen::emit_mcu_linker_script_with_options(
+        Some(&target),
+        board.as_deref(),
+        memory_map.as_ref(),
+    ) {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            return ExitCode::FAILURE;
+        }
+    };
     let startup_c = mulk_codegen::emit_mcu_startup_c(&parsed.module, Some(&target));
     let app_c = mulk_codegen::emit_c23_program_with_options(
         &parsed.module,
@@ -1474,13 +1503,14 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
             if is_riscv {
                 cmd.args(["-march=rv32imac", "-mabi=ilp32"]);
             } else {
-                cmd.args(["-mcpu=cortex-m33", "-mthumb"]);
+                cmd.args(["-mcpu=cortex-m33", "-mthumb", "-mfloat-abi=hard", "-mfpu=fpv5-sp-d16"]);
             }
             let st = cmd
                 .arg("-T")
                 .arg(&ld_path)
                 .arg(&startup_path)
                 .arg(&app_c_path)
+                .arg("-lgcc")
                 .arg("-o")
                 .arg(&fw_path)
                 .status();
@@ -1505,6 +1535,8 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
             ]);
             if is_riscv {
                 c1.args(["-march=rv32imac", "-mabi=ilp32"]);
+            } else {
+                c1.args(["-mcpu=cortex-m33", "-mfloat-abi=hard", "-mfpu=fpv5-sp-d16"]);
             }
             let ok1 = c1.arg(&startup_path).arg("-o").arg(&o1).status().is_ok_and(|s| s.success());
             let mut c2 = Command::new("clang");
@@ -1518,18 +1550,31 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
             ]);
             if is_riscv {
                 c2.args(["-march=rv32imac", "-mabi=ilp32"]);
+            } else {
+                c2.args(["-mcpu=cortex-m33", "-mfloat-abi=hard", "-mfpu=fpv5-sp-d16"]);
             }
             let ok2 = c2.arg(&app_c_path).arg("-o").arg(&o2).status().is_ok_and(|s| s.success());
+            let mut rt_probe = Command::new("clang");
+            rt_probe.args(["-target", triple]);
+            if is_riscv {
+                rt_probe.args(["-march=rv32imac", "-mabi=ilp32"]);
+            } else {
+                rt_probe.args(["-mcpu=cortex-m33", "-mfloat-abi=hard", "-mfpu=fpv5-sp-d16"]);
+            }
+            let compiler_rt_lib = rt_probe
+                .args(["--rtlib=compiler-rt", "-print-libgcc-file-name"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|p| !p.is_empty() && Path::new(p).is_file());
             if ok1 && ok2 {
-                let lld_ok = Command::new("ld.lld")
-                    .arg("-T")
-                    .arg(&ld_path)
-                    .arg(&o1)
-                    .arg(&o2)
-                    .arg("-o")
-                    .arg(&fw_path)
-                    .status()
-                    .is_ok_and(|s| s.success());
+                let mut lld = Command::new("ld.lld");
+                lld.arg("-T").arg(&ld_path).arg(&o1).arg(&o2);
+                if let Some(ref rt_archive) = compiler_rt_lib {
+                    lld.arg(rt_archive);
+                }
+                let lld_ok = lld.arg("-o").arg(&fw_path).status().is_ok_and(|s| s.success());
                 if lld_ok {
                     fs::read(&fw_path).ok()
                 } else {
@@ -1607,7 +1652,7 @@ pub(crate) fn cmd_flash(args: &[String]) -> ExitCode {
         );
     } else if refused_unlinked {
         eprintln!(
-            "error: refusing to flash unlinked placeholder firmware `{}` (no bare-metal cross-linker/builtins found); pass `--linker`/`--sysroot` or `--dry-run` to inspect artifacts",
+            "error: refusing to flash unlinked placeholder firmware `{}` (no bare-metal cross-linker/builtins found; install `gcc-arm-none-eabi` or `gcc-riscv64-unknown-elf`, or pass `--dry-run` to inspect generated artifacts)",
             fw_path.display()
         );
     } else {
@@ -1711,8 +1756,20 @@ pub(crate) fn cmd_play(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let wasm_bytes = mulk_codegen::emit_wasm_wasip3(&module);
-    let wat_text = mulk_codegen::emit_wat_wasip3(&module);
+    let wasm_bytes = match mulk_codegen::try_emit_wasm_wasip3(&module) {
+        Ok(bytes) => bytes,
+        Err(errs) => {
+            eprintln!("{}", errs.join("\n"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let wat_text = match mulk_codegen::try_emit_wat_wasip3(&module) {
+        Ok(txt) => txt,
+        Err(errs) => {
+            eprintln!("{}", errs.join("\n"));
+            return ExitCode::FAILURE;
+        }
+    };
     let cache_dir = Path::new(".mulk-cache");
     let _ = fs::create_dir_all(cache_dir);
     let stem = Path::new(&path)

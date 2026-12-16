@@ -2,11 +2,17 @@ use std::collections::{HashMap, HashSet};
 
 use mulk_ast::*;
 
+use crate::ssa::{
+    lower_and_verify_ssa, SsaBinOp, SsaFunction, SsaInstr, SsaModule, SsaReg, SsaTerm, SsaType,
+    SsaUnaryOp,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MlirType {
     Tensor(usize, usize, String),
     F64,
     I64,
+    Bool,
 }
 
 impl MlirType {
@@ -15,12 +21,14 @@ impl MlirType {
             MlirType::Tensor(r, c, elem) => format!("tensor<{}x{}x{}>", r, c, elem),
             MlirType::F64 => "f64".to_string(),
             MlirType::I64 => "i64".to_string(),
+            MlirType::Bool => "i1".to_string(),
         }
     }
 }
 
 pub fn emit_mlir(main_module: &Module, imported_modules: &[Module]) -> String {
     let ir = crate::ir::verify_backend_ir(main_module, imported_modules, None);
+    let ssa = lower_and_verify_ssa(main_module, imported_modules, &ir).unwrap_or_default();
     let mut g = MlirGen {
         out: String::new(),
         reg: 0,
@@ -28,6 +36,7 @@ pub fn emit_mlir(main_module: &Module, imported_modules: &[Module]) -> String {
         ir_fn_names: ir.funcs.iter().map(|f| f.name.clone()).collect(),
         ir_ret_tys: ir.funcs.iter().map(|f| (f.name.clone(), f.ret.clone())).collect(),
         ir_fn_sigs: HashMap::new(),
+        ssa,
     };
     g.emit(main_module, imported_modules, &ir);
     g.out
@@ -40,6 +49,7 @@ struct MlirGen {
     ir_fn_names: HashSet<String>,
     ir_ret_tys: HashMap<String, crate::ir::IrType>,
     ir_fn_sigs: HashMap<String, (Vec<MlirType>, Option<MlirType>)>,
+    ssa: SsaModule,
 }
 
 impl MlirGen {
@@ -83,10 +93,350 @@ impl MlirGen {
                 self.emit_task(t, ir);
             }
         }
+        let mut cls_names: Vec<String> = self
+            .ssa
+            .funcs
+            .iter()
+            .filter(|(_, f)| f.is_closure)
+            .map(|(n, _)| n.clone())
+            .collect();
+        cls_names.sort();
+        for cname in cls_names {
+            if let Some(sfn) = self.ssa.func(&cname).cloned() {
+                if Self::ssa_mlir_eligible(&sfn) {
+                    self.emit_ssa_func(&sfn);
+                }
+            }
+        }
         self.out.push_str("}\n");
     }
 
+    fn ssa_mlir_ty(&self, ty: SsaType) -> String {
+        match ty {
+            SsaType::I64 => "i64".to_string(),
+            SsaType::F64 => "f64".to_string(),
+            SsaType::Bool => "i1".to_string(),
+            SsaType::Str | SsaType::Array(_) => "!llvm.ptr".to_string(),
+            SsaType::Void => "none".to_string(),
+            SsaType::Record(id) => {
+                if let Some(rec) = self.ssa.records.get(id as usize) {
+                    if rec.fields.is_empty() {
+                        "!llvm.struct<(i8)>".to_string()
+                    } else {
+                        let fs: Vec<String> =
+                            rec.fields.iter().map(|(_, ft)| self.ssa_mlir_ty(*ft)).collect();
+                        format!("!llvm.struct<({})>", fs.join(", "))
+                    }
+                } else {
+                    "!llvm.struct<(i64)>".to_string()
+                }
+            }
+            SsaType::Enum(_) => "!llvm.struct<(i64, !llvm.ptr)>".to_string(),
+            SsaType::Fn(_) => "!llvm.struct<(!llvm.ptr, !llvm.ptr)>".to_string(),
+            SsaType::Opt(id) => {
+                let inner = self.ssa.opts.get(id as usize).copied().unwrap_or(SsaType::I64);
+                format!("!llvm.struct<(i1, {})>", self.ssa_mlir_ty(inner))
+            }
+            SsaType::Bytes | SsaType::AtomicI64 => "!llvm.ptr".to_string(),
+        }
+    }
+
+    fn ssa_mlir_eligible(func: &SsaFunction) -> bool {
+        let ok_ty = |t: SsaType| {
+            matches!(
+                t,
+                SsaType::I64 | SsaType::F64 | SsaType::Bool | SsaType::Void | SsaType::Str
+            )
+        };
+        ok_ty(func.ret_ty)
+            && func.params.iter().all(|(_, t)| ok_ty(*t))
+            && func.locals.iter().all(|(_, t)| ok_ty(*t))
+            && !func.blocks.iter().any(|bb| {
+                bb.instrs.iter().any(|i| {
+                    matches!(
+                        i,
+                        SsaInstr::ConstStr { .. }
+                            | SsaInstr::RecordLit { .. }
+                            | SsaInstr::FieldGet { .. }
+                            | SsaInstr::FieldSet { .. }
+                            | SsaInstr::EnumConstruct { .. }
+                            | SsaInstr::EnumTag { .. }
+                            | SsaInstr::EnumFieldGet { .. }
+                            | SsaInstr::ArrayLit { .. }
+                            | SsaInstr::ListNew { .. }
+                            | SsaInstr::ArrayLen { .. }
+                            | SsaInstr::ArrayGet { .. }
+                            | SsaInstr::ArraySet { .. }
+                            | SsaInstr::ListPush { .. }
+                            | SsaInstr::ClosureMake { .. }
+                            | SsaInstr::ClosureCall { .. }
+                            | SsaInstr::OptNone { .. }
+                            | SsaInstr::OptSome { .. }
+                            | SsaInstr::OptIsSome { .. }
+                            | SsaInstr::OptUnwrap { .. }
+                            | SsaInstr::BytesNew { .. }
+                            | SsaInstr::BytesPush { .. }
+                            | SsaInstr::BytesLen { .. }
+                            | SsaInstr::BytesGet { .. }
+                            | SsaInstr::BytesSet { .. }
+                            | SsaInstr::AtomicNew { .. }
+                            | SsaInstr::AtomicLoad { .. }
+                            | SsaInstr::AtomicStore { .. }
+                            | SsaInstr::AtomicAdd { .. }
+                    )
+                })
+            })
+    }
+
+    fn emit_ssa_func(&mut self, func: &SsaFunction) {
+        self.reg = 0;
+        let ps: Vec<String> = func
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (_, t))| format!("%arg_{i}: {}", self.ssa_mlir_ty(*t)))
+            .collect();
+        let ret_str = if func.ret_ty == SsaType::Void {
+            String::new()
+        } else {
+            format!(" -> {}", self.ssa_mlir_ty(func.ret_ty))
+        };
+        let fname = if func.is_task {
+            format!("mulk_task_{}", func.name)
+        } else {
+            func.name.clone()
+        };
+        self.out.push_str(&format!(
+            "  // MulkIR-SSA v0.3 lowered CFG\n  func.func @{fname}({}){} {{\n",
+            ps.join(", "),
+            ret_str
+        ));
+        let mut reg_tys: HashMap<SsaReg, SsaType> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if bi == 0 {
+                self.out.push_str("  ^entry:\n");
+                for (slot, (_, sty)) in func.locals.iter().enumerate() {
+                    let mt = self.ssa_mlir_ty(*sty);
+                    self.out.push_str(&format!(
+                        "    %slot_{slot} = memref.alloca() : memref<{mt}>\n"
+                    ));
+                    if slot < func.params.len() {
+                        self.out.push_str(&format!(
+                            "    memref.store %arg_{slot}, %slot_{slot}[] : memref<{mt}>\n"
+                        ));
+                    }
+                }
+            } else {
+                self.out
+                    .push_str(&format!("  ^bb_{}_{}:\n", bb.id, bb.label));
+            }
+            for instr in &bb.instrs {
+                match instr {
+                    SsaInstr::ConstInt { dst, val } => {
+                        self.out
+                            .push_str(&format!("    %r{dst} = arith.constant {val} : i64\n"));
+                        reg_tys.insert(*dst, SsaType::I64);
+                    }
+                    SsaInstr::ConstFloat { dst, val } => {
+                        self.out.push_str(&format!(
+                            "    %r{dst} = arith.constant {val:.12e} : f64\n"
+                        ));
+                        reg_tys.insert(*dst, SsaType::F64);
+                    }
+                    SsaInstr::ConstBool { dst, val } => {
+                        self.out.push_str(&format!(
+                            "    %r{dst} = arith.constant {} : i1\n",
+                            if *val { "true" } else { "false" }
+                        ));
+                        reg_tys.insert(*dst, SsaType::Bool);
+                    }
+                    SsaInstr::IntToFloat { dst, src } => {
+                        self.out
+                            .push_str(&format!("    %r{dst} = arith.sitofp %r{src} : i64 to f64\n"));
+                        reg_tys.insert(*dst, SsaType::F64);
+                    }
+                    SsaInstr::LoadLocal { dst, slot, ty } => {
+                        let mt = self.ssa_mlir_ty(*ty);
+                        self.out.push_str(&format!(
+                            "    %r{dst} = memref.load %slot_{slot}[] : memref<{mt}>\n"
+                        ));
+                        reg_tys.insert(*dst, *ty);
+                    }
+                    SsaInstr::StoreLocal { slot, val, ty } => {
+                        let mt = self.ssa_mlir_ty(*ty);
+                        self.out.push_str(&format!(
+                            "    memref.store %r{val}, %slot_{slot}[] : memref<{mt}>\n"
+                        ));
+                    }
+                    SsaInstr::BinOp {
+                        dst,
+                        op,
+                        lhs,
+                        rhs,
+                        ty,
+                    } => {
+                        let is_flt = *ty == SsaType::F64;
+                        let mop = match (op, is_flt) {
+                            (SsaBinOp::Add, false) => "arith.addi",
+                            (SsaBinOp::Sub, false) => "arith.subi",
+                            (SsaBinOp::Mul, false) => "arith.muli",
+                            (SsaBinOp::Div, false) => "arith.divsi",
+                            (SsaBinOp::Mod, false) => "arith.remsi",
+                            (SsaBinOp::Add, true) => "arith.addf",
+                            (SsaBinOp::Sub, true) => "arith.subf",
+                            (SsaBinOp::Mul, true) => "arith.mulf",
+                            (SsaBinOp::Div, true) => "arith.divf",
+                            (SsaBinOp::Eq, false) => "arith.cmpi eq,",
+                            (SsaBinOp::Ne, false) => "arith.cmpi ne,",
+                            (SsaBinOp::Lt, false) => "arith.cmpi slt,",
+                            (SsaBinOp::Le, false) => "arith.cmpi sle,",
+                            (SsaBinOp::Gt, false) => "arith.cmpi sgt,",
+                            (SsaBinOp::Ge, false) => "arith.cmpi sge,",
+                            (SsaBinOp::Eq, true) => "arith.cmpf oeq,",
+                            (SsaBinOp::Ne, true) => "arith.cmpf one,",
+                            (SsaBinOp::Lt, true) => "arith.cmpf olt,",
+                            (SsaBinOp::Le, true) => "arith.cmpf ole,",
+                            (SsaBinOp::Gt, true) => "arith.cmpf ogt,",
+                            (SsaBinOp::Ge, true) => "arith.cmpf oge,",
+                            (SsaBinOp::And, _) => "arith.andi",
+                            (SsaBinOp::Or, _) => "arith.ori",
+                            _ => "arith.addi",
+                        };
+                        let mt = self.ssa_mlir_ty(*ty);
+                        self.out
+                            .push_str(&format!("    %r{dst} = {mop} %r{lhs}, %r{rhs} : {mt}\n"));
+                        let out_ty = if matches!(
+                            op,
+                            SsaBinOp::Eq
+                                | SsaBinOp::Ne
+                                | SsaBinOp::Lt
+                                | SsaBinOp::Le
+                                | SsaBinOp::Gt
+                                | SsaBinOp::Ge
+                                | SsaBinOp::And
+                                | SsaBinOp::Or
+                        ) {
+                            SsaType::Bool
+                        } else {
+                            *ty
+                        };
+                        reg_tys.insert(*dst, out_ty);
+                    }
+                    SsaInstr::UnaryOp { dst, op, src, ty } => {
+                        match op {
+                            SsaUnaryOp::Neg if *ty == SsaType::F64 => {
+                                self.out
+                                    .push_str(&format!("    %r{dst} = arith.negf %r{src} : f64\n"));
+                            }
+                            SsaUnaryOp::Neg => {
+                                let z = self.next_ssa();
+                                self.out.push_str(&format!(
+                                    "    {z} = arith.constant 0 : i64\n    %r{dst} = arith.subi {z}, %r{src} : i64\n"
+                                ));
+                            }
+                            SsaUnaryOp::Not => {
+                                let t = self.next_ssa();
+                                self.out.push_str(&format!(
+                                    "    {t} = arith.constant true : i1\n    %r{dst} = arith.xori %r{src}, {t} : i1\n"
+                                ));
+                            }
+                        }
+                        reg_tys.insert(*dst, *ty);
+                    }
+                    SsaInstr::Call {
+                        dst,
+                        callee,
+                        args,
+                        ret_ty,
+                    } => {
+                        let a_s: Vec<String> = args.iter().map(|r| format!("%r{r}")).collect();
+                        let a_tys: Vec<String> = args
+                            .iter()
+                            .map(|r| self.ssa_mlir_ty(reg_tys.get(r).copied().unwrap_or(SsaType::I64)))
+                            .collect();
+                        let r_mt = self.ssa_mlir_ty(*ret_ty);
+                        if let Some(d) = dst {
+                            self.out.push_str(&format!(
+                                "    %r{d} = func.call @{callee}({}) : ({}) -> {r_mt}\n",
+                                a_s.join(", "),
+                                a_tys.join(", ")
+                            ));
+                            reg_tys.insert(*d, *ret_ty);
+                        } else {
+                            self.out.push_str(&format!(
+                                "    func.call @{callee}({}) : ({}) -> ()\n",
+                                a_s.join(", "),
+                                a_tys.join(", ")
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let bb_lbl = |id: usize| -> String {
+                if id == 0 {
+                    "^entry".to_string()
+                } else {
+                    format!("^bb_{}_{}", func.blocks[id].id, func.blocks[id].label)
+                }
+            };
+            match &bb.term {
+                SsaTerm::Jump { target } => {
+                    self.out
+                        .push_str(&format!("    cf.br {}\n", bb_lbl(*target)));
+                }
+                SsaTerm::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    self.out.push_str(&format!(
+                        "    cf.cond_br %r{cond}, {}, {}\n",
+                        bb_lbl(*then_bb),
+                        bb_lbl(*else_bb)
+                    ));
+                }
+                SsaTerm::Switch {
+                    scrutinee,
+                    cases,
+                    default_bb,
+                } => {
+                    let cs: Vec<String> = cases
+                        .iter()
+                        .map(|(v, t)| format!("{v}: {}", bb_lbl(*t)))
+                        .collect();
+                    self.out.push_str(&format!(
+                        "    cf.switch %r{scrutinee} : i64, [\n      default: {}{}\n    ]\n",
+                        bb_lbl(*default_bb),
+                        if cs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(",\n      {}", cs.join(",\n      "))
+                        }
+                    ));
+                }
+                SsaTerm::Return { val: Some(r) } => {
+                    let rt = self.ssa_mlir_ty(func.ret_ty);
+                    self.out
+                        .push_str(&format!("    return %r{r} : {rt}\n"));
+                }
+                SsaTerm::Return { val: None } | SsaTerm::Unreachable => {
+                    self.out.push_str("    return\n");
+                }
+            }
+        }
+        self.out.push_str("  }\n");
+    }
+
     fn emit_func(&mut self, f: &FuncDecl) {
+        if !block_has_for_or_if(&f.body) {
+            if let Some(sfn) = self.ssa.func(&f.name).cloned() {
+                if Self::ssa_mlir_eligible(&sfn) {
+                    self.emit_ssa_func(&sfn);
+                    return;
+                }
+            }
+        }
         self.env.clear();
         self.reg = 0;
         let mut params = Vec::new();
@@ -115,6 +465,14 @@ impl MlirGen {
     }
 
     fn emit_task(&mut self, t: &TaskDecl, ir: &crate::ir::IrModule) {
+        if !block_has_for_or_if(&t.body) {
+            if let Some(sfn) = self.ssa.task(&t.name).cloned() {
+                if Self::ssa_mlir_eligible(&sfn) {
+                    self.emit_ssa_func(&sfn);
+                    return;
+                }
+            }
+        }
         self.env.clear();
         self.reg = 0;
         let ir_task = ir.tasks.iter().find(|it| it.name == t.name);
@@ -192,6 +550,24 @@ impl MlirGen {
                 Stmt::Return { value: None, .. } => {
                     self.out.push_str("    return\n");
                     return true;
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.out.push_str("    scf.while : () -> () {\n");
+                    let (cs, ct) = self.emit_expr(cond);
+                    let cb = if ct == MlirType::Bool {
+                        cs
+                    } else {
+                        let cz = self.next_ssa();
+                        let b = self.next_ssa();
+                        self.out.push_str(&format!("      {cz} = arith.constant 0 : i64\n      {b} = arith.cmpi ne, {cs}, {cz} : i64\n"));
+                        b
+                    };
+                    self.out.push_str(&format!("      scf.condition({cb})\n    }} do {{\n"));
+                    let _ = self.emit_block(body);
+                    self.out.push_str("      scf.yield\n    }\n");
+                }
+                Stmt::Block(b) => {
+                    let _ = self.emit_block(b);
                 }
                 Stmt::Expr { expr, .. } | Stmt::Send { value: expr, .. } => {
                     let _ = self.emit_expr(expr);
@@ -435,6 +811,39 @@ impl MlirGen {
                     .push_str(&format!("    {} = arith.constant {} : f64\n", r, raw));
                 (r, MlirType::F64)
             }
+            ExprKind::Bool(b) => {
+                let r = self.next_ssa();
+                self.out.push_str(&format!(
+                    "    {} = arith.constant {} : i1\n",
+                    r,
+                    if *b { "true" } else { "false" }
+                ));
+                (r, MlirType::Bool)
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let (sr, sty) = self.emit_expr(inner);
+                let dst = self.next_ssa();
+                match op {
+                    UnaryOp::Neg if sty == MlirType::F64 => {
+                        self.out.push_str(&format!("    {dst} = arith.negf {sr} : f64\n"));
+                        (dst, MlirType::F64)
+                    }
+                    UnaryOp::Neg => {
+                        let z = self.next_ssa();
+                        self.out.push_str(&format!(
+                            "    {z} = arith.constant 0 : i64\n    {dst} = arith.subi {z}, {sr} : i64\n"
+                        ));
+                        (dst, MlirType::I64)
+                    }
+                    UnaryOp::Not => {
+                        let t = self.next_ssa();
+                        self.out.push_str(&format!(
+                            "    {t} = arith.constant true : i1\n    {dst} = arith.xori {sr}, {t} : i1\n"
+                        ));
+                        (dst, MlirType::Bool)
+                    }
+                }
+            }
             _ => {
                 let r = self.next_ssa();
                 self.out.push_str(&format!("    {} = arith.constant 0 : i64\n", r));
@@ -442,6 +851,17 @@ impl MlirGen {
             }
         }
     }
+}
+
+fn block_has_for_or_if(block: &Block) -> bool {
+    block.stmts.iter().any(|s| match s {
+        Stmt::For { .. } | Stmt::If { .. } => true,
+        Stmt::While { body, .. } | Stmt::ForEach { body, .. } | Stmt::Block(body) => {
+            block_has_for_or_if(body)
+        }
+        Stmt::Structured { body, .. } | Stmt::Cleanup { body, .. } => block_has_for_or_if(body),
+        _ => false,
+    })
 }
 
 fn map_mlir_type(ty: &TypeExpr) -> MlirType {

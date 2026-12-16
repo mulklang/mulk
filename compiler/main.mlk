@@ -22,7 +22,7 @@ import std.core.env.{envString}
 import std.core.str.{strLen}
 import std.os.os.{osArgsCount, osExit}
 import c "std/core/io_rt.h"
-import hal.{console, fs, env}
+import hal.{console, fs, env, clock}
 
 /// Runs Stage-1 compiler self-tests (lexer, Pratt parser, capability/taint guards, MulkIR, ARM64 encoding); returns failure count.
 func runSelfCheckSuite() -> u32
@@ -592,7 +592,7 @@ func runAllSemaStage2(entryPath: str, outPath: str) -> i64
 /// Pure-Mulk compiler entrypoint: dispatches standalone CLI commands when arguments are passed, or env-driven Stage-1/Stage-2 parity & triple-stage self-hosting pipelines.
 task main
     memory: heap
-    allow: [console, fs, env, ffi]
+    allow: [console, fs, env, ffi, clock]
 {
     if osArgsCount() >= 2 {
         let cliRc = runCliStage2()
@@ -652,6 +652,21 @@ task main
             return
         }
         send "error[E0300]: stage-2.4 MulkIR verification failed" to console
+        mulk_io_fail_exit(1)
+    }
+    let ssaIn = envString("MULK_STAGE2_SSA_IN", "")
+    if strLen(ssaIn) > 0 {
+        let ssaOut = envString("MULK_STAGE2_SSA_OUT", "")
+        let ssaErrs = emitSsaCfgStage2(ssaIn, ssaOut)
+        if ssaErrs == 0 {
+            if mulk_io_is_diag_json() {
+                send "{\"tool\":\"mulkc-stage2\",\"ok\":true,\"errors\":0}" to console
+            } else {
+                send "mulkc stage-2.4 ssa verified (0 errors)" to console
+            }
+            return
+        }
+        send "error[E0300]: stage-2.4 MulkIR-SSA verification failed" to console
         mulk_io_fail_exit(1)
     }
     let cIn = envString("MULK_STAGE2_C_IN", "")

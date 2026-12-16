@@ -805,15 +805,47 @@ fn stage1_diag_json_and_standalone_elf_exec() {
 fn build_emit_llvm_and_aarch64_linux_cross_object() {
     let tmp = TempDirGuard::new("llvm_cross");
     let root = repo_root();
-    let out_obj = tmp.0.join("first_loop_aarch64.o");
 
-    let out = Command::new(mulk_bin())
+    // P0-28: first_loop uses hardware canBus/radio/encrypt that LLVM rejects fail-closed
+    let fail_obj = tmp.0.join("first_loop_reject.o");
+    let fail_out = Command::new(mulk_bin())
         .current_dir(&tmp.0)
         .args([
             "build",
             "--emit-llvm",
             "--target=aarch64-linux",
             root.join("examples/first_loop.mlk").to_str().unwrap(),
+            "-o",
+            fail_obj.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success(), "first_loop must fail closed on --emit-llvm");
+    let fail_err = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(fail_err.contains("E0801"), "expected E0801 fail-closed error: {fail_err}");
+
+    let cross_src = tmp.0.join("llvm_cross_scalar.mlk");
+    fs::write(
+        &cross_src,
+        r#"module llvm.cross_scalar
+func stepPid(err: i64, gain: i64) -> i64 allow: [] {
+    return err * gain
+}
+task main allow: [console] {
+    let u = stepPid(7, 3)
+    send u to console
+}
+"#,
+    )
+    .unwrap();
+    let out_obj = tmp.0.join("cross_scalar_aarch64.o");
+    let out = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args([
+            "build",
+            "--emit-llvm",
+            "--target=aarch64-linux",
+            cross_src.to_str().unwrap(),
             "-o",
             out_obj.to_str().unwrap(),
         ])
@@ -2280,7 +2312,7 @@ task main allow: [console] {
     assert!(stdout.contains("60"), "stdout={stdout}");
     assert!(stdout.contains("10"), "stdout={stdout}");
 
-    // Verify WASM bytecode + PTX/SPIR-V tensor matmul lowering
+    // Verify PTX/SPIR-V tensor matmul lowering (and fail-closed --emit-wasm on Tensor)
     let tensor_mlk = tmp.0.join("kern.mlk");
     fs::write(
         &tensor_mlk,
@@ -2288,6 +2320,37 @@ task main allow: [console] {
 func matmulPolicy(read w: Tensor<[2, 4], f16>, read x: Tensor<[4, 1], f16>) -> Tensor<[2, 1], f16> allow: [] {
     return matmul(w, x)
 }
+task main allow: [] {
+}
+"#,
+    )
+    .unwrap();
+    let out_bin = tmp.0.join("kern_out");
+    let build_out = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args([
+            "build",
+            "--emit-ptx",
+            "--emit-spirv",
+            "--emit-native-obj",
+            tensor_mlk.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(build_out.status.success(), "stderr={}", String::from_utf8_lossy(&build_out.stderr));
+    let reject_wasm = Command::new(mulk_bin())
+        .current_dir(&tmp.0)
+        .args(["build", "--emit-wasm", tensor_mlk.to_str().unwrap(), "-o", tmp.0.join("kern_reject").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!reject_wasm.status.success(), "Tensor module must fail closed on --emit-wasm");
+
+    let scalar_mlk = tmp.0.join("scalar_wasm.mlk");
+    fs::write(
+        &scalar_mlk,
+        r#"module step2.scalar
 func addLoop(n: i64) -> i64 allow: [] {
     var acc = 0
     for i in 0..<n {
@@ -2301,26 +2364,25 @@ task main allow: [] {
 "#,
     )
     .unwrap();
-    let out_bin = tmp.0.join("kern_out");
-    let build_out = Command::new(mulk_bin())
+    let wasm_out_bin = tmp.0.join("scalar_out");
+    let wasm_build = Command::new(mulk_bin())
         .current_dir(&tmp.0)
         .args([
             "build",
             "--emit-wasm",
-            "--emit-ptx",
-            "--emit-spirv",
             "--emit-native-obj",
-            tensor_mlk.to_str().unwrap(),
+            scalar_mlk.to_str().unwrap(),
             "-o",
-            out_bin.to_str().unwrap(),
+            wasm_out_bin.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert!(build_out.status.success(), "stderr={}", String::from_utf8_lossy(&build_out.stderr));
+    assert!(wasm_build.status.success(), "stderr={}", String::from_utf8_lossy(&wasm_build.stderr));
+
     let ptx = fs::read_to_string(format!("{}.ptx", out_bin.display())).unwrap();
     let spv = fs::read_to_string(format!("{}.spvasm", out_bin.display())).unwrap();
-    let wat = fs::read_to_string(format!("{}.wat", out_bin.display())).unwrap();
-    let wasm = fs::read(format!("{}.wasm", out_bin.display())).unwrap();
+    let wat = fs::read_to_string(format!("{}.wat", wasm_out_bin.display())).unwrap();
+    let wasm = fs::read(format!("{}.wasm", wasm_out_bin.display())).unwrap();
     let obj = fs::read(format!("{}.native.o", out_bin.display())).unwrap();
     assert!(ptx.contains("fma.rn.f32"), "ptx={ptx}");
     assert!(spv.contains("OpLoopMerge"), "spv={spv}");
@@ -2633,11 +2695,11 @@ task t allow: [dbReadOnly, fs] {
     let dap_s = String::from_utf8_lossy(&dap_out.stdout);
     assert!(dap_s.contains("\"reason\":\"breakpoint\""), "dap={dap_s}");
 
-    // 6. Verify VS Code / Open VSX extension layout & Marketplace readiness (v0.5.0)
+    // 6. Verify VS Code / Open VSX extension layout & Marketplace readiness (v0.6.0)
     let vscode_dir = root.join("editors/vscode-mulk");
     let pkg_json = fs::read_to_string(vscode_dir.join("package.json")).unwrap();
     assert!(pkg_json.contains("\"name\": \"mulk-lang\""), "missing mulk-lang name");
-    assert!(pkg_json.contains("\"version\": \"0.5.0\""), "expected v0.5.0 package.json");
+    assert!(pkg_json.contains("\"version\": \"0.6.0\""), "expected v0.6.0 package.json");
     assert!(vscode_dir.join(".vscodeignore").is_file(), "missing .vscodeignore");
     assert!(vscode_dir.join("extension.js").is_file(), "missing extension.js");
     assert!(

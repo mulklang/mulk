@@ -25,9 +25,14 @@ Use this guide for multi-tenant `mulk.db` schemas, HTTP/WebSocket security (`mul
    - Ship with `mulk build --release --sign-key=...` and verify deliverables using `mulk verify <bin> --pub-key=...` and `mulk audit --diag=json`.
 4. **Cross-Target Builds (`--target=`, `--linker=`, `--sysroot=`):**
    - Cross-link Darwin arch targets natively via `mulk build --target=x86_64-macos` (or `--target=aarch64-macos`), or supply `--linker=<tool> --sysroot=<dir>` / `-o <name>.o` for Linux targets.
-   - Do not ship `--emit-llvm`, `wasm32-wasip3` or `--emit-standalone-elf` output yet: unsupported code silently becomes `0` or is dropped (`P0-28`, [docs.md §5.2a](../../docs.md#52a-backend-support-read-before-shipping-a-non-c-build)). Compare any such build with `mulk run` first.
+   - `--emit-llvm`, `wasm32-wasip3` and `--emit-standalone-elf` refuse unsupported code with `E0801`. Never combine them with `--compiler=stage2` (`P0-28`, [docs.md §5.2a](../../docs.md#52a-backend-support-read-before-shipping-a-non-c-build)).
 5. **Post-Quantum Crypto (`std.crypto.pq`):**
-   - Failures return empty `Bytes`. Check the public lengths (`enc.ciphertext.len() == 1088`) before using a shared secret ([docs.md §5.4a](../../docs.md#54a-post-quantum-keys-and-signatures-stdcryptopq)).
+   - Handle the `throws(str)` result of key generation, `Encaps`, `Decaps` and `Sign`; never replace a failure with an empty key ([docs.md §5.4a](../../docs.md#54a-post-quantum-keys-and-signatures-stdcryptopq)).
+6. **Security Gateways and Sidecars:**
+   - Fail closed: allow only an explicit `ALLOW`. Treat a missing verdict, a parse error, a timeout or a bare `200` as a block.
+   - Test the running server with real attack requests, not only the detector functions.
+   - Never reuse an AEAD nonce, and reset per-request arenas for every request.
+   - On a source build, serve with `--compiler=stage0` until `P0-30` is fixed.
 
 ## Minimal Reference Program
 

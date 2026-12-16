@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-with-ris-shield
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api-with-ris-shield
+  template:
+    metadata:
+      labels:
+        app: api-with-ris-shield
+    spec:
+      containers:
+        - name: ris-sidecar
+          image: ghcr.io/mulklang/mulk-ris-sentinel:0.1.0-alpha-4
+          args:
+            - "serve"
+            - "/app/src/main.mlk"
+            - "--host=127.0.0.1"
+            - "--port=8444"
+            - "--workers=4"
+            - "--max-conns=1024"
+            - "--timeout-ms=2000"
+            - "--log=json"
+          ports:
+            - containerPort: 8444
+          envFrom:
+            - secretRef:
+                name: ris-secrets
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+        - name: app-service
+          image: ghcr.io/your-org/app-service:latest
+          env:
+            - name: RIS_ENDPOINT
+              value: "http://127.0.0.1:8444/v1/ris/inspect"

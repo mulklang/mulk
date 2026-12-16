@@ -88,8 +88,9 @@ function updateStatusBar() {
       if (d.severity === vscode.DiagnosticSeverity.Error) errors++;
     }
   });
-  statusBar.text = errors === 0 ? '$(shield) Mulk: Ready' : `$(error) Mulk: ${errors} issue(s)`;
-  statusBar.tooltip = 'Mulk Language Server (Zero-GC · Zero-Trust · Real-Time)';
+  const compilerMode = vscode.workspace.getConfiguration('mulk').get('compiler', 'auto');
+  statusBar.text = errors === 0 ? `$(sparkle) Mulk (${compilerMode === 'stage0' ? 'Stage-0' : 'Stage-2'}): Ready` : `$(error) Mulk: ${errors} issue(s)`;
+  statusBar.tooltip = 'Mulk Predictive Language Server (Pure-Mulk Stage-2 · Zero-GC · Zero-Trust · Real-Time)';
   statusBar.show();
 }
 
@@ -161,9 +162,13 @@ function mapCompKind(k) {
 
 function runMulkTerminalCommand(subArgs) {
   const cli = resolveCliPath();
+  const compilerMode = vscode.workspace.getConfiguration('mulk').get('compiler', 'auto');
+  const fullArgs = (compilerMode === 'stage2' || compilerMode === 'stage0')
+    ? [`--compiler=${compilerMode}`, ...subArgs]
+    : subArgs;
   const term = vscode.window.activeTerminal || vscode.window.createTerminal('Mulk');
   term.show(true);
-  term.sendText(`${cli} ${subArgs.join(' ')}`);
+  term.sendText(`${cli} ${fullArgs.join(' ')}`);
 }
 
 function syncDocToLsp(doc) {
@@ -316,6 +321,29 @@ function activate(context) {
         },
         '.', ':', ' ', '@',
       ),
+    );
+  }
+
+  // 1b. Predictive Inline Ghost-Text Completion Provider (`match` arms, `always cleanup`, `encrypt` keys, `@wcet` fixes)
+  if (vscode.languages.registerInlineCompletionItemProvider && vscode.InlineCompletionItem) {
+    context.subscriptions.push(
+      vscode.languages.registerInlineCompletionItemProvider('mulk', {
+        async provideInlineCompletionItems(doc, pos) {
+          const enabled = vscode.workspace.getConfiguration('mulk').get('lsp.inlinePredictions', true);
+          if (!enabled) return [];
+          const res = await sendRequest('mulk/predictCompletion', {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: pos.line, character: pos.character },
+          });
+          const rawItems = (res && Array.isArray(res.items)) ? res.items : [];
+          return rawItems
+            .filter((it) => it && typeof it.insertText === 'string' && it.insertText.length > 0)
+            .map((it) => {
+              const range = it.range ? toVscodeRange(it.range) : new vscode.Range(pos, pos);
+              return new vscode.InlineCompletionItem(it.insertText, range);
+            });
+        },
+      }),
     );
   }
 
@@ -731,6 +759,87 @@ function activate(context) {
         const ed = vscode.window.activeTextEditor;
         if (ed && ed.document.languageId === 'mulk') {
           runMulkTerminalCommand(['build', '--emit-wasm', '--target=wasm32-wasip3', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.buildMlir', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', '--emit-mlir', '--emit-ir', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.buildPtx', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', '--emit-ptx', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.buildSpirv', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', '--emit-spirv', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.buildStandaloneElf', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['build', '--emit-standalone-elf', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.flashDryRun', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          const board = vscode.workspace.getConfiguration('mulk').get('flash.board', 'stm32u575');
+          runMulkTerminalCommand(['flash', '--dry-run', `--board=${board}`, '--diag=json', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.monitorFile', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['monitor', '--ticks=5', '--diag=json', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.kernelInspect', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['kernel', '--diag=json', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.playWasi', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['play', JSON.stringify(ed.document.uri.fsPath), '--diag=json']);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.quantFile', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['quant', '--dtype=int8', '--diag=json', JSON.stringify(ed.document.uri.fsPath)]);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.probeHardware', () => {
+        runMulkTerminalCommand(['probe', '--diag=json']);
+      }),
+      vscode.commands.registerCommand('mulk.bindgenFile', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['bindgen', JSON.stringify(ed.document.uri.fsPath), '--diag=json']);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.simFile', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['sim', JSON.stringify(ed.document.uri.fsPath), '--ticks=5', '--diag=json']);
+        }
+      }),
+      vscode.commands.registerCommand('mulk.benchFile', () => {
+        runMulkTerminalCommand(['bench', '--diag=json']);
+      }),
+      vscode.commands.registerCommand('mulk.docTest', () => {
+        const ed = vscode.window.activeTextEditor;
+        if (ed && ed.document.languageId === 'mulk') {
+          runMulkTerminalCommand(['doc', '--test', JSON.stringify(ed.document.uri.fsPath)]);
+        } else {
+          runMulkTerminalCommand(['doc', '--test', 'std']);
         }
       }),
       vscode.commands.registerCommand('mulk.profileFile', () => {

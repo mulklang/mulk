@@ -21,13 +21,18 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Install compilers, runtimes & SQLite headers
         run: |
           sudo apt-get update
           sudo apt-get install -y clang golang-go libsqlite3-dev nodejs python3
 
-      - name: Build release mulk binary
-        run: cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+      - name: Build Stage-0 CLI & Pure-Mulk Stage-2 compiler
+        run: |
+          cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+          ./stage0/target/release/mulk build --release compiler/cli.mlk -o .mulk-cache/mulkc_stage2
 
       - name: Run Mulk cross-language benchmark suite on Linux x86_64
         env:
@@ -40,6 +45,9 @@ jobs:
           fi
           chmod +x benchmarks/lang-suite/run_linux_x86_64.sh
           ./benchmarks/lang-suite/run_linux_x86_64.sh "${args[@]}"
+          if [[ -f benchmarks/lang-suite/RESULTS.md ]]; then
+            cat benchmarks/lang-suite/RESULTS.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload Linux x86_64 benchmark artifacts
         uses: actions/upload-artifact@v4

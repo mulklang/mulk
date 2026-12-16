@@ -92,3 +92,11 @@ func readFileChunk(path: str, offset: i64) -> str
 {
     return mulk_fs_read_chunk(path, offset)
 }
+
+/// Decodes even-length hex `hexBytes` and writes raw binary bytes to `path`; returns byte count or `-1`.
+func writeFileHexBytes(path: str, hexBytes: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_fs_write_hex_bytes(path, hexBytes)
+}

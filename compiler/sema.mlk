@@ -1274,7 +1274,7 @@ func sidListHasSema(read st: SemaCtx, head: i64, sid: i64) -> bool
 /// Ingests parsed `FmtArena` module at `filePath` into `st` and returns list of non-C imported dotted module strings (`\n`-delimited).
 func ingestParsedModuleSema(edit st: SemaCtx, filePath: str, read a: FmtArena, modRoot: i64, edit outImports: TextBuf) -> i64
     memory: heap
-    allow: [ffi]
+    allow: [fs, env, ffi]
 {
     let modIdx = st.modFileSid.len()
     let fSid = internSema(edit st, filePath)
@@ -1298,9 +1298,41 @@ func ingestParsedModuleSema(edit st: SemaCtx, filePath: str, read a: FmtArena, m
     var mTb = Text.new()
     let _mt = appendSidSema(st, mNameSid, edit mTb)
     let isStdPath = strStartsWith(mTb.asStr(), "std.") || strStartsWith(mTb.asStr(), "mulk.")
-    let isToolchainStd = strContains(filePath, "/std/") || strStartsWith(filePath, "std/")
+    let mulkStdEnv = envString("MULK_STD", "")
+    var authenticStd = false
+    if strContains(filePath, "/std/") || strStartsWith(filePath, "std/") {
+        // Reject workspace spoofing of `std/crypto/...` unless its `/std` dir has `/core/core.mlk`
+        if strLen(mulkStdEnv) > 0 && strStartsWith(filePath, mulkStdEnv) {
+            authenticStd = true
+        } else {
+            let fbs = Bytes.new()
+            fbs.addStr(filePath)
+            var stdPrefix = Text.new()
+            var fi: i64 = 0
+            while fi + 4 <= fbs.len() {
+                if (fi == 0 || fbs.get(fi - 1) == 47) && fbs.get(fi) == 115 && fbs.get(fi + 1) == 116 && fbs.get(fi + 2) == 100 && (fi + 3 == fbs.len() || fbs.get(fi + 3) == 47) {
+                    var copyEnd = fi + 3
+                    var ci: i64 = 0
+                    while ci < copyEnd {
+                        let _ca = stdPrefix.addByte(fbs.get(ci))
+                        ci = ci + 1
+                    }
+                    break
+                }
+                fi = fi + 1
+            }
+            fbs.free()
+            if stdPrefix.len() > 0 {
+                let _cc = stdPrefix.add("/core/core.mlk")
+                if fileExists(stdPrefix.asStr()) {
+                    authenticStd = true
+                }
+            }
+            stdPrefix.free()
+        }
+    }
     var stdFlag: i64 = 0
-    if isStdPath && isToolchainStd {
+    if isStdPath && authenticStd {
         stdFlag = 1
     }
     mTb.free()
@@ -2120,11 +2152,13 @@ func checkCapabilitiesSema(edit st: SemaCtx) -> i64
                 let reqSid = st.snA.get(rec)
                 if !allowListSatisfiesSema(st, aHead, reqSid) {
                     var msg = Text.new()
-                    let _m1 = msg.add("undeclared capability `")
+                    let _m1 = msg.add("accessed capability `")
                     let _m2 = appendSidSema(st, reqSid, edit msg)
-                    let _m3 = msg.add("` accessed inside `")
+                    let _m3 = msg.add("` inside `")
                     let _m4 = appendSidSema(st, st.fnNameSid.get(fi), edit msg)
-                    let _m5 = msg.add("`")
+                    let _m5 = msg.add("` without declaring capability `")
+                    let _m6 = appendSidSema(st, reqSid, edit msg)
+                    let _m7 = msg.add("`")
                     let _pe = pushErrorSema(edit st, "E0501", midx, st.snLine.get(rec), st.snCol.get(rec), msg.asStr())
                     msg.free()
                 }
@@ -2262,6 +2296,37 @@ func loadProgramSema(entryPath: str, edit st: SemaCtx) -> i64
         let synTok = arena.synErrTok
         var impsOut = Text.new()
         let curModIdxLex = ingestParsedModuleSema(edit st, curPath.asStr(), arena, modRoot, edit impsOut)
+        var ei: i64 = 0
+        while ei < arena.errCodes.len() {
+            let ecode = arena.errCodes.get(ei)
+            let etok = arena.errToks.get(ei)
+            var eln: i64 = 1
+            var ecl: i64 = 1
+            if etok >= 0 && etok < ntoks {
+                eln = mulk_io_tok2_line(etok)
+                ecl = mulk_io_tok2_col(etok)
+            }
+            if ecode == 201 {
+                let _se = pushErrorSema(edit st, "E0201", curModIdxLex, eln, ecl, "expected identifier in declaration or import path")
+            } else {
+                if ecode == 202 {
+                    let _se = pushErrorSema(edit st, "E0202", curModIdxLex, eln, ecl, "expected `=` in variable declaration")
+                } else {
+                    if ecode == 206 {
+                        let _se = pushErrorSema(edit st, "E0206", curModIdxLex, eln, ecl, "expected `..<` or `..=` range operator in `for` loop")
+                    } else {
+                        if ecode == 207 {
+                            let _se = pushErrorSema(edit st, "E0207", curModIdxLex, eln, ecl, "expected member identifier after `.`")
+                        } else {
+                            if ecode == 208 {
+                                let _se = pushErrorSema(edit st, "E0208", curModIdxLex, eln, ecl, "expected expression")
+                            }
+                        }
+                    }
+                }
+            }
+            ei = ei + 1
+        }
         let _fa = freeFmtArena(edit arena)
         var ltIdx: i64 = 0
         while ltIdx < ntoks {
@@ -2276,7 +2341,11 @@ func loadProgramSema(entryPath: str, edit st: SemaCtx) -> i64
             ltIdx = ltIdx + 1
         }
         if synTok >= 0 {
-            let _se = pushErrorSema(edit st, "E0200", curModIdxLex, mulk_io_tok2_line(synTok), mulk_io_tok2_col(synTok), "expected top-level declaration")
+            if curModIdxLex > 0 {
+                let _se = pushErrorSema(edit st, "E0202", curModIdxLex, mulk_io_tok2_line(synTok), mulk_io_tok2_col(synTok), "syntax error in imported module")
+            } else {
+                let _se = pushErrorSema(edit st, "E0200", curModIdxLex, mulk_io_tok2_line(synTok), mulk_io_tok2_col(synTok), "expected top-level declaration")
+            }
         }
         let ibs = Bytes.new()
         ibs.addStr(impsOut.asStr())
@@ -2318,10 +2387,18 @@ func loadProgramSema(entryPath: str, edit st: SemaCtx) -> i64
                 }
                 if !resolvedAny && !strEq(dotImp.asStr(), "mulk.schema") {
                     let curModIdx = st.modFileSid.len() - 1
+                    let envStd = envString("MULK_STD", "")
                     var msg = Text.new()
                     let _m1 = msg.add("cannot resolve imported module `")
                     let _m2 = msg.add(dotImp.asStr())
-                    let _m3 = msg.add("`")
+                    let _m3 = msg.add("` (searched toolchain std root `")
+                    if strLen(envStd) > 0 {
+                        let _ms = msg.add(envStd)
+                    } else {
+                        let _mr = msg.add(rootDir.asStr())
+                        let _ms = msg.add("/std")
+                    }
+                    let _m4 = msg.add("`)")
                     let _pe = pushErrorSema(edit st, "E0290", curModIdx, 1, 1, msg.asStr())
                     msg.free()
                 }

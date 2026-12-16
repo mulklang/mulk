@@ -13,22 +13,26 @@ use std::collections::{HashMap, HashSet};
 use mulk_ast::*;
 
 pub use baremetal::{
-    emit_baremetal_elf32, emit_mcu_linker_script, emit_mcu_startup_c, is_baremetal_target,
+    emit_baremetal_elf32, emit_mcu_linker_script, emit_mcu_linker_script_with_options,
+    emit_mcu_startup_c, is_baremetal_target, resolve_mcu_board_memory_map, McuBoardMemoryMap,
 };
 pub use ir::{
     collect_tensor_kernel_plans, format_mulk_ir, lower_to_mulk_ir, verify_backend_ir,
     verify_mulk_ir, IrModule, IrTensorOpKind, IrTensorShape,
 };
-pub use llvm::{emit_llvm_ir, resolve_target_triple};
+pub use llvm::{emit_llvm_ir, resolve_target_triple, try_emit_llvm_ir};
 pub use mlir::emit_mlir;
-pub use native_obj::{emit_native_object, emit_standalone_elf64};
+pub use native_obj::{emit_native_object, emit_standalone_elf64, try_emit_standalone_elf64};
 pub use ptx::emit_ptx;
 pub use spirv::emit_spirv;
 pub use ssa::{
     eval_ssa_task, format_ssa_module, lower_and_verify_ssa, SsaBinOp, SsaBlock, SsaFunction,
     SsaInstr, SsaModule, SsaReg, SsaTerm, SsaType, SsaUnaryOp,
 };
-pub use wasm::{emit_wasm_wasip3, emit_wat_wasip3, validate_wasm_module};
+pub use wasm::{
+    emit_wasm_wasip3, emit_wat_wasip3, try_emit_wasm_wasip3, try_emit_wat_wasip3,
+    validate_wasm_module,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CType {
@@ -389,36 +393,92 @@ pub fn emit_c23_program_with_options(
     g.out
 }
 
-fn ssa_c_type(ty: SsaType) -> &'static str {
+fn ssa_c_type(ty: SsaType) -> String {
     match ty {
-        SsaType::I64 => "int64_t",
-        SsaType::F64 => "double",
-        SsaType::Bool => "bool",
-        SsaType::Str => "const char*",
-        SsaType::Void => "void",
+        SsaType::I64 => "int64_t".to_string(),
+        SsaType::F64 => "double".to_string(),
+        SsaType::Bool => "bool".to_string(),
+        SsaType::Str => "const char*".to_string(),
+        SsaType::Void => "void".to_string(),
+        SsaType::Record(id) => format!("MulkSsaRec_{id}"),
+        SsaType::Enum(_) => "MulkSsaEnum".to_string(),
+        SsaType::Array(_) => "MulkSsaArr*".to_string(),
+        SsaType::Fn(_) => "MulkSsaClosure".to_string(),
+        SsaType::Opt(id) => format!("MulkSsaOpt_{id}"),
+        SsaType::Bytes => "MulkSsaBytes*".to_string(),
+        SsaType::AtomicI64 => "MulkSsaAtomicI64*".to_string(),
+    }
+}
+
+fn ssa_c_zero(ty: SsaType) -> &'static str {
+    match ty {
+        SsaType::F64 => "0.0",
+        SsaType::Bool => "false",
+        SsaType::Str => "\"\"",
+        SsaType::Array(_) | SsaType::Bytes | SsaType::AtomicI64 => "NULL",
+        SsaType::Record(_) | SsaType::Enum(_) | SsaType::Fn(_) | SsaType::Opt(_) => "{0}",
+        _ => "0",
     }
 }
 
 fn emit_ssa_c23_fn_body(func: &SsaFunction, ssa: &SsaModule, out: &mut String) {
     use std::fmt::Write as _;
+    let cap_cnt = func.capture_tys.len();
     for (slot, (_, sty)) in func.locals.iter().enumerate() {
-        if slot >= func.params.len() {
-            let ct = ssa_c_type(*sty);
-            let init = match sty {
-                SsaType::F64 => "0.0",
-                SsaType::Bool => "false",
-                SsaType::Str => "\"\"",
-                _ => "0",
-            };
-            let _ = writeln!(out, "    {ct} ssa_slot_{slot} = {init};");
+        let ct = ssa_c_type(*sty);
+        let init = ssa_c_zero(*sty);
+        let _ = writeln!(out, "    MULK_SSA_UNUSED {ct} ssa_slot_{slot} = {init};");
+    }
+    if func.is_closure {
+        if cap_cnt > 0 {
+            let _ = writeln!(
+                out,
+                "    MulkSsaEnv_{} *ssa_env = (MulkSsaEnv_{}*)__env;",
+                func.name, func.name
+            );
+            for slot in 0..cap_cnt {
+                let _ = writeln!(out, "    ssa_slot_{slot} = ssa_env->c{slot};");
+            }
+        } else {
+            out.push_str("    (void)__env;\n");
+        }
+        for i in 0..func.params.len() {
+            let slot = cap_cnt + i;
+            let _ = writeln!(out, "    ssa_slot_{slot} = ssa_arg_{i};");
+        }
+    } else {
+        for i in 0..func.params.len() {
+            let _ = writeln!(out, "    ssa_slot_{i} = ssa_arg_{i};");
         }
     }
     let mut reg_tys: HashMap<SsaReg, SsaType> = HashMap::new();
     for bb in &func.blocks {
         for ins in &bb.instrs {
             match ins {
-                SsaInstr::ConstInt { dst, .. } => {
+                SsaInstr::ConstInt { dst, .. }
+                | SsaInstr::EnumTag { dst, .. }
+                | SsaInstr::ArrayLen { dst, .. }
+                | SsaInstr::BytesLen { dst, .. }
+                | SsaInstr::BytesGet { dst, .. }
+                | SsaInstr::AtomicLoad { dst, .. }
+                | SsaInstr::AtomicAdd { dst, .. } => {
                     reg_tys.insert(*dst, SsaType::I64);
+                }
+                SsaInstr::OptIsSome { dst, .. } => {
+                    reg_tys.insert(*dst, SsaType::Bool);
+                }
+                SsaInstr::OptNone { dst, opt_id }
+                | SsaInstr::OptSome { dst, opt_id, .. } => {
+                    reg_tys.insert(*dst, SsaType::Opt(*opt_id));
+                }
+                SsaInstr::OptUnwrap { dst, inner_ty, .. } => {
+                    reg_tys.insert(*dst, *inner_ty);
+                }
+                SsaInstr::BytesNew { dst } => {
+                    reg_tys.insert(*dst, SsaType::Bytes);
+                }
+                SsaInstr::AtomicNew { dst, .. } => {
+                    reg_tys.insert(*dst, SsaType::AtomicI64);
                 }
                 SsaInstr::ConstFloat { dst, .. } | SsaInstr::IntToFloat { dst, .. } => {
                     reg_tys.insert(*dst, SsaType::F64);
@@ -457,8 +517,36 @@ fn emit_ssa_c23_fn_body(func: &SsaFunction, ssa: &SsaModule, out: &mut String) {
                     dst: Some(d),
                     ret_ty,
                     ..
+                }
+                | SsaInstr::ClosureCall {
+                    dst: Some(d),
+                    ret_ty,
+                    ..
                 } => {
-                    reg_tys.insert(*d, *ret_ty);
+                    if *ret_ty != SsaType::Void {
+                        reg_tys.insert(*d, *ret_ty);
+                    }
+                }
+                SsaInstr::RecordLit { dst, rec_id, .. }
+                | SsaInstr::FieldSet { dst, rec_id, .. } => {
+                    reg_tys.insert(*dst, SsaType::Record(*rec_id));
+                }
+                SsaInstr::FieldGet { dst, ty, .. }
+                | SsaInstr::EnumFieldGet { dst, ty, .. } => {
+                    reg_tys.insert(*dst, *ty);
+                }
+                SsaInstr::EnumConstruct { dst, enum_id, .. } => {
+                    reg_tys.insert(*dst, SsaType::Enum(*enum_id));
+                }
+                SsaInstr::ArrayLit { dst, arr_id, .. }
+                | SsaInstr::ListNew { dst, arr_id } => {
+                    reg_tys.insert(*dst, SsaType::Array(*arr_id));
+                }
+                SsaInstr::ArrayGet { dst, elem_ty, .. } => {
+                    reg_tys.insert(*dst, *elem_ty);
+                }
+                SsaInstr::ClosureMake { dst, fn_id, .. } => {
+                    reg_tys.insert(*dst, SsaType::Fn(*fn_id));
                 }
                 _ => {}
             }
@@ -468,16 +556,11 @@ fn emit_ssa_c23_fn_body(func: &SsaFunction, ssa: &SsaModule, out: &mut String) {
     reg_ids.sort_unstable();
     for r in reg_ids {
         let ct = ssa_c_type(reg_tys[&r]);
-        let _ = writeln!(out, "    {ct} ssa_r{r} = ({ct})0;");
+        let z = ssa_c_zero(reg_tys[&r]);
+        let _ = writeln!(out, "    MULK_SSA_UNUSED {ct} ssa_r{r} = {z};");
     }
 
-    let slot_expr = |slot: u32| -> String {
-        if (slot as usize) < func.params.len() {
-            format!("ssa_arg_{slot}")
-        } else {
-            format!("ssa_slot_{slot}")
-        }
-    };
+    let slot_expr = |slot: u32| -> String { format!("ssa_slot_{slot}") };
 
     let mut used_labels: HashSet<usize> = HashSet::new();
     for bb in &func.blocks {
@@ -599,6 +682,285 @@ fn emit_ssa_c23_fn_body(func: &SsaFunction, ssa: &SsaModule, out: &mut String) {
                         let _ = writeln!(out, "    printf(\"[console] %lld\\n\", (long long)ssa_r{val});");
                     }
                 },
+                SsaInstr::RecordLit {
+                    dst,
+                    rec_id,
+                    fields,
+                } => {
+                    let inits: Vec<String> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| format!(".f{i} = ssa_r{r}"))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "    ssa_r{dst} = (MulkSsaRec_{rec_id}){{ {} }};",
+                        if inits.is_empty() { "0".to_string() } else { inits.join(", ") }
+                    );
+                }
+                SsaInstr::FieldGet {
+                    dst,
+                    obj,
+                    field_idx,
+                    ..
+                } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = ssa_r{obj}.f{field_idx};");
+                }
+                SsaInstr::FieldSet {
+                    dst,
+                    obj,
+                    field_idx,
+                    val,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    ssa_r{dst} = ssa_r{obj}; ssa_r{dst}.f{field_idx} = ssa_r{val};"
+                    );
+                }
+                SsaInstr::EnumConstruct {
+                    dst,
+                    enum_id,
+                    tag,
+                    fields,
+                } => {
+                    if fields.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "    ssa_r{dst} = (MulkSsaEnum){{ .tag = {tag}LL, .payload = NULL }};"
+                        );
+                    } else {
+                        let pty = format!("MulkSsaEnum_{enum_id}_V{tag}");
+                        let _ = writeln!(
+                            out,
+                            "    {{ {pty} *ep = ({pty}*)calloc(1, sizeof({pty}));"
+                        );
+                        for (i, r) in fields.iter().enumerate() {
+                            let _ = writeln!(out, "      ep->f{i} = ssa_r{r};");
+                        }
+                        let _ = writeln!(
+                            out,
+                            "      ssa_r{dst} = (MulkSsaEnum){{ .tag = {tag}LL, .payload = ep }}; }}"
+                        );
+                    }
+                }
+                SsaInstr::EnumTag { dst, obj, .. } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = ssa_r{obj}.tag;");
+                }
+                SsaInstr::EnumFieldGet {
+                    dst,
+                    obj,
+                    enum_id,
+                    tag,
+                    field_idx,
+                    ..
+                } => {
+                    let pty = format!("MulkSsaEnum_{enum_id}_V{tag}");
+                    let _ = writeln!(
+                        out,
+                        "    ssa_r{dst} = (({pty}*)ssa_r{obj}.payload)->f{field_idx};"
+                    );
+                }
+                SsaInstr::ArrayLit { dst, arr_id, elems } => {
+                    let et = ssa_c_type(ssa.arrays[*arr_id as usize].elem);
+                    let cnt = elems.len();
+                    let _ = writeln!(
+                        out,
+                        "    ssa_r{dst} = mulk_ssa_arr_new((int64_t)sizeof({et}), {cnt});"
+                    );
+                    for (i, r) in elems.iter().enumerate() {
+                        let _ = writeln!(
+                            out,
+                            "    (({et}*)ssa_r{dst}->data)[{i}] = ssa_r{r};"
+                        );
+                    }
+                }
+                SsaInstr::ListNew { dst, .. } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = mulk_ssa_arr_new(8, 0);");
+                }
+                SsaInstr::ArrayLen { dst, arr, .. } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = ssa_r{arr}->len;");
+                }
+                SsaInstr::ArrayGet {
+                    dst,
+                    arr,
+                    idx,
+                    elem_ty,
+                    ..
+                } => {
+                    let et = ssa_c_type(*elem_ty);
+                    let _ = writeln!(
+                        out,
+                        "    mulk_ssa_arr_check(ssa_r{arr}, ssa_r{idx});\n    ssa_r{dst} = (({et}*)ssa_r{arr}->data)[ssa_r{idx}];"
+                    );
+                }
+                SsaInstr::ArraySet {
+                    arr,
+                    idx,
+                    val,
+                    elem_ty,
+                    ..
+                } => {
+                    let et = ssa_c_type(*elem_ty);
+                    let _ = writeln!(
+                        out,
+                        "    mulk_ssa_arr_check(ssa_r{arr}, ssa_r{idx});\n    (({et}*)ssa_r{arr}->data)[ssa_r{idx}] = ssa_r{val};"
+                    );
+                }
+                SsaInstr::ListPush {
+                    arr,
+                    val,
+                    elem_ty,
+                    ..
+                } => {
+                    let et = ssa_c_type(*elem_ty);
+                    let _ = writeln!(
+                        out,
+                        "    mulk_ssa_arr_reserve(ssa_r{arr}, (int64_t)sizeof({et}));\n    (({et}*)ssa_r{arr}->data)[ssa_r{arr}->len++] = ssa_r{val};"
+                    );
+                }
+                SsaInstr::ClosureMake {
+                    dst,
+                    helper_fn,
+                    captures,
+                    ..
+                } => {
+                    if captures.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "    ssa_r{dst} = (MulkSsaClosure){{ .fn = (void (*)(void))mulk_ssa_fn_{helper_fn}, .env = NULL }};"
+                        );
+                    } else {
+                        let ety = format!("MulkSsaEnv_{helper_fn}");
+                        let _ = writeln!(out, "    {{ {ety} *ep = ({ety}*)calloc(1, sizeof({ety}));");
+                        for (i, r) in captures.iter().enumerate() {
+                            let _ = writeln!(out, "      ep->c{i} = ssa_r{r};");
+                        }
+                        let _ = writeln!(
+                            out,
+                            "      ssa_r{dst} = (MulkSsaClosure){{ .fn = (void (*)(void))mulk_ssa_fn_{helper_fn}, .env = ep }}; }}"
+                        );
+                    }
+                }
+                SsaInstr::ClosureCall {
+                    dst,
+                    callee,
+                    fn_id,
+                    args,
+                    ret_ty,
+                } => {
+                    let csig = &ssa.closures[*fn_id as usize];
+                    let rt = ssa_c_type(*ret_ty);
+                    let mut p_tys = vec!["void*".to_string()];
+                    for pt in &csig.params {
+                        p_tys.push(ssa_c_type(*pt));
+                    }
+                    let fn_ptr_ty = format!("{rt} (*)({})", p_tys.join(", "));
+                    let mut c_args = vec![format!("ssa_r{callee}.env")];
+                    for (idx, r) in args.iter().enumerate() {
+                        let pt = csig.params.get(idx).copied().unwrap_or(SsaType::I64);
+                        c_args.push(format!("({})ssa_r{r}", ssa_c_type(pt)));
+                    }
+                    if let Some(d) = dst {
+                        if *ret_ty == SsaType::Void {
+                            let _ = writeln!(
+                                out,
+                                "    (({fn_ptr_ty})ssa_r{callee}.fn)({});",
+                                c_args.join(", ")
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    ssa_r{d} = (({fn_ptr_ty})ssa_r{callee}.fn)({});",
+                                c_args.join(", ")
+                            );
+                        }
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    (({fn_ptr_ty})ssa_r{callee}.fn)({});",
+                            c_args.join(", ")
+                        );
+                    }
+                }
+                SsaInstr::OptNone { dst, opt_id } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = (MulkSsaOpt_{opt_id}){{ .ok = false }};");
+                }
+                SsaInstr::OptSome { dst, opt_id, val } => {
+                    let _ = writeln!(
+                        out,
+                        "    ssa_r{dst} = (MulkSsaOpt_{opt_id}){{ .ok = true, .val = ssa_r{val} }};"
+                    );
+                }
+                SsaInstr::OptIsSome { dst, opt, .. } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = ssa_r{opt}.ok;");
+                }
+                SsaInstr::OptUnwrap { dst, opt, line, .. } => {
+                    let _ = writeln!(
+                        out,
+                        "    if (!ssa_r{opt}.ok) {{ fprintf(stderr, \"panic: unwrap of none optional at line {line}\\n\"); abort(); }}\n    ssa_r{dst} = ssa_r{opt}.val;"
+                    );
+                }
+                SsaInstr::BytesNew { dst } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = mulk_ssa_bytes_new();");
+                }
+                SsaInstr::BytesPush { buf, val, line } => {
+                    let _ = writeln!(
+                        out,
+                        "    mulk_ssa_bytes_push(ssa_r{buf}, (int64_t)ssa_r{val}, {line});"
+                    );
+                }
+                SsaInstr::BytesLen { dst, buf } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = ssa_r{buf}->len;");
+                }
+                SsaInstr::BytesGet { dst, buf, idx, line } => {
+                    let _ = writeln!(
+                        out,
+                        "    mulk_ssa_bytes_check(ssa_r{buf}, (int64_t)ssa_r{idx}, {line});\n    ssa_r{dst} = (int64_t)ssa_r{buf}->data[(int64_t)ssa_r{idx}];"
+                    );
+                }
+                SsaInstr::BytesSet {
+                    buf,
+                    idx,
+                    val,
+                    line,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    mulk_ssa_bytes_check(ssa_r{buf}, (int64_t)ssa_r{idx}, {line});\n    mulk_ssa_bytes_range((int64_t)ssa_r{val}, {line});\n    ssa_r{buf}->data[(int64_t)ssa_r{idx}] = (uint8_t)ssa_r{val};"
+                    );
+                }
+                SsaInstr::AtomicNew { dst, init } => {
+                    let _ = writeln!(
+                        out,
+                        "    ssa_r{dst} = (MulkSsaAtomicI64*)calloc(1, sizeof(MulkSsaAtomicI64)); atomic_init(ssa_r{dst}, (int64_t)ssa_r{init});"
+                    );
+                }
+                SsaInstr::AtomicLoad { dst, atom } => {
+                    let _ = writeln!(out, "    ssa_r{dst} = atomic_load(ssa_r{atom});");
+                }
+                SsaInstr::AtomicStore { atom, val } => {
+                    let _ = writeln!(out, "    atomic_store(ssa_r{atom}, (int64_t)ssa_r{val});");
+                }
+                SsaInstr::AtomicAdd {
+                    dst,
+                    atom,
+                    delta,
+                    checked,
+                    line,
+                } => {
+                    if *checked {
+                        let _ = writeln!(
+                            out,
+                            "    {{ int64_t oldv = atomic_fetch_add(ssa_r{atom}, (int64_t)ssa_r{delta}); int64_t nv = 0; if (__builtin_add_overflow(oldv, (int64_t)ssa_r{delta}, &nv)) {{ fprintf(stderr, \"panic: atomic add overflow at line {line}\\n\"); abort(); }} ssa_r{dst} = nv; }}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    ssa_r{dst} = (int64_t)((uint64_t)atomic_fetch_add(ssa_r{atom}, (int64_t)ssa_r{delta}) + (uint64_t)(int64_t)ssa_r{delta});"
+                        );
+                    }
+                }
             }
         }
         match &bb.term {
@@ -653,32 +1015,87 @@ pub fn emit_c23_from_ssa(ssa: &SsaModule) -> String {
         "// Generated directly from MulkIR-SSA v0.3\n\
          #include <stdint.h>\n\
          #include <stdbool.h>\n\
+         #include <stdatomic.h>\n\
          #include <stdio.h>\n\
-         #include <stdlib.h>\n\n\
+         #include <stdlib.h>\n\
+         #include <string.h>\n\n\
          #if defined(__GNUC__) || defined(__clang__)\n\
          #define MULK_SSA_UNUSED __attribute__((unused))\n\
          #else\n\
          #define MULK_SSA_UNUSED\n\
          #endif\n\
+         typedef struct { void *data; int64_t len; int64_t cap; } MulkSsaArr;\n\
+         typedef struct { uint8_t *data; int64_t len; int64_t cap; } MulkSsaBytes;\n\
+         typedef _Atomic(int64_t) MulkSsaAtomicI64;\n\
+         typedef struct { int64_t tag; void *payload; } MulkSsaEnum;\n\
+         typedef struct { void (*fn)(void); void *env; } MulkSsaClosure;\n\
          MULK_SSA_UNUSED static inline int64_t mulk_ssa_add(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_add_overflow(a, b, &r)) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return r; }\n\
          MULK_SSA_UNUSED static inline int64_t mulk_ssa_sub(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_sub_overflow(a, b, &r)) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return r; }\n\
          MULK_SSA_UNUSED static inline int64_t mulk_ssa_mul(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return r; }\n\
          MULK_SSA_UNUSED static inline int64_t mulk_ssa_neg(int64_t a) { if (a == INT64_MIN) { fprintf(stderr, \"panic: overflow\\n\"); abort(); } return -a; }\n\
          MULK_SSA_UNUSED static inline int64_t mulk_ssa_div(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) { fprintf(stderr, \"panic: div\\n\"); abort(); } return a / b; }\n\
          MULK_SSA_UNUSED static inline int64_t mulk_ssa_mod(int64_t a, int64_t b) { if (b == 0) { fprintf(stderr, \"panic: div0\\n\"); abort(); } return (a == INT64_MIN && b == -1) ? 0 : (a % b); }\n\
-         MULK_SSA_UNUSED static inline double mulk_ssa_fdiv(double a, double b) { if (b == 0.0) { fprintf(stderr, \"panic: div0\\n\"); abort(); } return a / b; }\n\n",
+         MULK_SSA_UNUSED static inline double mulk_ssa_fdiv(double a, double b) { if (b == 0.0) { fprintf(stderr, \"panic: div0\\n\"); abort(); } return a / b; }\n\
+         MULK_SSA_UNUSED static inline MulkSsaArr *mulk_ssa_arr_new(int64_t esz, int64_t len) { MulkSsaArr *a = (MulkSsaArr*)calloc(1, sizeof(MulkSsaArr)); a->len = len; a->cap = len > 0 ? len : 4; a->data = calloc((size_t)a->cap, (size_t)(esz > 0 ? esz : 8)); return a; }\n\
+         MULK_SSA_UNUSED static inline void mulk_ssa_arr_check(MulkSsaArr *a, int64_t idx) { if (!a || idx < 0 || idx >= a->len) { fprintf(stderr, \"panic: bounds\\n\"); abort(); } }\n\
+         MULK_SSA_UNUSED static inline void mulk_ssa_arr_reserve(MulkSsaArr *a, int64_t esz) { if (a->len >= a->cap) { int64_t nc = a->cap > 0 ? a->cap * 2 : 8; a->data = realloc(a->data, (size_t)nc * (size_t)(esz > 0 ? esz : 8)); a->cap = nc; } }\n\
+         MULK_SSA_UNUSED static inline MulkSsaBytes *mulk_ssa_bytes_new(void) { MulkSsaBytes *b = (MulkSsaBytes*)calloc(1, sizeof(MulkSsaBytes)); b->cap = 32; b->data = (uint8_t*)calloc(32, 1); return b; }\n\
+         MULK_SSA_UNUSED static inline void mulk_ssa_bytes_check(MulkSsaBytes *b, int64_t idx, int line) { if (!b || idx < 0 || idx >= b->len) { fprintf(stderr, \"panic: Bytes index %lld out of bounds at line %d\\n\", (long long)idx, line); abort(); } }\n\
+         MULK_SSA_UNUSED static inline void mulk_ssa_bytes_range(int64_t v, int line) { if (v < 0 || v > 255) { fprintf(stderr, \"panic: Bytes value %lld out of 0..255 range at line %d\\n\", (long long)v, line); abort(); } }\n\
+         MULK_SSA_UNUSED static inline void mulk_ssa_bytes_push(MulkSsaBytes *b, int64_t v, int line) { mulk_ssa_bytes_range(v, line); if (b->len >= b->cap) { int64_t nc = b->cap > 0 ? b->cap * 2 : 32; b->data = (uint8_t*)realloc(b->data, (size_t)nc); b->cap = nc; } b->data[b->len++] = (uint8_t)v; }\n\n",
     );
+    for (oid, inner) in ssa.opts.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "typedef struct {{ bool ok; {} val; }} MulkSsaOpt_{oid};",
+            ssa_c_type(*inner)
+        );
+    }
+    for (idx, r) in ssa.records.iter().enumerate() {
+        let mut fields = String::new();
+        if r.fields.is_empty() {
+            fields.push_str("int64_t _empty;");
+        } else {
+            for (fi, (_, fty)) in r.fields.iter().enumerate() {
+                let _ = write!(fields, "{} f{fi}; ", ssa_c_type(*fty));
+            }
+        }
+        let _ = writeln!(out, "typedef struct {{ {fields}}} MulkSsaRec_{idx};");
+    }
+    for (eid, e) in ssa.enums.iter().enumerate() {
+        for v in &e.variants {
+            if !v.fields.is_empty() {
+                let mut fields = String::new();
+                for (fi, fty) in v.fields.iter().enumerate() {
+                    let _ = write!(fields, "{} f{fi}; ", ssa_c_type(*fty));
+                }
+                let _ = writeln!(out, "typedef struct {{ {fields}}} MulkSsaEnum_{eid}_V{};", v.tag);
+            }
+        }
+    }
     let mut fn_names: Vec<&String> = ssa.funcs.keys().collect();
     fn_names.sort();
     for name in &fn_names {
         let f = &ssa.funcs[*name];
+        if f.is_closure && !f.capture_tys.is_empty() {
+            let mut fields = String::new();
+            for (ci, cty) in f.capture_tys.iter().enumerate() {
+                let _ = write!(fields, "{} c{ci}; ", ssa_c_type(*cty));
+            }
+            let _ = writeln!(out, "typedef struct {{ {fields}}} MulkSsaEnv_{name};");
+        }
+    }
+    out.push('\n');
+    for name in &fn_names {
+        let f = &ssa.funcs[*name];
         let rt = ssa_c_type(f.ret_ty);
-        let ps: Vec<String> = f
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, (_, t))| format!("{} ssa_arg_{i}", ssa_c_type(*t)))
-            .collect();
+        let mut ps: Vec<String> = Vec::new();
+        if f.is_closure {
+            ps.push("void *__env".to_string());
+        }
+        for (i, (_, t)) in f.params.iter().enumerate() {
+            ps.push(format!("{} ssa_arg_{i}", ssa_c_type(*t)));
+        }
         let plist = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         let _ = writeln!(out, "static {rt} mulk_ssa_fn_{name}({plist});");
     }
@@ -686,12 +1103,13 @@ pub fn emit_c23_from_ssa(ssa: &SsaModule) -> String {
     for name in &fn_names {
         let f = &ssa.funcs[*name];
         let rt = ssa_c_type(f.ret_ty);
-        let ps: Vec<String> = f
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, (_, t))| format!("{} ssa_arg_{i}", ssa_c_type(*t)))
-            .collect();
+        let mut ps: Vec<String> = Vec::new();
+        if f.is_closure {
+            ps.push("void *__env".to_string());
+        }
+        for (i, (_, t)) in f.params.iter().enumerate() {
+            ps.push(format!("{} ssa_arg_{i}", ssa_c_type(*t)));
+        }
         let plist = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         let _ = writeln!(out, "static {rt} mulk_ssa_fn_{name}({plist}) {{");
         emit_ssa_c23_fn_body(f, ssa, &mut out);
@@ -4715,18 +5133,26 @@ MULK_UNUSED static const int64_t env = 0;
                 let opt_ty = self.infer_expr_type(expr);
                 let opt_s = self.emit_expr_stmt_prep(expr, level);
                 let opt_tmp = self.next_tmp("iflet");
-                let inner_ty = match &opt_ty {
-                    CType::OptF64 => CType::F64,
-                    CType::OptStr => CType::Str,
-                    CType::OptNamed(rec) => CType::Named(rec.clone()),
-                    CType::OptOwn(inner) => CType::Own(inner.clone()),
-                    _ => CType::I64,
+                let (inner_ty, ok_field) = match &opt_ty {
+                    CType::OptF64 => (CType::F64, "has_value"),
+                    CType::OptStr => (CType::Str, "has_value"),
+                    CType::OptNamed(rec) => (CType::Named(rec.clone()), "has_value"),
+                    CType::OptOwn(inner) => (CType::Own(inner.clone()), "has_value"),
+                    CType::Result(_, fn_name) => (
+                        self.func_throws
+                            .get(fn_name)
+                            .map(|(_, v, _)| v.clone())
+                            .unwrap_or(CType::I64),
+                        "ok",
+                    ),
+                    _ => (CType::I64, "has_value"),
                 };
                 self.indent(level);
                 self.out
                     .push_str(&format!("{} {} = {};\n", opt_ty.as_c(), opt_tmp, opt_s));
                 self.indent(level);
-                self.out.push_str(&format!("if ({}.has_value) {{\n", opt_tmp));
+                self.out
+                    .push_str(&format!("if ({}.{}) {{\n", opt_tmp, ok_field));
                 self.indent(level + 1);
                 self.out.push_str(&format!(
                     "{} {} = {}.value;\n",
@@ -5475,7 +5901,13 @@ MULK_UNUSED static const int64_t env = 0;
     fn infer_expr_type(&self, expr: &Expr) -> CType {
         match &expr.kind {
             ExprKind::Int { unit: Some(_), .. } | ExprKind::Float { .. } => CType::F64,
-            ExprKind::Int { unit: None, .. } => CType::I64,
+            ExprKind::Int { raw, unit: None } => {
+                if int_lit_exceeds_i64_max(raw) {
+                    CType::U64
+                } else {
+                    CType::I64
+                }
+            }
             ExprKind::Bool(_) => CType::Bool,
             ExprKind::String(_) => CType::Str,
             ExprKind::Ident(s) => self.var_types.get(s).cloned().unwrap_or(CType::F64),
@@ -5502,6 +5934,12 @@ MULK_UNUSED static const int64_t env = 0;
                         CType::F64
                     } else if l == CType::F32 || r == CType::F32 {
                         CType::F32
+                    } else if is_unsigned_ctype(&l) || is_unsigned_ctype(&r) {
+                        if is_unsigned_ctype(&l) {
+                            l
+                        } else {
+                            r
+                        }
                     } else {
                         l
                     }
@@ -6013,7 +6451,13 @@ MULK_UNUSED static const int64_t env = 0;
                     }
                     format!("{}.0", clean)
                 } else {
-                    clean
+                    // P1-46: C17 unsuffixed literals >= 2^63 trigger -Wimplicitly-unsigned-literal
+                    // under -Werror unless suffixed with ULL.
+                    if int_lit_exceeds_i64_max(&clean) {
+                        format!("{}ULL", clean)
+                    } else {
+                        clean
+                    }
                 }
             }
             ExprKind::Float { raw, unit } => {
@@ -6510,6 +6954,13 @@ MULK_UNUSED static const int64_t env = 0;
                                 val_arg,
                                 self.emit_expr(&args[1].value)
                             );
+                        } else if key_ty == CType::Bytes {
+                            return format!(
+                                "mulk_encrypt_{}_bytes({}, {})",
+                                val_kind,
+                                val_arg,
+                                self.emit_expr(&args[1].value)
+                            );
                         } else {
                             return format!(
                                 "mulk_encrypt_{}_u64({}, (uint64_t)({}))",
@@ -6535,6 +6986,13 @@ MULK_UNUSED static const int64_t env = 0;
                         if key_ty == CType::Str {
                             return format!(
                                 "mulk_decrypt_{}_str( ({}), {} )",
+                                val_kind,
+                                self.emit_expr(&args[0].value),
+                                self.emit_expr(&args[1].value)
+                            );
+                        } else if key_ty == CType::Bytes {
+                            return format!(
+                                "mulk_decrypt_{}_bytes( ({}), {} )",
                                 val_kind,
                                 self.emit_expr(&args[0].value),
                                 self.emit_expr(&args[1].value)
@@ -6959,36 +7417,33 @@ MULK_UNUSED static const int64_t env = 0;
                 ls, ls, rs, rs, cmp_op
             );
         }
+        let lt = self.infer_expr_type(left);
+        let rt = self.infer_expr_type(right);
+        let unsigned_pair = (is_unsigned_ctype(&lt)
+            && (is_unsigned_ctype(&rt) || is_nonneg_int_lit(right)))
+            || (is_unsigned_ctype(&rt) && is_nonneg_int_lit(left));
         if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-            let lt = self.infer_expr_type(left);
-            let rt = self.infer_expr_type(right);
             let is_float =
                 matches!(lt, CType::F32 | CType::F64) || matches!(rt, CType::F32 | CType::F64);
-            let is_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
-                && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
             if *op == BinaryOp::Div {
                 if is_float {
                     return format!("mulk_div_f64((double)({}), (double)({}), {})", ls, rs, line);
-                } else if is_unsigned {
+                } else if unsigned_pair {
                     return format!("mulk_div_u64((uint64_t)({}), (uint64_t)({}), {})", ls, rs, line);
                 } else {
                     return format!("mulk_div_i64((int64_t)({}), (int64_t)({}), {})", ls, rs, line);
                 }
-            } else if is_unsigned {
+            } else if unsigned_pair {
                 return format!("mulk_mod_u64((uint64_t)({}), (uint64_t)({}), {})", ls, rs, line);
             } else {
                 return format!("mulk_mod_i64((int64_t)({}), (int64_t)({}), {})", ls, rs, line);
             }
         }
         if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
-            let lt = self.infer_expr_type(left);
-            let rt = self.infer_expr_type(right);
             let is_int_l = matches!(lt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
             let is_int_r = matches!(rt, CType::I8 | CType::I16 | CType::I32 | CType::I64 | CType::U8 | CType::U16 | CType::U32 | CType::U64);
             if is_int_l && is_int_r {
-                let both_unsigned = matches!(lt, CType::U8 | CType::U16 | CType::U32 | CType::U64)
-                    && matches!(rt, CType::U8 | CType::U16 | CType::U32 | CType::U64);
-                if both_unsigned {
+                if unsigned_pair {
                     let fn_u = match op {
                         BinaryOp::Add => "mulk_add_u64",
                         BinaryOp::Sub => "mulk_sub_u64",
@@ -7023,6 +7478,18 @@ MULK_UNUSED static const int64_t env = 0;
                 }
                 return expr_s;
             }
+        }
+        if matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+        ) && unsigned_pair
+        {
+            return format!("((uint64_t)({}) {} (uint64_t)({}))", ls, op, rs);
         }
         format!("({} {} {})", ls, op, rs)
     }
@@ -7109,6 +7576,31 @@ MULK_UNUSED static const int64_t env = 0;
             })
             .collect();
         format!("({}){{ {} }}", name, parts.join(", "))
+    }
+}
+
+fn int_lit_exceeds_i64_max(raw: &str) -> bool {
+    let clean = raw.replace('_', "");
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).is_ok_and(|v| v > i64::MAX as u64)
+    } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+        u64::from_str_radix(bin, 2).is_ok_and(|v| v > i64::MAX as u64)
+    } else if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+        u64::from_str_radix(oct, 8).is_ok_and(|v| v > i64::MAX as u64)
+    } else {
+        clean.parse::<u64>().is_ok_and(|v| v > i64::MAX as u64)
+    }
+}
+
+fn is_unsigned_ctype(ct: &CType) -> bool {
+    matches!(ct, CType::U8 | CType::U16 | CType::U32 | CType::U64)
+}
+
+fn is_nonneg_int_lit(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int { unit: None, .. } => true,
+        ExprKind::Paren(inner) => is_nonneg_int_lit(inner),
+        _ => false,
     }
 }
 
@@ -7761,7 +8253,8 @@ impl CGen {
                      \x20   uint64_t mask = (uint64_t)(mp->cap - 1);\n\
                      \x20   uint8_t tag = (uint8_t)(0x80u | (h >> 57));\n\
                      \x20   uint64_t idx = h & mask; int64_t tomb = -1;\n\
-                     \x20   for (;;) {{\n\
+                     \x20   for (int64_t __p = 0; ; ++__p) {{\n\
+                     \x20       if (MULK_UNLIKELY(__p >= mp->cap)) {{ mulk_{m}_rehash(mp, mp->cap ? mp->cap : 32); mask = (uint64_t)(mp->cap - 1); idx = h & mask; tomb = -1; __p = -1; continue; }}\n\
                      \x20       uint8_t st = mp->states[idx];\n\
                      \x20       if (st == 0u) {{ uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; mp->slots[dst].k = {store_key}; mp->slots[dst].v = {store_val}; mp->states[dst] = tag; mp->len++; return mp->len; }}\n\
                      \x20       if (st == tag && mulk_{m}_eq(mp->slots[idx].k, k)) {{ {update_val} return mp->len; }}\n\
@@ -7861,7 +8354,8 @@ impl CGen {
                      \x20   uint8_t h2 = (uint8_t)(0x80u | (h >> 57));\n\
                      \x20   uint64_t mask = (uint64_t)(sp->cap - 1);\n\
                      \x20   uint64_t idx = h & mask; int64_t tomb = -1;\n\
-                     \x20   for (;;) {{\n\
+                     \x20   for (int64_t __p = 0; ; ++__p) {{\n\
+                     \x20       if (MULK_UNLIKELY(__p >= sp->cap)) {{ mulk_{m}_rehash(sp, sp->cap ? sp->cap : 32); mask = (uint64_t)(sp->cap - 1); idx = h & mask; tomb = -1; __p = -1; continue; }}\n\
                      \x20       uint8_t st = sp->states[idx];\n\
                      \x20       if (st == 0u) {{ uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; sp->keys[dst] = {store_key}; sp->states[dst] = h2; sp->len++; return true; }}\n\
                      \x20       if (st == h2 && mulk_{m}_eq(sp->keys[idx], k)) return false;\n\
@@ -9556,8 +10050,33 @@ mod tests {
 
     #[test]
     fn emits_llvm_ir_with_target_triple() {
-        let src = include_str!("../../../examples/first_loop.mlk");
-        let sf = SourceFile::new(0, "examples/first_loop.mlk", src);
+        // first_loop uses hardware canBus/radio/latest/encrypt that LLVM rejects fail-closed
+        let unsupported_src = include_str!("../../../examples/first_loop.mlk");
+        let unsupported_sf = SourceFile::new(0, "examples/first_loop.mlk", unsupported_src);
+        let unsupported_parsed = parse_tokens(&tokenize(&unsupported_sf).tokens);
+        let errs = try_emit_llvm_ir(&unsupported_parsed.module, &[], Some("aarch64-linux"))
+            .expect_err("first_loop must fail closed on LLVM backend");
+        assert!(
+            errs.iter().any(|e| e.contains("E0801")),
+            "expected E0801 fail-closed diagnostics, got: {:?}",
+            errs
+        );
+
+        let src = r#"
+        module balance_llvm
+        func clampTorque(x: i64, limit: i64) -> i64 allow: [] {
+            if x > limit { return limit }
+            if x < -limit { return -limit }
+            return x
+        }
+        task balanceRobot allow: [console] {
+            within: 10.ms {
+                let t = clampTorque(25, 10)
+                send t to console
+            }
+        }
+        "#;
+        let sf = SourceFile::new(0, "balance_llvm.mlk", src);
         let parsed = parse_tokens(&tokenize(&sf).tokens);
         let ll = emit_llvm_ir(&parsed.module, &[], Some("aarch64-linux"));
         assert!(ll.contains("target triple = \"aarch64-unknown-linux-gnu\""));
@@ -9853,7 +10372,7 @@ mod tests {
             off += size;
         }
         assert_eq!(off, wasm.len());
-        assert_eq!(seen_secs, vec![1, 2, 3, 5, 7, 10, 11]);
+        assert_eq!(seen_secs, vec![1, 2, 3, 5, 6, 7, 10, 11]);
 
         for sym in [
             "fd_write",
@@ -10008,5 +10527,255 @@ mod tests {
             ty: SsaType::I64,
         });
         assert!(crate::ssa::verify_ssa_module(&bad_ssa, &ir.funcs).is_err());
+    }
+
+    #[test]
+    fn mulkir_v03_ssa_phase3_composites_closures_and_mlir() {
+        let src = r#"
+        module probe.ssa_phase3
+        import hal.{console}
+
+        record Vec2 {
+            x: i64
+            y: i64
+        }
+
+        enum Packet {
+            Empty,
+            Val(i64),
+            Pair(i64, i64)
+        }
+
+        func evalPacket(p: Packet) -> i64
+            allow: []
+        {
+            return match p {
+                Packet.Empty => 0
+                Packet.Val(n) => n * 2
+                Packet.Pair(a, b) => a + b
+            }
+        }
+
+        func applyClosure(f: fn(i64) -> i64, x: i64) -> i64
+            allow: []
+        {
+            return f(x)
+        }
+
+        task main
+            memory: heap
+            allow: [console]
+        {
+            var pt = Vec2 { x: 3, y: 4 }
+            pt.x = 10
+            let xs: List<i64> = List.new()
+            let _a = xs.add(pt.x)
+            let _b = xs.add(pt.y)
+            var sum: i64 = 0
+            for item in xs {
+                sum = sum + item
+            }
+            var fixed = [5, 6, 7]
+            fixed[1] = 20
+            let p1 = evalPacket(Packet.Empty)
+            let p2 = evalPacket(Packet.Val(11))
+            let p3 = evalPacket(Packet.Pair(8, 9))
+            let bias: i64 = 100
+            let cls = fn(k: i64) -> i64 => k + bias
+            let applied = applyClosure(cls, sum + fixed[1] + p1 + p2 + p3)
+            send applied to console
+        }
+        "#;
+        let sf = SourceFile::new(0, "ssa_phase3.mlk", src);
+        let m = parse_tokens(&tokenize(&sf).tokens).module;
+        let ir = verify_backend_ir(&m, &[], None);
+        let ssa = lower_and_verify_ssa(&m, &[], &ir).expect("Phase 3 SSA lowering failed");
+        let txt = format_ssa_module(&ssa);
+        assert!(txt.contains("rec.make"), "{txt}");
+        assert!(txt.contains("enum.make"), "{txt}");
+        assert!(txt.contains("arr.lit"), "{txt}");
+        assert!(txt.contains("cls.make"), "{txt}");
+
+        let out = eval_ssa_task(&ssa, "main").expect("Phase 3 SSA eval failed");
+        // sum=10+4=14, fixed[1]=20, p1=0, p2=22, p3=17 -> 73; +100=173
+        assert_eq!(out, vec!["[console] 173".to_string()]);
+
+        let c23 = emit_c23_from_ssa(&ssa);
+        assert!(c23.contains("MulkSsaRec_0") && c23.contains("MulkSsaClosure"), "{c23}");
+
+        let ll = emit_llvm_ir(&m, &[], None);
+        assert!(ll.contains("; MulkIR-SSA v0.3 lowered"), "{ll}");
+        assert!(ll.contains("define i64 @evalPacket"), "{ll}");
+        assert!(ll.contains("define i64 @__mulk_ssa_closure_0"), "{ll}");
+
+        let mlir = emit_mlir(&m, &[]);
+        assert!(mlir.contains("// MulkIR-SSA v0.3 lowered CFG"), "{mlir}");
+        assert!(mlir.contains("func.func @evalPacket") || mlir.contains("cf.cond_br") || mlir.contains("module @"), "{mlir}");
+
+        let wat = emit_wat_wasip3(&m);
+        assert!(wat.contains(";; MulkIR-SSA v0.3 lowered"), "{wat}");
+        assert!(wat.contains("call_indirect (type $ssa_cls_sig_0)"), "{wat}");
+        assert!(wat.contains("func $__mulk_ssa_closure_0"), "{wat}");
+        let wasm = emit_wasm_wasip3(&m);
+        assert!(validate_wasm_module(&wasm).is_ok());
+        if let Ok(st) = std::process::Command::new("node").arg("--version").output() {
+            if st.status.success() {
+                let mut wp = std::env::temp_dir();
+                wp.push("mulk_ssa_phase3_wasm_test.wasm");
+                std::fs::write(&wp, &wasm).unwrap();
+                let js = format!(
+                    "import fs from 'node:fs'; import {{ WASI }} from 'node:wasi'; \
+                     const wasi = new WASI({{ version: 'preview1' }}); \
+                     const mod = await WebAssembly.compile(fs.readFileSync({:?})); \
+                     const inst = await WebAssembly.instantiate(mod, wasi.getImportObject()); \
+                     wasi.start(inst);",
+                    wp.to_string_lossy()
+                );
+                let run = std::process::Command::new("node")
+                    .args(["--input-type=module", "-e", &js])
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&wp);
+                assert!(
+                    run.status.success(),
+                    "node:wasi failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&run.stdout),
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "[console] 173");
+            }
+        }
+    }
+
+    #[test]
+    fn mulkir_v03_ssa_phase4_optionals_bytes_and_atomic() {
+        let src = r#"
+        module ssa_phase4
+        import hal.{console}
+
+        func exercise(flag: bool) -> i64
+            memory: heap
+            allow: []
+        {
+            let missing: i64? = none()
+            let present: i64? = some(40)
+            let a = missing ?? 7
+            let b = latest present or 99
+            var c: i64 = 0
+            if let v = present {
+                c = v + 2
+            }
+            var d: i64 = 100
+            if let _w = missing {
+                d = 1
+            } else {
+                d = 5
+            }
+            var bonus: i64 = 0
+            if flag && present.isSome() && missing.isNone() {
+                bonus = 4
+            }
+            var buf = Bytes.new()
+            let _b1 = buf.addByte(65)
+            let _b2 = buf.addByte(66)
+            buf[0] = 70
+            let b_sum = buf.len() + buf.get(0) + buf[1]
+            var ctr = Atomic.new(10)
+            let prev = ctr.add(5)
+            let prev2 = ctr.wrappingAdd(3)
+            let cur = ctr.load()
+            ctr.store(21)
+            let fin = ctr.load()
+            return a + b + c + d + bonus + b_sum + prev + prev2 + cur + fin
+        }
+
+        task main
+            memory: heap
+            allow: [console]
+        {
+            let res = exercise(true)
+            send res to console
+        }
+        "#;
+        let sf = SourceFile::new(0, "ssa_phase4.mlk", src);
+        let m = parse_tokens(&tokenize(&sf).tokens).module;
+        let ir = verify_backend_ir(&m, &[], None);
+        let ssa = lower_and_verify_ssa(&m, &[], &ir).expect("Phase 4 SSA lowering failed");
+        let txt = format_ssa_module(&ssa);
+        assert!(txt.contains("opt.none"), "{txt}");
+        assert!(txt.contains("opt.some"), "{txt}");
+        assert!(txt.contains("bytes.new"), "{txt}");
+        assert!(txt.contains("bytes.push"), "{txt}");
+        assert!(txt.contains("bytes.set"), "{txt}");
+        assert!(txt.contains("atomic.new"), "{txt}");
+        assert!(txt.contains("atomic.add"), "{txt}");
+        assert!(txt.contains("atomic.wrap_add"), "{txt}");
+
+        let out = eval_ssa_task(&ssa, "main").expect("Phase 4 SSA eval failed");
+        assert_eq!(out, vec!["[console] 308".to_string()]);
+
+        let c23 = emit_c23_from_ssa(&ssa);
+        assert!(
+            c23.contains("MulkSsaOpt_")
+                && c23.contains("MulkSsaBytes")
+                && c23.contains("MulkSsaAtomicI64"),
+            "{c23}"
+        );
+
+        let ll = emit_llvm_ir(&m, &[], None);
+        assert!(ll.contains("; MulkIR-SSA v0.3 lowered"), "{ll}");
+        assert!(ll.contains("@llvm.sadd.with.overflow.i64"), "{ll}");
+
+        let mlir = emit_mlir(&m, &[]);
+        assert!(mlir.contains("// MulkIR-SSA v0.3 lowered CFG"), "{mlir}");
+
+        let wat = emit_wat_wasip3(&m);
+        assert!(wat.contains(";; MulkIR-SSA v0.3 lowered"), "{wat}");
+        let wasm = emit_wasm_wasip3(&m);
+        assert!(validate_wasm_module(&wasm).is_ok());
+        if let Ok(st) = std::process::Command::new("node").arg("--version").output() {
+            if st.status.success() {
+                let mut wp = std::env::temp_dir();
+                wp.push("mulk_ssa_phase4_wasm_test.wasm");
+                std::fs::write(&wp, &wasm).unwrap();
+                let js = format!(
+                    "import fs from 'node:fs'; import {{ WASI }} from 'node:wasi'; \
+                     const wasi = new WASI({{ version: 'preview1' }}); \
+                     const mod = await WebAssembly.compile(fs.readFileSync({:?})); \
+                     const inst = await WebAssembly.instantiate(mod, wasi.getImportObject()); \
+                     wasi.start(inst);",
+                    wp.to_string_lossy()
+                );
+                let run = std::process::Command::new("node")
+                    .args(["--input-type=module", "-e", &js])
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&wp);
+                assert!(
+                    run.status.success(),
+                    "node:wasi phase4 failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&run.stdout),
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "[console] 308");
+            }
+        }
+
+        // Verify Phase 4 runtime trap parity in eval_ssa_task
+        let trap_cases = [
+            "module t1\nimport hal.{console}\ntask main allow:[console] {\n  let o: i64? = none()\n  send o.unwrap() to console\n}\n",
+            "module t2\nimport hal.{console}\ntask main memory: heap allow:[console] {\n  var b = Bytes.new()\n  let _ = b.addByte(300)\n  send b.len() to console\n}\n",
+            "module t3\nimport hal.{console}\ntask main allow:[console] {\n  var a = Atomic.new(9223372036854775807)\n  let x = a.add(1)\n  send x to console\n}\n",
+        ];
+        for (idx, tsrc) in trap_cases.iter().enumerate() {
+            let tsf = SourceFile::new(0, "trap.mlk", *tsrc);
+            let tm = parse_tokens(&tokenize(&tsf).tokens).module;
+            let tir = verify_backend_ir(&tm, &[], None);
+            let tssa = lower_and_verify_ssa(&tm, &[], &tir).expect("trap SSA lowering failed");
+            assert!(
+                eval_ssa_task(&tssa, "main").is_err(),
+                "trap case {idx} should trap in eval_ssa_task"
+            );
+        }
     }
 }

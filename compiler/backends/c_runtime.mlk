@@ -1605,7 +1605,9 @@ func ensureContainerDefC(cty: str, edit emittedDefs: Set<str>, edit preRecBuf: T
         let _st10 = fnTyBuf.add(m)
         let _st11 = fnTyBuf.add("_rehash(mp, mp->cap ? mp->cap * 2 : 32); uint64_t h = mulk_")
         let _st12 = fnTyBuf.add(m)
-        let _st13 = fnTyBuf.add("_hash(k); uint64_t mask = (uint64_t)(mp->cap - 1); uint8_t tag = (uint8_t)(0x80u | (h >> 57)); uint64_t idx = h & mask; int64_t tomb = -1; for (;;) { uint8_t st = mp->states[idx]; if (st == 0u) { uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; mp->slots[dst].k = ")
+        let _st13 = fnTyBuf.add("_hash(k); uint64_t mask = (uint64_t)(mp->cap - 1); uint8_t tag = (uint8_t)(0x80u | (h >> 57)); uint64_t idx = h & mask; int64_t tomb = -1; for (int64_t __p = 0; ; ++__p) { if (MULK_UNLIKELY(__p >= mp->cap)) { mulk_")
+        let _st13b = fnTyBuf.add(m)
+        let _st13c = fnTyBuf.add("_rehash(mp, mp->cap ? mp->cap : 32); mask = (uint64_t)(mp->cap - 1); idx = h & mask; tomb = -1; __p = -1; continue; } uint8_t st = mp->states[idx]; if (st == 0u) { uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; mp->slots[dst].k = ")
         if isStrKey {
             let _sk = fnTyBuf.add("mulk_heap_strdup(k)")
         } else {
@@ -1792,7 +1794,9 @@ func ensureContainerDefC(cty: str, edit emittedDefs: Set<str>, edit preRecBuf: T
         let _ad8 = fnTyBuf.add(m)
         let _ad9 = fnTyBuf.add("_rehash(sp, sp->cap ? sp->cap * 2 : 32); uint64_t h = mulk_")
         let _ad10 = fnTyBuf.add(m)
-        let _ad11 = fnTyBuf.add("_hash(k); uint8_t h2 = (uint8_t)(0x80u | (h >> 57)); uint64_t mask = (uint64_t)(sp->cap - 1); uint64_t idx = h & mask; int64_t tomb = -1; for (;;) { uint8_t st = sp->states[idx]; if (st == 0u) { uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; sp->keys[dst] = ")
+        let _ad11 = fnTyBuf.add("_hash(k); uint8_t h2 = (uint8_t)(0x80u | (h >> 57)); uint64_t mask = (uint64_t)(sp->cap - 1); uint64_t idx = h & mask; int64_t tomb = -1; for (int64_t __p = 0; ; ++__p) { if (MULK_UNLIKELY(__p >= sp->cap)) { mulk_")
+        let _ad11b = fnTyBuf.add(m)
+        let _ad11c = fnTyBuf.add("_rehash(sp, sp->cap ? sp->cap : 32); mask = (uint64_t)(sp->cap - 1); idx = h & mask; tomb = -1; __p = -1; continue; } uint8_t st = sp->states[idx]; if (st == 0u) { uint64_t dst = (tomb >= 0) ? (uint64_t)tomb : idx; sp->keys[dst] = ")
         if isStrKey {
             let _sk = fnTyBuf.add("mulk_heap_strdup(k)")
         } else {

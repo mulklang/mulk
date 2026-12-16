@@ -61,6 +61,12 @@ All helpers operate deterministically in `memory: noHeap` with `allow: []`.
   > Returns `true` when `a` and `b` have identical byte sequences.
 - **`func strContains(s: str, sub: str) -> bool`** — `allow: []`
   > Returns `true` when `sub` occurs anywhere inside `s`.
+- **`func strContainsCi(s: str, sub: str) -> bool`** — `allow: []`
+  > Returns `true` when `sub` occurs inside `s` using ASCII case-insensitive comparison.
+- **`func strCat(a: str, b: str) -> str`** — `allow: []`
+  > Concatenates `a` and `b` in a thread-local zero-heap ring buffer (up to 8191 bytes).
+- **`func strPrefix(s: str, n: i64) -> str`** — `allow: []`
+  > Returns up to the first `n` bytes of `s` in a thread-local zero-heap ring buffer.
 - **`func strStartsWith(s: str, prefix: str) -> bool`** — `allow: []`
   > Returns `true` when `s` starts with `prefix`.
 - **`func parseI64(s: str, fallback: i64) -> i64`** — `allow: []`
@@ -167,7 +173,7 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
   >
   > **Security**
   > `secretKey` is marked `secret` and tracked by `[E0510]` information-flow analysis.
-- **`func mlkem768KeyGen() -> MlKem768KeyPair`** — `allow: []`
+- **`func mlkem768KeyGen() -> MlKem768KeyPair throws(str)`** — `allow: []`
   > Generates a fresh NIST FIPS 203 ML-KEM-768 keypair from 64 bytes of OS CSPRNG entropy.
   >
   > **Security**
@@ -176,7 +182,10 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
   >
   > **Returns**
   > `MlKem768KeyPair` with 1184-byte `publicKey` and 2400-byte `secret secretKey`.
-- **`func mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation`** — `allow: []`
+  >
+  > **Errors**
+  > Throws `str` if OS CSPRNG entropy generation fails.
+- **`func mlkem768Encaps(read publicKey: Bytes) -> MlKem768Encapsulation throws(str)`** — `allow: []`
   > Encapsulates a fresh 32-byte ML-KEM-768 shared secret against `publicKey` using OS CSPRNG entropy.
   >
   > **Parameters**
@@ -187,8 +196,11 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
   > and wipes thread-local shared-secret scratch buffers before returning. `sharedSecret` stays `secret`.
   >
   > **Returns**
-  > `MlKem768Encapsulation` (`ciphertext` 1088 bytes, `sharedSecret` 32 bytes; empty on malformed `publicKey`).
-- **`func mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Bytes`** — `allow: []`
+  > `MlKem768Encapsulation` (`ciphertext` 1088 bytes, `sharedSecret` 32 bytes).
+  >
+  > **Errors**
+  > Throws `str` if `publicKey` length/coefficients are invalid or OS CSPRNG entropy fails.
+- **`func mlkem768Decaps(read secret secretKey: Bytes, read ciphertext: Bytes) -> Bytes throws(str)`** — `allow: []`
   > Decapsulates `ciphertext` using `secretKey` with constant-time FO implicit rejection.
   >
   > **Parameters**
@@ -200,8 +212,11 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
   > pseudorandom rejection secret and the returned `Bytes` stays tainted as `secret` (`E0510`).
   >
   > **Returns**
-  > 32-byte `secret` shared secret (empty on malformed key/ciphertext length).
-- **`func mldsa65KeyGen() -> MlDsa65KeyPair`** — `allow: []`
+  > 32-byte `secret` shared secret.
+  >
+  > **Errors**
+  > Throws `str` if `secretKey` or `ciphertext` length is malformed.
+- **`func mldsa65KeyGen() -> MlDsa65KeyPair throws(str)`** — `allow: []`
   > Generates a fresh NIST FIPS 204 ML-DSA-65 signing keypair from 32 bytes of OS CSPRNG entropy.
   >
   > **Security**
@@ -209,7 +224,10 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
   >
   > **Returns**
   > `MlDsa65KeyPair` with 1952-byte `publicKey` and 4032-byte `secret secretKey`.
-- **`func mldsa65Sign(read secret secretKey: Bytes, read msg: Bytes) -> Bytes`** — `allow: []`
+  >
+  > **Errors**
+  > Throws `str` if OS CSPRNG entropy generation fails.
+- **`func mldsa65Sign(read secret secretKey: Bytes, read msg: Bytes) -> Bytes throws(str)`** — `allow: []`
   > Signs arbitrary message bytes `msg` under `secretKey` using hedged NIST FIPS 204 ML-DSA-65.
   >
   > **Parameters**
@@ -221,7 +239,10 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
   > and drawing fresh 32-byte `rnd` hedged randomness from the OS CSPRNG.
   >
   > **Returns**
-  > 3309-byte ML-DSA-65 signature (empty on malformed signing key).
+  > 3309-byte ML-DSA-65 signature.
+  >
+  > **Errors**
+  > Throws `str` if `secretKey` length/format is invalid or OS CSPRNG entropy fails.
 - **`func mldsa65Verify(read publicKey: Bytes, read msg: Bytes, read sig: Bytes) -> bool`** — `allow: []`
   > Verifies a NIST FIPS 204 ML-DSA-65 `sig` over `msg` against `publicKey`.
   >
@@ -233,10 +254,10 @@ live exclusively inside toolchain `std.*` and are audited by `mulk audit --diag=
   > **Returns**
   > `true` iff `sig` is a valid FIPS 204 signature over `msg` under `publicKey`.
 - **`func pqBytesCtEq(read secret a: Bytes, read secret b: Bytes) -> bool`** — `allow: []`
-  > Compares two byte buffers in constant time without branching on secret contents.
+  > Compares two non-empty byte buffers in constant time without branching on secret contents.
   >
   > **Security**
-  > `@declassifies`: returns only the boolean equality decision (`true` when lengths and all bytes match).
+  > `@declassifies`: returns only the boolean equality decision (`false` if either input is empty, mismatched in length, or differs in any byte).
 - **`func mlkem768DeriveShared(secret keySeed: u64, msgSeed: u64) -> u64`** — `allow: []`
   > Test-only helper: derives a 64-bit shared-secret fold via deterministic FIPS 203 ML-KEM-768 seeds.
   >
@@ -758,6 +779,8 @@ Paired with compiler passes (`[E0601]`–`[E0605]`) that enforce parameterized b
   > Returns `true` if `path` exists and is a directory.
 - **`func readFileChunk(path: str, offset: i64) -> str`** — `allow: [fs]`
   > Reads up to 64 KiB starting at byte `offset` from `path` (returns `""` at EOF).
+- **`func writeFileHexBytes(path: str, hexBytes: str) -> i64`** — `allow: [fs]`
+  > Decodes even-length hex `hexBytes` and writes raw binary bytes to `path`; returns byte count or `-1`.
 
 ## Module `std.id` (`std/id/id.mlk`)
 
@@ -1526,4 +1549,8 @@ The compiler also provides built-in dimensional (`Meters`, `Radians`, `NewtonMet
   > Reads URL-decoded query parameter `key` inside an active `mulk.web` route handler.
 - **`func webReqBody() -> str`** — `allow: []`
   > Reads the raw HTTP request payload body inside an active `mulk.web` route handler.
+- **`func webReqHeader(name: str) -> str`** — `allow: []`
+  > Reads an HTTP request header `name` (case-insensitive) inside an active `mulk.web` route handler.
+- **`func webSetRespStatus(status: i64) -> i64`** — `allow: []`
+  > Sets the per-request HTTP response status code (`100..599`) for the current `mulk.web` handler thread.
 

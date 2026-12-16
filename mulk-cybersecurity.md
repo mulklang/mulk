@@ -100,7 +100,7 @@ Before adding future defenses, defenders must recognize current boundaries hones
 3. **No Static Integrity (`untrusted`) Lattice Yet:** `secret` blocks confidentiality leaks (`E0510`), but Mulk does not yet distinguish untrusted network/file/prompt strings from trusted internal SQL templates, shell arguments, or AI system prompts at the type level.
 4. **Classical-Only Network TLS & Single-Algo Signatures:** `std.crypto.pq` exists at the library layer, while `std/net/tls_rt.h` currently negotiates OpenSSL/LibreSSL classical TLS 1.3 and `mulk verify` / `mulk ota` sign with Ed25519 rather than hybrid `X25519MLKEM768` + `ML-DSA-65`.
 5. **Hardware Exploits / Speculation / Compiler-Enforced CFI Not Wired Yet:** Host compiler invocations do not yet mandate `-fcf-protection=full` / `-mbranch-protection=standard` / `-fzero-call-used-regs=used`, and `MulkIR-SSA` does not yet reject secret-dependent variable-latency instructions.
-6. **Platform & Bundled Cross-Linker Gaps:** Windows Tier-1 / Schannel fallback is deferred; bundled `ld.lld` + `compiler-rt` builtins (`__aeabi_ldivmod` / `__divdi3`) remain open under `P1-33`; live hardware GPU/Jetson/MCU CI runners are still external to repo CI.
+6. **Platform & Bundled Cross-Linker Gaps:** Windows Tier-1 / Schannel fallback is deferred; `P1-33` linker/startup/atomic flags and board memory maps are integrated, while bundling `ld.lld` + `compiler-rt`/sysroots inside release archives and live hardware GPU/Jetson/MCU CI runners remain open.
 
 ---
 
@@ -148,7 +148,7 @@ To make Mulk the premier **defense-first systems, cloud, and agentic-AI language
 - **Problem Defeated:** Memory-corruption CVEs hidden inside third-party C libraries (`libsqlite3`, image/codec parsers, vendor SDKs); unlinked placeholder firmware.
 - **Design:**
   - Introduce `import c sandboxed "vendor/parser.h"` compiling untrusted C dependencies into an isolated `wasm32-wasip3` in-process micro-sandbox (via `MulkIR` Wasm linear memory) or OS `seccomp`/`pledge` IPC worker with zero shared writable memory with `secret`-holding Mulk tasks.
-  - Complete `P1-33` by bundling `ld.lld`, per-target `compiler-rt` builtins (`__aeabi_ldivmod` / `__divdi3`), and `picolibc`/RV32IMAC sysroots in official releases for hermetic signed MCU images.
+  - Bundle `ld.lld`, per-target `compiler-rt` builtins, and `picolibc`/RV32IMAC sysroots in official releases for hermetic signed MCU images without system cross-toolchains.
 
 ---
 

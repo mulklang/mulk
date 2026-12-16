@@ -33,6 +33,16 @@ record TypeEnv {
     vHasConstInt: List<i64>
     vConstBool: List<i64>
     vHasConstBool: List<i64>
+    vLo: List<i64>
+    vHi: List<i64>
+    vHasIv: List<i64>
+}
+
+/// Closed integer interval `[lo, hi]` used for static contract checks (`[E0315]`).
+record IvVal {
+    ok: i64
+    lo: i64
+    hi: i64
 }
 
 /// Whole-program index of records, enums, traits, impls, and generic `Order` usage.
@@ -63,7 +73,7 @@ func newTypeEnv() -> TypeEnv
     memory: heap
     allow: []
 {
-    return TypeEnv { vSid: List.new(), vKind: List.new(), vExtra: List.new(), vArrLen: List.new(), vFnNode: List.new(), vTypeNameSid: List.new(), vFixedLen: List.new(), vConstInt: List.new(), vHasConstInt: List.new(), vConstBool: List.new(), vHasConstBool: List.new() }
+    return TypeEnv { vSid: List.new(), vKind: List.new(), vExtra: List.new(), vArrLen: List.new(), vFnNode: List.new(), vTypeNameSid: List.new(), vFixedLen: List.new(), vConstInt: List.new(), vHasConstInt: List.new(), vConstBool: List.new(), vHasConstBool: List.new(), vLo: List.new(), vHi: List.new(), vHasIv: List.new() }
 }
 
 /// Clones `TypeEnv` for nested blocks/loops/branches.
@@ -85,6 +95,9 @@ func cloneTypeEnv(read src: TypeEnv) -> TypeEnv
         let _9 = dst.vHasConstInt.add(src.vHasConstInt.get(i))
         let _10 = dst.vConstBool.add(src.vConstBool.get(i))
         let _11 = dst.vHasConstBool.add(src.vHasConstBool.get(i))
+        let _12 = dst.vLo.add(src.vLo.get(i))
+        let _13 = dst.vHi.add(src.vHi.get(i))
+        let _14 = dst.vHasIv.add(src.vHasIv.get(i))
         i = i + 1
     }
     return dst
@@ -117,6 +130,12 @@ func freeTypeEnv(edit te: TypeEnv) -> i64
     let _10 = a10.free()
     var a11 = te.vHasConstBool
     let _11 = a11.free()
+    var a12 = te.vLo
+    let _12 = a12.free()
+    var a13 = te.vHi
+    let _13 = a13.free()
+    var a14 = te.vHasIv
+    let _14 = a14.free()
     return 0
 }
 
@@ -161,6 +180,9 @@ func setVarTypeEnv(edit te: TypeEnv, nameSid: i64, tv: TypeVal, tnameSid: i64, f
     let _8 = te.vHasConstInt.add(0)
     let _9 = te.vConstBool.add(0)
     let _10 = te.vHasConstBool.add(0)
+    let _11 = te.vLo.add(0)
+    let _12 = te.vHi.add(0)
+    let _13 = te.vHasIv.add(0)
     return te.vSid.len() - 1
 }
 
@@ -344,8 +366,14 @@ func resolveTypeNodeTypes(read st: SemaCtx, read tp: TypeProg, tyNd: i64) -> Typ
                 if strEq(ns, "bool") || strEq(ns, "Bool") {
                     k = 3
                 } else {
-                    if strEq(ns, "str") || strEq(ns, "Str") || strEq(ns, "Text") || strEq(ns, "String") || strEq(ns, "Email") || strEq(ns, "Uuid") || strEq(ns, "Url") {
+                    if strEq(ns, "str") || strEq(ns, "Str") || strEq(ns, "Text") || strEq(ns, "String") || strEq(ns, "Email") || strEq(ns, "Uuid") || strEq(ns, "Url") || strEq(ns, "Muid") {
                         k = 4
+                        if strEq(ns, "Muid") && st.snB.get(tyNd) >= 0 {
+                            let ga = st.snB.get(tyNd)
+                            if st.snKind.get(ga) == 10 {
+                                ex = st.snA.get(ga)
+                            }
+                        }
                     } else {
                         if strEq(ns, "void") {
                             k = 5
@@ -394,7 +422,7 @@ func isTypeCompatibleTypes(a: TypeVal, b: TypeVal) -> bool
     if a.kind != b.kind {
         return false
     }
-    if (a.kind == 6 || a.kind == 7) && a.extraSid >= 0 && b.extraSid >= 0 {
+    if (a.kind == 6 || a.kind == 7 || a.kind == 4) && a.extraSid >= 0 && b.extraSid >= 0 {
         return a.extraSid == b.extraSid
     }
     if a.kind == 10 && a.arrLen >= 0 && b.arrLen >= 0 {
@@ -423,7 +451,7 @@ func intTypeRangeBounds(name: str, edit minOut: i64, edit maxOut: i64) -> bool
         maxOut = 32767
         return true
     }
-    if strEq(name, "u16") {
+    if strEq(name, "u16") || strEq(name, "Port") {
         minOut = 0
         maxOut = 65535
         return true
@@ -550,6 +578,49 @@ func evalStaticBoolTypes(read st: SemaCtx, nd: i64, read te: TypeEnv) -> i64
                 if op == 11 {
                     return 0
                 }
+            } else {
+                let lIv = evalIvTypes(st, st.snB.get(nd), te)
+                let rIv = evalIvTypes(st, st.snC.get(nd), te)
+                if lIv.ok != 0 && rIv.ok != 0 {
+                    if op == 6 && (lIv.hi < rIv.lo || lIv.lo > rIv.hi) {
+                        return 0
+                    }
+                    if op == 7 && (lIv.hi < rIv.lo || lIv.lo > rIv.hi) {
+                        return 1
+                    }
+                    if op == 8 {
+                        if lIv.hi < rIv.lo {
+                            return 1
+                        }
+                        if lIv.lo >= rIv.hi {
+                            return 0
+                        }
+                    }
+                    if op == 9 {
+                        if lIv.hi <= rIv.lo {
+                            return 1
+                        }
+                        if lIv.lo > rIv.hi {
+                            return 0
+                        }
+                    }
+                    if op == 10 {
+                        if lIv.lo > rIv.hi {
+                            return 1
+                        }
+                        if lIv.hi <= rIv.lo {
+                            return 0
+                        }
+                    }
+                    if op == 11 {
+                        if lIv.lo >= rIv.hi {
+                            return 1
+                        }
+                        if lIv.hi < rIv.lo {
+                            return 0
+                        }
+                    }
+                }
             }
         }
         if op == 12 {
@@ -574,6 +645,140 @@ func evalStaticBoolTypes(read st: SemaCtx, nd: i64, read te: TypeEnv) -> i64
         }
     }
     return -1
+}
+
+/// Clamps integer interval endpoint `v` within `[-4e18, 4e18]` to avoid compiler signed overflow.
+func clampIvEndTypes(v: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let cap: i64 = 4000000000000000000
+    if v > cap {
+        return cap
+    }
+    if v < 0 - cap {
+        return 0 - cap
+    }
+    return v
+}
+
+/// Evaluates conservative closed integer interval `[lo, hi]` for expression `nd` in `te`.
+func evalIvTypes(read st: SemaCtx, nd: i64, read te: TypeEnv) -> IvVal
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return IvVal { ok: 0, lo: 0, hi: 0 }
+    }
+    var cv: i64 = 0
+    if parseIntExprStatic(st, nd, edit cv) {
+        let cc = clampIvEndTypes(cv)
+        return IvVal { ok: 1, lo: cc, hi: cc }
+    }
+    let k = st.snKind.get(nd)
+    if k == 81 {
+        return evalIvTypes(st, st.snA.get(nd), te)
+    }
+    if k == 60 {
+        let vi = findVarTypeEnv(te, st.snA.get(nd))
+        if vi >= 0 {
+            if te.vHasConstInt.get(vi) != 0 {
+                let cc = clampIvEndTypes(te.vConstInt.get(vi))
+                return IvVal { ok: 1, lo: cc, hi: cc }
+            }
+            if te.vHasIv.get(vi) != 0 {
+                return IvVal { ok: 1, lo: te.vLo.get(vi), hi: te.vHi.get(vi) }
+            }
+        }
+        return IvVal { ok: 0, lo: 0, hi: 0 }
+    }
+    if k == 66 && st.snA.get(nd) == 0 {
+        let sub = evalIvTypes(st, st.snB.get(nd), te)
+        if sub.ok != 0 {
+            return IvVal { ok: 1, lo: clampIvEndTypes(0 - sub.hi), hi: clampIvEndTypes(0 - sub.lo) }
+        }
+        return IvVal { ok: 0, lo: 0, hi: 0 }
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        let l = evalIvTypes(st, st.snB.get(nd), te)
+        let r = evalIvTypes(st, st.snC.get(nd), te)
+        if l.ok != 0 && r.ok != 0 {
+            if op == 1 {
+                return IvVal { ok: 1, lo: clampIvEndTypes(l.lo + r.lo), hi: clampIvEndTypes(l.hi + r.hi) }
+            }
+            if op == 2 {
+                return IvVal { ok: 1, lo: clampIvEndTypes(l.lo - r.hi), hi: clampIvEndTypes(l.hi - r.lo) }
+            }
+        }
+    }
+    return IvVal { ok: 0, lo: 0, hi: 0 }
+}
+
+/// Seeds `te` parameter intervals from `requires:` predicates (`p <= C`, `p >= C`, `p < C`, `p > C`, `p == C`, `&&`).
+func seedReqIntervalTypes(read st: SemaCtx, nd: i64, edit te: TypeEnv) -> i64
+    memory: heap
+    allow: []
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 81 {
+        return seedReqIntervalTypes(st, st.snA.get(nd), edit te)
+    }
+    if k == 67 {
+        let op = st.snA.get(nd)
+        if op == 12 {
+            let _a = seedReqIntervalTypes(st, st.snB.get(nd), edit te)
+            return seedReqIntervalTypes(st, st.snC.get(nd), edit te)
+        }
+        let lNd = st.snB.get(nd)
+        let rNd = st.snC.get(nd)
+        let cap: i64 = 4000000000000000000
+        var cVal: i64 = 0
+        if lNd >= 0 && st.snKind.get(lNd) == 60 && parseIntExprStatic(st, rNd, edit cVal) {
+            let vi = findVarTypeEnv(te, st.snA.get(lNd))
+            if vi >= 0 {
+                let cv = clampIvEndTypes(cVal)
+                var curLo = 0 - cap
+                var curHi = cap
+                if te.vHasIv.get(vi) != 0 {
+                    curLo = te.vLo.get(vi)
+                    curHi = te.vHi.get(vi)
+                }
+                var touched = true
+                if op == 9 && cv < curHi {
+                    curHi = cv
+                } else {
+                    if op == 8 && cv - 1 < curHi {
+                        curHi = cv - 1
+                    } else {
+                        if op == 11 && cv > curLo {
+                            curLo = cv
+                        } else {
+                            if op == 10 && cv + 1 > curLo {
+                                curLo = cv + 1
+                            } else {
+                                if op == 6 {
+                                    curLo = cv
+                                    curHi = cv
+                                } else {
+                                    touched = false
+                                }
+                            }
+                        }
+                    }
+                }
+                if touched || te.vHasIv.get(vi) != 0 {
+                    let _1 = te.vLo.set(vi, curLo)
+                    let _2 = te.vHi.set(vi, curHi)
+                    let _3 = te.vHasIv.set(vi, 1)
+                }
+            }
+        }
+    }
+    return 0
 }
 
 /// Checks `field: ... limit lo..hi` clause on static integer/string literal (`E0317`).
@@ -610,7 +815,11 @@ func checkFieldLimitTypes(edit st: SemaCtx, modIdx: i64, fldNd: i64, valNd: i64)
         }
         stb.free()
         if sl < lo || sl > hi {
-            let _pe = pushErrorSema(edit st, "E0317", modIdx, st.snLine.get(valNd), st.snCol.get(valNd), "string field length violates `limit` range")
+            if (st.snC.get(fldNd) % 2) != 0 {
+                let _pe = pushErrorSema(edit st, "E0317", modIdx, st.snLine.get(valNd), st.snCol.get(valNd), "secret string field length violates `limit` range [REDACTED]")
+            } else {
+                let _pe = pushErrorSema(edit st, "E0317", modIdx, st.snLine.get(valNd), st.snCol.get(valNd), "string field length violates `limit` range")
+            }
         }
         return 0
     }
@@ -730,6 +939,12 @@ func inferExprTypeTypes(edit st: SemaCtx, read tp: TypeProg, modIdx: i64, nd: i6
                 if findEnumNodeTypes(tp, cSid) >= 0 {
                     return TypeVal { kind: 7, extraSid: cSid, arrLen: -1, fnNode: -1 }
                 }
+            }
+        }
+        if callee >= 0 && st.snKind.get(callee) == 60 && sidEqStrSema(st, st.snA.get(callee), "muidNewFor") && st.snB.get(nd) >= 0 {
+            let aVal = st.snB.get(st.snB.get(nd))
+            if aVal >= 0 && st.snKind.get(aVal) == 60 {
+                return TypeVal { kind: 4, extraSid: st.snA.get(aVal), arrLen: -1, fnNode: -1 }
             }
         }
         if callee >= 0 && st.snKind.get(callee) == 60 && findRecNodeTypes(tp, st.snA.get(callee)) >= 0 {
@@ -1135,6 +1350,39 @@ func checkExprTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, nd: i64, r
                 }
             }
         }
+        if callee >= 0 && st.snKind.get(callee) == 60 {
+            var aeadTb = Text.new()
+            let _at = appendSidSema(st, st.snA.get(callee), edit aeadTb)
+            let aeadCs = aeadTb.asStr()
+            let isAeadCall = strEq(aeadCs, "encrypt") || strEq(aeadCs, "decrypt") || strEq(aeadCs, "aeadSeal") || strEq(aeadCs, "aeadOpen")
+            aeadTb.free()
+            if isAeadCall {
+                var aItEnc = st.snB.get(nd)
+                var argIdxEnc: i64 = 0
+                while aItEnc >= 0 {
+                    let avEnc = st.snB.get(aItEnc)
+                    let lblEnc = st.snA.get(aItEnc)
+                    let isKeyArg = argIdxEnc > 0 || (lblEnc >= 0 && (sidEqStrSema(st, lblEnc, "using") || sidEqStrSema(st, lblEnc, "key")))
+                    if isKeyArg {
+                        let atvEnc = inferExprTypeTypes(edit st, tp, modIdx, avEnc, te)
+                        if atvEnc.kind == 1 || atvEnc.kind == 2 || atvEnc.kind == 3 {
+                            let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(avEnc), st.snCol.get(avEnc), "encrypt/aead key cannot be primitive numeric or boolean")
+                        }
+                    }
+                    if argIdxEnc == 0 && avEnc >= 0 && st.snKind.get(avEnc) == 63 {
+                        var stbEnc = Text.new()
+                        let _as = appendSidSema(st, st.snA.get(avEnc), edit stbEnc)
+                        var slEnc = strLen(stbEnc.asStr()) - 2
+                        stbEnc.free()
+                        if slEnc > 511 {
+                            let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(avEnc), st.snCol.get(avEnc), "encrypt/aead plaintext string literal exceeds 511 bytes")
+                        }
+                    }
+                    argIdxEnc = argIdxEnc + 1
+                    aItEnc = st.snNext.get(aItEnc)
+                }
+            }
+        }
         let resolvedIds = resolveCalleeIdsSema(edit st, modIdx, callee)
         if resolvedIds >= 0 {
             let cid = st.snA.get(resolvedIds)
@@ -1429,6 +1677,43 @@ func checkExprTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, nd: i64, r
                 let tgt = st.snA.get(callee)
                 let memSid = st.snB.get(callee)
                 let _ct = checkExprTypes(edit st, edit tp, modIdx, tgt, te)
+                let recTv = inferExprTypeTypes(edit st, tp, modIdx, tgt, te)
+                if recTv.kind == 6 && recTv.extraSid >= 0 {
+                    var hasAnyImpl = false
+                    var matchedFn: i64 = -1
+                    var fiM: i64 = 0
+                    while fiM < st.fnKind.len() {
+                        if st.fnKind.get(fiM) == 2 && st.fnTargetSid.get(fiM) == recTv.extraSid {
+                            hasAnyImpl = true
+                            if st.fnNameSid.get(fiM) == memSid {
+                                matchedFn = fiM
+                                break
+                            }
+                        }
+                        fiM = fiM + 1
+                    }
+                    if hasAnyImpl {
+                        if matchedFn < 0 {
+                            let _pe = pushErrorSema(edit st, "E0306", modIdx, st.snLine.get(callee), st.snCol.get(callee), "missing method in `impl`")
+                        } else {
+                            let metaM = st.fnMetaNd.get(matchedFn)
+                            if metaM >= 0 {
+                                var pHeadM = st.snA.get(metaM)
+                                if pHeadM >= 0 && sidEqStrSema(st, st.snC.get(pHeadM), "self") {
+                                    pHeadM = st.snNext.get(pHeadM)
+                                }
+                                var pCntM: i64 = 0
+                                while pHeadM >= 0 {
+                                    pCntM = pCntM + 1
+                                    pHeadM = st.snNext.get(pHeadM)
+                                }
+                                if argCnt != pCntM {
+                                    let _pe = pushErrorSema(edit st, "E0307", modIdx, ln, cl, "wrong number of arguments in method call")
+                                }
+                            }
+                        }
+                    }
+                }
                 if tgt >= 0 && st.snKind.get(tgt) == 60 {
                     let eNd = findEnumNodeTypes(tp, st.snA.get(tgt))
                     if eNd >= 0 {
@@ -1477,7 +1762,7 @@ func checkExprTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, nd: i64, r
                         var ctb = Text.new()
                         let _1 = appendSidSema(st, cSid, edit ctb)
                         let cs = ctb.asStr()
-                        let knownC = strEq(cs, "log") || strEq(cs, "print") || strEq(cs, "println") || strStartsWith(cs, "pg") || strStartsWith(cs, "sqlite") || strStartsWith(cs, "redis")
+                        let knownC = strEq(cs, "encrypt") || strEq(cs, "decrypt") || strEq(cs, "aeadSeal") || strEq(cs, "aeadOpen") || strEq(cs, "log") || strEq(cs, "print") || strEq(cs, "println") || strStartsWith(cs, "pg") || strStartsWith(cs, "sqlite") || strStartsWith(cs, "redis")
                         ctb.free()
                         if !knownC {
                             let _pe = pushErrorSema(edit st, "E0306", modIdx, st.snLine.get(callee), st.snCol.get(callee), "undefined function")
@@ -1593,6 +1878,12 @@ func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i6
                 let _3 = te.vConstBool.set(vi, bv)
                 let _4 = te.vHasConstBool.set(vi, 1)
             }
+            let ivV = evalIvTypes(st, val, te)
+            if ivV.ok != 0 {
+                let _5 = te.vLo.set(vi, ivV.lo)
+                let _6 = te.vHi.set(vi, ivV.hi)
+                let _7 = te.vHasIv.set(vi, 1)
+            }
         } else {
             if sk == 42 {
                 let tgt = st.snA.get(s)
@@ -1649,6 +1940,39 @@ func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i6
                                 let _a = appendSidSema(st, tp.curRetNameSid, edit rtb)
                                 let _cr = checkIntLiteralRangeTypes(edit st, modIdx, rtb.asStr(), v)
                                 rtb.free()
+                            }
+                            if tp.curEnsHead >= 0 {
+                                var postTe = cloneTypeEnv(te)
+                                let resSid = internSema(edit st, "result")
+                                let rIdx = setVarTypeEnv(edit postTe, resSid, act, tp.curRetNameSid, -1)
+                                var riv: i64 = 0
+                                if parseIntExprStatic(st, v, edit riv) {
+                                    let _1 = postTe.vConstInt.set(rIdx, riv)
+                                    let _2 = postTe.vHasConstInt.set(rIdx, 1)
+                                    let _3 = postTe.vLo.set(rIdx, clampIvEndTypes(riv))
+                                    let _4 = postTe.vHi.set(rIdx, clampIvEndTypes(riv))
+                                    let _5 = postTe.vHasIv.set(rIdx, 1)
+                                } else {
+                                    let rvIv = evalIvTypes(st, v, te)
+                                    if rvIv.ok != 0 {
+                                        let _3 = postTe.vLo.set(rIdx, rvIv.lo)
+                                        let _4 = postTe.vHi.set(rIdx, rvIv.hi)
+                                        let _5 = postTe.vHasIv.set(rIdx, 1)
+                                    }
+                                }
+                                let rbv = evalStaticBoolTypes(st, v, te)
+                                if rbv >= 0 {
+                                    let _6 = postTe.vConstBool.set(rIdx, rbv)
+                                    let _7 = postTe.vHasConstBool.set(rIdx, 1)
+                                }
+                                var enIt = tp.curEnsHead
+                                while enIt >= 0 {
+                                    if evalStaticBoolTypes(st, enIt, postTe) == 0 {
+                                        let _pe = pushErrorSema(edit st, "E0315", modIdx, st.snLine.get(v), st.snCol.get(v), "return expression violates function `ensures` postcondition")
+                                    }
+                                    enIt = st.snNext.get(enIt)
+                                }
+                                let _fp = freeTypeEnv(edit postTe)
                             }
                         }
                     } else {
@@ -1882,6 +2206,19 @@ func checkTypesContractsSema(edit st: SemaCtx) -> i64
         if dk == 22 {
             let _1 = tp.recSids.add(st.snA.get(dNd))
             let _2 = tp.recNodeIdx.add(dNd)
+            let dMod = st.declMod.get(di)
+            var fldLim = st.snC.get(dNd)
+            while fldLim >= 0 {
+                let limNd = st.snD.get(fldLim)
+                if limNd >= 0 {
+                    var limLo: i64 = 0
+                    var limHi: i64 = 0
+                    if parseIntExprStatic(st, st.snA.get(limNd), edit limLo) && parseIntExprStatic(st, st.snB.get(limNd), edit limHi) && limLo > limHi {
+                        let _pe = pushErrorSema(edit st, "E0317", dMod, st.snLine.get(fldLim), st.snCol.get(fldLim), "invalid schema `limit` range: minimum exceeds maximum")
+                    }
+                }
+                fldLim = st.snNext.get(fldLim)
+            }
         } else {
             if dk == 23 {
                 let _1 = tp.enumSids.add(st.snA.get(dNd))
@@ -1971,6 +2308,11 @@ func checkTypesContractsSema(edit st: SemaCtx) -> i64
             }
             let aux1 = st.snD.get(meta)
             let aux2 = st.snD.get(aux1)
+            var reqIt = st.snC.get(aux2)
+            while reqIt >= 0 {
+                let _sr = seedReqIntervalTypes(st, reqIt, edit te)
+                reqIt = st.snNext.get(reqIt)
+            }
             tp.curEnsHead = st.snD.get(aux2)
         }
         let _cb = checkBlockTypes(edit st, edit tp, midx, st.fnBodyNd.get(fi), edit te)
@@ -2348,6 +2690,9 @@ func evalExprUnitTensor(edit st: SemaCtx, modIdx: i64, nd: i64, edit ue: UnitEnv
         let _1 = appendSidSema(st, st.snA.get(nd), edit ntb)
         let uv = extractNumLitUnit(ntb.asStr())
         ntb.free()
+        if uv.known == 0 {
+            let _pe = pushErrorSema(edit st, "E0311", modIdx, ln, cl, "unknown physical unit suffix on numeric literal")
+        }
         return uv
     }
     if k == 62 || k == 63 {
@@ -2396,6 +2741,9 @@ func evalExprUnitTensor(edit st: SemaCtx, modIdx: i64, nd: i64, edit ue: UnitEnv
                 if lu.known != 0 && ru.known != 0 && dimsEqualUnit(lu, ru) {
                     return UnitVal { known: 2, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
                 }
+            }
+            if op == 2 && lu.known == 2 && ru.known == 2 && dimsEqualUnit(lu, ru) {
+                return UnitVal { known: 1, l: lu.l, m: lu.m, t: lu.t, cur: lu.cur, th: lu.th, ang: lu.ang, frameSid: lu.frameSid }
             }
             if lu.known != 0 && ru.known != 0 && !dimsEqualUnit(lu, ru) {
                 let _pe = pushErrorSema(edit st, "E0310", modIdx, ln, cl, "cannot add/subtract incompatible physical SI units")
@@ -2463,7 +2811,7 @@ func evalExprUnitTensor(edit st: SemaCtx, modIdx: i64, nd: i64, edit ue: UnitEnv
                 let _u0 = evalExprUnitTensor(edit st, modIdx, st.snB.get(a0), edit ue, edit d0x, edit d1x)
             }
             if sidEqStrSema(st, st.snA.get(callee), "toCelsius") {
-                return UnitVal { known: 2, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
+                return UnitVal { known: 0, l: 0, m: 0, t: 0, cur: 0, th: 0, ang: 0, frameSid: -1 }
             }
             return UnitVal { known: 1, l: 0, m: 0, t: 0, cur: 0, th: 1, ang: 0, frameSid: -1 }
         }

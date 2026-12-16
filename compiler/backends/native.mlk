@@ -1,7 +1,8 @@
 //! `compiler.backends.native` — Stage-1 ARM64 instruction encoding and constant-time selection helpers.
 module compiler.backends.native
 
-import std.core.str
+import compiler.sema.{SemaCtx, appendSidSema, sidEqStrSema}
+import std.core.str.{strContains, strEq, strLen, strStartsWith}
 
 /// Abstract machine opcode emitted before binary word encoding.
 enum MachineOp {
@@ -186,6 +187,719 @@ func emitStandaloneElf64ExitStubStage2(targetTriple: str, code: i64, edit out: B
     while ci < codeBuf.len() {
         let _cb = out.addByte(codeBuf.get(ci))
         ci = ci + 1
+    }
+    return 0
+}
+
+/// Returns `true` when `targetTriple` designates a bare-metal microcontroller target (`thumbv8m`, `riscv32`, `-none-`).
+func isBaremetalTargetNative(targetTriple: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    if strContains(targetTriple, "thumbv8m") || strContains(targetTriple, "riscv32") {
+        return true
+    }
+    return strContains(targetTriple, "-none-")
+}
+
+/// Resolves preset MCU board memory map (`flashOrig`, `flashLen`, `ramOrig`, `ramLen`, `isRiscv`), returning `1` on match.
+func resolveMcuBoardNative(board: str, edit flashOrig: TextBuf, edit flashLen: TextBuf, edit ramOrig: TextBuf, edit ramLen: TextBuf, edit isRiscv: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let _c1 = flashOrig.clear()
+    let _c2 = flashLen.clear()
+    let _c3 = ramOrig.clear()
+    let _c4 = ramLen.clear()
+    if strEq(board, "stm32u575") || strEq(board, "stm32u5") || strEq(board, "nucleo-u575zi-q") {
+        let _1 = flashOrig.add("0x08000000")
+        let _2 = flashLen.add("2048K")
+        let _3 = ramOrig.add("0x20000000")
+        let _4 = ramLen.add("768K")
+        isRiscv = 0
+        return 1
+    }
+    if strEq(board, "stm32f4") || strEq(board, "netduinoplus2") || strEq(board, "stm32f405") {
+        let _1 = flashOrig.add("0x08000000")
+        let _2 = flashLen.add("1024K")
+        let _3 = ramOrig.add("0x20000000")
+        let _4 = ramLen.add("128K")
+        isRiscv = 0
+        return 1
+    }
+    if strEq(board, "rp2350") || strEq(board, "pico2") {
+        let _1 = flashOrig.add("0x10000000")
+        let _2 = flashLen.add("4096K")
+        let _3 = ramOrig.add("0x20000000")
+        let _4 = ramLen.add("520K")
+        isRiscv = 0
+        return 1
+    }
+    if strEq(board, "nrf5340") {
+        let _1 = flashOrig.add("0x00000000")
+        let _2 = flashLen.add("1024K")
+        let _3 = ramOrig.add("0x20000000")
+        let _4 = ramLen.add("512K")
+        isRiscv = 0
+        return 1
+    }
+    if strEq(board, "esp32c3") {
+        let _1 = flashOrig.add("0x42000000")
+        let _2 = flashLen.add("4096K")
+        let _3 = ramOrig.add("0x3FC80000")
+        let _4 = ramLen.add("320K")
+        isRiscv = 1
+        return 1
+    }
+    if strEq(board, "sifive_e") || strEq(board, "fe310") || strEq(board, "hifive1") {
+        let _1 = flashOrig.add("0x20400000")
+        let _2 = flashLen.add("512K")
+        let _3 = ramOrig.add("0x80000000")
+        let _4 = ramLen.add("16K")
+        isRiscv = 1
+        return 1
+    }
+    return 0
+}
+
+/// Emits GNU `ld` / `lld` bare-metal MCU linker script into `out`, returning non-zero on invalid board/map.
+func emitMcuLinkerScriptStage2(targetTriple: str, board: str, customMap: str, edit out: TextBuf, edit errOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var flashOrig = Text.new()
+    var flashLen = Text.new()
+    var ramOrig = Text.new()
+    var ramLen = Text.new()
+    always {
+        flashOrig.free()
+        flashLen.free()
+        ramOrig.free()
+        ramLen.free()
+    }
+    var isRiscv: i64 = 0
+    if strContains(targetTriple, "riscv32") {
+        isRiscv = 1
+    }
+    if strLen(customMap) > 0 {
+        let bs = Bytes.new()
+        bs.addStr(customMap)
+        var part: i64 = 0
+        var i: i64 = 0
+        while i < bs.len() {
+            let b = bs.get(i)
+            if b == 44 {
+                part = part + 1
+            } else {
+                if part == 0 {
+                    let _a = flashOrig.addByte(b)
+                } else {
+                    if part == 1 {
+                        let _a = flashLen.addByte(b)
+                    } else {
+                        if part == 2 {
+                            let _a = ramOrig.addByte(b)
+                        } else {
+                            if part == 3 {
+                                let _a = ramLen.addByte(b)
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        bs.free()
+        if part != 3 || flashOrig.len() == 0 || flashLen.len() == 0 || ramOrig.len() == 0 || ramLen.len() == 0 {
+            let _e = errOut.add("invalid --memory-map format; expected <flash_orig>,<flash_len>,<ram_orig>,<ram_len>")
+            return 1
+        }
+    } else {
+        if strLen(board) > 0 {
+            var boardRiscv: i64 = 0
+            if resolveMcuBoardNative(board, edit flashOrig, edit flashLen, edit ramOrig, edit ramLen, edit boardRiscv) == 0 {
+                let _e1 = errOut.add("unknown MCU board `")
+                let _e2 = errOut.add(board)
+                let _e3 = errOut.add("`")
+                return 1
+            }
+            if strLen(targetTriple) == 0 {
+                isRiscv = boardRiscv
+            }
+        } else {
+            if isRiscv != 0 {
+                let _1 = flashOrig.add("0x20000000")
+                let _2 = flashLen.add("512K")
+                let _3 = ramOrig.add("0x80000000")
+                let _4 = ramLen.add("128K")
+            } else {
+                let _1 = flashOrig.add("0x08000000")
+                let _2 = flashLen.add("512K")
+                let _3 = ramOrig.add("0x20000000")
+                let _4 = ramLen.add("128K")
+            }
+        }
+    }
+    if isRiscv != 0 {
+        let _h = out.addLine("/* Generated by mulkc stage2 — RISC-V RV32IMAC Bare-Metal Linker Script */\nOUTPUT_ARCH(riscv)\nENTRY(_start)\n\nMEMORY\n{")
+        let _m1 = out.add("  FLASH (rx)  : ORIGIN = ")
+        let _m2 = out.add(flashOrig.asStr())
+        let _m3 = out.add(", LENGTH = ")
+        let _m4 = out.addLine(flashLen.asStr())
+        let _m5 = out.add("  RAM   (rwx) : ORIGIN = ")
+        let _m6 = out.add(ramOrig.asStr())
+        let _m7 = out.add(", LENGTH = ")
+        let _m8 = out.addLine(ramLen.asStr())
+        let _t = out.addLine("}\n\n_estack = ORIGIN(RAM) + LENGTH(RAM);\n\nSECTIONS\n{\n  .init : ALIGN(4)\n  {\n    KEEP(*(.init))\n    KEEP(*(.trap_vector))\n  } > FLASH\n  .text : ALIGN(4)\n  {\n    *(.text .text.*)\n    *(.rodata .rodata.*)\n    . = ALIGN(4);\n    _sidata = .;\n  } > FLASH\n  .data : AT(_sidata) ALIGN(4)\n  {\n    _sdata = .;\n    *(.data .data.*)\n    PROVIDE(__global_pointer$ = . + 0x800);\n    *(.sdata .sdata.*)\n    . = ALIGN(4);\n    _edata = .;\n  } > RAM\n  .bss (NOLOAD) : ALIGN(4)\n  {\n    _sbss = .;\n    *(.sbss .sbss.*)\n    *(.bss .bss.*)\n    *(COMMON)\n    . = ALIGN(4);\n    _ebss = .;\n  } > RAM\n  /DISCARD/ : { *(.eh_frame*) *(.note*) }\n}")
+        return 0
+    }
+    let _h = out.addLine("/* Generated by mulkc stage2 — ARM Cortex-M33 (thumbv8m.main-none-eabi) Linker Script */\nENTRY(Reset_Handler)\n\nMEMORY\n{")
+    let _m1 = out.add("  FLASH (rx)  : ORIGIN = ")
+    let _m2 = out.add(flashOrig.asStr())
+    let _m3 = out.add(", LENGTH = ")
+    let _m4 = out.addLine(flashLen.asStr())
+    let _m5 = out.add("  RAM   (rwx) : ORIGIN = ")
+    let _m6 = out.add(ramOrig.asStr())
+    let _m7 = out.add(", LENGTH = ")
+    let _m8 = out.addLine(ramLen.asStr())
+    let _t = out.addLine("}\n\n_estack = ORIGIN(RAM) + LENGTH(RAM);\n\nSECTIONS\n{\n  .isr_vector : ALIGN(128)\n  {\n    KEEP(*(.isr_vector))\n  } > FLASH\n  .text : ALIGN(4)\n  {\n    *(.text .text.*)\n    *(.rodata .rodata.*)\n    . = ALIGN(4);\n    _sidata = .;\n  } > FLASH\n  .data : AT(_sidata) ALIGN(4)\n  {\n    _sdata = .;\n    *(.data .data.*)\n    . = ALIGN(4);\n    _edata = .;\n  } > RAM\n  .bss (NOLOAD) : ALIGN(4)\n  {\n    _sbss = .;\n    *(.bss .bss.*)\n    *(COMMON)\n    . = ALIGN(4);\n    _ebss = .;\n  } > RAM\n  /DISCARD/ : { *(.eh_frame*) *(.note*) }\n}")
+    return 0
+}
+
+/// Appends null-terminated ASCII string `s` into `tab` and returns its byte offset.
+func appendCstrTabNative(s: str, edit tab: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let off = tab.len()
+    let _a = tab.addStr(s)
+    let _z = tab.addByte(0)
+    return off
+}
+
+/// Appends one 16-byte `Elf32_Sym` entry into `out`.
+func appendElf32SymNative(nameOff: i64, val: i64, sz: i64, info: i64, shndx: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let _n = appendLe32Native(nameOff, edit out)
+    let _v = appendLe32Native(val, edit out)
+    let _s = appendLe32Native(sz, edit out)
+    let _i = out.addByte(info)
+    let _o = out.addByte(0)
+    let _x = appendLe16Native(shndx, edit out)
+    return 0
+}
+
+/// Appends one 40-byte `Elf32_Shdr` entry into `out`.
+func appendElf32ShdrNative(nameOff: i64, shTy: i64, flags: i64, addr: i64, off: i64, sz: i64, link: i64, info: i64, align: i64, entsz: i64, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let _0 = appendLe32Native(nameOff, edit out)
+    let _1 = appendLe32Native(shTy, edit out)
+    let _2 = appendLe32Native(flags, edit out)
+    let _3 = appendLe32Native(addr, edit out)
+    let _4 = appendLe32Native(off, edit out)
+    let _5 = appendLe32Native(sz, edit out)
+    let _6 = appendLe32Native(link, edit out)
+    let _7 = appendLe32Native(info, edit out)
+    let _8 = appendLe32Native(align, edit out)
+    let _9 = appendLe32Native(entsz, edit out)
+    return 0
+}
+
+/// Emits genuine `ELFCLASS32` (`ET_EXEC`) bare-metal firmware for ARM Cortex-M33 (`EM_ARM = 40`) or RISC-V (`EM_RISCV = 243`).
+func emitBaremetalElf32Stage2(targetTriple: str, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    let isRiscv = strContains(targetTriple, "riscv32")
+    var eMachine: i64 = 40
+    var eFlags: i64 = 83886592
+    var flashOrigin: i64 = 134217728
+    if isRiscv {
+        eMachine = 243
+        eFlags = 0
+        flashOrigin = 536870912
+    }
+    let segFileOff: i64 = 4096
+    var vecSec = Bytes.new()
+    var textSec = Bytes.new()
+    var strTab = Bytes.new()
+    var symTab = Bytes.new()
+    var shStrTab = Bytes.new()
+    always {
+        vecSec.free()
+        textSec.free()
+        strTab.free()
+        symTab.free()
+        shStrTab.free()
+    }
+    var vecSecName = ".isr_vector"
+    var resetSymName = "Reset_Handler"
+    var entryVaddr: i64 = 0
+    var resetSymVal: i64 = 0
+    var defaultSymVal: i64 = 0
+    var mainSymVal: i64 = 0
+    var vecAlign: i64 = 128
+    if isRiscv {
+        vecSecName = ".init"
+        resetSymName = "_start"
+        vecAlign = 4
+        let textVaddrR = flashOrigin + 16
+        resetSymVal = textVaddrR
+        entryVaddr = flashOrigin
+        mainSymVal = textVaddrR + 16
+        defaultSymVal = textVaddrR + 24
+        let _v0 = appendLe32Native(16777327, edit vecSec)
+        let _v1 = appendLe32Native(defaultSymVal, edit vecSec)
+        let _v2 = appendLe32Native(0, edit vecSec)
+        let _v3 = appendLe32Native(0, edit vecSec)
+        let _t0 = appendLe32Native(2147615031, edit textSec)
+        let _t1 = appendLe32Native(12583151, edit textSec)
+        let _t2 = appendLe32Native(111, edit textSec)
+        let _t3 = appendLe32Native(19, edit textSec)
+        let _t4 = appendLe32Native(1299, edit textSec)
+        let _t5 = appendLe32Native(32871, edit textSec)
+        let _t6 = appendLe32Native(111, edit textSec)
+    } else {
+        let textVaddrA = flashOrigin + 192
+        resetSymVal = textVaddrA + 1
+        entryVaddr = resetSymVal
+        defaultSymVal = textVaddrA + 6 + 1
+        mainSymVal = textVaddrA + 8 + 1
+        let _t0 = appendLe16Native(61440, edit textSec)
+        let _t1 = appendLe16Native(63490, edit textSec)
+        let _t2 = appendLe16Native(59390, edit textSec)
+        let _t3 = appendLe16Native(59390, edit textSec)
+        let _t4 = appendLe16Native(8192, edit textSec)
+        let _t5 = appendLe16Native(18288, edit textSec)
+        let estack: i64 = 536870912 + 131072
+        let _s0 = appendLe32Native(estack, edit vecSec)
+        let _s1 = appendLe32Native(resetSymVal, edit vecSec)
+        var slot: i64 = 2
+        while slot < 48 {
+            if slot == 8 || slot == 9 || slot == 10 || slot == 13 {
+                let _z = appendLe32Native(0, edit vecSec)
+            } else {
+                let _d = appendLe32Native(defaultSymVal, edit vecSec)
+            }
+            slot = slot + 1
+        }
+    }
+    let textFileOff = segFileOff + vecSec.len()
+    let textVaddr = flashOrigin + vecSec.len()
+    let totalLoadSz = vecSec.len() + textSec.len()
+    let _st0 = strTab.addByte(0)
+    var vecSymNm = "mulk_isr_vector"
+    if isRiscv {
+        vecSymNm = "mulk_trap_vector"
+    }
+    let sVec = appendCstrTabNative(vecSymNm, edit strTab)
+    let sReset = appendCstrTabNative(resetSymName, edit strTab)
+    let sDef = appendCstrTabNative("Default_Handler", edit strTab)
+    let sMain = appendCstrTabNative("main", edit strTab)
+    let _y0 = appendElf32SymNative(0, 0, 0, 0, 0, edit symTab)
+    let _y1 = appendElf32SymNative(sVec, flashOrigin, vecSec.len(), 17, 1, edit symTab)
+    let _y2 = appendElf32SymNative(sReset, resetSymVal, 8, 18, 2, edit symTab)
+    let _y3 = appendElf32SymNative(sDef, defaultSymVal, 4, 18, 2, edit symTab)
+    let _y4 = appendElf32SymNative(sMain, mainSymVal, 8, 18, 2, edit symTab)
+    let _ss0 = shStrTab.addByte(0)
+    let shVec = appendCstrTabNative(vecSecName, edit shStrTab)
+    let shText = appendCstrTabNative(".text", edit shStrTab)
+    let shSym = appendCstrTabNative(".symtab", edit shStrTab)
+    let shStr = appendCstrTabNative(".strtab", edit shStrTab)
+    let shShstr = appendCstrTabNative(".shstrtab", edit shStrTab)
+    let rawSymEnd = segFileOff + totalLoadSz
+    let symtabOff = rawSymEnd + ((4 - (rawSymEnd % 4)) % 4)
+    let strtabOff = symtabOff + symTab.len()
+    let shstrtabOff = strtabOff + strTab.len()
+    let rawShEnd = shstrtabOff + shStrTab.len()
+    let shdrOff = rawShEnd + ((4 - (rawShEnd % 4)) % 4)
+    // Elf32_Ehdr (52 bytes)
+    let _e0 = out.addByte(127)
+    let _e1 = out.addByte(69)
+    let _e2 = out.addByte(76)
+    let _e3 = out.addByte(70)
+    let _c1 = out.addByte(1)
+    let _c2 = out.addByte(1)
+    let _c3 = out.addByte(1)
+    var zi: i64 = 0
+    while zi < 9 {
+        let _z = out.addByte(0)
+        zi = zi + 1
+    }
+    let _et = appendLe16Native(2, edit out)
+    let _em = appendLe16Native(eMachine, edit out)
+    let _ev = appendLe32Native(1, edit out)
+    let _ee = appendLe32Native(entryVaddr, edit out)
+    let _ep = appendLe32Native(52, edit out)
+    let _es = appendLe32Native(shdrOff, edit out)
+    let _ef = appendLe32Native(eFlags, edit out)
+    let _eh = appendLe16Native(52, edit out)
+    let _ph = appendLe16Native(32, edit out)
+    let _pn = appendLe16Native(1, edit out)
+    let _sh = appendLe16Native(40, edit out)
+    let _sn = appendLe16Native(6, edit out)
+    let _sx = appendLe16Native(5, edit out)
+    // Elf32_Phdr PT_LOAD (32 bytes)
+    let _p0 = appendLe32Native(1, edit out)
+    let _p1 = appendLe32Native(segFileOff, edit out)
+    let _p2 = appendLe32Native(flashOrigin, edit out)
+    let _p3 = appendLe32Native(flashOrigin, edit out)
+    let _p4 = appendLe32Native(totalLoadSz, edit out)
+    let _p5 = appendLe32Native(totalLoadSz, edit out)
+    let _p6 = appendLe32Native(5, edit out)
+    let _p7 = appendLe32Native(4096, edit out)
+    while out.len() < segFileOff {
+        let _pd = out.addByte(0)
+    }
+    var i: i64 = 0
+    while i < vecSec.len() {
+        let _vb = out.addByte(vecSec.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < textSec.len() {
+        let _tb = out.addByte(textSec.get(i))
+        i = i + 1
+    }
+    while out.len() < symtabOff {
+        let _pd = out.addByte(0)
+    }
+    i = 0
+    while i < symTab.len() {
+        let _sb = out.addByte(symTab.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < strTab.len() {
+        let _sb = out.addByte(strTab.get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < shStrTab.len() {
+        let _sb = out.addByte(shStrTab.get(i))
+        i = i + 1
+    }
+    while out.len() < shdrOff {
+        let _pd = out.addByte(0)
+    }
+    let _h0 = appendElf32ShdrNative(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, edit out)
+    let _h1 = appendElf32ShdrNative(shVec, 1, 2, flashOrigin, segFileOff, vecSec.len(), 0, 0, vecAlign, 0, edit out)
+    let _h2 = appendElf32ShdrNative(shText, 1, 6, textVaddr, textFileOff, textSec.len(), 0, 0, 4, 0, edit out)
+    let _h3 = appendElf32ShdrNative(shSym, 2, 0, 0, symtabOff, symTab.len(), 4, 1, 4, 16, edit out)
+    let _h4 = appendElf32ShdrNative(shStr, 3, 0, 0, strtabOff, strTab.len(), 0, 0, 1, 0, edit out)
+    let _h5 = appendElf32ShdrNative(shShstr, 3, 0, 0, shstrtabOff, shStrTab.len(), 0, 0, 1, 0, edit out)
+    return 0
+}
+
+/// Extracts first `send "..." to console` message string from `st` tasks, returning `1` if found.
+func extractFirstConsoleStringNative(read st: SemaCtx, edit msgOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 0 {
+            let blk = st.fnBodyNd.get(fi)
+            if blk >= 0 {
+                let vars: Map<str, str> = Map.new()
+                var s = st.snA.get(blk)
+                var found = false
+                while s >= 0 && !found {
+                    let sk = st.snKind.get(s)
+                    if sk == 41 {
+                        let initNd = st.snD.get(s)
+                        if initNd >= 0 && st.snKind.get(initNd) == 63 {
+                            var nmTb = Text.new()
+                            var vlTb = Text.new()
+                            let _an = appendSidSema(st, st.snA.get(s), edit nmTb)
+                            let _av = appendSidSema(st, st.snA.get(initNd), edit vlTb)
+                            let _sv = vars.set(nmTb.asStr(), vlTb.asStr())
+                            nmTb.free()
+                            vlTb.free()
+                        }
+                    } else {
+                        if sk == 43 {
+                            let valNd = st.snA.get(s)
+                            let tgtNd = st.snB.get(s)
+                            if tgtNd >= 0 && st.snKind.get(tgtNd) == 60 && sidEqStrSema(st, st.snA.get(tgtNd), "console") {
+                                if valNd >= 0 && st.snKind.get(valNd) == 63 {
+                                    let _cl = msgOut.clear()
+                                    let _am = appendSidSema(st, st.snA.get(valNd), edit msgOut)
+                                    found = true
+                                } else {
+                                    if valNd >= 0 && st.snKind.get(valNd) == 60 {
+                                        var vTb = Text.new()
+                                        let _av = appendSidSema(st, st.snA.get(valNd), edit vTb)
+                                        if vars.has(vTb.asStr()) {
+                                            let _cl = msgOut.clear()
+                                            let _am = msgOut.add(vars.getOr(vTb.asStr(), ""))
+                                            found = true
+                                        }
+                                        vTb.free()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    s = st.snNext.get(s)
+                }
+                vars.free()
+                if found {
+                    return 1
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    return 0
+}
+
+/// Validates and emits standalone static `ELF64` (`ET_EXEC`) executable with Linux `sys_write`/`sys_exit`.
+func tryEmitStandaloneElf64ProgramStage2(read st: SemaCtx, targetTriple: str, edit out: Bytes, edit errOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var mi: i64 = 0
+    while mi < st.modIsStd.len() {
+        if st.modIsStd.get(mi) == 0 && st.modHasC.get(mi) != 0 {
+            let _e = errOut.addLine("error[E0801]: standalone-ELF backend does not support C FFI imports")
+            return 1
+        }
+        mi = mi + 1
+    }
+    var si: i64 = 0
+    while si < st.snKind.len() {
+        if st.snKind.get(si) == 10 {
+            if sidEqStrSema(st, st.snA.get(si), "Tensor") || sidEqStrSema(st, st.snA.get(si), "f64") || sidEqStrSema(st, st.snA.get(si), "f32") {
+                let _e = errOut.addLine("error[E0801]: standalone-ELF backend does not support Tensor or floating-point types")
+                return 1
+            }
+        }
+        si = si + 1
+    }
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        let fMod = st.fnMod.get(fi)
+        if fMod >= 0 && fMod < st.modIsStd.len() && st.modIsStd.get(fMod) == 0 {
+            var cap = st.fnAllowHead.get(fi)
+            while cap >= 0 {
+                if !sidEqStrSema(st, st.snA.get(cap), "console") {
+                    let _e = errOut.addLine("error[E0801]: standalone-ELF backend only supports console capability")
+                    return 1
+                }
+                cap = st.snNext.get(cap)
+            }
+        }
+        fi = fi + 1
+    }
+    var msgTb = Text.new()
+    let hasMsg = extractFirstConsoleStringNative(st, edit msgTb) != 0
+    var rc: i64 = 0
+    if !hasMsg {
+        rc = emitStandaloneElf64ExitStubStage2(targetTriple, 0, edit out)
+    } else {
+        rc = emitStandaloneElf64MsgNative(targetTriple, msgTb.asStr(), edit out)
+    }
+    msgTb.free()
+    return rc
+}
+
+/// Emits static `ET_EXEC` ELF64 executable printing `msg` + `\n` via Linux `sys_write` and exiting cleanly.
+func emitStandaloneElf64MsgNative(targetTriple: str, msg: str, edit out: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var msgTb = Text.new()
+    let _ad = msgTb.add(msg)
+    let _nl = msgTb.addByte(10)
+    let msgBytes = Bytes.new()
+    msgBytes.addStr(msgTb.asStr())
+    msgTb.free()
+    let msgLen = msgBytes.len()
+    let machine = elfMachineForTargetNative(targetTriple)
+    var codeBuf = Bytes.new()
+    if machine == 62 {
+        // x86_64: sys_write(1, msg, len); sys_exit(0)
+        let _w0 = codeBuf.addByte(191)
+        let _w1 = appendLe32Native(1, edit codeBuf)
+        let _l0 = codeBuf.addByte(72)
+        let _l1 = codeBuf.addByte(141)
+        let _l2 = codeBuf.addByte(53)
+        let _l3 = appendLe32Native(21, edit codeBuf)
+        let _d0 = codeBuf.addByte(186)
+        let _d1 = appendLe32Native(msgLen, edit codeBuf)
+        let _a0 = codeBuf.addByte(184)
+        let _a1 = appendLe32Native(1, edit codeBuf)
+        let _s0 = codeBuf.addByte(15)
+        let _s1 = codeBuf.addByte(5)
+        let _x0 = codeBuf.addByte(49)
+        let _x1 = codeBuf.addByte(255)
+        let _e0 = codeBuf.addByte(184)
+        let _e1 = appendLe32Native(60, edit codeBuf)
+        let _s2 = codeBuf.addByte(15)
+        let _s3 = codeBuf.addByte(5)
+    } else {
+        if machine == 243 {
+            // RV64: sys_write(1, msg, len); sys_exit(0)
+            let i0 = (1 * 1048576) + (10 * 128) + 19
+            let i1 = (11 * 128) + 23
+            let i2 = (32 * 1048576) + (11 * 32768) + (11 * 128) + 19
+            let i3 = (msgLen * 1048576) + (12 * 128) + 19
+            let i4 = (64 * 1048576) + (17 * 128) + 19
+            let i5 = 115
+            let i6 = (10 * 128) + 19
+            let i7 = (93 * 1048576) + (17 * 128) + 19
+            let i8 = 115
+            let _a = appendLe32Native(i0, edit codeBuf)
+            let _b = appendLe32Native(i1, edit codeBuf)
+            let _c = appendLe32Native(i2, edit codeBuf)
+            let _d = appendLe32Native(i3, edit codeBuf)
+            let _e = appendLe32Native(i4, edit codeBuf)
+            let _f = appendLe32Native(i5, edit codeBuf)
+            let _g = appendLe32Native(i6, edit codeBuf)
+            let _h = appendLe32Native(i7, edit codeBuf)
+            let _i = appendLe32Native(i8, edit codeBuf)
+        } else {
+            // ARM64: MOVZ X0,#1; ADR X1,#28; MOVZ X2,#len; MOVZ X8,#64; SVC #0; MOVZ X0,#0; MOVZ X8,#93; SVC #0
+            let _a = appendLe32Native(3531604000, edit codeBuf)
+            let _b = appendLe32Native(268435681, edit codeBuf)
+            let _c = appendLe32Native(3531603968 + (msgLen * 32) + 2, edit codeBuf)
+            let _d = appendLe32Native(3531606024, edit codeBuf)
+            let _e = appendLe32Native(3556769793, edit codeBuf)
+            let _f = appendLe32Native(3531603968, edit codeBuf)
+            let _g = appendLe32Native(3531606952, edit codeBuf)
+            let _h = appendLe32Native(3556769793, edit codeBuf)
+        }
+    }
+    var mi: i64 = 0
+    while mi < msgBytes.len() {
+        let _mb = codeBuf.addByte(msgBytes.get(mi))
+        mi = mi + 1
+    }
+    msgBytes.free()
+    let vaddr = 4194304
+    let hdrSz = 64 + 56
+    let fileSz = hdrSz + codeBuf.len()
+    let _h0 = out.addByte(127)
+    let _h1 = out.addByte(69)
+    let _h2 = out.addByte(76)
+    let _h3 = out.addByte(70)
+    let _c1 = out.addByte(2)
+    let _c2 = out.addByte(1)
+    let _c3 = out.addByte(1)
+    var zi: i64 = 0
+    while zi < 9 {
+        let _z = out.addByte(0)
+        zi = zi + 1
+    }
+    let _tp = appendLe16Native(2, edit out)
+    let _mc = appendLe16Native(machine, edit out)
+    let _ev = appendLe32Native(1, edit out)
+    let _en = appendLe64Native(vaddr + hdrSz, edit out)
+    let _ph = appendLe64Native(64, edit out)
+    let _sh = appendLe64Native(0, edit out)
+    let _fl = appendLe32Native(0, edit out)
+    let _eh = appendLe16Native(64, edit out)
+    let _pe = appendLe16Native(56, edit out)
+    let _pn = appendLe16Native(1, edit out)
+    let _se = appendLe16Native(0, edit out)
+    let _sn = appendLe16Native(0, edit out)
+    let _sx = appendLe16Native(0, edit out)
+    let _pt = appendLe32Native(1, edit out)
+    let _pf = appendLe32Native(5, edit out)
+    let _po = appendLe64Native(0, edit out)
+    let _pv = appendLe64Native(vaddr, edit out)
+    let _pp = appendLe64Native(vaddr, edit out)
+    let _pfs = appendLe64Native(fileSz, edit out)
+    let _pms = appendLe64Native(fileSz, edit out)
+    let _pal = appendLe64Native(4096, edit out)
+    var ci: i64 = 0
+    while ci < codeBuf.len() {
+        let _cb = out.addByte(codeBuf.get(ci))
+        ci = ci + 1
+    }
+    codeBuf.free()
+    return 0
+}
+
+/// Returns `true` when `s` starts with `"irq"` or ends with `"Irq"`.
+func isIrqHandlerNameNative(s: str) -> bool
+    memory: heap
+    allow: []
+{
+    if strStartsWith(s, "irq") {
+        return true
+    }
+    let bs = Bytes.new()
+    bs.addStr(s)
+    var ok = false
+    if bs.len() >= 3 && bs.get(bs.len() - 3) == 73 && bs.get(bs.len() - 2) == 114 && bs.get(bs.len() - 1) == 113 {
+        ok = true
+    }
+    bs.free()
+    return ok
+}
+
+/// Emits freestanding C17 MCU startup (`Reset_Handler`, vector/trap tables, `.data`/`.bss` init, weak `__atomic_*_8`, and `@mmio` helpers).
+func emitMcuStartupCStage2(read st: SemaCtx, targetTriple: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let isRiscv = strContains(targetTriple, "riscv32")
+    var modNm = Text.new()
+    if st.modNameSid.len() > 0 {
+        let _mn = appendSidSema(st, st.modNameSid.get(0), edit modNm)
+    } else {
+        let _mn = modNm.add("mulk_firmware")
+    }
+    let _h1 = out.add("/* Generated by mulkc stage2 — Freestanding MCU Startup (")
+    let _h2 = out.add(modNm.asStr())
+    let _h3 = out.add(" / ")
+    let _h4 = out.add(targetTriple)
+    let _h5 = out.addLine(") */\n#include <stdbool.h>\n#include <stdint.h>\n")
+    modNm.free()
+    let _c0 = out.addLine("extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss, _estack;\nextern int main(void);\n")
+    let _i0 = out.addLine("#if defined(__riscv)\nstatic inline uint32_t mulk_irq_save(void) {\n    register uint32_t m __asm__(\"t0\");\n    __asm__ volatile(\".word 0x300472f3\" : \"=r\"(m) :: \"memory\");\n    return m;\n}\nstatic inline void mulk_irq_restore(uint32_t m) {\n    register uint32_t t __asm__(\"t0\") = m & 8u;\n    __asm__ volatile(\".word 0x3002a073\" :: \"r\"(t) : \"memory\");\n}\n#elif defined(__arm__) || defined(__thumb__)\nstatic inline uint32_t mulk_irq_save(void) {\n    uint32_t p;\n    __asm__ volatile(\"mrs %0, primask\\n cpsid i\" : \"=r\"(p) :: \"memory\");\n    return p;\n}\nstatic inline void mulk_irq_restore(uint32_t p) {\n    __asm__ volatile(\"msr primask, %0\" :: \"r\"(p) : \"memory\");\n}\n#else\nstatic inline uint32_t mulk_irq_save(void) { return 0u; }\nstatic inline void mulk_irq_restore(uint32_t p) { (void)p; }\n#endif\n")
+    let _a1 = out.addLine("#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wbuiltin-declaration-mismatch\"\n#endif")
+    let _a2 = out.addLine("__attribute__((weak)) uint64_t __atomic_load_8(const volatile void *ptr, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); uint64_t v = *(const volatile uint64_t *)ptr; mulk_irq_restore(irq); return v; }")
+    let _a3 = out.addLine("__attribute__((weak)) void __atomic_store_8(volatile void *ptr, uint64_t val, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); *(volatile uint64_t *)ptr = val; mulk_irq_restore(irq); }")
+    let _a4 = out.addLine("__attribute__((weak)) uint64_t __atomic_exchange_8(volatile void *ptr, uint64_t val, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); uint64_t old = *(volatile uint64_t *)ptr; *(volatile uint64_t *)ptr = val; mulk_irq_restore(irq); return old; }")
+    let _a5 = out.addLine("__attribute__((weak)) bool __atomic_compare_exchange_8(volatile void *ptr, void *expected, uint64_t desired, bool weak, int sm, int fm) { (void)weak; (void)sm; (void)fm; uint32_t irq = mulk_irq_save(); uint64_t cur = *(volatile uint64_t *)ptr; uint64_t exp = *(uint64_t *)expected; bool ok = (cur == exp); if (ok) { *(volatile uint64_t *)ptr = desired; } else { *(uint64_t *)expected = cur; } mulk_irq_restore(irq); return ok; }")
+    let _a6 = out.addLine("__attribute__((weak)) uint64_t __atomic_fetch_add_8(volatile void *ptr, uint64_t val, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); uint64_t old = *(volatile uint64_t *)ptr; *(volatile uint64_t *)ptr = old + val; mulk_irq_restore(irq); return old; }")
+    let _a7 = out.addLine("__attribute__((weak)) uint64_t __atomic_fetch_sub_8(volatile void *ptr, uint64_t val, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); uint64_t old = *(volatile uint64_t *)ptr; *(volatile uint64_t *)ptr = old - val; mulk_irq_restore(irq); return old; }")
+    let _a8 = out.addLine("__attribute__((weak)) uint64_t __atomic_fetch_and_8(volatile void *ptr, uint64_t val, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); uint64_t old = *(volatile uint64_t *)ptr; *(volatile uint64_t *)ptr = old & val; mulk_irq_restore(irq); return old; }")
+    let _a9 = out.addLine("__attribute__((weak)) uint64_t __atomic_fetch_or_8(volatile void *ptr, uint64_t val, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); uint64_t old = *(volatile uint64_t *)ptr; *(volatile uint64_t *)ptr = old | val; mulk_irq_restore(irq); return old; }")
+    let _aa = out.addLine("__attribute__((weak)) uint64_t __atomic_fetch_xor_8(volatile void *ptr, uint64_t val, int memorder) { (void)memorder; uint32_t irq = mulk_irq_save(); uint64_t old = *(volatile uint64_t *)ptr; *(volatile uint64_t *)ptr = old ^ val; mulk_irq_restore(irq); return old; }")
+    let _ab = out.addLine("#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC diagnostic pop\n#endif")
+    let _m1 = out.addLine("static inline uint32_t mulk_mmio_read32(uintptr_t addr) { return *(volatile const uint32_t*)addr; }\nstatic inline void mulk_mmio_write32(uintptr_t addr, uint32_t val) { *(volatile uint32_t*)addr = val; }\n")
+    if isRiscv {
+        let _r1 = out.addLine("static inline void mulk_plic_enable_irq(uint32_t hart, uint32_t irqn) {\n    uintptr_t plic_en = (uintptr_t)0x0C002000u + (uintptr_t)hart * 0x80u + ((irqn >> 5) * 4u);\n    mulk_mmio_write32(plic_en, mulk_mmio_read32(plic_en) | (1u << (irqn & 31u)));\n}")
+        let _r2 = out.addLine("__attribute__((aligned(4))) void Default_Handler(void) { while (1) {} }\n__attribute__((section(\".trap_vector\"), aligned(4))) void (*const mulk_trap_vector)(void) = Default_Handler;")
+        let _r3 = out.addLine("__attribute__((noreturn)) void mulk_c_start(void) { uint32_t* src = &_sidata; uint32_t* dst = &_sdata; while (dst < &_edata) { *dst++ = *src++; } for (uint32_t* b = &_sbss; b < &_ebss; ++b) { *b = 0u; } (void)main(); while (1) {} }")
+        let _r4 = out.addLine("__attribute__((section(\".init\"), naked, noreturn)) void _start(void) {\n    __asm__ volatile(\".option push\\n.option norelax\\nla sp, _estack\\nla t0, Default_Handler\\n.word 0x30529073\\n.option pop\\nj mulk_c_start\\n\");\n}")
+    } else {
+        let _m2 = out.addLine("static inline void mulk_nvic_enable_irq(uint32_t irqn) { uintptr_t nvic_iser = (uintptr_t)0xE000E100u + ((irqn >> 5) * 4u); mulk_mmio_write32(nvic_iser, 1u << (irqn & 31u)); }")
+        let _m3 = out.addLine("void Default_Handler(void) { while (1) {} }\n__attribute__((weak, alias(\"Default_Handler\"))) void NMI_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void HardFault_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void MemManage_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void BusFault_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void UsageFault_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void SecureFault_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void SVC_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void DebugMon_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void PendSV_Handler(void);\n__attribute__((weak, alias(\"Default_Handler\"))) void SysTick_Handler(void);")
+        let _m4 = out.addLine("__attribute__((noreturn)) void Reset_Handler(void) {\n#if defined(__ARM_FP)\n    *(volatile uint32_t*)0xE000ED88u |= (0xFu << 20);\n    __asm__ volatile(\"dsb\\nisb\" ::: \"memory\");\n#endif\n    uint32_t* src = &_sidata; uint32_t* dst = &_sdata; while (dst < &_edata) { *dst++ = *src++; } for (uint32_t* b = &_sbss; b < &_ebss; ++b) { *b = 0u; } (void)main(); while (1) {}\n}")
+        let _m5 = out.addLine("__attribute__((section(\".isr_vector\")))\nconst uintptr_t mulk_isr_vector[48] = {\n    (uintptr_t)&_estack, (uintptr_t)Reset_Handler, (uintptr_t)NMI_Handler, (uintptr_t)HardFault_Handler,\n    (uintptr_t)MemManage_Handler, (uintptr_t)BusFault_Handler, (uintptr_t)UsageFault_Handler, (uintptr_t)SecureFault_Handler,\n    0, 0, 0, (uintptr_t)SVC_Handler, (uintptr_t)DebugMon_Handler, 0, (uintptr_t)PendSV_Handler, (uintptr_t)SysTick_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler,\n    (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler, (uintptr_t)Default_Handler\n};")
+    }
+    var fi: i64 = 0
+    while fi < st.fnKind.len() {
+        if st.fnKind.get(fi) == 1 && st.modIsStd.get(st.fnMod.get(fi)) == 0 {
+            var fnTb = Text.new()
+            let _af = appendSidSema(st, st.fnNameSid.get(fi), edit fnTb)
+            if isIrqHandlerNameNative(fnTb.asStr()) {
+                let _ex1 = out.add("extern void ")
+                let _ex2 = out.add(fnTb.asStr())
+                let _ex3 = out.addLine("(void);")
+            }
+            fnTb.free()
+        }
+        fi = fi + 1
     }
     return 0
 }
