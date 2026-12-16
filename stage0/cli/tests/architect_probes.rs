@@ -9648,8 +9648,10 @@ task main
         String::from_utf8_lossy(&s2_check.stderr)
     );
 
+    let s2_cache = tmp.0.join("s2_cache");
     let s2_run = Command::new(mulk_bin())
         .current_dir(&root)
+        .env("MULK_STAGE2_CACHE", &s2_cache)
         .args(["--compiler=stage2", "run", src_path.to_str().unwrap()])
         .output()
         .unwrap();
@@ -9665,7 +9667,7 @@ task main
         "Stage-2 run output mismatch:\n{s2_run_out}"
     );
 
-    let s2_bin = root.join(".mulk-cache/stage2/mulkc_stage2");
+    let s2_bin = s2_cache.join("mulkc_stage2");
     assert!(s2_bin.is_file(), "expected cached stage2 compiler at {}", s2_bin.display());
     let s2_ssa_out = tmp.0.join("pr89_stage2.mulkir.ssa");
     let s2_ssa = Command::new(&s2_bin)
@@ -10017,7 +10019,12 @@ fn pr91_stage2_serve_flash_monitor_and_selfhost_parity() {
         ])
         .output()
         .unwrap();
-    assert!(srv.status.success(), "stage2 serve probe failed: {}", String::from_utf8_lossy(&srv.stdout));
+    assert!(
+        srv.status.success(),
+        "stage2 serve probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&srv.stdout),
+        String::from_utf8_lossy(&srv.stderr)
+    );
     let srv_out = String::from_utf8_lossy(&srv.stdout).to_string();
     assert!(
         srv_out.contains("\"command\":\"serve\"")

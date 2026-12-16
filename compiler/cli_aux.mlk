@@ -341,7 +341,7 @@ func compileEntryBinaryAux(entryPath: str, binPath: str, releaseMode: bool) -> i
     let _5 = cmd.add(entryPath)
     let _6 = cmd.add("\" -o \"")
     let _7 = cmd.add(binPath)
-    let _8 = cmd.add("\" >/dev/null 2>&1")
+    let _8 = cmd.add("\" >/dev/null")
     let rc = osExecStatus(cmd.asStr())
     cmd.free()
     return rc

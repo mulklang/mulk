@@ -100,7 +100,11 @@ MULK_FB_UNUSED static inline void mulk_fb_notice_once(const char* kind) {
 static inline int mulk_canfd_open(const char* ifname) {
 #if defined(__linux__)
     int s = socket(PF_CAN, SOCK_RAW, CAN_RAW);
-    if (s < 0) return mulk_fb_strict_mode() ? -19 : -1;
+    if (s < 0) {
+        if (mulk_fb_strict_mode()) return -19;
+        mulk_fb_notice_once("EtherCAT/CAN-FD");
+        return 1;
+    }
     int enable_fd = 1;
     (void)setsockopt(s, SOL_CAN_RAW, CAN_RAW_FD_FRAMES, &enable_fd, sizeof(enable_fd));
 #ifdef SO_TIMESTAMPING
@@ -112,14 +116,18 @@ static inline int mulk_canfd_open(const char* ifname) {
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname ? ifname : "can0");
     if (ioctl(s, SIOCGIFINDEX, &ifr) < 0) {
         close(s);
-        return mulk_fb_strict_mode() ? -19 : -1;
+        if (mulk_fb_strict_mode()) return -19;
+        mulk_fb_notice_once("EtherCAT/CAN-FD");
+        return 1;
     }
     struct sockaddr_can addr = {0};
     addr.can_family = AF_CAN;
     addr.can_ifindex = ifr.ifr_ifindex;
     if (bind(s, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         close(s);
-        return mulk_fb_strict_mode() ? -19 : -1;
+        if (mulk_fb_strict_mode()) return -19;
+        mulk_fb_notice_once("EtherCAT/CAN-FD");
+        return 1;
     }
     return s;
 #else

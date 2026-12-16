@@ -1372,6 +1372,9 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
     }
     var cPath = Text.new()
     always {
+        if !emitC && cPath.len() > 0 {
+            let _rmc = deleteFile(cPath.asStr())
+        }
         cPath.free()
     }
     if emitC {
@@ -1385,7 +1388,9 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
         let _cs0 = extractFileStemCli(entry.asStr(), edit cStem)
         let _c1 = cPath.add(".mulk-cache/")
         let _c2 = cPath.add(cStem.asStr())
-        let _c3 = cPath.add(".c")
+        let _c3 = cPath.add("_")
+        let _c4 = cPath.addInt(osPid())
+        let _c5 = cPath.add(".c")
         cStem.free()
     }
     let errs = runFullSemaPassesOnCtxCli(entry.asStr(), edit st)
@@ -3310,7 +3315,8 @@ func cliCmdServe() -> i64
     var binPath = Text.new()
     let _b1 = binPath.add(".mulk-cache/")
     let _b2 = binPath.add(stem.asStr())
-    let _b3 = binPath.add("_s2_srv")
+    let _b3 = binPath.add("_s2_srv_")
+    let _b4 = binPath.addInt(osPid())
     stem.free()
     let bRc = cliCmdBuild(filePath.asStr(), binPath.asStr(), false, false, false, false, false, false, "", "", "", "", true)
     var execOk = false
@@ -3351,6 +3357,7 @@ func cliCmdServe() -> i64
         execOk = osExecStatus(cmd.asStr()) == 0
         cmd.free()
         if probe {
+            let _rmb = deleteFile(binPath.asStr())
             var msg = Text.new()
             if diagJson {
                 let _j1 = msg.add("{\"tool\":\"mulk\",\"command\":\"serve\",\"ok\":")
