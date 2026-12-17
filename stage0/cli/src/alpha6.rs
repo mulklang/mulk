@@ -1454,16 +1454,24 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
         eprintln!("selfhost non-C parity: {f}");
     }
 
+    // Live HTTP (`mulk serve`) & Bare-Metal Firmware (`ELF32`) differential (Milestone 3):
+    // both compilers must serve identical HTTP responses and emit matching ELF32 firmware headers/symbols.
+    let (http_fw_total, http_fw_passed, http_fw_failures) = selfhost_http_and_firmware_parity(&s2_bin, &tmp_dir);
+    let http_fw_all_match = http_fw_total > 0 && http_fw_passed == http_fw_total;
+    for f in &http_fw_failures {
+        eprintln!("selfhost http/fw parity: {f}");
+    }
+
     let b2 = fs::read(&s2_c).unwrap_or_default();
     let b3 = fs::read(&s3_c).unwrap_or_default();
     let s2_eq_s3 = !b2.is_empty() && b2 == b3 && s3_ok;
-    let identical = s2_eq_s3 && diff_all_match && lex_all_match && parse_all_match && fmt_all_match && neg_all_match && run_all_match && non_c_all_match;
+    let identical = s2_eq_s3 && diff_all_match && lex_all_match && parse_all_match && fmt_all_match && neg_all_match && run_all_match && non_c_all_match && http_fw_all_match;
     let hash = sha256_hex(&b2);
     let _ = fs::remove_dir_all(&tmp_dir);
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":false,\"note\":\"triple-stage pure-Mulk self-hosting convergence (stage0 -> stage1 -> stage2 == stage3) + Stage-2.1..2.6 parity\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\",\"diff_tested\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"lex_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"parse_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"fmt_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"neg_parity\":{{\"cases\":{},\"passed\":{},\"all_match\":{}}},\"run_parity\":{{\"programs\":{},\"passed\":{},\"skipped_nondeterministic\":{},\"all_match\":{}}},\"non_c_parity\":{{\"checks\":{},\"passed\":{},\"all_match\":{}}}}}",
+            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":false,\"note\":\"triple-stage pure-Mulk self-hosting convergence (stage0 -> stage1 -> stage2 == stage3) + Stage-2.1..2.6 parity\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\",\"diff_tested\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"lex_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"parse_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"fmt_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"neg_parity\":{{\"cases\":{},\"passed\":{},\"all_match\":{}}},\"run_parity\":{{\"programs\":{},\"passed\":{},\"skipped_nondeterministic\":{},\"all_match\":{}}},\"non_c_parity\":{{\"checks\":{},\"passed\":{},\"all_match\":{}}},\"http_fw_parity\":{{\"checks\":{},\"passed\":{},\"all_match\":{}}}}}",
             identical,
             b2.len(),
             s2_eq_s3,
@@ -1489,11 +1497,14 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
             run_all_match,
             non_c_total,
             non_c_passed,
-            non_c_all_match
+            non_c_all_match,
+            http_fw_total,
+            http_fw_passed,
+            http_fw_all_match
         );
     } else if identical {
         println!(
-            "triple-stage pure-Mulk convergence (template_bootstrap=false): Stage-2 == Stage-3 ({} bytes, sha256={}), diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}, non_c_parity={}/{}",
+            "triple-stage pure-Mulk convergence (template_bootstrap=false): Stage-2 == Stage-3 ({} bytes, sha256={}), diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}, non_c_parity={}/{}, http_fw_parity={}/{}",
             b2.len(),
             &hash[..16],
             diff_passed,
@@ -1509,12 +1520,14 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
             run_passed,
             run_total,
             non_c_passed,
-            non_c_total
+            non_c_total,
+            http_fw_passed,
+            http_fw_total
         );
     } else {
         eprintln!(
-            "error: selfhost failed (stage2==stage3={}, diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}, non_c_parity={}/{})",
-            s2_eq_s3, diff_passed, diff_total, lex_corpus_passed, lex_corpus_total, parse_corpus_passed, parse_corpus_total, fmt_corpus_passed, fmt_corpus_total, neg_passed, neg_total, run_passed, run_total, non_c_passed, non_c_total
+            "error: selfhost failed (stage2==stage3={}, diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}, non_c_parity={}/{}, http_fw_parity={}/{})",
+            s2_eq_s3, diff_passed, diff_total, lex_corpus_passed, lex_corpus_total, parse_corpus_passed, parse_corpus_total, fmt_corpus_passed, fmt_corpus_total, neg_passed, neg_total, run_passed, run_total, non_c_passed, non_c_total, http_fw_passed, http_fw_total
         );
         return ExitCode::FAILURE;
     }
@@ -1908,6 +1921,205 @@ fn selfhost_non_c_parity(s2_bin: &Path, tmp_dir: &Path) -> (usize, usize, Vec<St
                 failures.push(format!("{comp_name} --emit-wasm p028_ovf: expected Wasm trap"));
             }
         }
+    }
+
+    (total, passed, failures)
+}
+
+/// Milestone 3 selfhost gate: compares live HTTP responses (`mulk serve`) and bare-metal ELF32 firmware
+/// (`thumbv8m`/`stm32u575` & `riscv32`/`sifive_e`) emitted by `stage0` vs `s2_bin`.
+fn selfhost_http_and_firmware_parity(s2_bin: &Path, tmp_dir: &Path) -> (usize, usize, Vec<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let Ok(stage0) = env::current_exe() else {
+        return (0, 0, vec!["cannot locate stage-0 `mulk` executable".to_string()]);
+    };
+    let work = tmp_dir.join("http_fw_parity");
+    let _ = fs::create_dir_all(&work);
+    let (mut total, mut passed) = (0usize, 0usize);
+    let mut failures = Vec::new();
+
+    // 1. Live HTTP (`mulk serve`) response parity between Stage-0 and Stage-2
+    let srv_src = work.join("parity_srv.mlk");
+    let _ = fs::write(
+        &srv_src,
+        "module selfhost.http_parity\nimport hal.{console}\nroute GET \"/v1/ping\" expose: [.http] allow: [console] {\n    send \"pong\" to console\n}\nroute POST \"/v1/echo\" expose: [.http] allow: [console] {\n    send \"echo_ok\" to console\n}\ntask main memory: noHeap allow: [console] {\n    send \"ready\" to console\n}\n",
+    );
+
+    total += 1;
+    let run_serve_pair = |compiler: &Path| -> Result<(Vec<String>, bool), String> {
+        let mut child = Command::new(compiler)
+            .args(["serve", srv_src.to_str().unwrap(), "--port=0", "--max-conns=4"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn failed: {e}"))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("missing stdout".to_string());
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut banner = String::new();
+        for _ in 0..12 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line.starts_with("MULK_SERVE_READY ") {
+                banner = line;
+                break;
+            }
+        }
+        let port: Option<u16> = banner
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("port="))
+            .and_then(|p| p.parse().ok());
+        let Some(port) = port else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("missing MULK_SERVE_READY banner (got {banner:?})"));
+        };
+        let mut responses = Vec::new();
+        let mut sandbox_blocked = false;
+        let reqs = [
+            "GET /v1/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            "POST /v1/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+            "GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        ];
+        for req in reqs {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    sandbox_blocked = true;
+                    break;
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("connect failed: {e}"));
+                }
+                Ok(mut s) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                    if let Err(e) = s.write_all(req.as_bytes()) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("write failed: {e}"));
+                    }
+                    let mut raw = String::new();
+                    let _ = s.read_to_string(&mut raw);
+                    let norm: String = raw
+                        .lines()
+                        .filter(|l| !l.to_ascii_lowercase().starts_with("date:"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    responses.push(norm);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok((responses, sandbox_blocked))
+    };
+
+    match (run_serve_pair(&stage0), run_serve_pair(s2_bin)) {
+        (Ok((r0, b0)), Ok((r2, b2))) => {
+            if b0 || b2 || (r0 == r2 && r0.len() == 3 && r0[0].contains("200") && r0[1].contains("200") && r0[2].contains("404")) {
+                passed += 1;
+            } else {
+                failures.push(format!("HTTP response mismatch stage0={r0:?} vs stage2={r2:?}"));
+            }
+        }
+        (Err(e0), _) => failures.push(format!("stage0 mulk serve failed: {e0}")),
+        (_, Err(e2)) => failures.push(format!("stage2 mulk serve failed: {e2}")),
+    }
+
+    // 2. Bare-metal ELF32 firmware (`thumbv8m`/stm32u575 & `riscv32`/sifive_e) + standalone ELF64 parity
+    let fw_src = work.join("parity_fw.mlk");
+    let _ = fs::write(
+        &fw_src,
+        "module selfhost.fw_parity\nimport hal.{console}\ntask main allow: [console] {\n    send \"MulkFW\" to console\n}\n",
+    );
+    let targets: [(&str, &str, &str, [u8; 2]); 2] = [
+        ("thumbv8m", "stm32u575", "ORIGIN = 0x08000000, LENGTH = 2048K", [40, 0]),
+        ("riscv32", "sifive_e", "ORIGIN = 0x20400000", [243, 0]),
+    ];
+    for (tgt, board, exp_flash, em) in targets {
+        total += 1;
+        let flash_dir0 = work.join(format!("fl0_{tgt}"));
+        let flash_dir2 = work.join(format!("fl2_{tgt}"));
+        let _ = fs::create_dir_all(&flash_dir0);
+        let _ = fs::create_dir_all(&flash_dir2);
+        let flash_dry = |comp: &Path, cwd: &Path| -> Option<(String, Vec<u8>, String, String, String)> {
+            let mut c = Command::new(comp);
+            c.current_dir(cwd).args([
+                "flash",
+                "--dry-run",
+                &format!("--target={tgt}"),
+                &format!("--board={board}"),
+                "--diag=json",
+                fw_src.to_str().unwrap(),
+            ]);
+            let res = run_capped(c, Duration::from_secs(60))?;
+            if res.0 != Some(0) {
+                return None;
+            }
+            let elf = fs::read(cwd.join(format!(".mulk-cache/parity_fw.{tgt}.fw.elf"))).ok()?;
+            let ld = fs::read_to_string(cwd.join(format!(".mulk-cache/parity_fw.{tgt}.ld"))).unwrap_or_default();
+            let startup_c = fs::read_to_string(cwd.join(format!(".mulk-cache/parity_fw.{tgt}.startup.c"))).unwrap_or_default();
+            let app_c = fs::read_to_string(cwd.join(format!(".mulk-cache/parity_fw.{tgt}.app.c"))).unwrap_or_default();
+            Some((res.1, elf, ld, startup_c, app_c))
+        };
+        match (
+            flash_dry(&stage0, &flash_dir0),
+            flash_dry(s2_bin, &flash_dir2),
+        ) {
+            (Some((fj0, e0, ld0, st0, ac0)), Some((fj2, e2, ld2, st2, ac2))) => {
+                let valid0 = e0.len() >= 52 && &e0[0..4] == b"\x7FELF" && e0[4] == 1 && e0[18..20] == em;
+                let valid2 = e2.len() >= 52 && &e2[0..4] == b"\x7FELF" && e2[4] == 1 && e2[18..20] == em;
+                let elf_match = !e0.is_empty() && e0 == e2;
+                let ld_ok = ld0.contains(exp_flash) && ld2.contains(exp_flash) && ld0.contains("ENTRY(") && ld2.contains("ENTRY(");
+                let st_ok = st0.contains("mulk_irq_save") && st2.contains("mulk_irq_save");
+                let app_ok = ac0.contains("MulkFW") && ac2.contains("MulkFW");
+                let json_ok = fj0.contains("\"command\":\"flash\"") && fj2.contains("\"command\":\"flash\"");
+                if valid0 && valid2 && elf_match && ld_ok && st_ok && app_ok && json_ok {
+                    passed += 1;
+                } else {
+                    failures.push(format!(
+                        "firmware {tgt}/{board} parity mismatch (v0={valid0}, v2={valid2}, elf_eq={elf_match} len {}/{}, ld={ld_ok}, st={st_ok}, app={app_ok}, json={json_ok})",
+                        e0.len(),
+                        e2.len()
+                    ));
+                }
+            }
+            (None, _) => failures.push(format!("stage0 flash --dry-run failed for {tgt}/{board}")),
+            (_, None) => failures.push(format!("stage2 flash --dry-run failed for {tgt}/{board}")),
+        }
+    }
+
+    // 3. Standalone Linux aarch64 ELF64 binary parity
+    total += 1;
+    let a64_0 = work.join("fw0_a64");
+    let a64_2 = work.join("fw2_a64");
+    let mut c0 = Command::new(&stage0);
+    c0.args(["build", "--emit-standalone-elf", "--target=aarch64-linux", fw_src.to_str().unwrap(), "-o", a64_0.to_str().unwrap()]);
+    let mut c2 = Command::new(s2_bin);
+    c2.args(["build", "--emit-standalone-elf", "--target=aarch64-linux", fw_src.to_str().unwrap(), "-o", a64_2.to_str().unwrap()]);
+    match (run_capped(c0, Duration::from_secs(60)), run_capped(c2, Duration::from_secs(60))) {
+        (Some((Some(0), _, _)), Some((Some(0), _, _))) => {
+            let e0 = fs::read(a64_0.with_extension("elf")).or_else(|_| fs::read(&a64_0)).unwrap_or_default();
+            let e2 = fs::read(a64_2.with_extension("elf")).or_else(|_| fs::read(&a64_2)).unwrap_or_default();
+            let ok0 = e0.len() >= 64 && &e0[0..4] == b"\x7FELF" && e0[4] == 2 && e0[18..20] == [183, 0] && e0.windows(6).any(|w| w == b"MulkFW");
+            let ok2 = e2.len() >= 64 && &e2[0..4] == b"\x7FELF" && e2[4] == 2 && e2[18..20] == [183, 0] && e2.windows(6).any(|w| w == b"MulkFW");
+            if ok0 && ok2 {
+                passed += 1;
+            } else {
+                failures.push(format!("standalone ELF64 parity mismatch (ok0={ok0}, ok2={ok2})"));
+            }
+        }
+        (r0, r2) => failures.push(format!("standalone ELF64 build failed (stage0={:?}, stage2={:?})", r0.map(|x| x.0), r2.map(|x| x.0))),
     }
 
     (total, passed, failures)

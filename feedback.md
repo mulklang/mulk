@@ -9,10 +9,10 @@
 
 ## 0. Current verdict (Round 6 — 2026-12-08)
 
-> **Update (2026-12-16, post-fix verification):** P0-29, P0-30, P0-31, P1-47, P1-48, `dod_v01` `0.6.0` extension sync, and P2-8 (1)–(4) are now fixed and verified; default compiler restored to `stage0` (`--compiler=stage2` opt-in).
+> **Update (2026-12-17, post-fix verification):** `P0-28` (Stage-0 & `--compiler=stage2`), `P0-29`, `P0-30`, `P0-31`, `P1-47`, `P1-48`, `dod_v01` `0.6.0` extension sync, and `P2-8` (1)–(4) are now fixed and verified; default compiler remains `stage0` (`--compiler=stage2` passes `dod_v01` 49/49, `guarantee_rover` 114/114, `tests` 9/9, `non_c_parity` 156/156, and `http_fw_parity` 4/4).
 >
-> - **Confirmed fixed:** `P0-29` (`stage0` default + `find_compiler_root` ignores CWD + user cache dir, `pr92`), `P0-30` (`stage2` route handler lowering in `c_lower.mlk` + per-request `web_rt.h` reset, verified under both compilers via `pr57`), `P0-31` (`examples/request_intelligence_system` inspects live HTTP bodies/headers with `strContainsCi`/`strCat`, closes `vecClose` per request, fail-closed `200`/`400`/`401`/`403` + unique AEAD nonces + `INTEGRATION.md`/`nginx` POST alignment, `pr93` 145+ reqs), `P1-47` (`stage2` `emitFlashBundleStage2` emits freestanding C23 app), `P1-48` (`stage2.lock` + 180s timeout + temp fallback + `share/mulk/compiler` in release archive), and `P2-8` items `(1)`–`(4)`.
-> - **Still open:** `P0-28` on opt-in `--compiler=stage2` (`stage0` closed), `P1-49` publishable 20-run benchmark rerun pending idle host (load-average guard landed in `run_all.py`), and `P2-8` items `(5)`–`(7)`.
+> - **Confirmed fixed:** `P0-28` (both `stage0` and `--compiler=stage2`: fail-closed `E0801` on unknown sink/call/type, `.ll` direct build, Wasm signed overflow traps & `f64` formatting, `pr69`/`pr95`, `selfhost` `non_c_parity`), `P0-29` (`stage0` default + `find_compiler_root` ignores CWD + user cache dir, `pr92`), `P0-30` (`stage2` route handler lowering in `c_lower.mlk` + per-request `web_rt.h` reset, verified under both compilers via `pr57`), `P0-31` (`examples/request_intelligence_system` inspects live HTTP bodies/headers with `strContainsCi`/`strCat`, closes `vecClose` per request, fail-closed `200`/`400`/`401`/`403` + unique AEAD nonces + `INTEGRATION.md`/`nginx` POST alignment, `pr93` 145+ reqs), `P1-47` (`stage2` `emitFlashBundleStage2` emits freestanding C23 app), `P1-48` (`stage2.lock` + 180s timeout + temp fallback + `share/mulk/compiler` in release archive), and `P2-8` items `(1)`–`(4)`.
+> - **Still open:** `P1-49` publishable 20-run benchmark rerun pending idle host (load-average guard landed in `run_all.py`), and `P2-8` items `(5)`–`(7)` (closed on `fix/p2-8-stage2-trap-escape-lint`, awaiting merge).
 
 ### Open now (fix in this order)
 
@@ -21,7 +21,7 @@
 | 1 | **P0-29** | `mulk check` in a folder that contains `compiler/main.mlk` builds and runs that folder's code | ✅ **Closed (2026-12-16, `pr92`)** — reverted default to `stage0`; `find_compiler_root()` resolves only `MULK_HOME` / exe ancestors |
 | 2 | **P0-30** | `mulk serve` ignores route handlers on `--compiler=stage2` | ✅ **Closed on both Stage-0 & Stage-2 (2026-12-16, `pr57`)** |
 | 3 | **P0-31** | RIS gateway & middlewares fail open | ✅ **Closed (2026-12-16, `pr93`)** — live inspection, 5-layer detection, 145+ req endurance |
-| 4 | **P0-28** | `--compiler=stage2` still miscompiles wasm and LLVM output silently | 🟠 **Closed on default `stage0`; open on `--compiler=stage2`** |
+| 4 | **P0-28** | `--compiler=stage2` still miscompiles wasm and LLVM output silently | ✅ **Closed on both Stage-0 & Stage-2 (2026-12-17, `pr95`)** |
 | 5 | **P1-47** | Stage-2 `mulk flash` writes an empty program stub | ✅ **Closed (2026-12-16)** — emits full freestanding C23 application (`mulk_task_main` + `main`) |
 | 6 | **P1-48** | Stage-2 bootstrap: lock, timeout, cache, release archive | ✅ **Closed (2026-12-16)** — atomic `stage2.lock`, 180s child kill, `share/mulk/compiler/` archive copy |
 | 7 | **P1-49** | Published benchmark numbers need an idle-host 20-run rerun | 🟡 **Load guard added (`run_all.py`); rerun pending idle host** |

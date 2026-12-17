@@ -1464,6 +1464,19 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
         let _ep = mulk_io_eprintln("error[E0900]: Stage-2.6 C23 emission failed")
         return 1
     }
+    if !emitC {
+        var cStemKeep = Text.new()
+        let _sk = extractFileStemCli(entry.asStr(), edit cStemKeep)
+        var stableC = Text.new()
+        let _sc1 = stableC.add(".mulk-cache/")
+        let _sc2 = stableC.add(cStemKeep.asStr())
+        let _sc3 = stableC.add(".c")
+        var rawKeep = readSourceUnbounded(cPath.asStr())
+        let _wk = writeFileStr(stableC.asStr(), rawKeep.asStr())
+        rawKeep.free()
+        cStemKeep.free()
+        stableC.free()
+    }
     if emitC && !emitNativeObj {
         if diagJson {
             send "{\"tool\":\"mulk\",\"command\":\"build\",\"ok\":true,\"emit\":\"c23\"}" to console
