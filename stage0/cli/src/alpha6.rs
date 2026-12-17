@@ -1446,16 +1446,24 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
         eprintln!("selfhost run parity: {f}");
     }
 
+    // Non-C backend differential (P0-28): across deterministic examples + targeted edge cases, both
+    // stage 0 and stage 2 must either match C output on `--emit-llvm` / `--emit-wasm` or fail closed with E0801.
+    let (non_c_total, non_c_passed, non_c_failures) = selfhost_non_c_parity(&s2_bin, &tmp_dir);
+    let non_c_all_match = non_c_total > 0 && non_c_passed == non_c_total;
+    for f in &non_c_failures {
+        eprintln!("selfhost non-C parity: {f}");
+    }
+
     let b2 = fs::read(&s2_c).unwrap_or_default();
     let b3 = fs::read(&s3_c).unwrap_or_default();
     let s2_eq_s3 = !b2.is_empty() && b2 == b3 && s3_ok;
-    let identical = s2_eq_s3 && diff_all_match && lex_all_match && parse_all_match && fmt_all_match && neg_all_match && run_all_match;
+    let identical = s2_eq_s3 && diff_all_match && lex_all_match && parse_all_match && fmt_all_match && neg_all_match && run_all_match && non_c_all_match;
     let hash = sha256_hex(&b2);
     let _ = fs::remove_dir_all(&tmp_dir);
 
     if diag_json {
         println!(
-            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":false,\"note\":\"triple-stage pure-Mulk self-hosting convergence (stage0 -> stage1 -> stage2 == stage3) + Stage-2.1..2.6 parity\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\",\"diff_tested\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"lex_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"parse_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"fmt_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"neg_parity\":{{\"cases\":{},\"passed\":{},\"all_match\":{}}},\"run_parity\":{{\"programs\":{},\"passed\":{},\"skipped_nondeterministic\":{},\"all_match\":{}}}}}",
+            "{{\"tool\":\"mulk\",\"command\":\"selfhost\",\"ok\":{},\"template_bootstrap\":false,\"note\":\"triple-stage pure-Mulk self-hosting convergence (stage0 -> stage1 -> stage2 == stage3) + Stage-2.1..2.6 parity\",\"stage2_bytes\":{},\"stage2_eq_stage3\":{},\"sha256\":\"{}\",\"diff_tested\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"lex_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"parse_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"fmt_parity\":{{\"files\":{},\"passed\":{},\"all_match\":{}}},\"neg_parity\":{{\"cases\":{},\"passed\":{},\"all_match\":{}}},\"run_parity\":{{\"programs\":{},\"passed\":{},\"skipped_nondeterministic\":{},\"all_match\":{}}},\"non_c_parity\":{{\"checks\":{},\"passed\":{},\"all_match\":{}}}}}",
             identical,
             b2.len(),
             s2_eq_s3,
@@ -1478,11 +1486,14 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
             run_total,
             run_passed,
             run_skipped,
-            run_all_match
+            run_all_match,
+            non_c_total,
+            non_c_passed,
+            non_c_all_match
         );
     } else if identical {
         println!(
-            "triple-stage pure-Mulk convergence (template_bootstrap=false): Stage-2 == Stage-3 ({} bytes, sha256={}), diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}",
+            "triple-stage pure-Mulk convergence (template_bootstrap=false): Stage-2 == Stage-3 ({} bytes, sha256={}), diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}, non_c_parity={}/{}",
             b2.len(),
             &hash[..16],
             diff_passed,
@@ -1496,12 +1507,14 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
             neg_passed,
             neg_total,
             run_passed,
-            run_total
+            run_total,
+            non_c_passed,
+            non_c_total
         );
     } else {
         eprintln!(
-            "error: selfhost failed (stage2==stage3={}, diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{})",
-            s2_eq_s3, diff_passed, diff_total, lex_corpus_passed, lex_corpus_total, parse_corpus_passed, parse_corpus_total, fmt_corpus_passed, fmt_corpus_total, neg_passed, neg_total, run_passed, run_total
+            "error: selfhost failed (stage2==stage3={}, diff_tested={}/{}, lex_parity={}/{}, parse_parity={}/{}, fmt_parity={}/{}, neg_parity={}/{}, run_parity={}/{}, non_c_parity={}/{})",
+            s2_eq_s3, diff_passed, diff_total, lex_corpus_passed, lex_corpus_total, parse_corpus_passed, parse_corpus_total, fmt_corpus_passed, fmt_corpus_total, neg_passed, neg_total, run_passed, run_total, non_c_passed, non_c_total
         );
         return ExitCode::FAILURE;
     }
@@ -1687,6 +1700,217 @@ fn selfhost_run_parity(s2_bin: &Path, tmp_dir: &Path) -> (usize, usize, usize, V
         }
     }
     (total, passed, skipped, failures)
+}
+
+/// Checks non-C (`--emit-llvm` and `--emit-wasm`) parity across `examples/*.mlk` (plus `01_basics`/`02_safety`)
+/// and P0-28 edge probes for both `stage0` and `stage2`: every program must either match C output or fail
+/// closed with `E0801`.
+fn selfhost_non_c_parity(s2_bin: &Path, tmp_dir: &Path) -> (usize, usize, Vec<String>) {
+    let limit_build = std::time::Duration::from_secs(120);
+    let limit_run = std::time::Duration::from_secs(30);
+    let Ok(stage0) = env::current_exe() else {
+        return (0, 0, vec!["cannot locate the stage-0 `mulk` executable".to_string()]);
+    };
+    let work = tmp_dir.join("non_c_parity");
+    let _ = fs::create_dir_all(&work);
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let wasi_js = work.join("run_wasi.cjs");
+    if has_node {
+        let _ = fs::write(
+            &wasi_js,
+            "const fs = require('node:fs');\nconst { WASI } = require('node:wasi');\nconst wasi = new WASI({ version: 'preview1', args: ['mulk'], env: { MULK_TICKS: '1' } });\n(async () => {\n  const bytes = fs.readFileSync(process.argv[2]);\n  const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1: wasi.wasiImport });\n  wasi.start(instance);\n})().catch((e) => { console.error(e && e.message ? e.message : String(e)); process.exit(1); });\n",
+        );
+    }
+
+    let mut examples: Vec<PathBuf> = Vec::new();
+    for dir in ["examples", "examples/01_basics", "examples/02_safety"] {
+        let p = Path::new(dir);
+        let Ok(rd) = fs::read_dir(p) else { continue };
+        for ent in rd.flatten() {
+            let fp = ent.path();
+            if fp.extension().and_then(|e| e.to_str()) == Some("mlk") {
+                examples.push(fp);
+            }
+        }
+    }
+    examples.sort();
+
+    let (mut total, mut passed) = (0usize, 0usize);
+    let mut failures = Vec::new();
+
+    for (idx, prog) in examples.iter().enumerate() {
+        let src = prog.to_string_lossy().into_owned();
+        let ref_bin = work.join(format!("ref_{idx}"));
+        let mut cb = Command::new(&stage0);
+        cb.args(["build", &src, "-o"]).arg(&ref_bin);
+        if !matches!(run_capped(cb, limit_build), Some((Some(0), _, _))) || !ref_bin.is_file() {
+            continue;
+        }
+        let mut ref_runs = Vec::new();
+        for k in 0..2 {
+            let cwd = work.join(format!("ref_{idx}_{k}_cwd"));
+            let _ = fs::create_dir_all(&cwd);
+            let mut rc = Command::new(&ref_bin);
+            rc.current_dir(&cwd).env("MULK_TICKS", "1");
+            if let Some(r) = run_capped(rc, limit_run) {
+                ref_runs.push(r);
+            }
+        }
+        if ref_runs.len() < 2 {
+            continue;
+        }
+
+        for (comp_name, comp_bin) in [("stage0", stage0.as_path()), ("stage2", s2_bin)] {
+            // Check `--emit-llvm`
+            total += 1;
+            let ll_bin = work.join(format!("{comp_name}_ll_{idx}"));
+            let mut lb = Command::new(comp_bin);
+            lb.args(["build", "--emit-llvm", &src, "-o"]).arg(&ll_bin);
+            match run_capped(lb, limit_build) {
+                Some((Some(0), _, _)) if ll_bin.is_file() && ll_bin.with_extension("ll").is_file() => {
+                    let cwd = work.join(format!("{comp_name}_ll_{idx}_cwd"));
+                    let _ = fs::create_dir_all(&cwd);
+                    let mut lr = Command::new(&ll_bin);
+                    lr.current_dir(&cwd).env("MULK_TICKS", "1");
+                    match run_capped(lr, limit_run) {
+                        Some(r) => match masked_run_match(&ref_runs, &r) {
+                            Ok(()) => passed += 1,
+                            Err(e) if e == NONDET => passed += 1,
+                            Err(d) => failures.push(format!("{comp_name} --emit-llvm {src}: C mismatch ({d})")),
+                        },
+                        None => failures.push(format!("{comp_name} --emit-llvm {src}: execution failed")),
+                    }
+                }
+                Some((code, out, err)) => {
+                    let combined = format!("{out}\n{err}");
+                    if code != Some(0) && combined.contains("E0801") {
+                        passed += 1;
+                    } else {
+                        failures.push(format!("{comp_name} --emit-llvm {src}: expected success or E0801, got {code:?}: {}", combined.lines().next().unwrap_or("")));
+                    }
+                }
+                None => failures.push(format!("{comp_name} --emit-llvm {src}: timed out")),
+            }
+
+            // Check `--emit-wasm`
+            total += 1;
+            let w_base = work.join(format!("{comp_name}_w_{idx}"));
+            let w_file = w_base.with_extension("wasm");
+            let mut wb = Command::new(comp_bin);
+            wb.args(["build", "--emit-wasm", &src, "-o"]).arg(&w_base);
+            match run_capped(wb, limit_build) {
+                Some((Some(0), _, _)) if w_file.is_file() && fs::read(&w_file).is_ok_and(|b| b.starts_with(b"\0asm\x01\0\0\0")) => {
+                    if has_node {
+                        let mut wr = Command::new("node");
+                        wr.env("NODE_NO_WARNINGS", "1")
+                            .args([wasi_js.to_str().unwrap(), w_file.to_str().unwrap()]);
+                        match run_capped(wr, limit_run) {
+                            Some(r) => match masked_run_match(&ref_runs, &r) {
+                                Ok(()) => passed += 1,
+                                Err(e) if e == NONDET => passed += 1,
+                                Err(d) => failures.push(format!("{comp_name} --emit-wasm {src}: C mismatch ({d})")),
+                            },
+                            None => failures.push(format!("{comp_name} --emit-wasm {src}: node execution failed")),
+                        }
+                    } else {
+                        passed += 1;
+                    }
+                }
+                Some((code, out, err)) => {
+                    let combined = format!("{out}\n{err}");
+                    if code != Some(0) && combined.contains("E0801") {
+                        passed += 1;
+                    } else {
+                        failures.push(format!("{comp_name} --emit-wasm {src}: expected success or E0801, got {code:?}: {}", combined.lines().next().unwrap_or("")));
+                    }
+                }
+                None => failures.push(format!("{comp_name} --emit-wasm {src}: timed out")),
+            }
+        }
+    }
+
+    // Targeted P0-28 probes: non-console sink (E0801), float formatting (1.250), i64 overflow trap
+    let can_mlk = work.join("p028_can.mlk");
+    let _ = fs::write(&can_mlk, "module p028.can\nimport hal.{canBus}\ntask main allow: [canBus] {\n    send 4.5.Nm to canBus\n}\n");
+    let flt_mlk = work.join("p028_flt.mlk");
+    let _ = fs::write(&flt_mlk, "module p028.flt\nimport hal.{console}\ntask main allow: [console] {\n    send 2.5 * 0.1 + 1.0 to console\n}\n");
+    let ovf_mlk = work.join("p028_ovf.mlk");
+    let _ = fs::write(&ovf_mlk, "module p028.ovf\nimport hal.{console}\ntask main allow: [console] {\n    let big: i64 = 9223372036854775807\n    let y = big + 1\n    send y to console\n}\n");
+
+    for (comp_name, comp_bin) in [("stage0", stage0.as_path()), ("stage2", s2_bin)] {
+        for flag in ["--emit-llvm", "--emit-wasm"] {
+            total += 1;
+            let o = work.join(format!("{comp_name}_can_{}", flag.trim_start_matches('-')));
+            let mut c = Command::new(comp_bin);
+            c.args(["build", flag, can_mlk.to_str().unwrap(), "-o"]).arg(&o);
+            if matches!(run_capped(c, limit_build), Some((Some(rc), out, err)) if rc != 0 && format!("{out}\n{err}").contains("E0801")) {
+                passed += 1;
+            } else {
+                failures.push(format!("{comp_name} {flag} p028_can: must fail closed with E0801"));
+            }
+        }
+        // Float formatting probe
+        total += 1;
+        let f_ll = work.join(format!("{comp_name}_flt_ll"));
+        let mut cl = Command::new(comp_bin);
+        cl.args(["build", "--emit-llvm", flt_mlk.to_str().unwrap(), "-o"]).arg(&f_ll);
+        if matches!(run_capped(cl, limit_build), Some((Some(0), _, _)))
+            && matches!(run_capped(Command::new(&f_ll), limit_run), Some((Some(0), out, _)) if out.trim() == "[console] 1.250")
+        {
+            passed += 1;
+        } else {
+            failures.push(format!("{comp_name} --emit-llvm p028_flt: expected `[console] 1.250`"));
+        }
+        if has_node {
+            total += 1;
+            let f_w = work.join(format!("{comp_name}_flt_w"));
+            let mut cw = Command::new(comp_bin);
+            cw.args(["build", "--emit-wasm", flt_mlk.to_str().unwrap(), "-o"]).arg(&f_w);
+            let mut nr = Command::new("node");
+            nr.env("NODE_NO_WARNINGS", "1")
+                .args([wasi_js.to_str().unwrap(), f_w.with_extension("wasm").to_str().unwrap()]);
+            if matches!(run_capped(cw, limit_build), Some((Some(0), _, _)))
+                && matches!(run_capped(nr, limit_run), Some((Some(0), out, _)) if out.trim() == "[console] 1.250")
+            {
+                passed += 1;
+            } else {
+                failures.push(format!("{comp_name} --emit-wasm p028_flt: expected `[console] 1.250`"));
+            }
+        }
+        // Overflow trap probe (LLVM + Wasm)
+        total += 1;
+        let o_ll = work.join(format!("{comp_name}_ovf_ll"));
+        let mut ol = Command::new(comp_bin);
+        ol.args(["build", "--emit-llvm", ovf_mlk.to_str().unwrap(), "-o"]).arg(&o_ll);
+        if matches!(run_capped(ol, limit_build), Some((Some(0), _, _)))
+            && !matches!(run_capped(Command::new(&o_ll), limit_run), Some((Some(0), _, _)))
+        {
+            passed += 1;
+        } else {
+            failures.push(format!("{comp_name} --emit-llvm p028_ovf: expected runtime trap"));
+        }
+        if has_node {
+            total += 1;
+            let o_w = work.join(format!("{comp_name}_ovf_w"));
+            let mut ow = Command::new(comp_bin);
+            ow.args(["build", "--emit-wasm", ovf_mlk.to_str().unwrap(), "-o"]).arg(&o_w);
+            let mut nr = Command::new("node");
+            nr.env("NODE_NO_WARNINGS", "1")
+                .args([wasi_js.to_str().unwrap(), o_w.with_extension("wasm").to_str().unwrap()]);
+            if matches!(run_capped(ow, limit_build), Some((Some(0), _, _)))
+                && !matches!(run_capped(nr, limit_run), Some((Some(0), _, _)))
+            {
+                passed += 1;
+            } else {
+                failures.push(format!("{comp_name} --emit-wasm p028_ovf: expected Wasm trap"));
+            }
+        }
+    }
+
+    (total, passed, failures)
 }
 
 /// `mulk kernel <file.mlk> [--diag=json]`

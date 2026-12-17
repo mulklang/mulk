@@ -2048,6 +2048,8 @@ record SsaCfgModule {
     errs: TextBuf
     /// Total SSA verification error count.
     errCount: i64
+    /// Count of constructs unsupported by scalar SSA lowering (`E0801`).
+    unsupCount: i64
 }
 
 /// Allocates an empty `SsaCfgModule`.
@@ -2055,7 +2057,7 @@ func newSsaCfgModule() -> SsaCfgModule
     memory: heap
     allow: []
 {
-    return SsaCfgModule { modName: Text.new(), spData: Text.new(), spOff: List.new(), spLen: List.new(), spMap: Map.new(), enumTags: Map.new(), recIds: Map.new(), recFieldIdx: Map.new(), recFieldTy: Map.new(), fnRetTys: Map.new(), fnName: List.new(), fnIsTask: List.new(), fnRetTy: List.new(), fnParamStart: List.new(), fnParamCnt: List.new(), fnBbStart: List.new(), fnBbCnt: List.new(), fnLocalCnt: List.new(), fnNextReg: List.new(), pmName: List.new(), pmTy: List.new(), bbLabel: List.new(), bbInHead: List.new(), bbInTail: List.new(), bbTermKind: List.new(), bbTermA: List.new(), bbTermB: List.new(), bbTermC: List.new(), swVal: List.new(), swBb: List.new(), swNext: List.new(), inKind: List.new(), inDst: List.new(), inA: List.new(), inB: List.new(), inC: List.new(), argReg: List.new(), argNext: List.new(), inNext: List.new(), errs: Text.new(), errCount: 0 }
+    return SsaCfgModule { modName: Text.new(), spData: Text.new(), spOff: List.new(), spLen: List.new(), spMap: Map.new(), enumTags: Map.new(), recIds: Map.new(), recFieldIdx: Map.new(), recFieldTy: Map.new(), fnRetTys: Map.new(), fnName: List.new(), fnIsTask: List.new(), fnRetTy: List.new(), fnParamStart: List.new(), fnParamCnt: List.new(), fnBbStart: List.new(), fnBbCnt: List.new(), fnLocalCnt: List.new(), fnNextReg: List.new(), pmName: List.new(), pmTy: List.new(), bbLabel: List.new(), bbInHead: List.new(), bbInTail: List.new(), bbTermKind: List.new(), bbTermA: List.new(), bbTermB: List.new(), bbTermC: List.new(), swVal: List.new(), swBb: List.new(), swNext: List.new(), inKind: List.new(), inDst: List.new(), inA: List.new(), inB: List.new(), inC: List.new(), argReg: List.new(), argNext: List.new(), inNext: List.new(), errs: Text.new(), errCount: 0, unsupCount: 0 }
 }
 
 /// Frees all buffers inside `SsaCfgModule` `s`.
@@ -2499,6 +2501,81 @@ func ssaCfgTryLowerMethodCall(read st: SemaCtx, nd: i64, recvR: i64, rty: str, m
     return -1
 }
 
+/// Extracts clean numeric literal text (stripping underscores and trailing unit suffixes) and returns `true` for floats.
+func parseCleanNumLitSsa(raw: str, edit outNum: TextBuf) -> bool
+    memory: heap
+    allow: []
+{
+    let _cl = outNum.clear()
+    let bs = Bytes.new()
+    bs.addStr(raw)
+    let n = bs.len()
+    var i: i64 = 0
+    if i < n && (bs.get(i) == 45 || bs.get(i) == 43) {
+        let _ab = outNum.addByte(bs.get(i))
+        i = i + 1
+    }
+    while i < n {
+        let c = bs.get(i)
+        if c >= 48 && c <= 57 {
+            let _ab = outNum.addByte(c)
+            i = i + 1
+        } else {
+            if c == 95 {
+                i = i + 1
+            } else {
+                break
+            }
+        }
+    }
+    var isF = false
+    if i + 1 < n && bs.get(i) == 46 && bs.get(i + 1) >= 48 && bs.get(i + 1) <= 57 {
+        isF = true
+        let _dot = outNum.addByte(46)
+        i = i + 1
+        while i < n {
+            let c = bs.get(i)
+            if c >= 48 && c <= 57 {
+                let _ab = outNum.addByte(c)
+                i = i + 1
+            } else {
+                if c == 95 {
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if i < n && (bs.get(i) == 101 || bs.get(i) == 69) {
+        isF = true
+        let _ex = outNum.addByte(bs.get(i))
+        i = i + 1
+        if i < n && (bs.get(i) == 45 || bs.get(i) == 43) {
+            let _sg = outNum.addByte(bs.get(i))
+            i = i + 1
+        }
+        while i < n {
+            let c = bs.get(i)
+            if c >= 48 && c <= 57 {
+                let _ab = outNum.addByte(c)
+                i = i + 1
+            } else {
+                if c == 95 {
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    bs.free()
+    if outNum.len() == 0 {
+        let _z = outNum.add("0")
+    }
+    return isF
+}
+
 /// Lowers AST expression `nd` into SSA registers in `s`/`c`; returns packed register ID (`tyOut` receives type name).
 func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: SsaCfgCursor, edit tyOut: TextBuf) -> i64
     memory: heap
@@ -2515,17 +2592,20 @@ func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: Ss
     let k = st.snKind.get(nd)
     if k == 61 {
         var raw = Text.new()
+        var numClean = Text.new()
         let _a = appendSidSema(st, st.snA.get(nd), edit raw)
+        let isF = parseCleanNumLitSsa(raw.asStr(), edit numClean)
         let r = c.nextReg
         c.nextReg = c.nextReg + 1
-        let rSid = internSsaCfg(edit s, raw.asStr())
-        if strContains(raw.asStr(), ".") || strContains(raw.asStr(), "e") || strContains(raw.asStr(), "E") {
+        let rSid = internSsaCfg(edit s, numClean.asStr())
+        if isF {
             let _e = ssaCfgEmit(edit s, edit c, 10, r, rSid, 0, 0)
             let _t = tyOut.add("f64")
         } else {
             let _e = ssaCfgEmit(edit s, edit c, 1, r, rSid, 0, 0)
             let _t = tyOut.add("i64")
         }
+        numClean.free()
         raw.free()
         return r
     }
@@ -2559,6 +2639,7 @@ func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: Ss
             let _e = ssaCfgEmit(edit s, edit c, 4, r, sl, tySid, 0)
             let _at = appendSsaStr(s, tySid, edit tyOut)
         } else {
+            s.unsupCount = s.unsupCount + 1
             let _e = ssaCfgEmit(edit s, edit c, 1, r, internSsaCfg(edit s, "0"), 0, 0)
             let _t = tyOut.add("i64")
         }
@@ -2868,6 +2949,7 @@ func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: Ss
         let _ld = ssaCfgEmit(edit s, edit c, 4, dst, resSlot, resTySid, 0)
         return dst
     }
+    s.unsupCount = s.unsupCount + 1
     let _t = tyOut.add("i64")
     let fallback = c.nextReg
     c.nextReg = c.nextReg + 1
@@ -2918,6 +3000,8 @@ func ssaCfgLowerBlock(read st: SemaCtx, blkNd: i64, edit s: SsaCfgModule, edit c
                         let tySid = c.slotTys.get(sl)
                         let vr = ssaCfgLowerExpr(st, st.snB.get(stNd), edit s, edit c, edit tyTmp)
                         let _e = ssaCfgEmit(edit s, edit c, 5, sl, vr, tySid, 0)
+                    } else {
+                        s.unsupCount = s.unsupCount + 1
                     }
                     nm.free()
                 } else {
@@ -2947,6 +3031,8 @@ func ssaCfgLowerBlock(read st: SemaCtx, blkNd: i64, edit s: SsaCfgModule, edit c
                             fk.free()
                             fld.free()
                             oty.free()
+                        } else {
+                            s.unsupCount = s.unsupCount + 1
                         }
                         nm.free()
                     } else {
@@ -2980,9 +3066,20 @@ func ssaCfgLowerBlock(read st: SemaCtx, blkNd: i64, edit s: SsaCfgModule, edit c
                         var skNm = Text.new()
                         let skNd = st.snB.get(stNd)
                         if skNd >= 0 {
-                            let _sn = appendSidSema(st, skNd, edit skNm)
+                            if st.snKind.get(skNd) == 60 {
+                                let _sn = appendSidSema(st, st.snA.get(skNd), edit skNm)
+                            } else {
+                                if st.snKind.get(skNd) == 68 {
+                                    let _sn = appendExprTargetNameIr(st, skNd, edit skNm)
+                                } else {
+                                    let _sn = skNm.add("<sink>")
+                                }
+                            }
                         } else {
                             let _sn = skNm.add("console")
+                        }
+                        if !strEq(skNm.asStr(), "console") {
+                            s.unsupCount = s.unsupCount + 1
                         }
                         let skSid = internSsaCfg(edit s, skNm.asStr())
                         skNm.free()
@@ -3204,6 +3301,8 @@ func ssaCfgLowerBlock(read st: SemaCtx, blkNd: i64, edit s: SsaCfgModule, edit c
                                                     } else {
                                                         if k == 40 {
                                                             let _lb = ssaCfgLowerBlock(st, stNd, edit s, edit c)
+                                                        } else {
+                                                            s.unsupCount = s.unsupCount + 1
                                                         }
                                                     }
                                                 }
@@ -3641,7 +3740,9 @@ func formatSsaCfgStage2(read s: SsaCfgModule, edit out: TextBuf) -> i64
                 if ik == 9 {
                     let _i1 = out.add("    send.")
                     let _i2 = appendSsaStr(s, b, edit out)
-                    let _i3 = out.add(" console, %r")
+                    let _i2b = out.add(" ")
+                    let _i2c = appendSsaStr(s, p3, edit out)
+                    let _i3 = out.add(", %r")
                     let _i4 = out.addInt(a)
                     let _i5 = out.addByte(10)
                 }

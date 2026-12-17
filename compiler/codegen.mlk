@@ -72,18 +72,14 @@ func emitC23Stage2(entryPath: str, outPath: str) -> i64
     }
     let _lm = loadProgramSema(entryPath, edit st)
     if st.errCount > 0 {
-        if strLen(outPath) > 0 {
-            let _w = writeFileStr(outPath, st.diagsOut.asStr())
-        }
+        let _ep = mulk_io_eprintln(st.diagsOut.asStr())
         return st.errCount
     }
     let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
     let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
     let irErrs = verifyMulkIrStage2(st, edit ir)
     if irErrs > 0 {
-        if strLen(outPath) > 0 {
-            let _w = writeFileStr(outPath, ir.errs.asStr())
-        }
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
         return irErrs
     }
     // P1-41: type `import c` results from their header prototypes, as stage 0 does.
@@ -118,6 +114,21 @@ func writeFileBytesStage2(path: str, read data: Bytes) -> i64
     return rc
 }
 
+/// Returns `true` when any non-`std` loaded module declares a C FFI `import c` header.
+func hasNonStdCFfiStage2(read st: SemaCtx) -> bool
+    memory: heap
+    allow: []
+{
+    var mi: i64 = 0
+    while mi < st.modIsStd.len() && mi < st.modHasC.len() {
+        if st.modIsStd.get(mi) == 0 && st.modHasC.get(mi) != 0 {
+            return true
+        }
+        mi = mi + 1
+    }
+    return false
+}
+
 /// Loads `entryPath`, verifies `MulkIR v0.2` & `v0.3`, lowers to LLVM IR (`MulkIR-SSA` when eligible), and writes `.ll`.
 func emitLlvmStage2(entryPath: str, targetAlias: str, outPath: str) -> i64
     memory: heap
@@ -137,19 +148,19 @@ func emitLlvmStage2(entryPath: str, targetAlias: str, outPath: str) -> i64
     }
     let _lm = loadProgramSema(entryPath, edit st)
     if st.errCount > 0 {
-        if strLen(outPath) > 0 {
-            let _w = writeFileStr(outPath, st.diagsOut.asStr())
-        }
+        let _ep = mulk_io_eprintln(st.diagsOut.asStr())
         return st.errCount
     }
     let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
     let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
     let irErrs = verifyMulkIrStage2(st, edit ir)
     if irErrs > 0 {
-        if strLen(outPath) > 0 {
-            let _w = writeFileStr(outPath, ir.errs.asStr())
-        }
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
         return irErrs
+    }
+    if hasNonStdCFfiStage2(st) {
+        let _ep = mulk_io_eprintln("error[E0801]: Stage-2 LLVM backend does not support C FFI (`import c`)")
+        return 1
     }
     if moduleHasTensorGpu(st, ir) {
         let _ep = mulk_io_eprintln("error[E0801]: Stage-2 LLVM backend does not support Tensor types")
@@ -158,13 +169,13 @@ func emitLlvmStage2(entryPath: str, targetAlias: str, outPath: str) -> i64
     let _ls = lowerToSsaCfgStage2(st, edit ssa)
     if verifySsaCfgStage2(edit ssa) == 0 && ssaLlvmEligibleStage2(ssa) {
         let _es = emitSsaLlvmStage2(ssa, entryPath, targetAlias, edit outLl)
-    } else {
-        let _el = emitProgramLlvmStage2(st, modOrder, entryPath, targetAlias, edit outLl)
+        if strLen(outPath) > 0 {
+            let _w = writeFileStr(outPath, outLl.asStr())
+        }
+        return 0
     }
-    if strLen(outPath) > 0 {
-        let _w = writeFileStr(outPath, outLl.asStr())
-    }
-    return 0
+    let _ep = mulk_io_eprintln("error[E0801]: Stage-2 LLVM backend does not support this construct (non-SSA type, external call, or non-console sink)")
+    return 1
 }
 
 /// Loads `entryPath`, verifies `MulkIR`, lowers to `wasm32-wasip3` `.wat` and optional `.wasm` binary.
@@ -188,19 +199,23 @@ func emitWasmAndWatStage2(entryPath: str, outWatPath: str, outWasmPath: str) -> 
     }
     let _lm = loadProgramSema(entryPath, edit st)
     if st.errCount > 0 {
-        if strLen(outWatPath) > 0 {
-            let _w = writeFileStr(outWatPath, st.diagsOut.asStr())
-        }
+        let _ep = mulk_io_eprintln(st.diagsOut.asStr())
         return st.errCount
     }
     let _mo = buildDfsModOrderIr(entryPath, st, edit modOrder)
     let _lw = lowerToMulkIrStage2(st, modOrder, edit ir)
     let irErrs = verifyMulkIrStage2(st, edit ir)
     if irErrs > 0 {
-        if strLen(outWatPath) > 0 {
-            let _w = writeFileStr(outWatPath, ir.errs.asStr())
-        }
+        let _ep = mulk_io_eprintln(ir.errs.asStr())
         return irErrs
+    }
+    if hasNonStdCFfiStage2(st) {
+        let _ep = mulk_io_eprintln("error[E0801]: Stage-2 Wasm backend does not support C FFI (`import c`)")
+        return 1
+    }
+    if moduleHasTensorGpu(st, ir) {
+        let _ep = mulk_io_eprintln("error[E0801]: Stage-2 Wasm backend does not support Tensor types")
+        return 1
     }
     let _ls = lowerToSsaCfgStage2(st, edit ssa)
     if verifySsaCfgStage2(edit ssa) == 0 && ssaWasmEligibleStage2(ssa) {
@@ -213,14 +228,8 @@ func emitWasmAndWatStage2(entryPath: str, outWatPath: str, outWasmPath: str) -> 
         }
         return 0
     }
-    if strLen(outWasmPath) > 0 {
-        return 1
-    }
-    let _ew = emitWatWasip3Stage2(st, entryPath, edit outWat)
-    if strLen(outWatPath) > 0 {
-        let _w = writeFileStr(outWatPath, outWat.asStr())
-    }
-    return 0
+    let _ep = mulk_io_eprintln("error[E0801]: Stage-2 Wasm backend does not support this construct (non-SSA type, external call, or non-console sink)")
+    return 1
 }
 
 /// Loads `entryPath`, verifies `MulkIR v0.2`, lowers to WASI Preview 3 WAT, and writes `.wat` to `outPath`.
