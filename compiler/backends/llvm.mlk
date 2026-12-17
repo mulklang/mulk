@@ -409,6 +409,34 @@ func emitLlExpr(read st: SemaCtx, edit g: LlGenCtx, nd: i64, edit outTy: TextBuf
         let isFlt = strEq(lt.asStr(), "double") || strEq(rt.asStr(), "double")
         var lhs = lv.asStr()
         var rhs = rv.asStr()
+        var convL = Text.new()
+        var convR = Text.new()
+        always {
+            convL.free()
+            convR.free()
+        }
+        if isFlt && !strEq(lt.asStr(), "double") {
+            let _cl = nextLlReg(edit g, edit convL)
+            let _w1 = g.out.add("  ")
+            let _w2 = g.out.add(convL.asStr())
+            let _w3 = g.out.add(" = sitofp ")
+            let _w4 = g.out.add(lt.asStr())
+            let _w5 = g.out.add(" ")
+            let _w6 = g.out.add(lhs)
+            let _w7 = g.out.addLine(" to double")
+            lhs = convL.asStr()
+        }
+        if isFlt && !strEq(rt.asStr(), "double") {
+            let _cr = nextLlReg(edit g, edit convR)
+            let _w1 = g.out.add("  ")
+            let _w2 = g.out.add(convR.asStr())
+            let _w3 = g.out.add(" = sitofp ")
+            let _w4 = g.out.add(rt.asStr())
+            let _w5 = g.out.add(" ")
+            let _w6 = g.out.add(rhs)
+            let _w7 = g.out.addLine(" to double")
+            rhs = convR.asStr()
+        }
         if op >= 6 && op <= 11 {
             let _t = outTy.add("i1")
             let _r = nextLlReg(edit g, edit outVal)
@@ -1177,6 +1205,7 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
         var tyTb = Text.new()
         let _at = appendSsaStr(s, tySid, edit tyTb)
         let isF = strEq(tyTb.asStr(), "f64")
+        let isU = strEq(tyTb.asStr(), "u64")
         tyTb.free()
         if isF {
             let fl = tmpCnt
@@ -1256,6 +1285,15 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
             }
             if opA == 3 {
                 ovFn = "@llvm.smul.with.overflow.i64"
+            }
+            if isU {
+                ovFn = "@llvm.uadd.with.overflow.i64"
+                if opA == 2 {
+                    ovFn = "@llvm.usub.with.overflow.i64"
+                }
+                if opA == 3 {
+                    ovFn = "@llvm.umul.with.overflow.i64"
+                }
             }
             let pairR = tmpCnt
             let ovR = tmpCnt + 1
@@ -1341,7 +1379,11 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 let _dm = out.addInt(dOk)
                 let _dn = out.add(":\n  %s")
                 let _do = out.addInt(dst)
-                let _dp = out.add(" = sdiv i64 %s")
+                if isU {
+                    let _dp = out.add(" = udiv i64 %s")
+                } else {
+                    let _dp = out.add(" = sdiv i64 %s")
+                }
                 let _dq = out.addInt(lhs)
                 let _dr = out.add(", %s")
                 let _ds = out.addInt(opC)
@@ -1362,7 +1404,11 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 let _sa = out.addInt(opC)
                 let _sb = out.add("\n  %s")
                 let _sc = out.addInt(dst)
-                let _sd = out.add(" = srem i64 %s")
+                if isU {
+                    let _sd = out.add(" = urem i64 %s")
+                } else {
+                    let _sd = out.add(" = srem i64 %s")
+                }
                 let _se = out.addInt(lhs)
                 let _sf = out.add(", %t")
                 let _sg = out.addInt(safeD)
@@ -1376,16 +1422,32 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 cc = "ne"
             }
             if opA == 8 {
-                cc = "slt"
+                if isU {
+                    cc = "ult"
+                } else {
+                    cc = "slt"
+                }
             }
             if opA == 9 {
-                cc = "sle"
+                if isU {
+                    cc = "ule"
+                } else {
+                    cc = "sle"
+                }
             }
             if opA == 10 {
-                cc = "sgt"
+                if isU {
+                    cc = "ugt"
+                } else {
+                    cc = "sgt"
+                }
             }
             if opA == 11 {
-                cc = "sge"
+                if isU {
+                    cc = "uge"
+                } else {
+                    cc = "sge"
+                }
             }
             let cmpR = tmpCnt
             tmpCnt = tmpCnt + 1
@@ -1578,11 +1640,19 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                     let _8 = out.addInt(fTmp)
                     let _9 = out.addLine(")")
                 } else {
-                    let _1 = out.add("  %t")
-                    let _2 = out.addInt(pc)
-                    let _3 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_i64, i64 %s")
-                    let _4 = out.addInt(opA)
-                    let _5 = out.addLine(")")
+                    if strEq(tStr, "u64") {
+                        let _1 = out.add("  %t")
+                        let _2 = out.addInt(pc)
+                        let _3 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_u64, i64 %s")
+                        let _4 = out.addInt(opA)
+                        let _5 = out.addLine(")")
+                    } else {
+                        let _1 = out.add("  %t")
+                        let _2 = out.addInt(pc)
+                        let _3 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_i64, i64 %s")
+                        let _4 = out.addInt(opA)
+                        let _5 = out.addLine(")")
+                    }
                 }
             }
         }
@@ -2129,6 +2199,24 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
         let _3b = out.addByte(10)
         return 0
     }
+    if ik == 33 {
+        let fTmp = tmpCnt
+        tmpCnt = tmpCnt + 1
+        let _1 = out.add("  %t")
+        let _2 = out.addInt(fTmp)
+        if opB != 0 {
+            let _3 = out.add(" = uitofp i64 %s")
+        } else {
+            let _3 = out.add(" = sitofp i64 %s")
+        }
+        let _4 = out.addInt(opA)
+        let _5 = out.add(" to double\n  %s")
+        let _6 = out.addInt(dst)
+        let _7 = out.add(" = bitcast double %t")
+        let _8 = out.addInt(fTmp)
+        let _9 = out.addLine(" to i64")
+        return 0
+    }
     return 0
 }
 
@@ -2148,8 +2236,12 @@ func emitSsaLlvmStage2(read s: SsaCfgModule, modName: str, targetAlias: str, edi
     let _d3 = outLl.addLine("declare void @exit(i32)")
     let _d4 = outLl.addLine("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)")
     let _d5 = outLl.addLine("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)")
-    let _d6 = outLl.addLine("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n")
+    let _d6 = outLl.addLine("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)")
+    let _d4u = outLl.addLine("declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)")
+    let _d5u = outLl.addLine("declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)")
+    let _d6u = outLl.addLine("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n")
     let _d7 = outLl.addLine("@.mulk_fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"")
+    let _d7u = outLl.addLine("@.mulk_fmt_u64 = private unnamed_addr constant [16 x i8] c\"[console] %llu\\0A\\00\"")
     let _d7f = outLl.addLine("@.mulk_fmt_f64 = private unnamed_addr constant [16 x i8] c\"[console] %.3f\\0A\\00\"")
     let _d8 = outLl.addLine("@.mulk_fmt_str = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\"")
     let _d9 = outLl.addLine("@.mulk_s_true = private unnamed_addr constant [16 x i8] c\"[console] true\\0A\\00\"")
