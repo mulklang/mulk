@@ -128,6 +128,51 @@ MULK_UNUSED static inline const char* mulk_schema_skip_ws(const char* p) {
     return p;
 }
 
+MULK_UNUSED static inline int mulk_schema_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+MULK_UNUSED static inline bool mulk_schema_parse_hex4(const char* p, uint32_t* out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        int h = p[i] ? mulk_schema_hex_val(p[i]) : -1;
+        if (h < 0) return false;
+        v = (v << 4) | (uint32_t)h;
+    }
+    *out = v;
+    return true;
+}
+
+MULK_UNUSED static inline void mulk_schema_emit_utf8(
+    uint32_t cp, char* out, size_t* n, size_t cap
+) {
+    if (!out || cap == 0) return;
+    if (cp <= 0x7Fu) {
+        if (*n + 1u < cap) out[(*n)++] = (char)cp;
+    } else if (cp <= 0x7FFu) {
+        if (*n + 2u < cap) {
+            out[(*n)++] = (char)(0xC0u | (cp >> 6));
+            out[(*n)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0xFFFFu) {
+        if (*n + 3u < cap) {
+            out[(*n)++] = (char)(0xE0u | (cp >> 12));
+            out[(*n)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*n)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0x10FFFFu) {
+        if (*n + 4u < cap) {
+            out[(*n)++] = (char)(0xF0u | (cp >> 18));
+            out[(*n)++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[(*n)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*n)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+}
+
 MULK_UNUSED static inline const char* mulk_schema_read_json_str(
     const char* p,
     char* out,
@@ -138,13 +183,39 @@ MULK_UNUSED static inline const char* mulk_schema_read_json_str(
     size_t n = 0;
     while (*p) {
         char c = *p++;
-        if (c == '\\' && *p) {
-            c = *p++;
-        } else if (c == '"') {
+        if (c == '"') {
             if (out && cap > 0) {
                 out[n < cap ? n : cap - 1] = '\0';
             }
             return p;
+        }
+        if (c == '\\' && *p) {
+            char esc = *p++;
+            if (esc == 'u') {
+                uint32_t cp = 0;
+                if (!mulk_schema_parse_hex4(p, &cp)) return NULL;
+                p += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu && p[0] == '\\' && p[1] == 'u') {
+                    uint32_t lo = 0;
+                    if (mulk_schema_parse_hex4(p + 2, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        p += 6;
+                    }
+                }
+                mulk_schema_emit_utf8(cp, out, &n, cap);
+                continue;
+            }
+            switch (esc) {
+                case '"': c = '"'; break;
+                case '\\': c = '\\'; break;
+                case '/': c = '/'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                default: c = esc; break;
+            }
         }
         if (out && n + 1 < cap) {
             out[n++] = c;

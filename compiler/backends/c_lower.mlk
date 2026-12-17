@@ -10147,7 +10147,26 @@ func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>,
         fiR = fiR + 1
     }
     if routeCntM > 0 && !freestanding {
-        let _sr = g.out.addLine("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {\n        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n    }")
+        var hasInitTask = false
+        var tiInit: i64 = 0
+        while tiInit < taskIdxList.len() {
+            let fIdxI = taskIdxList.get(tiInit)
+            let metaI = st.fnMetaNd.get(fIdxI)
+            if metaI < 0 || st.snA.get(metaI) < 0 {
+                var inm = Text.new()
+                let _ia = appendSidSema(st, st.fnNameSid.get(fIdxI), edit inm)
+                if strEq(inm.asStr(), "init") {
+                    hasInitTask = true
+                }
+                inm.free()
+            }
+            tiInit = tiInit + 1
+        }
+        let _sr1 = g.out.addLine("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {")
+        if hasInitTask {
+            let _si = g.out.addLine("        mulk_task_init();")
+        }
+        let _sr2 = g.out.addLine("        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n    }")
     }
     if testIdxList.len() > 0 && taskIdxList.len() == 0 && !freestanding {
         var ti: i64 = 0

@@ -2316,6 +2316,9 @@ impl CGen {
             self.out.push_str("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n");
             self.out.push_str("    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n");
             self.out.push_str("    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {\n");
+            if tasks.iter().any(|(nm, _, _, zero_arg)| nm == "init" && *zero_arg) {
+                self.out.push_str("        mulk_task_init();\n");
+            }
             self.out.push_str("        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n");
             self.out.push_str("        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n");
             self.out.push_str("        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n");

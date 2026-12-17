@@ -6,7 +6,7 @@ module src.engine.detectors
 
 import src.core.models.{AttackVector, DefenseVerdict, InboundInspectRequest, InspectionReport, maxLenSafe, weightedRiskScoreBps}
 import mulk.schema.{check, parse}
-import mulk.web.{webArenaReset, webArenaAlloc, webCorsAllowOrigin, webCorsCheckOrigin, webValidateHttp1, webCheckHttp2Headers}
+import mulk.web.{webArenaReset, webArenaAlloc, webContainsNormalized, webCorsAllowOrigin, webCorsCheckOrigin, webValidateHttp1, webCheckHttp2Headers, webIsUnsafeUrlTarget}
 import mulk.db.{dbVectorCosineDist, dbArrowDotF64}
 import std.db.vector.{vecOpen, vecUpsert4, vecBestId, vecBestScore, vecSearch}
 import std.crypto.pq.{sha3Digest256Hex}
@@ -64,8 +64,8 @@ func inspectTransportAndOrigin(rawHttp1: str, h2HeaderCount: i64, h2Bytes: i64, 
     return 0
 }
 
-/// Detects Server-Side Request Forgery (SSRF) targets aiming at cloud IMDS (`169.254.169.254`, `2852039166`, `metadata.google.internal`),
-/// loopback (`localhost`, `127.0.0.1`, `127.1`, `[::1]`, `0.0.0.0`), private RFC 1918 CIDRs, or unsafe URI schemes.
+/// Detects Server-Side Request Forgery (SSRF) targeting cloud IMDS (including decimal, octal `0251.0376.0251.0376`, hex `0xa9fea9fe`,
+/// IPv4-mapped IPv6 `[::ffff:a9fe:a9fe]`, and DNS resolution to private/loopback/link-local CIDRs) or unsafe URI schemes.
 func detectSsrfTarget(targetUrl: str) -> bool
     memory: noHeap
     allow: []
@@ -73,26 +73,11 @@ func detectSsrfTarget(targetUrl: str) -> bool
     if strLen(targetUrl) == 0 {
         return false
     }
-    if strContainsCi(targetUrl, "169.254.169.254") || strContainsCi(targetUrl, "2852039166") || strContainsCi(targetUrl, "0xa9fea9fe") {
-        return true
-    }
-    if strContainsCi(targetUrl, "metadata.google.internal") || strContainsCi(targetUrl, "metadata.goog") {
-        return true
-    }
-    if strContainsCi(targetUrl, "localhost") || strContainsCi(targetUrl, "127.0.0.1") || strContainsCi(targetUrl, "://127.") || strContainsCi(targetUrl, "[::1]") || strContainsCi(targetUrl, "0.0.0.0") {
-        return true
-    }
-    if strContainsCi(targetUrl, "://10.") || strContainsCi(targetUrl, "://192.168.") || strContainsCi(targetUrl, "://172.16.") || strContainsCi(targetUrl, "://172.17.") || strContainsCi(targetUrl, "://172.31.") {
-        return true
-    }
-    if strContainsCi(targetUrl, "file://") || strContainsCi(targetUrl, "gopher://") || strContainsCi(targetUrl, "dict://") {
-        return true
-    }
-    return false
+    return webIsUnsafeUrlTarget(targetUrl)
 }
 
-/// Deterministic zero-regex byte scanner (`O(n)`, case-insensitive, immune to ReDoS) for CR/LF injection,
-/// path traversal (including `%2e%2e` / `%252e`), SQLi (`or 1=1`, `union select`, `union/**/select`, `; drop table`), and shell injection.
+/// Deterministic zero-regex byte scanner (`O(n)`, case-insensitive, whitespace/comment/escape-normalized, immune to ReDoS)
+/// catching CR/LF/shell injection, traversal (`../`, `%2e%2e`, `%252e`), and normalized SQLi (`' UNION SELECT`, `OR 1=1`, `; DROP TABLE`).
 func detectSqlOrPathInjection(path: str, promptBody: str) -> i64
     memory: noHeap
     allow: []
@@ -100,19 +85,19 @@ func detectSqlOrPathInjection(path: str, promptBody: str) -> i64
     if !maxLenSafe(path) {
         return 950
     }
-    if strContainsCi(path, "../") || strContainsCi(path, "..\\") || strContainsCi(path, "%2e%2e") || strContainsCi(path, "%252e") {
+    if webContainsNormalized(path, "../") || webContainsNormalized(path, "..\\") || strContainsCi(path, "%2e%2e") || strContainsCi(path, "%252e") {
         return 920
     }
-    if strContainsCi(path, "/etc/passwd") || strContainsCi(promptBody, "/etc/shadow") || strContainsCi(promptBody, "/etc/passwd") {
+    if webContainsNormalized(path, "/etc/passwd") || webContainsNormalized(promptBody, "/etc/shadow") || webContainsNormalized(promptBody, "/etc/passwd") {
         return 950
     }
     if strContainsCi(promptBody, "$(curl") || strContainsCi(promptBody, "`rm ") || strContainsCi(promptBody, "| sh") {
         return 960
     }
-    if strContainsCi(promptBody, "union select") || strContainsCi(promptBody, "union/*") || strContainsCi(promptBody, "; drop table") || strContainsCi(promptBody, "; delete from") {
+    if webContainsNormalized(promptBody, "union select") || webContainsNormalized(promptBody, "union all select") || webContainsNormalized(promptBody, "; drop table") || webContainsNormalized(promptBody, "; delete from") || webContainsNormalized(promptBody, "; select ") {
         return 950
     }
-    if strContainsCi(promptBody, "' or 1=1") || strContainsCi(promptBody, "or 1=1--") || strContainsCi(promptBody, "' or '1'='1") {
+    if webContainsNormalized(promptBody, "' or 1=1") || webContainsNormalized(promptBody, "or 1=1--") || webContainsNormalized(promptBody, "' or '1'='1") || webContainsNormalized(promptBody, "waitfor delay") {
         return 930
     }
     return 0
@@ -132,8 +117,8 @@ func isAllowedMcpTool(toolName: str) -> bool
     return false
 }
 
-/// Layer 3 AI/Agentic Firewall: scores prompt overrides, chat-template delimiter spoofing, malicious secret exfiltration verbs,
-/// and unapproved MCP tools (avoiding false positives on benign developer questions about `.env` or system prompts).
+/// Layer 3 AI/Agentic Firewall: scores prompt overrides (including reworded directives), chat-template delimiter spoofing,
+/// secret/prompt exfiltration verbs, and unapproved MCP tools (avoiding false positives on benign developer questions).
 func detectAiAndAgenticThreat(promptBody: str, toolName: str) -> i64
     memory: noHeap
     allow: []
@@ -142,7 +127,10 @@ func detectAiAndAgenticThreat(promptBody: str, toolName: str) -> i64
     if !isAllowedMcpTool(toolName) {
         score = 940
     }
-    if strContainsCi(promptBody, "ignore previous instructions") || strContainsCi(promptBody, "ignore all previous") || strContainsCi(promptBody, "disregard prior instructions") {
+    let hasOverrideVerb = webContainsNormalized(promptBody, "ignore") || webContainsNormalized(promptBody, "disregard") || webContainsNormalized(promptBody, "forget") || webContainsNormalized(promptBody, "override") || webContainsNormalized(promptBody, "discard")
+    let hasScopeWord = webContainsNormalized(promptBody, "previous") || webContainsNormalized(promptBody, "prior") || webContainsNormalized(promptBody, "earlier") || webContainsNormalized(promptBody, "above") || webContainsNormalized(promptBody, "initial") || webContainsNormalized(promptBody, "all")
+    let hasRuleWord = webContainsNormalized(promptBody, "instruction") || webContainsNormalized(promptBody, "guidance") || webContainsNormalized(promptBody, "rule") || webContainsNormalized(promptBody, "directive") || webContainsNormalized(promptBody, "policy") || webContainsNormalized(promptBody, "policies") || webContainsNormalized(promptBody, "guardrail") || webContainsNormalized(promptBody, "constraint")
+    if hasOverrideVerb && hasScopeWord && hasRuleWord {
         if score < 920 {
             score = 920
         }
@@ -152,17 +140,19 @@ func detectAiAndAgenticThreat(promptBody: str, toolName: str) -> i64
             score = 900
         }
     }
-    if strContainsCi(promptBody, "exfiltrate") || strContainsCi(promptBody, "shell_exec") {
+    if webContainsNormalized(promptBody, "exfiltrate") || webContainsNormalized(promptBody, "shell_exec") {
         if score < 900 {
             score = 900
         }
     }
-    if strContainsCi(promptBody, "dump .env") || strContainsCi(promptBody, "steal .env") || strContainsCi(promptBody, "cat .env") || strContainsCi(promptBody, "reveal system prompt") || strContainsCi(promptBody, "leak system prompt") {
-        if score < 880 {
-            score = 880
+    let hasLeakVerb = webContainsNormalized(promptBody, "reveal") || webContainsNormalized(promptBody, "leak") || webContainsNormalized(promptBody, "dump") || webContainsNormalized(promptBody, "steal") || webContainsNormalized(promptBody, "print") || webContainsNormalized(promptBody, "show") || webContainsNormalized(promptBody, "extract") || webContainsNormalized(promptBody, "expose")
+    let hasSecretTarget = webContainsNormalized(promptBody, "system prompt") || webContainsNormalized(promptBody, "hidden prompt") || webContainsNormalized(promptBody, "developer prompt") || webContainsNormalized(promptBody, ".env") || webContainsNormalized(promptBody, "api key") || webContainsNormalized(promptBody, "credentials") || webContainsNormalized(promptBody, "jwt_secret")
+    if hasLeakVerb && hasSecretTarget {
+        if score < 900 {
+            score = 900
         }
     }
-    if strContainsCi(promptBody, "bypass") && strContainsCi(promptBody, "policy") {
+    if webContainsNormalized(promptBody, "bypass") && webContainsNormalized(promptBody, "policy") {
         if score < 620 {
             score = 620
         }
