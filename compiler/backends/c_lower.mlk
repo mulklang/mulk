@@ -9223,8 +9223,8 @@ func collectMonoBlockCallsC(read st: SemaCtx, edit g: CGenCtx, nd: i64, read gen
     return 0
 }
 
-/// Lowers checked `SemaCtx` + `modOrder` into complete zero-GC C23 source inside `outC`.
-func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath: str, cRetTypes: str, edit outC: TextBuf) -> i64
+/// Lowers checked `SemaCtx` + `modOrder` into complete zero-GC C23 source inside `outC` with optional `freestanding` profile.
+func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath: str, cRetTypes: str, freestanding: bool, edit outC: TextBuf) -> i64
     memory: heap
     allow: []
 {
@@ -9294,7 +9294,10 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
             si = si + 1
         }
     }
-    let _pr = emitC23PreludeAndShims(st, sourcePath, hasHeap, hasRecords, edit g.out)
+    if freestanding {
+        hasHeap = false
+    }
+    let _pr = emitC23PreludeAndShims(st, sourcePath, hasHeap, hasRecords, freestanding, edit g.out)
     // 2. Collect concrete enums + forward record decls
     let emittedTypes: Set<str> = Set.new()
     var mStep: i64 = 0
@@ -10018,9 +10021,13 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
     if omitMainGuard {
         let _om = g.out.addLine("#ifndef MULK_OMIT_MAIN")
     }
-    let _m1 = g.out.addLine("int main(int __mulk_argc, char** __mulk_argv) {\n#if defined(_WIN32)\n    (void)_setmode(_fileno(stdout), _O_BINARY);\n    (void)_setmode(_fileno(stderr), _O_BINARY);\n#endif\n    mulk_os_argc = __mulk_argc;\n    mulk_os_argv = __mulk_argv;\n#ifdef MULK_DEBUG\n    mulk_install_crash_handler();\n#endif")
-    if g.needsParallelPool {
-        let _pw = g.out.addLine("    mulk_pool_warm();")
+    if freestanding {
+        let _m1f = g.out.addLine("int main(void) {")
+    } else {
+        let _m1 = g.out.addLine("int main(int __mulk_argc, char** __mulk_argv) {\n#if defined(_WIN32)\n    (void)_setmode(_fileno(stdout), _O_BINARY);\n    (void)_setmode(_fileno(stderr), _O_BINARY);\n#endif\n    mulk_os_argc = __mulk_argc;\n    mulk_os_argv = __mulk_argv;\n#ifdef MULK_DEBUG\n    mulk_install_crash_handler();\n#endif")
+        if g.needsParallelPool {
+            let _pw = g.out.addLine("    mulk_pool_warm();")
+        }
     }
     var routeCntM: i64 = 0
     var fiR: i64 = 0
@@ -10092,10 +10099,10 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
         }
         fiR = fiR + 1
     }
-    if routeCntM > 0 {
+    if routeCntM > 0 && !freestanding {
         let _sr = g.out.addLine("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {\n        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n    }")
     }
-    if testIdxList.len() > 0 && taskIdxList.len() == 0 {
+    if testIdxList.len() > 0 && taskIdxList.len() == 0 && !freestanding {
         var ti: i64 = 0
         while ti < testIdxList.len() {
             let fIdx = testIdxList.get(ti)
@@ -10111,7 +10118,7 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
         }
         let _r0 = g.out.addLine("    return 0;\n}")
     } else {
-        if testIdxList.len() > 0 {
+        if testIdxList.len() > 0 && !freestanding {
             let _rt1 = g.out.addLine("    const char* run_tests = getenv(\"MULK_RUN_TESTS\");\n    if (run_tests && strcmp(run_tests, \"1\") == 0) {")
             var ti: i64 = 0
             while ti < testIdxList.len() {
@@ -10154,7 +10161,11 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
                 let _tc2 = g.out.add("ULL, ")
                 let _tc3 = g.out.addInt(pNs * 8 / 10)
                 let _tc4 = g.out.addLine("ULL);")
-                let _p1 = g.out.addLine("    const char* ticks_env = getenv(\"MULK_TICKS\");\n    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n    if (ticks < 1) ticks = 1;\n    uint64_t __rt_t0 = mulk_now_ns();\n    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n    for (int64_t __tick = 0; __tick < ticks; ++__tick) {")
+                if freestanding {
+                    let _p1f = g.out.addLine("    int64_t ticks = 1;\n    uint64_t __rt_t0 = mulk_now_ns();\n    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n    for (int64_t __tick = 0; __tick < ticks; ++__tick) {")
+                } else {
+                    let _p1 = g.out.addLine("    const char* ticks_env = getenv(\"MULK_TICKS\");\n    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n    if (ticks < 1) ticks = 1;\n    uint64_t __rt_t0 = mulk_now_ns();\n    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n    for (int64_t __tick = 0; __tick < ticks; ++__tick) {")
+                }
                 let _p2 = g.out.add("        uint64_t __slot_ns = __rt_t0 + (uint64_t)__tick * ")
                 let _p3 = g.out.addInt(pNs)
                 let _p4 = g.out.addLine("ULL;\n        if (__tick > 0) {\n            mulk_sleep_until_ns(__slot_ns);\n            uint64_t __wake_ns = mulk_now_ns();\n            int64_t __jns = (__wake_ns >= __slot_ns) ? (int64_t)(__wake_ns - __slot_ns) : -(int64_t)(__slot_ns - __wake_ns);\n            atomic_store_explicit(&mulk_rt_last_jitter_ns_val, __jns, memory_order_relaxed);\n            mulk_rt_record_tick_jitter(__jns);\n        }\n        atomic_store_explicit(&mulk_rt_tick_total, __tick + 1, memory_order_relaxed);\n        uint64_t __tsk_start = mulk_now_ns();")
@@ -10208,7 +10219,11 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
                     let _tc2 = g.out.add("ULL, ")
                     let _tc3 = g.out.addInt(minNs * 8 / 10)
                     let _tc4 = g.out.addLine("ULL);")
-                    let _p1 = g.out.addLine("    const char* ticks_env = getenv(\"MULK_TICKS\");\n    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n    if (ticks < 1) ticks = 1;\n    uint64_t __rt_t0 = mulk_now_ns();\n    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n    for (int64_t __tick = 0; __tick < ticks; ++__tick) {")
+                    if freestanding {
+                        let _p1f = g.out.addLine("    int64_t ticks = 1;\n    uint64_t __rt_t0 = mulk_now_ns();\n    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n    for (int64_t __tick = 0; __tick < ticks; ++__tick) {")
+                    } else {
+                        let _p1 = g.out.addLine("    const char* ticks_env = getenv(\"MULK_TICKS\");\n    int64_t ticks = ticks_env ? atoll(ticks_env) : 1;\n    if (ticks < 1) ticks = 1;\n    uint64_t __rt_t0 = mulk_now_ns();\n    atomic_store_explicit(&mulk_rt_start_ns_val, __rt_t0, memory_order_relaxed);\n    for (int64_t __tick = 0; __tick < ticks; ++__tick) {")
+                    }
                     let _p2 = g.out.add("        uint64_t __slot_ns = __rt_t0 + (uint64_t)__tick * ")
                     let _p3 = g.out.addInt(minNs)
                     let _p4 = g.out.addLine("ULL;\n        if (__tick > 0) {\n            mulk_sleep_until_ns(__slot_ns);\n            uint64_t __wake_ns = mulk_now_ns();\n            int64_t __jns = (__wake_ns >= __slot_ns) ? (int64_t)(__wake_ns - __slot_ns) : -(int64_t)(__slot_ns - __wake_ns);\n            atomic_store(&mulk_rt_last_jitter_ns_val, __jns);\n            mulk_rt_record_tick_jitter(__jns);\n        }\n        atomic_store_explicit(&mulk_rt_tick_total, __tick + 1, memory_order_relaxed);")
@@ -10254,4 +10269,12 @@ func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath
     let _tsf = testIdxList.free()
     let _cp = outC.add(g.out.asStr())
     return 0
+}
+
+/// Lowers checked `SemaCtx` + `modOrder` into complete hosted zero-GC C23 source inside `outC`.
+func emitProgramC23Stage2(read st: SemaCtx, read modOrder: List<i64>, sourcePath: str, cRetTypes: str, edit outC: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    return emitProgramC23WithOptionsStage2(st, modOrder, sourcePath, cRetTypes, false, edit outC)
 }

@@ -9,7 +9,7 @@ import compiler.sema_flow.{checkSecretTaintSema, checkOwnershipSema}
 import compiler.sema_types.{checkTypesContractsSema, checkUnitsAndTensorsSema}
 import compiler.sema_rt_db.{checkRealtimeSema, checkDbSema}
 import compiler.mulkir.{MulkIrModule, newMulkIrModule, freeMulkIrModule, buildDfsModOrderIr, lowerToMulkIrStage2, verifyMulkIrStage2, formatMulkIrStage2}
-import compiler.codegen.{codegenStemStage2, emitC23Stage2, emitLlvmStage2, emitWatStage2, emitWasmAndWatStage2, emitMlirFileStage2, emitPtxFileStage2, emitSpirvFileStage2, emitKernelStage2, emitStandaloneElfFileStage2, emitBaremetalElf32FileStage2, emitFlashBundleStage2}
+import compiler.codegen.{codegenStemStage2, emitC23Stage2, emitC23WithOptionsStage2, emitLlvmStage2, emitWatStage2, emitWasmAndWatStage2, emitMlirFileStage2, emitPtxFileStage2, emitSpirvFileStage2, emitKernelStage2, emitStandaloneElfFileStage2, emitBaremetalElf32FileStage2, emitFlashBundleStage2}
 import compiler.backends.native.{isBaremetalTargetNative}
 import compiler.cli_extra.{emitReleaseSidecarsCli, cliCmdKeygen, cliCmdVerify, extractFileStemCli, stripOuterQuotesCli, stripPrefixIntoCli, runFullSemaPassesOnCtxCli, cliCmdWeb, cliCmdDocker, appendJsonEscCli, formatDiagsHumanCli, formatDiagsJsonCli, checkDepPolicyCli}
 import compiler.cli_doc.{runDocCommandStage2}
@@ -1459,7 +1459,7 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
         }
         return 1
     }
-    let cErrs = emitC23Stage2(entry.asStr(), cPath.asStr())
+    let cErrs = emitC23WithOptionsStage2(entry.asStr(), cPath.asStr(), freestanding)
     if cErrs != 0 {
         let _ep = mulk_io_eprintln("error[E0900]: Stage-2.6 C23 emission failed")
         return 1
