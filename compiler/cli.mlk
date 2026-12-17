@@ -2407,7 +2407,8 @@ func cliCmdLintTargets(read targets: List<TextBuf>, writeFixes: bool, strictMode
             var fiL: i64 = 0
             while fiL < st.fnKind.len() {
                 if st.fnMod.get(fiL) == 0 && st.fnBodyNd.get(fiL) >= 0 {
-                    let scope: Set<str> = Set.new()
+                    let outerEmpty: Set<str> = Set.new()
+                    var scope: Set<str> = Set.new()
                     if st.fnKind.get(fiL) == 2 {
                         let _ss = scope.add("self")
                     }
@@ -2424,8 +2425,9 @@ func cliCmdLintTargets(read targets: List<TextBuf>, writeFixes: bool, strictMode
                             pmL = st.snNext.get(pmL)
                         }
                     }
-                    let _lb = lintBraceVarsBlockCli(st, st.fnBodyNd.get(fiL), scope, edit scope, f.asStr(), diagJson, edit jsonIssues, edit issueCount)
-                    let _fs0 = scope.free()
+                    let _lb = lintBraceVarsBlockCli(st, st.fnBodyNd.get(fiL), outerEmpty, edit scope, f.asStr(), diagJson, edit jsonIssues, edit issueCount)
+                    scope.free()
+                    outerEmpty.free()
                 }
                 fiL = fiL + 1
             }

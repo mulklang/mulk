@@ -92,15 +92,15 @@ Everything landed since tag `v0.1.0-alpha-4`:
   - GPU hardware CI (`ptxas`, CUDA) once GPU runners exist.
   - Publish `mulk-lang` `v0.6.0`, check tagged release artifacts, and complete hardware-in-the-loop runs.
 
-### Known issues
+### Resolved 2026-12-17 Audit Items (`feat/m3-stage2-parity-and-selfhost-gate`)
 
-Tracked in [`feedback.md`](feedback.md). Checked on 2026-12-17 against `feat/m3-stage2-parity-and-selfhost-gate`, which makes `stage2` the default again. `P0-29`, `P0-30`, `P0-31`, `P1-48` and `P1-49` are verified closed there. Still open:
+Tracked in [`feedback.md`](feedback.md). All `P0`/`P1`/`P2` audit items checked on `2026-12-17` are now resolved and verified across both compilers:
 
-- **`P0-28`:** `--compiler=stage2` with LLVM or wasm still prints some wrong values without an error. Default builds use `stage0` and are correct.
-- **`P1-47`:** stage-2 `mulk flash` output does not link when the program sends a number (`printf`). Use `--compiler=stage0`.
-- **`P1-50`:** the RIS example misses encoded or reworded attacks, and treats a request without a token as authenticated.
-- **`P2-8`:** stopping `mulk serve` leaves the server running on `stage2`. Items (5)–(7) wait for `fix/p2-8-stage2-trap-escape-lint`.
-- **`P2-9`:** installers do not install `compiler/`; stage-2 LLVM panics exit silently; integer `send` in a route is missing from the reply.
+- **`P0-28` (`stage2` non-C parity):** Fixed int→float coercion (`IntToF64`/`UIntToF64`) and unsigned `u64` up to `UINT64_MAX` in Stage-2 LLVM & Wasm (`pr69`, `pr89`, `pr95`).
+- **`P1-47` (`stage2` firmware HAL):** Routed Stage-2 freestanding `send` calls through `mulk_board_put_i64`/`mulk_send_canbus_f64` without `<stdio.h>`/`printf` (`pr64`, `pr85`).
+- **`P1-50` (RIS hardening):** Added RFC 8259 `\uXXXX` JSON escape decoding, octal/IPv6-mapped SSRF IP detection, evasion-normalized SQLi/prompt matching, `401` on missing `Authorization`, and fail-closed `JWT_SECRET` startup check (`pr93`).
+- **`P2-8` (`stage2` CLI parity):** Added Unix `osExecReplace` in `cliCmdServe`, exit `1` on runtime trap, `E0102`/`E0103` escape errors, and `L0105` `"{var}"` interpolation lint in both compilers (`pr94`).
+- **`P2-9` (Installers, LLVM panics, route scalar replies):** Bundled `share/mulk/compiler/` in `scripts/install.sh`, `packaging/homebrew/mulk.rb`, and `scripts/build-deb.sh`; added stderr panic diagnostics to Stage-2 LLVM traps; enabled scalar/bool `send` capture in `mulk serve` route replies on both compilers (`pr96`).
 
 ---
 
