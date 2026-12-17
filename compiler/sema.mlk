@@ -2336,6 +2336,41 @@ func loadProgramSema(entryPath: str, edit st: SemaCtx) -> i64
             } else {
                 if tg == 99 {
                     let _le = pushErrorSema(edit st, "E0100", curModIdxLex, mulk_io_tok2_line(ltIdx), mulk_io_tok2_col(ltIdx), "unexpected character in source")
+                } else {
+                    if tg == 5 {
+                        let toffS = mulk_io_tok2_off(ltIdx)
+                        let tlenS = mulk_io_tok2_text_len(ltIdx)
+                        let sLn = mulk_io_tok2_line(ltIdx)
+                        let sCol = mulk_io_tok2_col(ltIdx)
+                        let isTriple = tlenS >= 3 && mulk_io_source_byte(toffS + 1) == 34 && mulk_io_source_byte(toffS + 2) == 34
+                        if isTriple {
+                            if tlenS < 6 || mulk_io_source_byte(toffS + tlenS - 1) != 34 || mulk_io_source_byte(toffS + tlenS - 2) != 34 || mulk_io_source_byte(toffS + tlenS - 3) != 34 {
+                                let _le2 = pushErrorSema(edit st, "E0102", curModIdxLex, sLn, sCol, "unterminated multiline string literal")
+                            }
+                        } else {
+                            if tlenS < 2 || mulk_io_source_byte(toffS + tlenS - 1) != 34 {
+                                let _le2 = pushErrorSema(edit st, "E0102", curModIdxLex, sLn, sCol, "unterminated string literal")
+                            } else {
+                                var si = toffS + 1
+                                let sEnd = toffS + tlenS - 1
+                                while si < sEnd {
+                                    if mulk_io_source_byte(si) == 92 {
+                                        if si + 1 >= sEnd {
+                                            let _le2b = pushErrorSema(edit st, "E0102", curModIdxLex, sLn, sCol, "unterminated string literal")
+                                            break
+                                        }
+                                        let eb = mulk_io_source_byte(si + 1)
+                                        if eb != 110 && eb != 114 && eb != 116 && eb != 48 && eb != 92 && eb != 34 && eb != 40 {
+                                            let _le3 = pushErrorSema(edit st, "E0103", curModIdxLex, sLn, sCol + (si - toffS), "unknown string escape sequence")
+                                        }
+                                        si = si + 2
+                                    } else {
+                                        si = si + 1
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ltIdx = ltIdx + 1

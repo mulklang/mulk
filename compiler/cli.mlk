@@ -22,7 +22,7 @@ import std.core.env.{envString}
 import std.crypto.{sha256Hex}
 import std.fs.file.{fileExists, fileSize, isDir, fsMkdirAll, fsListDir, writeFileStr, deleteFile}
 import std.time.clock.{monotonicNs}
-import std.os.os.{osArgsCount, osArg, osCwd, osPid, osPlatform, osArch, osSetEnv, osExecStatus, osExit}
+import std.os.os.{osArgsCount, osArg, osCwd, osPid, osPlatform, osArch, osSetEnv, osExecStatus, osExecReplace, osExit}
 import c "std/core/io_rt.h"
 import c "std/crypto/ed25519_rt.h"
 import hal.{console, fs, env, ffi, clock}
@@ -1815,7 +1815,10 @@ func cliCmdRun(targetArg: str, releaseMode: bool) -> i64
     let rc = osExecStatus(runCmd.asStr())
     runCmd.free()
     let _del = deleteFile(tmpBin.asStr())
-    return rc
+    if rc == 0 {
+        return 0
+    }
+    return 1
 }
 
 /// Discovers, compiles, and runs `.mlk` files under `targetArg` (`mulk test`).
@@ -2101,6 +2104,253 @@ func cliCmdDoc(targetArg: str, checkOnly: bool, asJson: bool) -> i64
     return rc
 }
 
+/// Emits an `L0105` unused `{var}` lint warning into `jsonIssues` or `console`.
+func emitL0105WarningCli(varNm: str, filePath: str, diagJson: bool, edit jsonIssues: TextBuf, edit issueCount: i64) -> i64
+    memory: heap
+    allow: [console]
+{
+    issueCount = issueCount + 1
+    if diagJson {
+        if jsonIssues.len() > 0 {
+            let _jc = jsonIssues.add(",")
+        }
+        let _j1 = jsonIssues.add("{\"file\":\"")
+        let _j2 = appendJsonEscCli(filePath, edit jsonIssues)
+        let _j3 = jsonIssues.add("\",\"code\":\"L0105\",\"severity\":\"warning\",\"fixable\":false,\"message\":\"string literal contains `{")
+        let _j4 = appendJsonEscCli(varNm, edit jsonIssues)
+        let _j5 = jsonIssues.add("}` matching variable `")
+        let _j6 = appendJsonEscCli(varNm, edit jsonIssues)
+        let _j7 = jsonIssues.add("` in scope (Mulk has no string interpolation; use `Text` or `strCat`)\"}")
+    } else {
+        var wm = Text.new()
+        let _w1 = wm.add("warning[L0105]: string literal contains `{")
+        let _w2 = wm.add(varNm)
+        let _w3 = wm.add("}` matching variable `")
+        let _w4 = wm.add(varNm)
+        let _w5 = wm.add("` in scope (")
+        let _w6 = wm.add(filePath)
+        let _w7 = wm.add(")")
+        send wm.asStr() to console
+        wm.free()
+    }
+    return 0
+}
+
+/// Scans string literal `s` for `{ident}` patterns matching variables in `scope`.
+func scanBraceVarsInStrCli(s: str, read scope: Set<str>, filePath: str, diagJson: bool, edit jsonIssues: TextBuf, edit issueCount: i64) -> i64
+    memory: heap
+    allow: [console]
+{
+    let bs = Bytes.new()
+    bs.addStr(s)
+    let n = bs.len()
+    let seen: Set<str> = Set.new()
+    always {
+        let _fs = seen.free()
+        bs.free()
+    }
+    var i: i64 = 0
+    while i < n {
+        if bs.get(i) == 123 {
+            if i > 0 && bs.get(i - 1) == 36 {
+                i = i + 1
+                continue
+            }
+            var j = i + 1
+            while j < n && bs.get(j) != 125 {
+                j = j + 1
+            }
+            if j < n && j > i + 1 {
+                let b0 = bs.get(i + 1)
+                var valid = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95
+                var k = i + 2
+                while valid && k < j {
+                    let ck = bs.get(k)
+                    if !((ck >= 65 && ck <= 90) || (ck >= 97 && ck <= 122) || (ck >= 48 && ck <= 57) || ck == 95) {
+                        valid = false
+                    }
+                    k = k + 1
+                }
+                if valid {
+                    var nm = Text.new()
+                    var m = i + 1
+                    while m < j {
+                        let _a = nm.addByte(bs.get(m))
+                        m = m + 1
+                    }
+                    if scope.has(nm.asStr()) && !seen.has(nm.asStr()) {
+                        let _as = seen.add(nm.asStr())
+                        let _ew = emitL0105WarningCli(nm.asStr(), filePath, diagJson, edit jsonIssues, edit issueCount)
+                    }
+                    nm.free()
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/// Recursively checks AST expression `nd` for `L0105` `{var}` string literal patterns.
+func lintBraceVarsExprCli(read st: SemaCtx, nd: i64, read scope: Set<str>, filePath: str, diagJson: bool, edit jsonIssues: TextBuf, edit issueCount: i64) -> i64
+    memory: heap
+    allow: [console]
+{
+    if nd < 0 {
+        return 0
+    }
+    let k = st.snKind.get(nd)
+    if k == 63 {
+        var sv = Text.new()
+        let _a = appendSidSema(st, st.snA.get(nd), edit sv)
+        let _sc = scanBraceVarsInStrCli(sv.asStr(), scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+        sv.free()
+        return 0
+    }
+    if k == 66 || k == 68 || k == 74 || k == 81 {
+        return lintBraceVarsExprCli(st, st.snA.get(nd), scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+    }
+    if k == 67 || k == 71 || k == 82 {
+        let _l = lintBraceVarsExprCli(st, st.snB.get(nd), scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+        let _r = lintBraceVarsExprCli(st, st.snC.get(nd), scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+        if k == 71 || k == 82 {
+            let _a = lintBraceVarsExprCli(st, st.snA.get(nd), scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+        }
+        return 0
+    }
+    if k == 72 {
+        let callee = st.snA.get(nd)
+        let _ce = lintBraceVarsExprCli(st, callee, scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+        var isRouteReg = false
+        if callee >= 0 && st.snKind.get(callee) == 60 {
+            var cnm = Text.new()
+            let _ca = appendSidSema(st, st.snA.get(callee), edit cnm)
+            if strEq(cnm.asStr(), "webRegisterRoute") {
+                isRouteReg = true
+            }
+            cnm.free()
+        }
+        var arg = st.snB.get(nd)
+        var idx: i64 = 0
+        while arg >= 0 {
+            if !(isRouteReg && idx == 1) {
+                let _ae = lintBraceVarsExprCli(st, st.snB.get(arg), scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+            }
+            idx = idx + 1
+            arg = st.snNext.get(arg)
+        }
+        return 0
+    }
+    if k == 64 {
+        var el = st.snA.get(nd)
+        while el >= 0 {
+            let _ee = lintBraceVarsExprCli(st, el, scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+            el = st.snNext.get(el)
+        }
+        return 0
+    }
+    if k == 65 {
+        var fld = st.snB.get(nd)
+        while fld >= 0 {
+            let _fe = lintBraceVarsExprCli(st, st.snB.get(fld), scope, filePath, diagJson, edit jsonIssues, edit issueCount)
+            fld = st.snNext.get(fld)
+        }
+        return 0
+    }
+    if k == 53 {
+        var inner: Set<str> = Set.new()
+        let _lb = lintBraceVarsBlockCli(st, st.snA.get(nd), scope, edit inner, filePath, diagJson, edit jsonIssues, edit issueCount)
+        inner.free()
+        return 0
+    }
+    return 0
+}
+
+/// Walks block `blkNd` tracking lexical variable scope and reporting `L0105` `{var}` warnings.
+func lintBraceVarsBlockCli(read st: SemaCtx, blkNd: i64, read outerScope: Set<str>, edit curScope: Set<str>, filePath: str, diagJson: bool, edit jsonIssues: TextBuf, edit issueCount: i64) -> i64
+    memory: heap
+    allow: [console]
+{
+    if blkNd < 0 {
+        return 0
+    }
+    var stNd = st.snA.get(blkNd)
+    while stNd >= 0 {
+        let k = st.snKind.get(stNd)
+        if k == 41 {
+            let _ve = lintBraceVarsExprCli(st, st.snD.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+            var vnm = Text.new()
+            let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
+            if vnm.len() > 0 {
+                let _sa = curScope.add(vnm.asStr())
+            }
+            vnm.free()
+        } else {
+            if k == 42 || k == 43 {
+                let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+            } else {
+                if k == 44 || k == 54 {
+                    let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                } else {
+                    if k == 45 {
+                        let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                        let _ce = lintBraceVarsExprCli(st, st.snC.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                        var vnm = Text.new()
+                        let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
+                        if vnm.len() > 0 {
+                            let _sa = curScope.add(vnm.asStr())
+                        }
+                        vnm.free()
+                        let _de = lintBraceVarsBlockCli(st, st.snD.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                    } else {
+                        if k == 46 {
+                            let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                            let _de = lintBraceVarsBlockCli(st, st.snD.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                        } else {
+                            if k == 47 {
+                                let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                let _be = lintBraceVarsBlockCli(st, st.snB.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                            } else {
+                                if k == 48 {
+                                    let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                    let _be = lintBraceVarsBlockCli(st, st.snB.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                    let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                } else {
+                                    if k == 49 {
+                                        let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                        var vnm = Text.new()
+                                        let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
+                                        if vnm.len() > 0 {
+                                            let _sa = curScope.add(vnm.asStr())
+                                        }
+                                        vnm.free()
+                                        let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                        let _de = lintBraceVarsBlockCli(st, st.snD.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                    } else {
+                                        if k == 51 || k == 52 {
+                                            let _be = lintBraceVarsBlockCli(st, st.snB.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                            let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                        } else {
+                                            if k == 53 {
+                                                let _ae = lintBraceVarsBlockCli(st, st.snA.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stNd = st.snNext.get(stNd)
+    }
+    return 0
+}
+
 /// Runs `mulk lint` across `targets` with optional `--write` formatting and `--strict` warning enforcement.
 func cliCmdLintTargets(read targets: List<TextBuf>, writeFixes: bool, strictMode: bool, diagJson: bool) -> i64
     memory: heap
@@ -2152,6 +2402,32 @@ func cliCmdLintTargets(read targets: List<TextBuf>, writeFixes: bool, strictMode
                 let _j3 = jsonIssues.add("\",\"code\":\"E_COMP\",\"severity\":\"error\",\"fixable\":false,\"message\":\"")
                 let _j4 = appendJsonEscCli(st.diagsOut.asStr(), edit jsonIssues)
                 let _j5 = jsonIssues.add("\"}")
+            }
+        } else {
+            var fiL: i64 = 0
+            while fiL < st.fnKind.len() {
+                if st.fnMod.get(fiL) == 0 && st.fnBodyNd.get(fiL) >= 0 {
+                    let scope: Set<str> = Set.new()
+                    if st.fnKind.get(fiL) == 2 {
+                        let _ss = scope.add("self")
+                    }
+                    let metaL = st.fnMetaNd.get(fiL)
+                    if metaL >= 0 {
+                        var pmL = st.snA.get(metaL)
+                        while pmL >= 0 {
+                            var pnmL = Text.new()
+                            let _pa = appendSidSema(st, st.snA.get(pmL), edit pnmL)
+                            if pnmL.len() > 0 {
+                                let _sa = scope.add(pnmL.asStr())
+                            }
+                            pnmL.free()
+                            pmL = st.snNext.get(pmL)
+                        }
+                    }
+                    let _lb = lintBraceVarsBlockCli(st, st.fnBodyNd.get(fiL), scope, edit scope, f.asStr(), diagJson, edit jsonIssues, edit issueCount)
+                    let _fs0 = scope.free()
+                }
+                fiL = fiL + 1
             }
         }
         let _fs = freeSemaCtx(edit st)
@@ -3418,7 +3694,11 @@ func cliCmdServe() -> i64
                 let _e9 = osSetEnv("MULK_TLS_CA", tlsCa.asStr())
             }
         }
-        execOk = osExecStatus(cmd.asStr()) == 0
+        if probe {
+            execOk = osExecStatus(cmd.asStr()) == 0
+        } else {
+            execOk = osExecReplace(binPath.asStr()) == 0
+        }
         cmd.free()
         if probe {
             let _rmb = deleteFile(binPath.asStr())

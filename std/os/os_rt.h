@@ -143,6 +143,16 @@ MULK_OS_UNUSED static inline int64_t mulk_os_exec_status(const char* cmd) {
 #endif
 }
 
+MULK_OS_UNUSED static inline int64_t mulk_os_exec_replace(const char* path) {
+    if (!path || !path[0]) return -1;
+#if defined(_WIN32)
+    return mulk_os_exec_status(path);
+#else
+    (void)execl(path, path, (char*)NULL);
+    return -1;
+#endif
+}
+
 MULK_OS_UNUSED static inline int64_t mulk_os_exit_code(int64_t code) {
     exit((int)code);
     return code;

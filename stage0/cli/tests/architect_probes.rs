@@ -10649,3 +10649,148 @@ fn pr95_p028_stage2_llvm_wasm_parity_and_fail_closed() {
         }
     }
 }
+
+#[test]
+fn pr94_p28_stage2_trap_exit_escapes_and_brace_var_lint() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = repo_root();
+    let tmp = TempDir::new("pr94_p28");
+
+    // 1. P2-8(2): Killing `mulk serve` on default stage2 must stop the server cleanly (via exec)
+    let srv_src = tmp.0.join("srv_exec.mlk");
+    fs::write(
+        &srv_src,
+        "module probe.srv_exec\nimport hal.{console}\nimport mulk.web.{webSetRespStatus}\nroute GET \"/ping\" expose: [.http] allow: [console] {\n    let _ = webSetRespStatus(200)\n    send \"pong\" to console\n}\n",
+    )
+    .unwrap();
+    let mut srv_child = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["serve", srv_src.to_str().unwrap(), "--port=0", "--workers=1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut rdr = BufReader::new(srv_child.stdout.take().unwrap());
+    let mut ready = String::new();
+    for _ in 0..8 {
+        let mut ln = String::new();
+        if rdr.read_line(&mut ln).unwrap_or(0) == 0 {
+            break;
+        }
+        if ln.starts_with("MULK_SERVE_READY ") {
+            ready = ln;
+            break;
+        }
+    }
+    if let Some(p) = ready
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("port="))
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        let _ = srv_child.kill();
+        let _ = srv_child.wait();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            TcpStream::connect(("127.0.0.1", p)).is_err(),
+            "P2-8(2): server remained listening on port {p} after killing mulk serve"
+        );
+    } else {
+        let _ = srv_child.kill();
+        let _ = srv_child.wait();
+    }
+
+    // 2. P2-8(5): OOB trap exits with code 1 under BOTH stage0 and --compiler=stage2
+    let oob_src = tmp.0.join("oob.mlk");
+    fs::write(
+        &oob_src,
+        "module probe.oob\nimport hal.{console}\ntask main allow: [console] {\n    let xs = [1, 2]\n    let idx = 5\n    send xs[idx] to console\n}\n",
+    )
+    .unwrap();
+    let s0_oob = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage0", "run", oob_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s2_oob = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage2", "run", oob_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(s0_oob.status.code(), Some(1), "stage0 OOB trap code mismatch");
+    assert_eq!(s2_oob.status.code(), Some(1), "P2-8(5): stage2 OOB trap must exit 1");
+
+    // 3. P2-8(6): Stage-2 rejects unknown string escapes like "\{" / "\q" with E0103
+    //    while still accepting valid escapes including "\\{" (literal backslash + '{').
+    let bad_esc = tmp.0.join("bad_esc.mlk");
+    fs::write(
+        &bad_esc,
+        "module probe.bad_esc\nimport hal.{console}\ntask main allow: [console] {\n    let s = \"bad\\{\"\n    send s to console\n}\n",
+    )
+    .unwrap();
+    let s0_esc = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage0", "check", "--diag=json", bad_esc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s2_esc = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage2", "check", "--diag=json", bad_esc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!s0_esc.status.success());
+    assert!(!s2_esc.status.success(), "P2-8(6): stage2 accepted unknown escape");
+    assert!(
+        String::from_utf8_lossy(&s2_esc.stdout).contains("E0103"),
+        "expected E0103 from stage2, got stdout={} stderr={}",
+        String::from_utf8_lossy(&s2_esc.stdout),
+        String::from_utf8_lossy(&s2_esc.stderr)
+    );
+
+    let ok_esc = tmp.0.join("ok_esc.mlk");
+    fs::write(
+        &ok_esc,
+        "module probe.ok_esc\nimport hal.{console}\ntask main allow: [console] {\n    let s = \"ok\\\\{x}\\n\"\n    send s to console\n}\n",
+    )
+    .unwrap();
+    let s2_ok = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage2", "check", ok_esc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        s2_ok.status.success(),
+        "valid escaped backslash should pass: {}",
+        String::from_utf8_lossy(&s2_ok.stderr)
+    );
+
+    // 4. P2-8(7): `mulk lint` warns with L0105 when "{name}" matches a variable in scope
+    let brace_src = tmp.0.join("brace_lint.mlk");
+    fs::write(
+        &brace_src,
+        "module probe.brace_lint\nimport hal.{console}\ntask main allow: [console] {\n    let name = \"alice\"\n    let msg = \"hello {name} and ${HOME}\"\n    send msg to console\n}\n",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let lint_out = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "lint",
+                "--strict",
+                "--diag=json",
+                brace_src.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!lint_out.status.success(), "{comp} lint --strict must flag {{name}}");
+        let lint_s = String::from_utf8_lossy(&lint_out.stdout);
+        assert!(
+            lint_s.contains("\"L0105\"") && lint_s.contains("`name`") && !lint_s.contains("HOME"),
+            "{comp} expected L0105 for name only, got: {lint_s}"
+        );
+    }
+}

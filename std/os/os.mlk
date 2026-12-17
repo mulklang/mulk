@@ -81,6 +81,14 @@ func osExecStatus(command: str) -> i64
     return mulk_os_exec_status(command) + (env - env) + (fs - fs)
 }
 
+/// Replaces the current process with `exePath` on Unix (`exec`) or runs synchronously on Windows (`allow: [env, fs]`).
+func osExecReplace(exePath: str) -> i64
+    memory: noHeap
+    allow: [env, fs]
+{
+    return mulk_os_exec_replace(exePath) + (env - env) + (fs - fs)
+}
+
 /// Terminates the process immediately with exit status `code`.
 func osExit(code: i64) -> i64
     memory: noHeap
