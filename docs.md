@@ -1136,7 +1136,7 @@ rm -rf /tmp/mulk_ent
   ./stage0/target/debug/mulk profile examples/first_loop.mlk --diag=json
   ./stage0/target/debug/mulk bindgen std/units/units.mlk -o /tmp/mulk_bindings
   ```
-* **AI-Era Linter (`mulk lint`):** Flags unused capabilities (`[L0101]`), unused `secret` bindings (`[L0102]`), missing one-sight pure headers (`[L0103]`), and formatting drift (`[L0104]`, autofixed safely with `--write`).
+* **AI-Era Linter (`mulk lint`):** Flags unused capabilities (`[L0101]`), unused `secret` bindings (`[L0102]`), missing one-sight pure headers (`[L0103]`), formatting drift (`[L0104]`, autofixed safely with `--write`), and literal `"{var}"` strings matching variables in scope (`[L0105]`, preventing accidental non-interpolated templates).
 * **One-Command Enterprise CI (`mulk ci`) & Multi-BOM Audit (`mulk audit`):**
   ```bash
   ./stage0/target/debug/mulk ci --diag=json examples

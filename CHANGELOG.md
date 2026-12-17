@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Nothing unreleased yet.
+- Closed `P2-8(5)–(7)` (`pr94`): Stage-2 `cliCmdRun` now exits `1` on runtime traps/signals (`compiler/cli.mlk`), Stage-2 validates single-line string escapes with `E0103` / `E0102` (`compiler/sema.mlk`), and `mulk lint` warns with `[L0105]` when `"{var}"` matches an in-scope variable (`stage0/cli/src/tools.rs`).
 
 ---
 
@@ -94,11 +94,10 @@ Everything landed since tag `v0.1.0-alpha-4`:
 
 ### Known issues
 
-Tracked in [`feedback.md`](feedback.md) (`P0-29`, `P0-30`, `P0-31`, `P1-47`, `P1-48`, and `P2-8(1)–(4)` closed in post-cut verification; default compiler restored to `stage0`):
+Tracked in [`feedback.md`](feedback.md) (`P0-29`, `P0-30`, `P0-31`, `P1-47`, `P1-48`, and `P2-8(1)–(7)` closed in post-cut verification; default compiler restored to `stage0`):
 
 - **`P0-28`:** fixed on default `stage0`; opt-in `--compiler=stage2` still emits wrong wasm and LLVM output silently.
 - **`P1-49`:** publishable 20-run benchmark rerun pending an idle host (load-average guard added in `benchmarks/lang-suite/run_all.py`).
-- **`P2-8(5)–(7)`:** Stage-2 OOB trap exit code (`255` vs `1`), Stage-2 unknown string escapes, and `"{name}"` lint warning remain open.
 
 ---
 

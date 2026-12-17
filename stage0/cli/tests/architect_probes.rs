@@ -10346,3 +10346,92 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn pr94_p28_stage2_trap_exit_escapes_and_brace_var_lint() {
+    let root = repo_root();
+    let tmp = TempDir::new("pr94_p28");
+
+    // 1. P2-8(5): OOB trap exits with code 1 under BOTH stage0 and --compiler=stage2
+    let oob_src = tmp.0.join("oob.mlk");
+    fs::write(
+        &oob_src,
+        "module probe.oob\nimport hal.{console}\ntask main allow: [console] {\n    let xs = [1, 2]\n    let idx = 5\n    send xs[idx] to console\n}\n",
+    )
+    .unwrap();
+    let s0_oob = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["run", oob_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s2_oob = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage2", "run", oob_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(s0_oob.status.code(), Some(1), "stage0 OOB trap code mismatch");
+    assert_eq!(s2_oob.status.code(), Some(1), "P2-8(5): stage2 OOB trap must exit 1");
+
+    // 2. P2-8(6): Stage-2 rejects unknown string escapes like "\{" / "\q" with E0103
+    //    while still accepting valid escapes including "\\{" (literal backslash + '{').
+    let bad_esc = tmp.0.join("bad_esc.mlk");
+    fs::write(
+        &bad_esc,
+        "module probe.bad_esc\nimport hal.{console}\ntask main allow: [console] {\n    let s = \"bad\\{\"\n    send s to console\n}\n",
+    )
+    .unwrap();
+    let s0_esc = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["check", "--diag=json", bad_esc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s2_esc = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage2", "check", "--diag=json", bad_esc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!s0_esc.status.success());
+    assert!(!s2_esc.status.success(), "P2-8(6): stage2 accepted unknown escape");
+    assert!(
+        String::from_utf8_lossy(&s2_esc.stdout).contains("E0103"),
+        "expected E0103 from stage2, got stdout={} stderr={}",
+        String::from_utf8_lossy(&s2_esc.stdout),
+        String::from_utf8_lossy(&s2_esc.stderr)
+    );
+
+    let ok_esc = tmp.0.join("ok_esc.mlk");
+    fs::write(
+        &ok_esc,
+        "module probe.ok_esc\nimport hal.{console}\ntask main allow: [console] {\n    let s = \"ok\\\\{x}\\n\"\n    send s to console\n}\n",
+    )
+    .unwrap();
+    let s2_ok = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage2", "check", ok_esc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        s2_ok.status.success(),
+        "valid escaped backslash should pass: {}",
+        String::from_utf8_lossy(&s2_ok.stderr)
+    );
+
+    // 3. P2-8(7): `mulk lint` warns with L0105 when "{name}" matches a variable in scope
+    let brace_src = tmp.0.join("brace_lint.mlk");
+    fs::write(
+        &brace_src,
+        "module probe.brace_lint\nimport hal.{console}\ntask main allow: [console] {\n    let name = \"alice\"\n    let msg = \"hello {name} and ${HOME}\"\n    send msg to console\n}\n",
+    )
+    .unwrap();
+    let lint_out = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["lint", "--strict", "--diag=json", brace_src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!lint_out.status.success(), "lint --strict must flag {{name}}");
+    let lint_s = String::from_utf8_lossy(&lint_out.stdout);
+    assert!(
+        lint_s.contains("\"L0105\"") && lint_s.contains("`name`") && !lint_s.contains("HOME"),
+        "expected L0105 for name only, got: {lint_s}"
+    );
+}

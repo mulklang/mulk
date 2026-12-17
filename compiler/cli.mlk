@@ -1751,7 +1751,10 @@ func cliCmdRun(targetArg: str, releaseMode: bool) -> i64
     let rc = osExecStatus(runCmd.asStr())
     runCmd.free()
     let _del = deleteFile(tmpBin.asStr())
-    return rc
+    if rc == 0 {
+        return 0
+    }
+    return 1
 }
 
 /// Discovers, compiles, and runs `.mlk` files under `targetArg` (`mulk test`).
