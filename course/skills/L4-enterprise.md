@@ -32,7 +32,7 @@ Use this guide for multi-tenant `mulk.db` schemas, HTTP/WebSocket security (`mul
    - Fail closed: allow only an explicit `ALLOW`. Treat a missing verdict, a parse error, a timeout or a bare `200` as a block.
    - Test the running server with real attack requests, not only the detector functions.
    - Never reuse an AEAD nonce, and reset per-request arenas for every request.
-   - On a source build, serve with `--compiler=stage0` until `P0-30` is fixed.
+   - Treat a missing `Authorization` header as unauthenticated, and decode JSON and URLs before you match on them.
 
 ## Minimal Reference Program
 

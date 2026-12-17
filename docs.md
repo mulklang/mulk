@@ -792,19 +792,19 @@ The **C backend** (`mulk build`, `mulk run`, `--release`) covers the full langua
 
 `--emit-standalone-elf` supports printing constant strings on Linux, such as `examples/hello.mlk`.
 
-**Do not add `--compiler=stage2` to these builds.** That path still produces wrong output without an error: a `canBus` send becomes `[console] 0`, and overflow wraps ([`P0-28`](feedback.md#2-p0--release-blockers)).
+These builds use `stage0` by default. **Do not add `--compiler=stage2` to them.** That path still produces some wrong output without an error. For example, a float multiplied by an `i64` function result can print `1.000` instead of `1.250`, and the largest `u64` prints `-1` on LLVM ([`P0-28`](feedback.md#2-p0--release-blockers)).
 
 ### 5.2b Which compiler runs your command
 
 Mulk has two compilers: `stage0` (Rust) and `stage2` (written in Mulk). Choose one with `--compiler=stage0`, `--compiler=stage2` or `MULK_COMPILER`.
 
-* **Source builds** use `stage2` by default when they find the `compiler/` folder. The first command builds it, which can take about a minute. LLVM, wasm and `selfhost` commands still use `stage0`.
-* **Release archives** do not include `compiler/`, so they use `stage0` unless the current folder has one.
+* **Default:** `stage2`, when `mulk` finds the `compiler/` folder. It looks only in `MULK_HOME`, next to the `mulk` binary, or in the source checkout that the binary was built from, never in the current folder. The first command builds stage 2, which takes about a minute. LLVM, wasm and `selfhost` commands still use `stage0`.
+* **No `compiler/` found:** `stage0`. Release archives include `compiler/`, but `install.sh`, Homebrew and the `.deb` package do not install it yet (`P2-9`), so installed copies run `stage0`.
 
-Known problems with the current default:
+Known problems with `stage2`:
 
-* **Use `--compiler=stage0` for `mulk serve` and `mulk flash`.** With `stage2`, `serve` ignores your route handlers (`P0-30`) and `flash` omits your program (`P1-47`).
-* **Set `MULK_COMPILER=stage0` before running `mulk` in code you do not trust.** Otherwise even `mulk check` can run a `compiler/main.mlk` found in that folder (`P0-29`). This also affects installed binaries built from the current code.
+* **Use `--compiler=stage0` for `mulk flash`.** Stage-2 firmware does not link when the program sends a number to `console`, because it calls `printf` (`P1-47`).
+* **Stop `mulk serve` with Ctrl-C, not `kill <pid>`.** With `stage2`, killing the `mulk` process leaves the server listening (`P2-8`).
 
 ### 5.3 Colorless Structured Concurrency & Target-Calibrated WCET
 
@@ -852,7 +852,7 @@ supervise {
   rm -f /tmp/hello_wasi.wasm /tmp/hello_wasi.wat
   ```
 
-* **Firmware status (`mulk flash`, `[preview]`):** `--dry-run` writes the linker script (`--board=stm32u575|stm32f4|netduinoplus2|rp2350|nrf5340|esp32c3|sifive_e` or `--memory-map=FLASH_ORIGIN,FLASH_LEN,RAM_ORIGIN,RAM_LEN`), startup C (including Cortex-M33 `CPACR` FPU unlock, weak interrupt-masked 64-bit `__atomic_*_8` shims, and naked RV32 `_start` setting `sp` + `mtvec`), and freestanding app C to `.mulk-cache/`. Without `--dry-run`, `mulk flash` links with `-lgcc`/hard-float or verified `compiler-rt`, and refuses unlinked images (`not-linked-refused`, exit 1, recommending `gcc-arm-none-eabi` / `gcc-riscv64-unknown-elf` or `--dry-run`). On a source build pass `--compiler=stage0`, because the default compiler leaves your program out of the image ([`P1-47`](feedback.md#3-p1--correctness-of-what-already-exists)). Firmware built that way boots in QEMU; it has not been tested on real hardware. Cross-linkers are not bundled in release archives.
+* **Firmware status (`mulk flash`, `[preview]`):** `--dry-run` writes the linker script (`--board=stm32u575|stm32f4|netduinoplus2|rp2350|nrf5340|esp32c3|sifive_e` or `--memory-map=FLASH_ORIGIN,FLASH_LEN,RAM_ORIGIN,RAM_LEN`), startup C (including Cortex-M33 `CPACR` FPU unlock, weak interrupt-masked 64-bit `__atomic_*_8` shims, and naked RV32 `_start` setting `sp` + `mtvec`), and freestanding app C to `.mulk-cache/`. Without `--dry-run`, `mulk flash` links with `-lgcc`/hard-float or verified `compiler-rt`, and refuses unlinked images (`not-linked-refused`, exit 1, recommending `gcc-arm-none-eabi` / `gcc-riscv64-unknown-elf` or `--dry-run`). Pass `--compiler=stage0`: the default compiler's image fails to link when the program sends a number, because it calls `printf` ([`P1-47`](feedback.md#3-p1--correctness-of-what-already-exists)). Firmware built that way boots in QEMU; it has not been tested on real hardware. Cross-linkers are not bundled in release archives.
 
 ### 5.4a Post-Quantum Keys and Signatures (`std.crypto.pq`)
 
@@ -1322,7 +1322,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `mulk kernel <file.mlk> [--diag=json]` | Emit & verify GPU/NPU compute kernels (`MLIR`/`PTX`/`SPIR-V`) |
 | `mulk db <diff\|migrate\|rollback\|verify\|pull\|seed>` | Snapshot column/index schema diff (`ALTER TABLE ADD COLUMN`), live `--db=` SQLite migrate/rollback/pull, `[DB01]`/`[DB02]` guardrails |
 | `mulk web <openapi\|mcp\|a2a> <file.mlk>` | Static OpenAPI 3.1, MCP tool schemas & A2A Agent Card projections |
-| `mulk serve <file.mlk> [--port=8080] [--host=0.0.0.0] [--workers=N] [--tls-cert=...] [--log=json] [--probe]` | Build & run/probe declared `mulk.web` HTTP/TLS 1.3 server (keep-alive, `/healthz`, `/readyz`). On a source build add `--compiler=stage0`, or route handlers do not run (`P0-30`) |
+| `mulk serve <file.mlk> [--port=8080] [--host=0.0.0.0] [--workers=N] [--tls-cert=...] [--log=json] [--probe]` | Build & run/probe declared `mulk.web` HTTP/TLS 1.3 server (keep-alive, `/healthz`, `/readyz`). An integer `send` in a route is not included in the reply yet (`P2-9`) |
 | `mulk docker <file.mlk\|dir> [-o dir] [--port=8080] [--cuda] [--compose] [--systemd]` | Generate multi-stage Ubuntu 24.04 `Dockerfile`, `.dockerignore`, `compose.yml` & hardened `systemd` unit |
 | `mulk otel <file.mlk> [--service=...] [--endpoint=URL] [--diag=json]` | Emit and optionally export vendor-neutral OTLP/HTTP traces & metrics (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `mulk probe [--diag=json]` | Probe host GPU/NPU, SocketCAN-FD, SWD/JTAG (`probe-rs`), and RTT channels |

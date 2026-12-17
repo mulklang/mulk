@@ -94,11 +94,13 @@ Everything landed since tag `v0.1.0-alpha-4`:
 
 ### Known issues
 
-Tracked in [`feedback.md`](feedback.md) (`P0-29`, `P0-30`, `P0-31`, `P1-47`, `P1-48`, and `P2-8(1)–(4)` closed in post-cut verification; default compiler restored to `stage0`):
+Tracked in [`feedback.md`](feedback.md). Checked on 2026-12-17 against `feat/m3-stage2-parity-and-selfhost-gate`, which makes `stage2` the default again. `P0-29`, `P0-30`, `P0-31`, `P1-48` and `P1-49` are verified closed there. Still open:
 
-- **`P0-28`:** fixed on default `stage0`; opt-in `--compiler=stage2` still emits wrong wasm and LLVM output silently.
-- **`P1-49`:** publishable 20-run benchmark rerun pending an idle host (load-average guard added in `benchmarks/lang-suite/run_all.py`).
-- **`P2-8(5)–(7)`:** Stage-2 OOB trap exit code (`255` vs `1`), Stage-2 unknown string escapes, and `"{name}"` lint warning remain open.
+- **`P0-28`:** `--compiler=stage2` with LLVM or wasm still prints some wrong values without an error. Default builds use `stage0` and are correct.
+- **`P1-47`:** stage-2 `mulk flash` output does not link when the program sends a number (`printf`). Use `--compiler=stage0`.
+- **`P1-50`:** the RIS example misses encoded or reworded attacks, and treats a request without a token as authenticated.
+- **`P2-8`:** stopping `mulk serve` leaves the server running on `stage2`. Items (5)–(7) wait for `fix/p2-8-stage2-trap-escape-lint`.
+- **`P2-9`:** installers do not install `compiler/`; stage-2 LLVM panics exit silently; integer `send` in a route is missing from the reply.
 
 ---
 
