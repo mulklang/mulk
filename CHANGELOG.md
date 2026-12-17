@@ -87,22 +87,18 @@ Everything landed since tag `v0.1.0-alpha-4`:
 ### Known Open Items
 
 - **Deferred Platform:** Windows Tier-1 CI (`windows-latest`, `pr12`/`pr46` SQLite fixes, Win32 Schannel TLS fallback) remains paused until Windows pass resumes.
-- **Follow-Up Engineering Queue ([`todo.md`](todo.md), [`feedback.md`](feedback.md)):**
+- **Follow-Up Engineering Queue ([`ROADMAP.md`](ROADMAP.md), [`feedback.md`](feedback.md)):**
   - Bundled MCU cross-linkers, plus a link-and-boot test in CI.
   - GPU hardware CI (`ptxas`, CUDA) once GPU runners exist.
   - Publish `mulk-lang` `v0.6.0`, check tagged release artifacts, and complete hardware-in-the-loop runs.
 
 ### Known issues
 
-Found in the 2026-12-16 verification; details and repros are in [`feedback.md`](feedback.md).
+Tracked in [`feedback.md`](feedback.md) (`P0-29`, `P0-30`, `P0-31`, `P1-47`, `P1-48`, and `P2-8(1)–(4)` closed in post-cut verification; default compiler restored to `stage0`):
 
-- **`P0-29`:** `mulk check` can execute a `compiler/main.mlk` found in the current directory, even from an installed binary. Workaround: `MULK_COMPILER=stage0`.
-- **`P0-30`:** `mulk serve` on the default stage-2 compiler does not run route handlers (regression; `pr57` and one `dod_v01` test fail). Workaround: `--compiler=stage0`.
-- **`P0-31`:** the Request Intelligence System example returns `200` for every request without inspecting it. Demo only.
-- **`P0-28`:** fixed on stage 0; `--compiler=stage2` still emits wrong wasm and LLVM output silently.
-- **`P1-47`:** stage-2 `mulk flash` writes an empty program. Workaround: `--compiler=stage0`.
-- **`P1-48`:** the stage-2 bootstrap has no lock or timeout and is missing from release archives.
-- **`P1-49`:** the 2026-12-16 benchmark numbers were measured on an overloaded machine.
+- **`P0-28`:** fixed on default `stage0`; opt-in `--compiler=stage2` still emits wrong wasm and LLVM output silently.
+- **`P1-49`:** publishable 20-run benchmark rerun pending an idle host (load-average guard added in `benchmarks/lang-suite/run_all.py`).
+- **`P2-8(5)–(7)`:** Stage-2 OOB trap exit code (`255` vs `1`), Stage-2 unknown string escapes, and `"{name}"` lint warning remain open.
 
 ---
 

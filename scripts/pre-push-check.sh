@@ -43,7 +43,7 @@ bash course/check_snippets.sh "$MULK_BIN" README.md docs.md SKILLS.md docs/enter
 
 echo "==> 6/6 Markdown relative link verification"
 python3 - <<'PY'
-import glob, os, re
+import glob, os, re, subprocess
 
 patterns = [
     "*.md",
@@ -58,6 +58,20 @@ patterns = [
     "editors/*.md",
     "editors/vscode-mulk/*.md",
 ]
+tracked_files = set()
+tracked_dirs = set()
+if os.path.isdir(".git"):
+    out = subprocess.check_output(["git", "ls-files"], text=True)
+    for line in out.splitlines():
+        line = os.path.normpath(line.strip())
+        if not line:
+            continue
+        tracked_files.add(line)
+        d = os.path.dirname(line)
+        while d and d != ".":
+            tracked_dirs.add(d)
+            d = os.path.dirname(d)
+
 files = sorted({p for pat in patterns for p in glob.glob(pat)})
 broken = []
 for f in files:
@@ -72,7 +86,9 @@ for f in files:
             continue
         resolved = os.path.normpath(os.path.join(base, target))
         if not os.path.exists(resolved):
-            broken.append((f, target, resolved))
+            broken.append((f, target, f"{resolved} (missing)"))
+        elif tracked_files and resolved not in tracked_files and resolved not in tracked_dirs:
+            broken.append((f, target, f"{resolved} (untracked/gitignored)"))
 
 if broken:
     for f, t, r in broken:
