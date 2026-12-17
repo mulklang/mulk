@@ -10794,3 +10794,187 @@ fn pr94_p28_stage2_trap_exit_escapes_and_brace_var_lint() {
         );
     }
 }
+
+#[test]
+fn pr96_p29_installers_llvm_panics_and_route_ints() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let root = repo_root();
+    let tmp = TempDir::new("pr96_p29");
+
+    // 1. P2-9(1): Installers / formulas package `share/mulk/compiler` alongside `std`.
+    for (rel, needle) in [
+        ("scripts/install.sh", "share/mulk/compiler"),
+        ("scripts/build-deb.sh", "/usr/local/share/mulk/compiler"),
+        ("packaging/homebrew/mulk.rb", "share/\"mulk/compiler\""),
+    ] {
+        let txt = fs::read_to_string(root.join(rel)).unwrap();
+        assert!(txt.contains(needle), "{rel} missing {needle}");
+    }
+
+    // Also prove an installed prefix layout resolves `../share/mulk/compiler/main.mlk`
+    // from outside the repo checkout without MULK_HOME.
+    let prefix = tmp.0.join("prefix");
+    fs::create_dir_all(prefix.join("bin")).unwrap();
+    fs::create_dir_all(prefix.join("share/mulk")).unwrap();
+    let inst_mulk = prefix.join("bin/mulk");
+    fs::copy(mulk_bin(), &inst_mulk).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&inst_mulk, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(root.join("std"), prefix.join("share/mulk/std")).unwrap();
+        std::os::unix::fs::symlink(root.join("compiler"), prefix.join("share/mulk/compiler"))
+            .unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        // On non-Unix, at least verify the installer check above passed.
+        let _ = &inst_mulk;
+    }
+    #[cfg(unix)]
+    {
+        let ver = Command::new(&inst_mulk)
+            .current_dir(&tmp.0)
+            .env_remove("MULK_HOME")
+            .env_remove("MULK_STD")
+            .args(["--compiler=stage2", "version"])
+            .output()
+            .unwrap();
+        assert!(
+            ver.status.success(),
+            "installed prefix --compiler=stage2 version failed: {}",
+            String::from_utf8_lossy(&ver.stderr)
+        );
+        let vs = String::from_utf8_lossy(&ver.stdout);
+        assert!(vs.contains("mulk "), "unexpected version output: {vs}");
+    }
+
+    // 2. P2-9(2): Stage-2 LLVM trapping binaries print panic reasons to stderr before exiting 1.
+    let panic_cases = [
+        (
+            "ovf.mlk",
+            "module probe.ovf\nimport hal.{console}\nfunc one() -> i64 { return 1 }\ntask main allow: [console] {\n    let x = 9223372036854775807 + one()\n    send x to console\n}\n",
+            "panic: signed integer overflow",
+        ),
+        (
+            "div0.mlk",
+            "module probe.div0\nimport hal.{console}\nfunc z() -> i64 { return 0 }\ntask main allow: [console] {\n    let x = 42 / z()\n    send x to console\n}\n",
+            "panic: integer division by zero",
+        ),
+        (
+            "oob.mlk",
+            "module probe.oob\nimport hal.{console}\nfunc idx() -> i64 { return 9 }\ntask main allow: [console] {\n    let a = [1, 2, 3]\n    send a[idx()] to console\n}\n",
+            "panic: array index 9 out of bounds",
+        ),
+        (
+            "opt.mlk",
+            "module probe.opt\nimport hal.{console}\ntask main allow: [console] {\n    let o: i64? = none()\n    send o.unwrap() to console\n}\n",
+            "panic: unwrap of none optional",
+        ),
+    ];
+    for (fname, src, expect_stderr) in panic_cases {
+        let p = tmp.0.join(fname);
+        let bin = tmp.0.join(format!("{fname}.llvm.bin"));
+        fs::write(&p, src).unwrap();
+        let b = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                "--compiler=stage2",
+                "build",
+                p.to_str().unwrap(),
+                "--emit-llvm",
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            b.status.success(),
+            "stage2 --emit-llvm build {fname} failed: {}",
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let r = Command::new(&bin).output().unwrap();
+        assert_eq!(
+            r.status.code(),
+            Some(1),
+            "{fname} expected exit code 1, got {:?}",
+            r.status
+        );
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert!(
+            err.contains(expect_stderr),
+            "{fname} expected stderr `{expect_stderr}`, got `{err}`"
+        );
+    }
+
+    // 3. P2-9(3): `mulk serve` route scalar sends (`i64`, `f64`, `bool`) appear in HTTP replies on both Stage-0 and Stage-2.
+    let srv_src = tmp.0.join("route_int.mlk");
+    fs::write(
+        &srv_src,
+        "module probe.route_int\nimport hal.{console}\nimport mulk.web.{webSetRespStatus}\n\nfunc twice(x: i64) -> i64 {\n    return x * 2\n}\n\nroute GET \"/double\" expose: [.http] allow: [console] {\n    let _ = webSetRespStatus(200)\n    send twice(21) to console\n}\n\nroute GET \"/flag\" expose: [.http] allow: [console] {\n    let _ = webSetRespStatus(200)\n    send true to console\n}\n\nroute GET \"/ratio\" expose: [.http] allow: [console] {\n    let _ = webSetRespStatus(200)\n    send 3.14 to console\n}\n",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "serve",
+                srv_src.to_str().unwrap(),
+                "--port=0",
+                "--workers=1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut rdr = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        for _ in 0..8 {
+            let mut ln = String::new();
+            if rdr.read_line(&mut ln).unwrap_or(0) == 0 {
+                break;
+            }
+            if ln.starts_with("MULK_SERVE_READY ") {
+                ready = ln;
+                break;
+            }
+        }
+        let port = match ready
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix("port="))
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            Some(p) => p,
+            None => {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "{comp} serve missing MULK_SERVE_READY (got `{ready}`): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        };
+        let addr = format!("127.0.0.1:{port}");
+        for (path, expected) in [
+            ("/double", "\"result\":\"42\""),
+            ("/flag", "\"result\":\"true\""),
+            ("/ratio", "\"result\":\"3.140\""),
+        ] {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.contains("200 OK") && resp.contains(expected),
+                "{comp} GET {path} expected `{expected}`, got:\n{resp}"
+            );
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

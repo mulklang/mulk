@@ -7437,9 +7437,9 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             return 0
         }
         if strEq(vts, "bool") {
-            let _1 = g.out.add("printf(\"[console] %s\\n\", (")
+            let _1 = g.out.add("mulk_send_console_bool((")
             let _2 = g.out.add(valS.asStr())
-            let _3 = g.out.addLine(") ? \"true\" : \"false\");")
+            let _3 = g.out.addLine(") ? 1 : 0);")
             return 0
         }
         if strStartsWith(vts, "Sealed<") {
@@ -7449,7 +7449,7 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             let _2 = g.out.add(tmp.asStr())
             let _3 = g.out.add(" = (")
             let _4 = g.out.add(valS.asStr())
-            let _5 = g.out.add("); printf(\"[console] sealed=%s\\n\", ")
+            let _5 = g.out.add("); mulk_send_console_sealed(")
             let _6 = g.out.add(tmp.asStr())
             let _7 = g.out.addLine(".hex); } while (0);")
             tmp.free()
@@ -7460,26 +7460,26 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             let hasU = inferTempUnitExprC(st, g, valNd, edit uTb)
             let us = uTb.asStr()
             if hasU && (strEq(us, "degC") || strEq(us, "TempC")) {
-                let _1 = g.out.add("printf(\"[console] %.3f °C\\n\", (double)(")
+                let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                 let _2 = g.out.add(valS.asStr())
-                let _3 = g.out.addLine(") - 273.15);")
+                let _3 = g.out.addLine("), \"°C\", -273.15, 1.0, 0.0);")
             } else {
                 if hasU && (strEq(us, "degF") || strEq(us, "TempF")) {
-                    let _1 = g.out.add("printf(\"[console] %.3f °F\\n\", ((double)(")
+                    let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                     let _2 = g.out.add(valS.asStr())
-                    let _3 = g.out.addLine(") - 273.15) * 9.0 / 5.0 + 32.0);")
+                    let _3 = g.out.addLine("), \"°F\", -273.15, 9.0 / 5.0, 32.0);")
                 } else {
                     if hasU && (strEq(us, "DeltaC") || strEq(us, "DeltaCelsius")) {
-                        let _1 = g.out.add("printf(\"[console] %.3f Δ°C\\n\", (double)(")
+                        let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                         let _2 = g.out.add(valS.asStr())
-                        let _3 = g.out.addLine("));")
+                        let _3 = g.out.addLine("), \"Δ°C\", 0.0, 1.0, 0.0);")
                     } else {
                         if hasU && (strEq(us, "K") || strEq(us, "Kelvin")) {
-                            let _1 = g.out.add("printf(\"[console] %.3f K\\n\", (double)(")
+                            let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                             let _2 = g.out.add(valS.asStr())
-                            let _3 = g.out.addLine("));")
+                            let _3 = g.out.addLine("), \"K\", 0.0, 1.0, 0.0);")
                         } else {
-                            let _1 = g.out.add("printf(\"[console] %.3f\\n\", (double)(")
+                            let _1 = g.out.add("mulk_send_console_f64((double)(")
                             let _2 = g.out.add(valS.asStr())
                             let _3 = g.out.addLine("));")
                         }
@@ -7490,12 +7490,12 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             return 0
         }
         if strEq(vts, "u8") || strEq(vts, "u16") || strEq(vts, "u32") || strEq(vts, "u64") {
-            let _1 = g.out.add("printf(\"[console] %llu\\n\", (unsigned long long)(")
+            let _1 = g.out.add("mulk_send_console_u64((unsigned long long)(")
             let _2 = g.out.add(valS.asStr())
             let _3 = g.out.addLine("));")
             return 0
         }
-        let _1 = g.out.add("printf(\"[console] %lld\\n\", (long long)(")
+        let _1 = g.out.add("mulk_send_console_i64((long long)(")
         let _2 = g.out.add(valS.asStr())
         let _3 = g.out.addLine("));")
         return 0

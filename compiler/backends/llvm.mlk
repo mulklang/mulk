@@ -686,7 +686,7 @@ func emitLlExpr(read st: SemaCtx, edit g: LlGenCtx, nd: i64, edit outTy: TextBuf
             let _5 = g.out.add(", label %")
             let _6 = g.out.addLine(failL.asStr())
             let _7 = g.out.add(failL.asStr())
-            let _8 = g.out.addLine(":\n  call void @abort()\n  unreachable")
+            let _8 = g.out.addLine(":\n  call void @__mulk_trap_0(ptr @.mulk_assert_fmt)\n  unreachable")
             let _9 = g.out.add(okL.asStr())
             let _10 = g.out.addLine(":")
             let _t = outTy.add("i64")
@@ -1280,11 +1280,14 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
         }
         if opA == 1 || opA == 2 || opA == 3 {
             var ovFn = "@llvm.sadd.with.overflow.i64"
+            var ovOp = "@.mulk_op_add"
             if opA == 2 {
                 ovFn = "@llvm.ssub.with.overflow.i64"
+                ovOp = "@.mulk_op_sub"
             }
             if opA == 3 {
                 ovFn = "@llvm.smul.with.overflow.i64"
+                ovOp = "@.mulk_op_mul"
             }
             if isU {
                 ovFn = "@llvm.uadd.with.overflow.i64"
@@ -1320,7 +1323,14 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
             let _oi = out.addInt(okL)
             let _oj = out.add("\novf_trap_")
             let _ok = out.addInt(trL)
-            let _ol = out.add(":\n  call void @exit(i32 1)\n  unreachable\novf_ok_")
+            let _ol = out.add(":\n  call void @__mulk_trap_str(ptr ")
+            if isU {
+                let _of2 = out.add("@.mulk_uovf_fmt, ptr ")
+            } else {
+                let _of2 = out.add("@.mulk_ovf_fmt, ptr ")
+            }
+            let _of3 = out.add(ovOp)
+            let _of4 = out.add(")\n  unreachable\novf_ok_")
             let _om = out.addInt(okL)
             let _on = out.add(":\n  %s")
             let _oo = out.addInt(dst)
@@ -1346,7 +1356,7 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
             let _za = out.addInt(okL)
             let _zb = out.add("\ndz_trap_")
             let _zc = out.addInt(trL)
-            let _zd = out.add(":\n  call void @exit(i32 1)\n  unreachable\ndz_ok_")
+            let _zd = out.add(":\n  call void @__mulk_trap_0(ptr @.mulk_div_fmt)\n  unreachable\ndz_ok_")
             let _ze = out.addInt(okL)
             let _zf = out.add(":\n")
             if opA == 4 {
@@ -1354,7 +1364,8 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 let cM1 = tmpCnt + 1
                 let cBoth = tmpCnt + 2
                 let dOk = tmpCnt + 3
-                tmpCnt = tmpCnt + 4
+                let dOvf = tmpCnt + 4
+                tmpCnt = tmpCnt + 5
                 let _d1 = out.add("  %t")
                 let _d2 = out.addInt(cMin)
                 let _d3 = out.add(" = icmp eq i64 %s")
@@ -1371,10 +1382,13 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 let _de = out.addInt(cM1)
                 let _df = out.add("\n  br i1 %t")
                 let _dg = out.addInt(cBoth)
-                let _dh = out.add(", label %dz_trap_")
-                let _di = out.addInt(trL)
+                let _dh = out.add(", label %dovf_trap_")
+                let _di = out.addInt(dOvf)
                 let _dj = out.add(", label %div_ok_")
                 let _dk = out.addInt(dOk)
+                let _dl0 = out.add("\ndovf_trap_")
+                let _dl1 = out.addInt(dOvf)
+                let _dl2 = out.add(":\n  call void @__mulk_trap_str(ptr @.mulk_ovf_fmt, ptr @.mulk_op_div)\n  unreachable")
                 let _dl = out.add("\ndiv_ok_")
                 let _dm = out.addInt(dOk)
                 let _dn = out.add(":\n  %s")
@@ -1547,7 +1561,7 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 let _a = out.addInt(uOk)
                 let _b = out.add("\nuneg_trap_")
                 let _c = out.addInt(uTr)
-                let _d = out.add(":\n  call void @exit(i32 1)\n  unreachable\nuneg_ok_")
+                let _d = out.add(":\n  call void @__mulk_trap_0(ptr @.mulk_neg_fmt)\n  unreachable\nuneg_ok_")
                 let _e = out.addInt(uOk)
                 let _f = out.add(":\n  %s")
                 let _g = out.addInt(dst)
@@ -1823,7 +1837,7 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
         let _i = out.addInt(okL)
         let _j = out.add("\nopt_trap_")
         let _k = out.addInt(trL)
-        let _l = out.add(":\n  call void @exit(i32 1)\n  unreachable\nopt_ok_")
+        let _l = out.add(":\n  call void @__mulk_trap_0(ptr @.mulk_opt_fmt)\n  unreachable\nopt_ok_")
         let _m = out.addInt(okL)
         let _n = out.add(":\n  %t")
         let _o = out.addInt(gp)
@@ -1903,7 +1917,7 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
             let _og = out.addInt(okL)
             let _oh = out.add("\naadd_trap_")
             let _oi = out.addInt(trL)
-            let _oj = out.add(":\n  call void @exit(i32 1)\n  unreachable\naadd_ok_")
+            let _oj = out.add(":\n  call void @__mulk_trap_0(ptr @.mulk_aadd_fmt)\n  unreachable\naadd_ok_")
             let _ok = out.addInt(okL)
             let _ol = out.add(":\n  %s")
             let _om = out.addInt(dst)
@@ -2041,7 +2055,9 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
         let _k = out.addInt(trL)
         let _l = out.add("\narr_tr_")
         let _m = out.addInt(trL)
-        let _n = out.add(":\n  call void @exit(i32 1)\n  unreachable\narr_ok_")
+        let _n = out.add(":\n  call void @__mulk_trap_i64(ptr @.mulk_arr_fmt, i64 %s")
+        let _n2 = out.addInt(opB)
+        let _n3 = out.add(")\n  unreachable\narr_ok_")
         let _o = out.addInt(okL)
         let _p = out.add(":\n  %t")
         let _q = out.addInt(dpGp)
@@ -2101,7 +2117,9 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
         let _k = out.addInt(trL)
         let _l = out.add("\nas_tr_")
         let _m = out.addInt(trL)
-        let _n = out.add(":\n  call void @exit(i32 1)\n  unreachable\nas_ok_")
+        let _n = out.add(":\n  call void @__mulk_trap_i64(ptr @.mulk_arr_fmt, i64 %s")
+        let _n2 = out.addInt(opB)
+        let _n3 = out.add(")\n  unreachable\nas_ok_")
         let _o = out.addInt(okL)
         let _p = out.add(":\n  %t")
         let _q = out.addInt(dpGp)
@@ -2146,7 +2164,9 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
             let _ba = out.addInt(bTr)
             let _bb = out.add("\nbp_tr_")
             let _bc = out.addInt(bTr)
-            let _bd = out.add(":\n  call void @exit(i32 1)\n  unreachable\nbp_ok_")
+            let _bd = out.add(":\n  call void @__mulk_trap_i64(ptr @.mulk_badd_fmt, i64 %s")
+            let _bd2 = out.addInt(opB)
+            let _bd3 = out.add(")\n  unreachable\nbp_ok_")
             let _be = out.addInt(bGo)
             let _bf = out.addLine(":")
         }
@@ -2233,7 +2253,14 @@ func emitSsaLlvmStage2(read s: SsaCfgModule, modName: str, targetAlias: str, edi
     let _h5 = outLl.addLine("\"\n")
     let _d1 = outLl.addLine("declare i32 @printf(ptr, ...)")
     let _d2 = outLl.addLine("declare ptr @malloc(i64)")
-    let _d3 = outLl.addLine("declare void @exit(i32)")
+    let _d3 = outLl.addLine("declare void @exit(i32) noreturn")
+    let isWin = strContains(triple, "windows")
+    if isWin {
+        let _dw1 = outLl.addLine("declare i32 @snprintf(ptr, i64, ptr, ...)")
+        let _dw2 = outLl.addLine("declare i32 @_write(i32, ptr, i32)")
+    } else {
+        let _du1 = outLl.addLine("declare i32 @dprintf(i32, ptr, ...)")
+    }
     let _d4 = outLl.addLine("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)")
     let _d5 = outLl.addLine("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)")
     let _d6 = outLl.addLine("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)")
@@ -2246,6 +2273,27 @@ func emitSsaLlvmStage2(read s: SsaCfgModule, modName: str, targetAlias: str, edi
     let _d8 = outLl.addLine("@.mulk_fmt_str = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\"")
     let _d9 = outLl.addLine("@.mulk_s_true = private unnamed_addr constant [16 x i8] c\"[console] true\\0A\\00\"")
     let _da = outLl.addLine("@.mulk_s_false = private unnamed_addr constant [17 x i8] c\"[console] false\\0A\\00\"")
+    let _dp1 = outLl.addLine("@.mulk_ovf_fmt = private unnamed_addr constant [40 x i8] c\"panic: signed integer overflow in `%s`\\0A\\00\"")
+    let _dp2 = outLl.addLine("@.mulk_uovf_fmt = private unnamed_addr constant [42 x i8] c\"panic: unsigned integer overflow in `%s`\\0A\\00\"")
+    let _dp3 = outLl.addLine("@.mulk_neg_fmt = private unnamed_addr constant [45 x i8] c\"panic: signed integer overflow in unary `-`\\0A\\00\"")
+    let _dp4 = outLl.addLine("@.mulk_div_fmt = private unnamed_addr constant [33 x i8] c\"panic: integer division by zero\\0A\\00\"")
+    let _dp5 = outLl.addLine("@.mulk_opt_fmt = private unnamed_addr constant [32 x i8] c\"panic: unwrap of none optional\\0A\\00\"")
+    let _dp6 = outLl.addLine("@.mulk_aadd_fmt = private unnamed_addr constant [28 x i8] c\"panic: atomic add overflow\\0A\\00\"")
+    let _dp7 = outLl.addLine("@.mulk_arr_fmt = private unnamed_addr constant [39 x i8] c\"panic: array index %lld out of bounds\\0A\\00\"")
+    let _dp8 = outLl.addLine("@.mulk_badd_fmt = private unnamed_addr constant [53 x i8] c\"panic: Bytes.addByte value %lld out of 0..255 range\\0A\\00\"")
+    let _dp9 = outLl.addLine("@.mulk_op_add = private unnamed_addr constant [2 x i8] c\"+\\00\"")
+    let _dpa = outLl.addLine("@.mulk_op_sub = private unnamed_addr constant [2 x i8] c\"-\\00\"")
+    let _dpb = outLl.addLine("@.mulk_op_mul = private unnamed_addr constant [2 x i8] c\"*\\00\"")
+    let _dpc = outLl.addLine("@.mulk_op_div = private unnamed_addr constant [2 x i8] c\"/\\00\"")
+    if isWin {
+        let _th1 = outLl.addLine("define internal void @__mulk_trap_0(ptr %msg) noreturn {\nentry:\n  %b = alloca [256 x i8]\n  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 256, ptr %msg)\n  %w = call i32 @_write(i32 2, ptr %b, i32 %n)\n  call void @exit(i32 1)\n  unreachable\n}")
+        let _th2 = outLl.addLine("define internal void @__mulk_trap_str(ptr %fmt, ptr %arg) noreturn {\nentry:\n  %b = alloca [256 x i8]\n  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 256, ptr %fmt, ptr %arg)\n  %w = call i32 @_write(i32 2, ptr %b, i32 %n)\n  call void @exit(i32 1)\n  unreachable\n}")
+        let _th3 = outLl.addLine("define internal void @__mulk_trap_i64(ptr %fmt, i64 %arg) noreturn {\nentry:\n  %b = alloca [256 x i8]\n  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 256, ptr %fmt, i64 %arg)\n  %w = call i32 @_write(i32 2, ptr %b, i32 %n)\n  call void @exit(i32 1)\n  unreachable\n}")
+    } else {
+        let _th1 = outLl.addLine("define internal void @__mulk_trap_0(ptr %msg) noreturn {\nentry:\n  %w = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %msg)\n  call void @exit(i32 1)\n  unreachable\n}")
+        let _th2 = outLl.addLine("define internal void @__mulk_trap_str(ptr %fmt, ptr %arg) noreturn {\nentry:\n  %w = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %fmt, ptr %arg)\n  call void @exit(i32 1)\n  unreachable\n}")
+        let _th3 = outLl.addLine("define internal void @__mulk_trap_i64(ptr %fmt, i64 %arg) noreturn {\nentry:\n  %w = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %fmt, i64 %arg)\n  call void @exit(i32 1)\n  unreachable\n}")
+    }
     var strMap: Map<i64, str> = Map.new()
     var litTb = Text.new()
     var gSym = Text.new()
@@ -2444,8 +2492,14 @@ func emitProgramLlvmStage2(read st: SemaCtx, read modOrder: List<i64>, modName: 
     let _h4 = hdr.add(triple)
     let _h5 = hdr.addLine("\"\n")
     let _h6 = hdr.addLine("%MulkOpt = type { i1, i64 }\n%MulkFn = type { ptr, ptr }\n%MulkList = type { ptr, i64, i64 }\n%MulkMap = type { ptr, ptr, i64, i64, ptr }\n%MulkSet = type { ptr, i64, i64 }")
-    let _h7 = hdr.addLine("declare i32 @puts(ptr)\ndeclare i32 @printf(ptr, ...)\ndeclare void @abort() noreturn\n")
-    let _g1 = g.globals.addLine("@.fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"")
+    let _h7 = hdr.addLine("declare i32 @puts(ptr)\ndeclare i32 @printf(ptr, ...)\ndeclare void @abort() noreturn\ndeclare void @exit(i32) noreturn\n")
+    if g.isWindows {
+        let _h8 = hdr.addLine("declare i32 @snprintf(ptr, i64, ptr, ...)\ndeclare i32 @_write(i32, ptr, i32)\ndefine internal void @__mulk_trap_0(ptr %msg) noreturn {\nentry:\n  %b = alloca [256 x i8]\n  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %b, i64 256, ptr %msg)\n  %w = call i32 @_write(i32 2, ptr %b, i32 %n)\n  call void @exit(i32 1)\n  unreachable\n}\n")
+    } else {
+        let _h8 = hdr.addLine("declare i32 @dprintf(i32, ptr, ...)\ndefine internal void @__mulk_trap_0(ptr %msg) noreturn {\nentry:\n  %w = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %msg)\n  call void @exit(i32 1)\n  unreachable\n}\n")
+    }
+    let _g1 = g.globals.addLine("@.mulk_assert_fmt = private unnamed_addr constant [25 x i8] c\"panic: assertion failed\\0A\\00\"")
+    let _g1a = g.globals.addLine("@.fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"")
     let _g2 = g.globals.addLine("@.fmt_f64 = private unnamed_addr constant [16 x i8] c\"[console] %.3f\\0A\\00\"")
     let _g3 = g.globals.addLine("@.fmt_str = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\"")
     let _g4 = g.globals.addLine("@.str_true = private unnamed_addr constant [15 x i8] c\"[console] true\\00\"")
