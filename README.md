@@ -381,28 +381,27 @@ task main
 
 ---
 
-## Benchmarks (`arm64` / Darwin · Updated 2026-12-16)
+## Benchmarks (`arm64` / Darwin · Updated 2026-12-17)
 
-Measured with [`benchmarks/lang-suite/run_all.py`](benchmarks/lang-suite/run_all.py) on Apple Silicon (`arm64` / Darwin, 12 logical CPUs) using median ± 95% CI (`50` startup runs, `5` runs per compute/workload suite, `3` runs for `10_realtime_2khz`, and `5` HTTP loadgen rounds, `err=0`), `-C target-cpu=native` / `-march=native`, and matched memory orderings under default pure-Mulk Stage-2 compilation. Full raw tables live in [`benchmarks/lang-suite/RESULTS.md`](benchmarks/lang-suite/RESULTS.md) and [`results.csv`](benchmarks/lang-suite/results.csv); cross-OS Linux `x86_64`, Linux `arm64`, and macOS Apple Silicon runs are automated via [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml).
+Measured on an idle host with [`benchmarks/lang-suite/run_all.py`](benchmarks/lang-suite/run_all.py) on Apple Silicon (`arm64` / Darwin, 12 logical CPUs) using median ± 95% CI (`50` startup runs, `20` runs per compute/workload suite including `10_realtime_2khz`, and `5` HTTP loadgen rounds, `err=0`), `-C target-cpu=native` / `-march=native`, and matched memory orderings under default pure-Mulk Stage-2 compilation. Full raw tables live in [`benchmarks/lang-suite/RESULTS.md`](benchmarks/lang-suite/RESULTS.md) and [`results.csv`](benchmarks/lang-suite/results.csv); cross-OS Linux `x86_64`, Linux `arm64`, and macOS Apple Silicon runs are automated via [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml).
 
 | Workload | `mulk_c23` Median | Peak RSS | Throughput / Metric | Comparison Baselines |
 | :--- | ---: | ---: | :--- | :--- |
-| **`01_startup_cli`** (cold CLI, 33.0 KB bin) | **`6.533 ms`** | `1.66 MB` | `6.533 ± 0.885 ms` | `rust` `7.078`, `go` `8.288`, `c` `10.234`, `bun` `42.664`, `node` `151.365 ms` |
-| **`02_compute_math`** (primes + 160x160 matmul) | **`441.576 ms`** | `3.72 MB` | `mulk_llvm`: `502.965 ms` | `rust` `436.709`, `bun` `446.903`, `go` `623.270`, `c` `639.374`, `node` `789.604 ms` |
-| **`03_collections_map`** (350x Map + List sum) | **`332.777 ms`** | `7.92 MB` | `mulk_llvm`: `373.625 ms` | `c` `374.990`, `rust` `455.642`, `bun` `935.708`, `node` `1792.450`, `go` `1852.089 ms` |
-| **`04_json_parse`** (2.5M JSON payloads) | **`314.129 ms`** | `1.83 MB` | **`7.96M ops/s`** | `rust` `395.622`, `bun` `569.081`, `c` `618.995`, `node` `2217.195`, `go` `9855.466 ms` |
-| **`05_crypto_jwt`** (400k HS256 JWT + SHA-256) | **`370.617 ms`** | `1.67 MB` | **`1.08M ops/s`** | `c` `597.442`, `bun` `824.287`, std `rust` `2462.290`, `go` `2493.122`, `node` `2747.766 ms` |
-| **`06_sqlite_wal`** (100k inserts + 50k lookups) | **`539.164 ms`** | `7.83 MB` | `278.2k ops/s` | `node` `316.432`, `python` `446.629`, `c` `495.434`, `bun` `514.240`, `rust` `519.864 ms` |
-| **`07_http_server`** (keep-alive + open@10k) | **`0.689 ms`** | `3.06 MB` | **`29,723.5 req/s`** (`p99 17.971 ms`) | `c` `29,412.1`, `rust` `27,811.3`, `bun` `22,858.1`, `node` `22,513.1`, `go` `16,082.1 req/s` |
-| **`08_parallel_sync`** (8 workers x 4M relaxed) | **`101.845 ms`** | `1.78 MB` | **`78.55M ops/s`** | `c` `97.503`, `rust` `100.804`, `go` `206.936`, `python` `4596.123 ms` |
-| **`09_vector_ai`** (850k cosine + 4M int8 dot) | **`305.470 ms`** | `2.00 MB` | **`15.88M ops/s`** | `rust` `339.585`, `c` `383.006`, `go` `432.520`, `node` `792.144`, `bun` `891.363 ms` |
-| **`10_realtime_2khz`** (400 ticks @ 500 us) | **`199.501 ms`** | `1.67 MB` | **`0.0 us` p99 jitter** (runtime default) | `c_rt` `0.0 us` (`THREAD_TIME_CONSTRAINT_POLICY`), `go` `621.8`, `c` `941.0`, `rust` `1509.6 us` |
-| **`11_text_pipeline`** (10M formatted rows) | **`288.618 ms`** | `1.91 MB` | **`34.65M ops/s`** | `c` `289.073`, `rust` `579.124`, `node` `1275.214`, `bun` `1929.269`, `go` `2373.704 ms` |
-| **`12_file_io_hash`** (89.6 MB I/O + SHA-256) | **`398.197 ms`** | `1.97 MB` | `7,031.7 ops/s` | `bun` `322.881`, `c` `424.752`, `python` `467.246`, `node` `484.701`, `go` `603.586`, std `rust` `925.952 ms` |
+| **`01_startup_cli`** (cold CLI, 33.0 KB bin) | **`3.015 ms`** | `1.66 MB` | `3.015 ± 0.203 ms` | `c` `2.908`, `go` `3.473`, `rust` `3.475`, `bun` `9.456`, `python` `20.025`, `node` `63.778 ms` |
+| **`02_compute_math`** (primes + 160x160 matmul) | **`245.203 ms`** | `3.12 MB` | `mulk_llvm`: `246.360 ms` | `go` `204.197`, `bun` `237.059`, `c` `241.724`, `rust` `257.824`, `node` `459.316`, `python` `7195.764 ms` |
+| **`03_collections_map`** (350x Map + List sum) | **`210.506 ms`** | `5.97 MB` | `mulk_llvm`: `227.738 ms` | `c` `233.113`, `rust` `292.766`, `bun` `319.423`, `go` `401.948`, `node` `1226.595`, `python` `1699.139 ms` |
+| **`04_json_parse`** (2.5M JSON payloads) | **`204.954 ms`** | `1.83 MB` | **`12.20M ops/s`** | `rust` `217.092`, `c` `264.579`, `bun` `337.777`, `node` `1356.742`, `python` `3500.675`, `go` `3781.688 ms` |
+| **`05_crypto_jwt`** (400k HS256 JWT + SHA-256) | **`222.103 ms`** | `1.66 MB` | **`1.80M ops/s`** | `go` `421.255`, `c` `441.272`, `bun` `534.427`, `node` `1428.255`, std `rust` `1637.563`, `python` `1886.076 ms` |
+| **`06_sqlite_wal`** (100k inserts + 50k lookups) | **`324.978 ms`** | `7.81 MB` | `461.6k ops/s` | `node` `230.557`, `python` `297.171`, `c` `315.012`, `rust` `323.758`, `bun` `327.840 ms` |
+| **`07_http_server`** (keep-alive + open@10k) | **`0.456 ms`** | `3.08 MB` | **`139,202.1 req/s`** (`p99 7.728 ms`) | `c` `137,295.9`, `rust` `137,223.3`, `go` `132,683.5`, `bun` `116,202.2`, `node` `96,951.9`, `python` `23,801.2 req/s` |
+| **`08_parallel_sync`** (8 workers x 4M relaxed) | **`242.413 ms`** | `1.78 MB` | **`33.00M ops/s`** | `c` `210.411`, `rust` `211.018`, `go` `365.339`, `python` `1804.315 ms` |
+| **`09_vector_ai`** (850k cosine + 4M int8 dot) | **`197.376 ms`** | `2.00 MB` | **`24.57M ops/s`** | `rust` `215.732`, `c` `232.421`, `go` `236.202`, `node` `542.289`, `bun` `571.188`, `python` `37349.234 ms` |
+| **`10_realtime_2khz`** (400 ticks @ 500 us) | **`199.501 ms`** | `1.67 MB` | **`0.0 us` p99 jitter** (runtime default) | `c_rt` `0.0 us` (`THREAD_TIME_CONSTRAINT_POLICY`), `python` `223.8`, `c` `231.5`, `go` `318.1`, `rust` `524.4 us` |
+| **`11_text_pipeline`** (10M formatted rows) | **`216.704 ms`** | `1.92 MB` | **`46.15M ops/s`** | `c` `214.436`, `rust` `352.305`, `go` `481.898`, `node` `622.815`, `bun` `702.745`, `python` `1587.157 ms` |
+| **`12_file_io_hash`** (89.6 MB I/O + SHA-256) | **`241.764 ms`** | `1.98 MB` | `11,581.5 ops/s` | `bun` `164.010`, `c` `222.890`, `python` `226.740`, `go` `232.614`, `node` `243.915`, std `rust` `615.857 ms` |
 
-- **These numbers are provisional (`P1-49`).** The machine was busy during this run: every language slowed down, HTTP by about 4x. Do not quote them; a rerun on an idle machine is pending.
-- **Notes:** In `05` and `12`, `rust` uses standard-library scalar SHA-256 without external `sha2`/HW-SHA crates; in `10_realtime_2khz`, `mulk_c23` activates XNU `THREAD_TIME_CONSTRAINT_POLICY` + spin by default (matched by `c_rt`), whereas `c`/`rust`/`go` measure default sleeps.
-- **Built-in Control Loop (`mulk bench --diag=json`, 1,000,000 iterations):** `mulkc` completed in `647,000 ns` (`checksum=47999055`).
+- **Notes:** Measured on an idle host (load guard `<= 6.00` passed without override, closing `P1-49`). In `05` and `12`, `rust` uses standard-library scalar SHA-256 without external `sha2`/HW-SHA crates; in `10_realtime_2khz`, `mulk_c23` activates XNU `THREAD_TIME_CONSTRAINT_POLICY` + spin by default (matched by `c_rt`), whereas `c`/`rust`/`go` measure default sleeps.
+- **Built-in Control Loop (`mulk bench --diag=json`, 1,000,000 iterations):** `mulkc` completed in `665,000 ns` (`checksum=47999055`).
 
 ---
 
