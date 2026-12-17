@@ -7228,18 +7228,64 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
     if strEq(targTy.asStr(), "Channel") {
         var chS = Text.new()
         let _ce = emitCExpr(st, g, targNd, edit chS)
-        let _1 = g.out.add("if (!mulk_channel_send(&")
-        let _2 = g.out.add(chS.asStr())
-        let _3 = g.out.add(", (int64_t)(")
-        let _4 = g.out.add(valS.asStr())
-        let _5 = g.out.add("))) { fprintf(stderr, \"panic: channel full or closed at line ")
-        let _6 = g.out.addInt(st.snLine.get(valNd))
-        let _7 = g.out.addLine("\\n\"); abort(); }")
+        if g.freestanding {
+            let _1 = g.out.add("if (!mulk_channel_send(&")
+            let _2 = g.out.add(chS.asStr())
+            let _3 = g.out.add(", (int64_t)(")
+            let _4 = g.out.add(valS.asStr())
+            let _5 = g.out.add("))) { mulk_panic_line(\"panic: channel full or closed\", ")
+            let _6 = g.out.addInt(st.snLine.get(valNd))
+            let _7 = g.out.addLine("); }")
+        } else {
+            let _1 = g.out.add("if (!mulk_channel_send(&")
+            let _2 = g.out.add(chS.asStr())
+            let _3 = g.out.add(", (int64_t)(")
+            let _4 = g.out.add(valS.asStr())
+            let _5 = g.out.add("))) { fprintf(stderr, \"panic: channel full or closed at line ")
+            let _6 = g.out.addInt(st.snLine.get(valNd))
+            let _7 = g.out.addLine("\\n\"); abort(); }")
+        }
         chS.free()
         return 0
     }
     let vts = valTy.asStr()
     let tgs = targNm.asStr()
+    if g.freestanding {
+        if strEq(tgs, "canBus") {
+            let _1 = g.out.add("mulk_send_canbus_f64((double)(")
+            let _2 = g.out.add(valS.asStr())
+            let _3 = g.out.addLine("));")
+            return 0
+        }
+        if strEq(tgs, "console") {
+            if strEq(vts, "str") {
+                let _1 = g.out.add("mulk_send_console_str(")
+                let _2 = g.out.add(valS.asStr())
+                let _3 = g.out.addLine(");")
+                return 0
+            }
+            if strEq(vts, "bool") {
+                let _1 = g.out.add("mulk_board_puts((")
+                let _2 = g.out.add(valS.asStr())
+                let _3 = g.out.addLine(") ? \"[console] true\\n\" : \"[console] false\\n\");")
+                return 0
+            }
+            if strEq(vts, "f32") || strEq(vts, "f64") {
+                let _1 = g.out.add("do { mulk_board_puts(\"[console] \"); mulk_board_put_i64((int64_t)(((double)(")
+                let _2 = g.out.add(valS.asStr())
+                let _3 = g.out.addLine(")) * 1000.0)); mulk_board_puts(\"e-3\\n\"); } while (0);")
+                return 0
+            }
+            let _1 = g.out.add("do { mulk_board_puts(\"[console] \"); mulk_board_put_i64((int64_t)(")
+            let _2 = g.out.add(valS.asStr())
+            let _3 = g.out.addLine(")); mulk_board_putc('\\n'); } while (0);")
+            return 0
+        }
+        let _1 = g.out.add("do { (void)(")
+        let _2 = g.out.add(valS.asStr())
+        let _3 = g.out.addLine("); mulk_board_puts(\"[hal] tx\\n\"); } while (0);")
+        return 0
+    }
     if strEq(tgs, "canBus") {
         let _1 = g.out.add("mulk_send_canbus_f64((double)(")
         let _2 = g.out.add(valS.asStr())
@@ -9229,6 +9275,7 @@ func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>,
     allow: []
 {
     var g = newCGenCtx(sourcePath)
+    g.freestanding = freestanding
     always {
         let _fg = freeCGenCtx(edit g)
     }
