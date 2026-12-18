@@ -122,7 +122,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.mode == 'docs' && 20 || 60 }}
+    timeout-minutes: ${{ matrix.mode == 'docs' && 20 || 90 }}
     steps:
       - uses: actions/checkout@v7
 

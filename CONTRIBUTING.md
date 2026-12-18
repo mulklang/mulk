@@ -59,13 +59,14 @@ Never leave partial updates behind. Before opening a PR or pushing, update **eve
 
 | When your change touches… | You MUST also update… |
 | :--- | :--- |
-| **Language syntax, types, memory, or semantics** | `spec/01`–`05` or a new RFC in `spec/rfcs/`, `stage0/ast` + `fmt` + `parser` + `sema` + backends (`c23` & `llvm`), positive `tests/*.mlk`, negative proof(s) in `examples/guarantee_rover/negative/*.mlk.neg` + `verify.sh`, `stage0/cli/tests/architect_probes.rs`, [SKILLS.md](SKILLS.md), [docs.md](docs.md), [CHANGELOG.md](CHANGELOG.md). |
-| **Compiler or linter diagnostic (`E0xxx`, `DB0x`, `L0xxx`)** | [docs.md](docs.md) §8.2, [SKILLS.md](SKILLS.md) §5, [course/diagnostic-bank.md](course/diagnostic-bank.md), and quick-fix/hover metadata in `stage0/lsp/src/intel.rs`. |
-| **CLI subcommand or flags (`stage0/cli/`)** | [README.md](README.md), [docs.md](docs.md) §8.1, `stage0/cli/src/main.rs` `--help`, and `editors/vscode-mulk/` commands/package menus, plus [CHANGELOG.md](CHANGELOG.md). |
-| **Standard library (`std/*/*.mlk` & `std/*/*.h`)** | `//!` module & `///` item docstrings in `.mlk`, `stage0/lsp/src/intel.rs` completion/hover tables, strict `-std=c17 -Wall -Wextra -Werror` (+ `-DMULK_NO_HEAP`) C header cleanliness, native `tests/*.mlk`, and [docs/std-reference.md](docs/std-reference.md) (`mulk doc std`). |
+| **Language syntax, types, memory, or semantics** | `spec/01`–`05` or a new RFC in `spec/rfcs/`, `stage0/ast` + `fmt` + `parser` + `sema` + backends (`c23` & `llvm`), positive `tests/*.mlk`, negative proof(s) in `examples/guarantee_rover/negative/*.mlk.neg` + `verify.sh`, `stage0/cli/tests/architect_probes.rs`, `editors/vscode-mulk/syntaxes/` + `editors/tree-sitter-mulk/queries/highlights.scm`, `editors/vscode-mulk/` version bump + `changelogs.md`, [SKILLS.md](SKILLS.md), [docs.md](docs.md), [CHANGELOG.md](CHANGELOG.md). |
+| **Compiler or linter diagnostic (`E0xxx`, `DB0x`, `L0xxx`)** | [docs.md](docs.md) §8.2, [SKILLS.md](SKILLS.md) §5, [course/diagnostic-bank.md](course/diagnostic-bank.md), quick-fix/hover metadata in `stage0/lsp/src/intel.rs`, and `editors/vscode-mulk/` version bump + `changelogs.md`. |
+| **CLI subcommand or flags (`stage0/cli/`)** | [README.md](README.md), [docs.md](docs.md) §8.1, `stage0/cli/src/main.rs` `--help`, and `editors/vscode-mulk/` (`package.json` command/activation/menu + `extension.js` handler + version bump + `changelogs.md` + `README.md`), plus [CHANGELOG.md](CHANGELOG.md). |
+| **Standard library (`std/*/*.mlk` & `std/*/*.h`)** | `//!` module & `///` item docstrings in `.mlk`, `stage0/lsp/src/intel.rs` completion/hover/inlay tables + snippets in `editors/vscode-mulk/snippets/mulk.code-snippets` (bump extension version + update `changelogs.md` when exposing new IDE completions/snippets), strict `-std=c17 -Wall -Wextra -Werror` (+ `-DMULK_NO_HEAP`) C header cleanliness, native `tests/*.mlk`, and [docs/std-reference.md](docs/std-reference.md) (`mulk doc std`). |
 | **Documentation or `.mlk` examples** | Run `mulk fmt --check`, `bash course/check_snippets.sh`, and verify relative Markdown links across root, `docs/`, `spec/`, `book/`, `course/`, and `examples/`. |
 | **Roadmap milestones, performance runs, or Stage-2 progress** | Keep [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [compiler/README.md](compiler/README.md), [feedback.md](feedback.md), [benchmarks/lang-suite/RESULTS.md](benchmarks/lang-suite/RESULTS.md), and [docs.md](docs.md) §5.7/§8.1 strictly synchronized—never mark a milestone complete without updating its corresponding verification notes. |
-| **Version bump or release packaging** | `stage0/Cargo.toml` (workspace crates), [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), [SECURITY.md](SECURITY.md), `editors/vscode-mulk/package.json`, and `packaging/homebrew/mulk.rb`. |
+| **VS Code / Antigravity extension (`editors/vscode-mulk/`)** | Always bump `"version"` in `editors/vscode-mulk/package.json` cleanly per SemVer, record every added/changed/fixed capability in `editors/vscode-mulk/changelogs.md` (and `editors/vscode-mulk/README.md` when user-facing features change), and keep root `CHANGELOG.md` (`[Unreleased]`) / `editors/README.md` synchronized. |
+| **Version bump or release packaging** | `stage0/Cargo.toml` (workspace crates), [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), [SECURITY.md](SECURITY.md), `editors/vscode-mulk/package.json`, `editors/vscode-mulk/changelogs.md`, and `packaging/homebrew/mulk.rb`. |
 
 ### Doc Comment Standard
 
@@ -95,7 +96,18 @@ Run before every `git push`:
 ```bash
 bash scripts/pre-push-check.sh
 ```
-This checks `cargo clippy --all-targets -- -D warnings`, `mulk approve --check`, `mulk fmt --check` across `std/`/`examples/`/`compiler/`, `mulk doc --check std compiler`, `course/check_snippets.sh`, and Markdown link integrity.
+This checks `cargo clippy --all-targets -- -D warnings`, `mulk approve --check`, `mulk fmt --check` across `std/`/`examples/`/`compiler/`, `mulk doc --check std compiler`, `check-version-sync.sh`, `check-extension-sync.sh`, `course/check_snippets.sh`, and Markdown link integrity.
+
+### Strict IDE Extension Gate (`scripts/check-extension-sync.sh`)
+Automatically enforced by `.githooks/pre-commit --staged`, `scripts/pre-push-check.sh`, `.github/workflows/git-policy.yml`, and `.github/workflows/publish-vscode.yml`. Run standalone anytime via:
+```bash
+bash scripts/check-extension-sync.sh
+```
+What is machine-enforced on every change:
+1. **Strict SemVer Bump & Changelog Parity:** Any functional change under `editors/vscode-mulk/` MUST strictly increment `"version"` (`X.Y.Z`) in `editors/vscode-mulk/package.json` and add a matching, populated `## [X.Y.Z]` entry in `editors/vscode-mulk/changelogs.md`, plus update `editors/vscode-mulk/README.md`, `editors/README.md`, and root `CHANGELOG.md`.
+2. **1:1 Command / Menu / View / DAP / Setting Parity:** Every command in `package.json` MUST have an `activationEvents` `onCommand:*` entry and a matching `registerCommand(...)` handler in `extension.js`; every `views` item MUST have `onView:*` + `registerTreeDataProvider(...)`; every `cfg.get(...)` setting MUST match `configuration.properties`; every walkthrough Markdown path MUST exist.
+3. **Mulk Toolchain → Extension Drift Blocking:** Every user-facing CLI subcommand in `stage0/cli/src/main.rs`, every custom `mulk/*` LSP method in `stage0/lsp/src/main.rs`, and every lexer keyword + core contextual keyword (`stage0/lexer/src/lib.rs`) MUST remain covered across `editors/vscode-mulk/` and `editors/tree-sitter-mulk/queries/highlights.scm`.
+4. **Local Live Reinstall After Extension Edits:** Run `bash scripts/install.sh --from-source` so `~/.mulk/share/mulk/editors/vscode-mulk/` (linked to Antigravity IDE / VS Code / Cursor) stays aligned with the repository.
 
 Enable automatic pre-commit, commit-msg, pre-push, and safe pull rules once per clone:
 ```bash

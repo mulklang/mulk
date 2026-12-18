@@ -1,0 +1,133 @@
+//! `src.security.crypto_gate` — Post-quantum ML-KEM-768 / ML-DSA-65, ChaCha20-Poly1305 AEAD, MUID-256, and HS256 schema gate.
+module src.security.crypto_gate
+
+import mulk.schema.{check, parse, tryParse}
+import std.crypto.{ctSelectU64, sealedTagU64, sha256Hex, chachaSealStr, chachaOpenVerifyStr}
+import std.crypto.pq.{fips202SelfTest, mlkem768SelfTest, mlkem768KeyGen, mlkem768Encaps, mlkem768Decaps, mldsa65KeyGen, mldsa65Sign, mldsa65Verify, pqBytesCtEq, sha3Digest256Hex}
+import std.id.{muidNewTyped, muidMask, muidIsValid}
+import std.net.auth.{signJwtHs256, verifyBearerToken}
+import mulk.web.{webIsUnsafeUrlTarget}
+import std.core.str.{strCat, strLen}
+import hal.{clock}
+
+/// Inbound HTTP JSON telemetry envelope validated with strict schema constraints.
+record TelemetryIngestReq {
+    /// Logical device identifier.
+    nodeId: str limit 2..64
+    /// Tenant identifier matching JWT claim isolation.
+    orgId: str limit 2..64
+    /// Temperature reading in milli-Celsius.
+    tempMilliC: i64 limit -40000..150000
+    /// Callback webhook URL verified against SSRF targets.
+    callbackUrl: str limit 0..256
+    ensure tempMilliC >= -40000
+        error: "Temperature below sensor physical floor"
+}
+
+/// Parses and validates an inbound JSON telemetry frame fail-closed using `mulk.schema`.
+func validateTelemetryJson(payload: str) -> TelemetryIngestReq?
+    memory: noHeap
+    allow: []
+{
+    if !check(TelemetryIngestReq, from: payload) {
+        return none()
+    }
+    return tryParse(TelemetryIngestReq, from: payload)
+}
+
+/// Validates optional callback URL against SSRF targets (`127.0.0.1`, `169.254.169.254`, IPv6/octal).
+func isSafeCallbackTarget(url: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    if strLen(url) == 0 {
+        return true
+    }
+    return !webIsUnsafeUrlTarget(url)
+}
+
+/// Runs FIPS 202 + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 + AEAD roundtrip.
+///
+/// # Errors
+/// Throws `str` if OS CSPRNG entropy generation or PQ operations fail.
+func runPqInnerThrows() -> bool throws(str)
+    memory: heap
+    allow: []
+{
+    if !fips202SelfTest() || !mlkem768SelfTest() {
+        return false
+    }
+    let kemKp = mlkem768KeyGen() or fail "ML-KEM-768 keygen failed"
+    let enc = mlkem768Encaps(kemKp.publicKey) or fail "ML-KEM-768 encaps failed"
+    let secret decSs = mlkem768Decaps(kemKp.secretKey, enc.ciphertext) or fail "ML-KEM-768 decaps failed"
+    if !pqBytesCtEq(enc.sharedSecret, decSs) {
+        return false
+    }
+    let dsaKp = mldsa65KeyGen() or fail "ML-DSA-65 keygen failed"
+    var msgBytes = Bytes.new()
+    always {
+        msgBytes.free()
+    }
+    msgBytes.addStr("nexus-edge-frame-v1")
+    let sig = mldsa65Sign(dsaKp.secretKey, msgBytes) or fail "ML-DSA-65 sign failed"
+    if !mldsa65Verify(dsaKp.publicKey, msgBytes, sig) {
+        return false
+    }
+    let secret aesKey = "nexus-edge-2027-xchacha20-key-01"
+    let sealedReading = encrypt(42750, using: aesKey)
+    let opened = decrypt(sealedReading, using: aesKey)
+    if !declassify(opened == 42750, "self-check equality verdict only") {
+        return false
+    }
+    let tag = sealedTagU64(encrypt(42.75, using: aesKey))
+    if tag == 0 {
+        return false
+    }
+    let secret maskSel: u64 = 1
+    let masked = ctSelectU64(maskSel, 9001, 1001)
+    return declassify(masked == 9001, "non-secret mode selector verification")
+}
+
+/// Verifies full end-to-end NIST FIPS 202 + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 + AEAD roundtrip.
+///
+/// # Security
+/// Keeps ML-KEM private key, ML-DSA signing key, and encapsulated shared secret strictly `secret`,
+/// verifies constant-time shared-secret equality via `pqBytesCtEq`, and exercises `Sealed<i64>` roundtrip.
+func runPqCryptoRoundtrip() -> bool
+    memory: heap
+    allow: []
+{
+    return (latest runPqInnerThrows() or false)
+}
+
+/// Seals a node telemetry string with ChaCha20-Poly1305 and verifies constant-time opening.
+func sealAndVerifyFrame(nodeId: str, readingText: str) -> str
+    memory: noHeap
+    allow: []
+{
+    let sealedHex = chachaSealStr("nexus-edge-32b-chacha-key-00001!", "nonce-0000000001", readingText)
+    if !chachaOpenVerifyStr("nexus-edge-32b-chacha-key-00001!", "nonce-0000000001", sealedHex, readingText) {
+        return "ERR_AEAD"
+    }
+    return strCat("aead:", strCat(sha3Digest256Hex(nodeId), strCat(":", sealedHex)))
+}
+
+/// Issues and masks a traceable `MUID-256 PQ` identifier while verifying HS256 JWT parity.
+///
+/// # Security
+/// Blinds generated MUIDs under `secret jwtSecret` and signs/verifies compact HS256 bearer tokens in constant time.
+func verifyNodeIdentityAndJwt(nodeLabel: str, secret jwtSecret: str) -> bool
+    memory: noHeap
+    allow: [clock]
+{
+    let id = muidNewTyped("edge")
+    if !muidIsValid(id) {
+        return false
+    }
+    if strLen(muidMask(id, jwtSecret)) < 8 || strLen(sha256Hex(nodeLabel)) != 64 {
+        return false
+    }
+    let tok = signJwtHs256("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"nexus-edge\"}", jwtSecret)
+    let authHdr = strCat("Bearer ", tok)
+    return declassify(verifyBearerToken(authHdr, jwtSecret), "auth self-check boolean only") == 1
+}

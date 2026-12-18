@@ -1,0 +1,83 @@
+//! `tests.e2e_test` — Native verification tests for `nexus_edge_gateway`.
+module tests.e2e_test
+
+import src.core.telemetry.{evaluateThermalAlert, transformLidarRange, computeStabilizerTorque, alertSeverityCode, checksumWindowFast}
+import src.security.crypto_gate.{validateTelemetryJson, isSafeCallbackTarget, runPqCryptoRoundtrip, sealAndVerifyFrame, verifyNodeIdentityAndJwt}
+import src.engine.anomaly_pipeline.{runEdgeAnomalyPipeline}
+import src.storage.wal_ledger.{persistTelemetryBatchWal}
+import std.core.str.{strCat, strContains, strEq}
+import std.fs.file.{deleteFile}
+import std.os.os.{osPid}
+import hal.{clock, db, fs, net, npu0}
+
+test "Telemetry SI units, thermal enum, spatial transforms, and fixed windows"
+    allow: []
+{
+    let a0 = evaluateThermalAlert(30.0.degC, 22.0.degC, 0.05.rad)
+    assertEq(alertSeverityCode(a0), 0)
+    let a1 = evaluateThermalAlert(70.0.degC, 22.0.degC, 0.25.rad)
+    assertEq(alertSeverityCode(a1), 1)
+    let a2 = evaluateThermalAlert(105.0.degC, 22.0.degC, 0.50.rad)
+    assertEq(alertSeverityCode(a2), 2)
+    let clr = transformLidarRange(5.0, 0.4)
+    assert(clr > 5.39 && clr < 5.41)
+    let tau = computeStabilizerTorque(0.5.rad, 0.1.rad)
+    assert(tau > 8.9.Nm && tau < 9.1.Nm)
+    let win: [i64; 4] = [10, 20, 30, 40]
+    assertEq(checksumWindowFast(win), 10 * 3 + 20 * 4 + 30 * 5 + 40 * 6)
+}
+
+test "PQ ML-KEM-768, ML-DSA-65, ChaCha20 AEAD, MUID, JWT, and SSRF guard"
+    allow: [net, clock]
+{
+    let ok = runPqCryptoRoundtrip()
+    assert(ok)
+    let secret sec = "test-nexus-hmac-secret-0123456789"
+    assert(verifyNodeIdentityAndJwt("node-test-01", sec))
+    let sealed = sealAndVerifyFrame("node-test-01", "temp=25000")
+    assert(strContains(sealed, "aead:"))
+    let validJson = "{\"nodeId\":\"rover-7\",\"orgId\":\"acme\",\"tempMilliC\":42000,\"callbackUrl\":\"https://hooks.example.com/ingest\"}"
+    if let parsed = validateTelemetryJson(validJson) {
+        assert(strEq(parsed.nodeId, "rover-7"))
+        assertEq(parsed.tempMilliC, 42000)
+        assert(isSafeCallbackTarget(parsed.callbackUrl))
+    } else {
+        assert(false)
+    }
+    let badJson = "{\"nodeId\":\"x\",\"orgId\":\"acme\",\"tempMilliC\":99999999,\"callbackUrl\":\"\"}"
+    if let _bad = validateTelemetryJson(badJson) {
+        assert(false)
+    } else {
+        assert(true)
+    }
+    assert(!isSafeCallbackTarget("http://127.0.0.1:8080/admin"))
+    assert(!isSafeCallbackTarget("http://169.254.169.254/latest/meta-data"))
+    assert(!isSafeCallbackTarget("http://[::ffff:a9fe:a9fe]/latest"))
+    assert(!isSafeCallbackTarget("http://0251.0376.0251.0376/"))
+}
+
+test "Multi-core parallel SPSC ring, F16/INT8 Tensors, VectorDB, and SQLite WAL ORM"
+    allow: [db, env, fs, net, npu0]
+{
+    let pipe = runEdgeAnomalyPipeline(25000)
+    assertEq(pipe.processedFrames, 100000)
+    assertEq(pipe.withinBudget, 1)
+    assertEq(pipe.aiScoreMilli, 2125)
+    assert(strEq(pipe.matchedPattern, "sig_thermal_drift"))
+    var dbTb = Text.new()
+    always {
+        dbTb.free()
+    }
+    let _p1 = dbTb.add("/tmp/nexus_unit_")
+    let _p2 = dbTb.addInt(osPid())
+    let _p3 = dbTb.add(".db")
+    let dbPath = dbTb.asStr()
+    let _d0 = deleteFile(dbPath)
+    let _d0b = deleteFile(strCat(dbPath, ".orm.db"))
+    let stored = persistTelemetryBatchWal(dbPath, "org_test", 100)
+    let _d1 = deleteFile(dbPath)
+    let _d2 = deleteFile(strCat(dbPath, "-wal"))
+    let _d3 = deleteFile(strCat(dbPath, "-shm"))
+    let _d4 = deleteFile(strCat(dbPath, ".orm.db"))
+    assertEq(stored, 101)
+}

@@ -1350,9 +1350,13 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
                 let _lo2 = lcmd.addInt(optLevel)
             } else {
                 if releaseMode {
-                    let _lo = lcmd.add(" -O2")
+                    let _lo = lcmd.add(" -O3")
                 } else {
-                    let _lo = lcmd.add(" -O0 -g")
+                    if debugInfo {
+                        let _lo = lcmd.add(" -O0 -g")
+                    } else {
+                        let _lo = lcmd.add(" -O1")
+                    }
                 }
             }
             let _lc3 = lcmd.add(" \"")
@@ -1565,9 +1569,13 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
         let _o2 = cmd.addInt(optLevel)
     } else {
         if releaseMode {
-            let _o = cmd.add(" -O2")
+            let _o = cmd.add(" -O3")
         } else {
-            let _o = cmd.add(" -O0 -g")
+            if debugInfo {
+                let _o = cmd.add(" -O0 -g")
+            } else {
+                let _o = cmd.add(" -O1")
+            }
         }
     }
     if debugInfo {
@@ -2279,63 +2287,77 @@ func lintBraceVarsBlockCli(read st: SemaCtx, blkNd: i64, read outerScope: Set<st
     var stNd = st.snA.get(blkNd)
     while stNd >= 0 {
         let k = st.snKind.get(stNd)
-        if k == 41 {
-            let _ve = lintBraceVarsExprCli(st, st.snD.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-            var vnm = Text.new()
-            let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
-            if vnm.len() > 0 {
-                let _sa = curScope.add(vnm.asStr())
-            }
-            vnm.free()
+        if k == 40 {
+            let _nb = lintBraceVarsBlockCli(st, stNd, outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
         } else {
-            if k == 42 || k == 43 {
-                let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-                let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+            if k == 41 {
+                let _ve = lintBraceVarsExprCli(st, st.snD.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                var vnm = Text.new()
+                let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
+                if vnm.len() > 0 {
+                    let _sa = curScope.add(vnm.asStr())
+                }
+                vnm.free()
             } else {
-                if k == 44 || k == 54 {
+                if k == 42 || k == 43 {
                     let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                    let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                 } else {
-                    if k == 45 {
-                        let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-                        let _ce = lintBraceVarsExprCli(st, st.snC.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-                        var vnm = Text.new()
-                        let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
-                        if vnm.len() > 0 {
-                            let _sa = curScope.add(vnm.asStr())
-                        }
-                        vnm.free()
-                        let _de = lintBraceVarsBlockCli(st, st.snD.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                    if k == 44 || k == 54 {
+                        let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                     } else {
-                        if k == 46 {
+                        if k == 45 {
                             let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                            let _ce = lintBraceVarsExprCli(st, st.snC.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                            var vnm = Text.new()
+                            let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
+                            if vnm.len() > 0 {
+                                let _sa = curScope.add(vnm.asStr())
+                            }
+                            vnm.free()
                             let _de = lintBraceVarsBlockCli(st, st.snD.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                         } else {
-                            if k == 47 {
-                                let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-                                let _be = lintBraceVarsBlockCli(st, st.snB.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                            if k == 46 {
+                                let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                var vnm = Text.new()
+                                let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
+                                if vnm.len() > 0 {
+                                    let _sa = curScope.add(vnm.asStr())
+                                }
+                                vnm.free()
+                                let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                             } else {
-                                if k == 48 {
+                                if k == 47 {
                                     let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                                     let _be = lintBraceVarsBlockCli(st, st.snB.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-                                    let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                                 } else {
-                                    if k == 49 {
-                                        let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-                                        var vnm = Text.new()
-                                        let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
-                                        if vnm.len() > 0 {
-                                            let _sa = curScope.add(vnm.asStr())
-                                        }
-                                        vnm.free()
+                                    if k == 50 {
+                                        let _ae = lintBraceVarsExprCli(st, st.snA.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                        let _be = lintBraceVarsBlockCli(st, st.snB.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                                         let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
-                                        let _de = lintBraceVarsBlockCli(st, st.snD.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                                     } else {
-                                        if k == 51 || k == 52 {
-                                            let _be = lintBraceVarsBlockCli(st, st.snB.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                        if k == 51 {
+                                            let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                            var vnm = Text.new()
+                                            let _va = appendSidSema(st, st.snA.get(stNd), edit vnm)
+                                            if vnm.len() > 0 {
+                                                let _sa = curScope.add(vnm.asStr())
+                                            }
+                                            vnm.free()
                                             let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                            let _de = lintBraceVarsBlockCli(st, st.snD.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
                                         } else {
-                                            if k == 53 {
-                                                let _ae = lintBraceVarsBlockCli(st, st.snA.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                            if k == 52 {
+                                                let _be = lintBraceVarsExprCli(st, st.snB.get(stNd), curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                                let _ce = lintBraceVarsBlockCli(st, st.snC.get(stNd), outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                            } else {
+                                                if k == 53 {
+                                                    var br = st.snB.get(stNd)
+                                                    while br >= 0 {
+                                                        let _be = lintBraceVarsBlockCli(st, br, outerScope, edit curScope, filePath, diagJson, edit jsonIssues, edit issueCount)
+                                                        br = st.snNext.get(br)
+                                                    }
+                                                }
                                             }
                                         }
                                     }

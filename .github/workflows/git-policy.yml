@@ -85,7 +85,12 @@ jobs:
             fi
           done < <(git ls-files)
           bash scripts/check-version-sync.sh
-          for h in .githooks/pre-commit .githooks/commit-msg .githooks/pre-push scripts/setup-git-rules.sh; do
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            bash scripts/check-extension-sync.sh --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
+          else
+            bash scripts/check-extension-sync.sh
+          fi
+          for h in .githooks/pre-commit .githooks/commit-msg .githooks/pre-push scripts/setup-git-rules.sh scripts/check-extension-sync.sh; do
             test -x "$h" || { echo "Hook/script missing executable bit: $h" >&2; fail=1; }
             bash -n "$h" || fail=1
           done

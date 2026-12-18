@@ -1,0 +1,121 @@
+//! `src.storage.wal_ledger` — SQLite WAL multi-tenant ORM, SAVEPOINT ACID ledger, Arrow IPC, and binary wire codecs.
+module src.storage.wal_ledger
+
+import mulk.db.{dbOpenSqlite, dbSavepoint, dbRollbackTo, dbReleaseSavepoint, dbClose}
+import std.data.sqlite.{sqliteOpen, sqliteExec, sqliteInsert, sqliteCount, sqliteClose}
+import std.fmt.bin.{mpackEncodeMap2Hex, mpackGetI64Hex, zcPackHex, zcReadI64Hex}
+import std.fmt.columnar.{colOpen, colAppendCsv, colExportArrowIpcHex, colVerifyArrowIpcHex, colClose}
+import std.core.str.{strCat}
+import hal.{db, fs}
+
+/// Tenant-scoped persistent telemetry event stored via `mulk.db` compile-time schema and SQLite WAL.
+@tenantScoped("orgId")
+table record EdgeEvent {
+    /// Primary key identifier.
+    @key id: Uuid
+    /// Tenant scope enforced by `sdb.scoped(to: ...)`.
+    orgId: Uuid
+    /// Originating hardware node name.
+    nodeId: str limit 2..64
+    /// Normalized thermal reading in milli-Celsius.
+    tempMilliC: i64 limit -40000..150000
+    /// Anomaly score (0..10000).
+    score: i64 limit 0..10000
+    /// AEAD-sealed payload summary.
+    sealedDigest: str limit 4..256
+    /// Optimistic concurrency version column.
+    @version rev: u64 = 1
+}
+
+/// Runs ACID SQLite WAL persistence with SAVEPOINT rollback protection, batch throughput inserts, Arrow IPC, and MZCF codecs.
+func persistTelemetryBatchWal(dbPath: str, orgTenant: str, batchCount: i64) -> i64
+    memory: heap
+    allow: [db, fs]
+{
+    let ormPath = strCat(dbPath, ".orm.db")
+    let sdb = dbOpenSqlite(ormPath)
+    if sdb < 0 {
+        return -1
+    }
+    if dbAutoMigrate(sdb, EdgeEvent) != 0 {
+        let _c = dbClose(sdb)
+        return -1
+    }
+    let _i0 = dbInsertRecord(sdb, EdgeEvent { id: "evt_001", orgId: orgTenant, nodeId: "rover-alpha", tempMilliC: 41250, score: 120, sealedDigest: "sha3:verified", rev: 1 })
+    if dbSavepoint(sdb, "sp_rollback_check") >= 0 {
+        let _tmp = dbInsertRecord(sdb, EdgeEvent { id: "evt_aborted", orgId: orgTenant, nodeId: "rogue-node", tempMilliC: 99000, score: 9999, sealedDigest: "aborted", rev: 1 })
+        let _rb = dbRollbackTo(sdb, "sp_rollback_check")
+        let _rel = dbReleaseSavepoint(sdb, "sp_rollback_check")
+    }
+    let ormCount = sdb.scoped(to: orgTenant).from(EdgeEvent).count()
+    let _cl = dbClose(sdb)
+    let kvDb = sqliteOpen(dbPath)
+    if kvDb < 1 {
+        return -1
+    }
+    let _p1 = sqliteExec(kvDb, "PRAGMA journal_mode=WAL;")
+    let _p2 = sqliteExec(kvDb, "PRAGMA synchronous=NORMAL;")
+    let _bg = sqliteExec(kvDb, "BEGIN;")
+    var keyBuf = Text.new()
+    always {
+        keyBuf.free()
+    }
+    var i: i64 = 0
+    while i < batchCount {
+        keyBuf.clear()
+        let _k1 = keyBuf.add("evt_kv_")
+        let _k2 = keyBuf.addInt(i)
+        let _ins = sqliteInsert(kvDb, "telemetry_kv", keyBuf.asStr(), "nominal", i)
+        i = i + 1
+    }
+    let _cm = sqliteExec(kvDb, "COMMIT;")
+    let kvCount = sqliteCount(kvDb, "telemetry_kv")
+    let _kcl = sqliteClose(kvDb)
+    let col = colOpen("edge_metrics", 2)
+    if col >= 0 {
+        let _ca = colAppendCsv(col, "1,41250\n2,42100\n", 0)
+        let arrowHex = colExportArrowIpcHex(col)
+        let _cv = colVerifyArrowIpcHex(arrowHex)
+        let _cc = colClose(col)
+    }
+    let mpackHex = mpackEncodeMap2Hex("node", "rover-alpha", "score", ormCount + kvCount)
+    let decodedTotal = mpackGetI64Hex(mpackHex, "score", -1)
+    let zcHex = zcPackHex(ormCount, kvCount, 41.25, orgTenant, "nominal")
+    if zcReadI64Hex(zcHex, 0) != ormCount {
+        return -2
+    }
+    return decodedTotal
+}
+
+/// Zero-heap single-request WAL ingest helper executed directly inside live HTTP routes.
+func persistTelemetryRouteNoHeap(dbPath: str, orgTenant: str, nodeId: str, tempMilliC: i64, sealedDigest: str) -> i64
+    memory: noHeap
+    allow: [db, fs]
+{
+    let ormPath = strCat(dbPath, ".orm.db")
+    let sdb = dbOpenSqlite(ormPath)
+    if sdb < 0 {
+        return -1
+    }
+    if dbAutoMigrate(sdb, EdgeEvent) != 0 {
+        let _c = dbClose(sdb)
+        return -1
+    }
+    let _i0 = dbInsertRecord(sdb, EdgeEvent { id: "evt_route_1", orgId: orgTenant, nodeId: nodeId, tempMilliC: tempMilliC, score: 150, sealedDigest: sealedDigest, rev: 1 })
+    let ormCount = sdb.scoped(to: orgTenant).from(EdgeEvent).count()
+    let _cl = dbClose(sdb)
+    let kvDb = sqliteOpen(dbPath)
+    if kvDb < 1 {
+        return -1
+    }
+    let _p1 = sqliteExec(kvDb, "PRAGMA journal_mode=WAL;")
+    let _p2 = sqliteExec(kvDb, "PRAGMA synchronous=NORMAL;")
+    let _bg = sqliteExec(kvDb, "BEGIN;")
+    for i in 0..<16 {
+        let _ins = sqliteInsert(kvDb, "telemetry_kv", "route_evt", "nominal", i)
+    }
+    let _cm = sqliteExec(kvDb, "COMMIT;")
+    let kvCount = sqliteCount(kvDb, "telemetry_kv")
+    let _kcl = sqliteClose(kvDb)
+    return ormCount + kvCount
+}

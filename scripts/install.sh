@@ -139,8 +139,31 @@ if [ "$FROM_SOURCE" -eq 1 ] && [ -d "${REPO_ROOT:-}/editors/vscode-mulk" ]; then
   cp -R "$REPO_ROOT/editors/vscode-mulk" "$INSTALL_DIR/share/mulk/editors/vscode-mulk"
   for ext_root in "$HOME/.antigravity-ide/extensions" "$HOME/.vscode/extensions" "$HOME/.cursor/extensions"; do
     if [ -d "$ext_root" ]; then
-      ln -sfn "$INSTALL_DIR/share/mulk/editors/vscode-mulk" "$ext_root/mulk-lang"
-      echo "Linked IDE extension -> $ext_root/mulk-lang"
+      # Copy directly into the IDE extensions directory (not a symlink escaping it)
+      # so Electron asset loaders (`vscode-file:`) render icon.png and mulk-activity.svg reliably.
+      rm -rf "${ext_root:?}/mulk-lang"
+      cp -R "$INSTALL_DIR/share/mulk/editors/vscode-mulk" "$ext_root/mulk-lang"
+      if [ -f "$ext_root/extensions.json" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$ext_root/extensions.json" "$ext_root/mulk-lang/package.json" <<'PY' 2>/dev/null || true
+import json, sys
+ej_path, pkg_path = sys.argv[1], sys.argv[2]
+with open(pkg_path, encoding="utf-8") as f:
+    ver = json.load(f).get("version", "")
+with open(ej_path, encoding="utf-8") as f:
+    items = json.load(f)
+if isinstance(items, list) and ver:
+    changed = False
+    for it in items:
+        if isinstance(it, dict) and it.get("identifier", {}).get("id") == "mulklang.mulk-lang":
+            if it.get("version") != ver:
+                it["version"] = ver
+                changed = True
+    if changed:
+        with open(ej_path, "w", encoding="utf-8") as f:
+            json.dump(items, f, separators=(",", ":"))
+PY
+      fi
+      echo "Installed IDE extension -> $ext_root/mulk-lang"
     fi
   done
 fi

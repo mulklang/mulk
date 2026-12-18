@@ -1,0 +1,44 @@
+//! `std.fmt.markdown` — Zero-heap GitHub-Flavored Markdown parser, heading/snippet extractor, and XSS-safe HTML5 preview renderer.
+module std.fmt.markdown
+
+import c "std/fmt/markdown_rt.h"
+
+/// Converts GitHub-Flavored Markdown (`md`) into an XSS-safe HTML fragment (`h1`–`h6`, `pre/code`, lists, task lists, tables, blockquotes, links, bold/italic).
+func mdToHtml(md: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_md_to_html(md)
+}
+
+/// Renders `md` into a standalone responsive HTML5 preview document with built-in light/dark theme styling.
+func mdToDocumentHtml(title: str, md: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_md_to_document_html(title, md)
+}
+
+/// Extracts all Markdown headings outside code fences as a JSON array (`level`, `line`, `text`, `slug`).
+func mdExtractHeadingsJson(md: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_md_extract_headings_json(md)
+}
+
+/// Extracts fenced code blocks (`lang`, `line`, `code`) as JSON, filtered by `langFilter` (or `""` for all).
+func mdExtractCodeBlocksJson(md: str, langFilter: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return mulk_md_extract_code_blocks_json(md, langFilter)
+}
+
+/// Counts alphanumeric prose words in `md` outside fenced code blocks.
+func mdCountWords(md: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_md_count_words(md)
+}

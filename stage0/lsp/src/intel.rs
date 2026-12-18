@@ -1,11 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use mulk_ast::{
     Block, Diagnostic, EnumDecl, Expr, ExprKind, FuncDecl, Item, Module, ModuleDocs, RecordDecl,
     Severity, SourceFile, Span, Stmt, TaskDecl, TraitDecl, TypeExpr, first_summary_line,
     format_module,
 };
-use mulk_lexer::{TokenKind, tokenize};
+use mulk_lexer::{Keyword, TokenKind, tokenize};
+use mulk_parser::parse_tokens;
 
 #[derive(Debug, Clone)]
 pub struct DocState {
@@ -16,6 +19,7 @@ pub struct DocState {
     pub imported: Vec<(String, Module)>,
     pub imported_docs: Vec<ModuleDocs>,
     pub diags: Vec<Diagnostic>,
+    pub workspace_root: String,
 }
 
 pub fn json_escape(input: &str) -> String {
@@ -95,7 +99,30 @@ fn find_var_type_in_block(doc: &DocState, block: &Block, name: &str) -> Option<S
                 }
                 return infer_expr_inlay(doc, value);
             }
-            Stmt::If { then_block, else_block, .. } | Stmt::IfLet { then_block, else_block, .. } => {
+            Stmt::For { var, body, .. } => {
+                if var == name {
+                    return Some("i64".to_string());
+                }
+                if let Some(t) = find_var_type_in_block(doc, body, name) {
+                    return Some(t);
+                }
+            }
+            Stmt::ForEach { var, iter, body, .. } => {
+                if var == name {
+                    if let Some(iter_ty) = infer_expr_inlay(doc, iter) {
+                        if let Some(inner) = strip_prefix_generic(&iter_ty, "List")
+                            .or_else(|| strip_prefix_generic(&iter_ty, "Set"))
+                        {
+                            return Some(inner.to_string());
+                        }
+                    }
+                    return None;
+                }
+                if let Some(t) = find_var_type_in_block(doc, body, name) {
+                    return Some(t);
+                }
+            }
+            Stmt::If { then_block, else_block, .. } => {
                 if let Some(t) = find_var_type_in_block(doc, then_block, name) {
                     return Some(t);
                 }
@@ -105,9 +132,26 @@ fn find_var_type_in_block(doc: &DocState, block: &Block, name: &str) -> Option<S
                     }
                 }
             }
-            Stmt::For { body, .. }
-            | Stmt::ForEach { body, .. }
-            | Stmt::While { body, .. }
+            Stmt::IfLet { name: bind_name, expr, then_block, else_block, .. } => {
+                if bind_name == name {
+                    if let Some(et) = infer_expr_inlay(doc, expr) {
+                        if let Some(inner) = strip_prefix_generic(&et, "Option")
+                            .or_else(|| et.strip_suffix('?'))
+                        {
+                            return Some(inner.trim().to_string());
+                        }
+                    }
+                }
+                if let Some(t) = find_var_type_in_block(doc, then_block, name) {
+                    return Some(t);
+                }
+                if let Some(eb) = else_block {
+                    if let Some(t) = find_var_type_in_block(doc, eb, name) {
+                        return Some(t);
+                    }
+                }
+            }
+            Stmt::While { body, .. }
             | Stmt::Structured { body, .. }
             | Stmt::Cleanup { body, .. }
             | Stmt::Block(body) => {
@@ -119,6 +163,184 @@ fn find_var_type_in_block(doc: &DocState, block: &Block, name: &str) -> Option<S
         }
     }
     None
+}
+
+fn collect_vars_in_block_until(
+    doc: &DocState,
+    block: &Block,
+    max_line1: usize,
+    out: &mut Vec<(String, Option<String>, bool)>,
+) {
+    for st in &block.stmts {
+        match st {
+            Stmt::Let { name, ty, value, is_secret, span, .. } => {
+                if span.line <= max_line1 {
+                    let inferred = ty.as_ref().map(format_type).or_else(|| infer_expr_inlay(doc, value));
+                    out.push((name.clone(), inferred, *is_secret));
+                }
+            }
+            Stmt::For { var, body, span, .. } => {
+                if span.line <= max_line1 {
+                    out.push((var.clone(), Some("i64".to_string()), false));
+                    collect_vars_in_block_until(doc, body, max_line1, out);
+                }
+            }
+            Stmt::ForEach { var, body, span, .. } => {
+                if span.line <= max_line1 {
+                    out.push((var.clone(), None, false));
+                    collect_vars_in_block_until(doc, body, max_line1, out);
+                }
+            }
+            Stmt::If { then_block, else_block, .. } => {
+                collect_vars_in_block_until(doc, then_block, max_line1, out);
+                if let Some(eb) = else_block {
+                    collect_vars_in_block_until(doc, eb, max_line1, out);
+                }
+            }
+            Stmt::IfLet { name, then_block, else_block, span, .. } => {
+                if span.line <= max_line1 {
+                    out.push((name.clone(), None, false));
+                }
+                collect_vars_in_block_until(doc, then_block, max_line1, out);
+                if let Some(eb) = else_block {
+                    collect_vars_in_block_until(doc, eb, max_line1, out);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => collect_vars_in_block_until(doc, body, max_line1, out),
+            _ => {}
+        }
+    }
+}
+
+fn find_enclosing_item_range(module: &Module, line1: usize) -> Option<(usize, usize)> {
+    let mut starts: Vec<(usize, &Item)> = module
+        .items
+        .iter()
+        .map(|it| {
+            let l = match it {
+                Item::Func(f) => f.span.line,
+                Item::Task(t) => t.span.line,
+                Item::Record(r) => r.span.line,
+                Item::Enum(e) => e.span.line,
+                Item::Trait(tr) => tr.span.line,
+                Item::Impl(im) => im.span.line,
+                Item::Test(t) => t.span.line,
+                Item::Route(rt) => rt.span.line,
+            };
+            (l, it)
+        })
+        .collect();
+    starts.sort_by_key(|(l, _)| *l);
+    for idx in 0..starts.len() {
+        let s = starts[idx].0;
+        let e = starts.get(idx + 1).map(|(nl, _)| nl.saturating_sub(1)).unwrap_or(usize::MAX);
+        if line1 >= s && line1 <= e {
+            return Some((s, e));
+        }
+    }
+    None
+}
+
+fn collect_local_vars_in_scope(doc: &DocState, line0: usize) -> Vec<(String, Option<String>, bool)> {
+    let line1 = line0 + 1;
+    let mut out = Vec::new();
+    let enclosing = find_enclosing_item_range(&doc.module, line1);
+    for item in &doc.module.items {
+        let (item_start, body_opt, params_opt) = match item {
+            Item::Func(f) => (f.span.line, Some(&f.body), Some(&f.params[..])),
+            Item::Task(t) => (t.span.line, Some(&t.body), Some(&t.params[..])),
+            Item::Test(t) => (t.span.line, Some(&t.body), None),
+            Item::Route(rt) => (rt.span.line, Some(&rt.body), None),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    if line1 >= m.span.line {
+                        for p in &m.params {
+                            out.push((p.name.clone(), Some(format_type(&p.ty)), p.is_secret));
+                        }
+                        collect_vars_in_block_until(doc, &m.body, line1, &mut out);
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some((s, e)) = enclosing {
+            if item_start < s || item_start > e {
+                continue;
+            }
+        }
+        if let Some(ps) = params_opt {
+            for p in ps {
+                out.push((p.name.clone(), Some(format_type(&p.ty)), p.is_secret));
+            }
+        }
+        if let Some(body) = body_opt {
+            collect_vars_in_block_until(doc, body, line1, &mut out);
+        }
+    }
+    out
+}
+
+fn should_skip_workspace_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "stage0" | "target" | ".mulk-cache" | "node_modules" | ".git" | "dist" | "experiments"
+    )
+}
+
+fn walk_mlk_files_rec(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 6 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subs = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(nm) = p.file_name().and_then(|s| s.to_str()) {
+                if !should_skip_workspace_dir(nm) {
+                    subs.push(p);
+                }
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("mlk") {
+            out.push(p);
+        }
+    }
+    subs.sort();
+    for s in subs {
+        walk_mlk_files_rec(&s, depth + 1, out);
+    }
+}
+
+/// Discovers `.mlk` module paths relative to `ws_root` as `(dot_module_path, file_path)`.
+pub fn discover_workspace_modules(ws_root: &str) -> Vec<(String, PathBuf)> {
+    let root = Path::new(ws_root);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    walk_mlk_files_rec(root, 0, &mut files);
+    files.sort();
+    let mut mods = Vec::new();
+    for f in files {
+        if let Ok(rel) = f.strip_prefix(root) {
+            let dot = rel
+                .with_extension("")
+                .iter()
+                .filter_map(|s| s.to_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            if !dot.is_empty() {
+                mods.push((dot, f));
+            }
+        }
+    }
+    mods
 }
 
 fn resolve_receiver_type(doc: &DocState, name: &str) -> Option<String> {
@@ -229,10 +451,20 @@ fn push_comp_json(
 ) {
     let ins_fmt = if is_snippet { 2 } else { 1 };
     let ins_text = insert.unwrap_or(label);
+    let rank = match kind {
+        5 | 6 | 20 => "00",
+        2 | 7 | 8 | 9 | 11 | 12 | 13 => "01",
+        3 | 22 | 25 => "02",
+        15 => "04",
+        14 => "09",
+        _ => "05",
+    };
+    let sort_text = format!("{}_{}", rank, label);
     out.push(format!(
-        "{{\"label\":\"{}\",\"kind\":{},\"detail\":\"{}\",\"documentation\":{{\"kind\":\"markdown\",\"value\":\"{}\"}},\"insertText\":\"{}\",\"insertTextFormat\":{}}}",
+        "{{\"label\":\"{}\",\"kind\":{},\"sortText\":\"{}\",\"detail\":\"{}\",\"documentation\":{{\"kind\":\"markdown\",\"value\":\"{}\"}},\"insertText\":\"{}\",\"insertTextFormat\":{}}}",
         json_escape(label),
         kind,
+        json_escape(&sort_text),
         json_escape(detail),
         json_escape(doc),
         json_escape(ins_text),
@@ -291,6 +523,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("std.fs.file", "Zero-heap scoped file & directory I/O (`readFileStr`, `writeFileStr`, `fsMkdirAll`, `fsRename`, `fsListDir`)"),
             ("std.os.os", "POSIX process, CLI args, cwd, hostname, pid, platform/arch & exec (`osArgsCount`, `osArg`, `osCwd`, `osHostname`)"),
             ("std.fmt.text", "Zero-heap JSON/JSONC/NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI parsers"),
+            ("std.fmt.markdown", "Zero-heap GitHub-Flavored Markdown parser, heading/snippet extractor & XSS-safe HTML5 preview renderer"),
             ("std.fmt.bin", "Zero-heap MessagePack, CBOR, Protobuf wire & MZCF zero-copy frames"),
             ("std.fmt.columnar", "HuggingFace Safetensors F32 weights & Apache Arrow IPC columnar streams"),
             ("mulk.db", "Compile-time ORM (`dbAutoMigrate`, `dbInsertRecord`, `sql`, `libsqlite3`, PG Wire v3, Arrow, C11 pool)"),
@@ -321,10 +554,125 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             ("mulk.schema", "Zero-GC JSON/Form/Env/@wire boundary validator & OpenAPI 3.1 generator"),
             ("hal", "Hardware & OS capabilities (`console`, `db`, `clock`, `fs`, `env`, `net`, `canBus`, `npu0`, `radio`)"),
         ];
+        if trimmed.contains('{') && !trimmed.contains('}') {
+            let after_import = trimmed.strip_prefix("import ").unwrap_or("").trim();
+            if let Some(mod_part) = after_import.split('{').next() {
+                let mod_path = mod_part.trim().trim_end_matches('.');
+                if mod_path == "hal" {
+                    for (c, d) in [
+                        ("console", "Console / terminal stdout capability"),
+                        ("db", "Database relational ORM capability"),
+                        ("clock", "Monotonic & wall-clock timing capability"),
+                        ("fs", "Local filesystem read/write capability"),
+                        ("env", "OS environment / `.env` access capability"),
+                        ("net", "Networking / sockets / HTTP/3 capability"),
+                        ("canBus", "SocketCAN / CAN-FD actuator bus capability"),
+                        ("npu0", "Primary Edge NPU capability"),
+                        ("ffi", "C header FFI interop capability"),
+                        ("radio", "Telemetry radio transmission capability"),
+                    ] {
+                        push_comp_json(&mut items, c, 12, "HAL Capability", d, None, false);
+                    }
+                    return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+                }
+                for (dot_m, fpath) in discover_workspace_modules(&doc.workspace_root) {
+                    if dot_m == mod_path {
+                        if let Ok(src) = fs::read_to_string(&fpath) {
+                            let sf = SourceFile::new(0, fpath.to_string_lossy().as_ref(), &src);
+                            let lex = tokenize(&sf);
+                            let parsed = parse_tokens(&lex.tokens);
+                            let mdocs = mulk_ast::extract_module_docs(&src, &parsed.module);
+                            for (i_idx, item) in parsed.module.items.iter().enumerate() {
+                                let sum = mdocs
+                                    .doc_for_item(&parsed.module, i_idx)
+                                    .map(first_summary_line)
+                                    .unwrap_or_default();
+                                match item {
+                                    Item::Func(f) => {
+                                        let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type(&p.ty))).collect();
+                                        let ret = f.return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
+                                        push_comp_json(&mut items, &f.name, 3, &format!("func {}({}) -> {}", f.name, ps.join(", "), ret), &sum, None, false);
+                                    }
+                                    Item::Record(r) => push_comp_json(&mut items, &r.name, 7, "record", &sum, None, false),
+                                    Item::Enum(e) => push_comp_json(&mut items, &e.name, 13, "enum", &sum, None, false),
+                                    Item::Trait(tr) => push_comp_json(&mut items, &tr.name, 8, "trait", &sum, None, false),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                for (idx, (_, imp_mod)) in doc.imported.iter().enumerate() {
+                    let imp_name = imp_mod.path.as_ref().map(|p| p.path.join(".")).unwrap_or_default();
+                    if imp_name == mod_path || imp_name.ends_with(mod_path) {
+                        let empty = ModuleDocs::default();
+                        let imp_docs = doc.imported_docs.get(idx).unwrap_or(&empty);
+                        for (i_idx, item) in imp_mod.items.iter().enumerate() {
+                            let sum = imp_docs.doc_for_item(imp_mod, i_idx).map(first_summary_line).unwrap_or_default();
+                            match item {
+                                Item::Func(f) => {
+                                    let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type(&p.ty))).collect();
+                                    let ret = f.return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
+                                    push_comp_json(&mut items, &f.name, 3, &format!("func {}({}) -> {}", f.name, ps.join(", "), ret), &sum, None, false);
+                                }
+                                Item::Record(r) => push_comp_json(&mut items, &r.name, 7, "record", &sum, None, false),
+                                Item::Enum(e) => push_comp_json(&mut items, &e.name, 13, "enum", &sum, None, false),
+                                Item::Trait(tr) => push_comp_json(&mut items, &tr.name, 8, "trait", &sum, None, false),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+                }
+            }
+        }
+        for (dot_m, fpath) in discover_workspace_modules(&doc.workspace_root) {
+            push_comp_json(
+                &mut items,
+                &dot_m,
+                9,
+                "Project module",
+                &format!("Workspace `.mlk` module (`{}`)", fpath.file_name().and_then(|s| s.to_str()).unwrap_or("")),
+                Some(&dot_m),
+                false,
+            );
+        }
         for (m, d) in std_mods {
             push_comp_json(&mut items, m, 9, "Mulk stdlib module", d, Some(m), false);
         }
         return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+    }
+
+    // 1b. Record literal field completion (`RecordName { | }`)
+    if !trimmed.starts_with("func ") && !trimmed.starts_with("task ") && !trimmed.starts_with("record ") && !trimmed.starts_with("enum ") {
+        if let Some((rec_name, used_fields)) = detect_enclosing_record_literal(&doc.text, line0, char0) {
+            for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
+                if let Item::Record(r) = item {
+                    if r.name == rec_name {
+                        for f in &r.fields {
+                            if !used_fields.contains(&f.name) {
+                                let ty_s = format_type(&f.ty);
+                                let ins = format!("{}: ${{1:{}}}", f.name, ty_s);
+                                push_comp_json(
+                                    &mut items,
+                                    &f.name,
+                                    5,
+                                    &format!("{}.{}: {}", r.name, f.name, ty_s),
+                                    &format!("Field of `{}` (`{}`)", r.name, ty_s),
+                                    Some(&ins),
+                                    true,
+                                );
+                            }
+                        }
+                        if !items.is_empty() {
+                            return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 2. Capabilities inside `allow: [...]` or `hal.{...}`
@@ -441,6 +789,24 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
                 return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
             }
             _ => {}
+        }
+
+        // Enum variant completion (`EnumName.`)
+        if let Some(variants) = collect_enum_variants(doc, &tok) {
+            for (vname, arity) in variants {
+                let (sig, ins, is_snip) = if arity == 0 {
+                    (format!("{}.{}", tok, vname), None, false)
+                } else {
+                    let phs: Vec<String> = (1..=arity).map(|i| format!("${{{}:v{}}}", i, i)).collect();
+                    (
+                        format!("{}.{}({} args)", tok, vname, arity),
+                        Some(format!("{}({})", vname, phs.join(", "))),
+                        true,
+                    )
+                };
+                push_comp_json(&mut items, &vname, 20, &sig, "Enum variant", ins.as_deref(), is_snip);
+            }
+            return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
         }
 
         // Receiver-type-aware method & field suggestions
@@ -566,6 +932,33 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
                     ("set", "set(val: T)", "Atomic release store", "set(${1:val})"),
                 ] {
                     push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "MlKem768KeyPair" || base_ty == "MlDsa65KeyPair" {
+                for (fld, sig, doc_s) in [
+                    ("publicKey", "publicKey: Bytes", "Public key bytes for verification / encapsulation"),
+                    ("secretKey", "secretKey: Bytes (secret)", "Secret key bytes (const-time zero-trust guarded)"),
+                ] {
+                    push_comp_json(&mut items, fld, 5, sig, doc_s, None, false);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "MlKem768Encapsulation" {
+                for (fld, sig, doc_s) in [
+                    ("ciphertext", "ciphertext: Bytes", "ML-KEM-768 ciphertext buffer"),
+                    ("sharedSecret", "sharedSecret: Bytes (secret)", "32-byte shared secret key material"),
+                ] {
+                    push_comp_json(&mut items, fld, 5, sig, doc_s, None, false);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "Tensor" {
+                for (fld, sig, doc_s) in [
+                    ("rows", "rows: i64", "Row count of Tensor"),
+                    ("cols", "cols: i64", "Column count of Tensor"),
+                ] {
+                    push_comp_json(&mut items, fld, 5, sig, doc_s, None, false);
                 }
                 return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
             }
@@ -757,7 +1150,20 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
     }
 
-    // 5. General completions: AST declarations + imported module symbols + stdlib + snippets + keywords
+    // 5. General completions: Local variables in scope + AST declarations + imported symbols + stdlib + snippets + keywords
+    let locals = collect_local_vars_in_scope(doc, line0);
+    let mut seen_locals = HashSet::new();
+    for (lname, lty, is_sec) in locals {
+        if seen_locals.insert(lname.clone()) {
+            let det = match (&lty, is_sec) {
+                (Some(t), true) => format!("secret {}: {}", lname, t),
+                (Some(t), false) => format!("{}: {}", lname, t),
+                (None, true) => format!("secret {}", lname),
+                (None, false) => "local variable".to_string(),
+            };
+            push_comp_json(&mut items, &lname, 6, &det, "Local binding in scope", None, false);
+        }
+    }
     for (m_idx, (_, imp_mod)) in doc.imported.iter().enumerate() {
         let imp_docs = doc.imported_docs.get(m_idx);
         let imp_mod_name = imp_mod.path.as_ref().map(|p| p.path.join(".")).unwrap_or_else(|| "imported".to_string());
@@ -772,7 +1178,9 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
                     let ret = f.return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
                     let sig = format!("func {}({}) -> {}", f.name, ps.join(", "), ret);
                     let desc = item_doc_summary.unwrap_or_else(|| format!("Imported from `{}`", imp_mod_name));
-                    push_comp_json(&mut items, &f.name, 3, &sig, &desc, None, false);
+                    let phs: Vec<String> = f.params.iter().enumerate().map(|(i, p)| format!("${{{}:{}}}", i + 1, p.name)).collect();
+                    let ins = format!("{}({})", f.name, phs.join(", "));
+                    push_comp_json(&mut items, &f.name, 3, &sig, &desc, Some(&ins), true);
                 }
                 Item::Record(r) => {
                     let desc = item_doc_summary.unwrap_or_else(|| format!("Imported record from `{}`", imp_mod_name));
@@ -801,7 +1209,9 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
                 let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type(&p.ty))).collect();
                 let sig = format!("func {}({})", f.name, ps.join(", "));
                 let desc = item_doc_summary.as_deref().unwrap_or("Function declared in current module");
-                push_comp_json(&mut items, &f.name, 3, &sig, desc, None, false);
+                let phs: Vec<String> = f.params.iter().enumerate().map(|(i, p)| format!("${{{}:{}}}", i + 1, p.name)).collect();
+                let ins = format!("{}({})", f.name, phs.join(", "));
+                push_comp_json(&mut items, &f.name, 3, &sig, desc, Some(&ins), true);
             }
             Item::Task(t) => {
                 let desc = item_doc_summary.as_deref().unwrap_or("Task declared in current module");
@@ -892,6 +1302,11 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "webReqBody", kind: 3, detail: "webReqBody() -> str", doc: "Read raw HTTP request payload inside `mulk.web` route.", insert: None, is_snippet: false },
         CompItem { label: "webReqPath", kind: 3, detail: "webReqPath() -> str", doc: "Read normalized request path inside `mulk.web` route.", insert: None, is_snippet: false },
         CompItem { label: "jsonGetStr", kind: 3, detail: "jsonGetStr(json: str, path: str) -> str", doc: "Extract string or literal at nested JSON dot/array path (`user.roles[0].id`) zero-heap.", insert: Some("jsonGetStr(${1:json}, \"${2:service.name}\")"), is_snippet: true },
+        CompItem { label: "mdToHtml", kind: 3, detail: "mdToHtml(md: str) -> str", doc: "Convert GitHub-Flavored Markdown into XSS-safe HTML (`std.fmt.markdown`).", insert: Some("mdToHtml(${1:mdText})"), is_snippet: true },
+        CompItem { label: "mdToDocumentHtml", kind: 3, detail: "mdToDocumentHtml(title: str, md: str) -> str", doc: "Render standalone dark/light HTML5 preview page from Markdown (`std.fmt.markdown`).", insert: Some("mdToDocumentHtml(\"${1:Preview}\", ${2:mdText})"), is_snippet: true },
+        CompItem { label: "mdExtractHeadingsJson", kind: 3, detail: "mdExtractHeadingsJson(md: str) -> str", doc: "Extract Markdown headings (`level`, `line`, `text`, `slug`) as JSON (`std.fmt.markdown`).", insert: Some("mdExtractHeadingsJson(${1:mdText})"), is_snippet: true },
+        CompItem { label: "mdExtractCodeBlocksJson", kind: 3, detail: "mdExtractCodeBlocksJson(md: str, langFilter: str) -> str", doc: "Extract fenced Markdown code blocks as JSON (`std.fmt.markdown`).", insert: Some("mdExtractCodeBlocksJson(${1:mdText}, \"${2:mulk}\")"), is_snippet: true },
+        CompItem { label: "mdCountWords", kind: 3, detail: "mdCountWords(md: str) -> i64", doc: "Count prose words in Markdown excluding code fences (`std.fmt.markdown`).", insert: Some("mdCountWords(${1:mdText})"), is_snippet: true },
         CompItem { label: "jsonStripComments", kind: 3, detail: "jsonStripComments(jsonc: str) -> str", doc: "Strip `//`/`/* */` comments and trailing commas from JSONC/JSON5 into strict RFC 8259 JSON.", insert: None, is_snippet: false },
         CompItem { label: "tomlGetStr", kind: 3, detail: "tomlGetStr(toml: str, keyPath: str) -> str", doc: "Zero-heap TOML v1.0 `[section.key]` lookup with comment stripping.", insert: Some("tomlGetStr(${1:toml}, \"${2:server.host}\")"), is_snippet: true },
         CompItem { label: "tomlToJson", kind: 3, detail: "tomlToJson(toml: str) -> str", doc: "Convert TOML v1.0 document cleanly to structured RFC 8259 JSON.", insert: None, is_snippet: false },
@@ -1051,6 +1466,16 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "toCelsius", kind: 3, detail: "toCelsius(t: TempC | TempF) -> f64", doc: "Extract Celsius scalar value cleanly from affine temperature (`[E0311]`).", insert: Some("toCelsius(${1:temp})"), is_snippet: true },
         CompItem { label: "tensorZeros", kind: 3, detail: "tensorZeros([R, C]) -> Tensor<[R, C], f16>", doc: "Create zero-filled compile-time shape-verified tensor.", insert: Some("tensorZeros([${1:2}, ${2:2}])"), is_snippet: true },
         CompItem { label: "tensorOnes", kind: 3, detail: "tensorOnes([R, C]) -> Tensor<[R, C], f16>", doc: "Create ones-filled compile-time shape-verified tensor.", insert: Some("tensorOnes([${1:2}, ${2:2}])"), is_snippet: true },
+        CompItem { label: "transform", kind: 3, detail: "transform(val, to: TargetFrame) -> Transformed", doc: "Typed 3D SE(3) spatial frame transform (`LidarFrame` -> `BodyFrame` -> `WorldFrame`, `[E0313]`).", insert: Some("transform(${1:reading}, to: ${2:BodyFrame})"), is_snippet: true },
+        CompItem { label: "strCat", kind: 3, detail: "strCat(a: str, b: str) -> str", doc: "Concatenate strings cleanly (`noHeap`-safe fixed arena concatenation, `std.core.str`).", insert: Some("strCat(${1:a}, ${2:b})"), is_snippet: true },
+        CompItem { label: "strEq", kind: 3, detail: "strEq(a: str, b: str) -> bool", doc: "UTF-8 string equality check (`std.core.str`).", insert: Some("strEq(${1:a}, ${2:b})"), is_snippet: true },
+        CompItem { label: "strLen", kind: 3, detail: "strLen(s: str) -> i64", doc: "Return UTF-8 byte length of string (`std.core.str`).", insert: Some("strLen(${1:s})"), is_snippet: true },
+        CompItem { label: "strContains", kind: 3, detail: "strContains(haystack: str, needle: str) -> bool", doc: "Substring containment test (`std.core.str`).", insert: Some("strContains(${1:s}, \"${2:sub}\")"), is_snippet: true },
+        CompItem { label: "strStartsWith", kind: 3, detail: "strStartsWith(s: str, prefix: str) -> bool", doc: "Prefix test (`std.core.str`).", insert: Some("strStartsWith(${1:s}, \"${2:prefix}\")"), is_snippet: true },
+        CompItem { label: "parseI64", kind: 3, detail: "parseI64(s: str) -> i64", doc: "Parse decimal i64 from string (`0` on invalid, `std.core.str`).", insert: Some("parseI64(${1:s})"), is_snippet: true },
+        CompItem { label: "webSetRespStatus", kind: 3, detail: "webSetRespStatus(code: i64)", doc: "Set HTTP response status code inside a `mulk.web` `route` handler.", insert: Some("webSetRespStatus(${1:200})"), is_snippet: true },
+        CompItem { label: "webIsUnsafeUrlTarget", kind: 3, detail: "webIsUnsafeUrlTarget(url: str) -> bool", doc: "SSRF defense guard blocking loopback, link-local metadata `169.254.169.254`, IPv4-mapped IPv6 `[::ffff:...]`, and private CIDRs.", insert: Some("webIsUnsafeUrlTarget(${1:url})"), is_snippet: true },
+        CompItem { label: "sqliteCount", kind: 3, detail: "sqliteCount(db: i64, table: str) -> i64", doc: "Count rows in embedded `std.data.sqlite` table.", insert: Some("sqliteCount(${1:db}, \"${2:events}\")"), is_snippet: true },
         CompItem { label: "assertEq", kind: 3, detail: "assertEq(actual, expected)", doc: "Assert equality inside native `test` blocks or tasks.", insert: Some("assertEq(${1:actual}, ${2:expected})"), is_snippet: true },
         CompItem { label: "test (Unit Test)", kind: 15, detail: "test block template", doc: "Declare a native unit test executed by `mulk test`.", insert: Some("test \"${1:test name}\" allow: [] {\n    assertEq(${2:1}, ${3:1})\n}"), is_snippet: true },
         CompItem { label: "task (Zero-Heap)", kind: 15, detail: "task template", doc: "Declare an entrypoint or periodic hard real-time task.", insert: Some("task ${1:main}\n    memory: noHeap\n    allow: [${2:console}]\n{\n    $0\n}"), is_snippet: true },
@@ -1067,18 +1492,73 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
 
     for kw in [
         "module", "import", "let", "var", "read", "edit", "take", "secret", "every",
-        "memory", "allow", "requires", "ensures", "throws", "or", "fail", "always",
-        "onFail", "where", "if", "else", "match", "for", "in", "while", "break",
-        "continue", "test", "return", "send", "to", "table", "trait", "impl",
-        "parallel", "race", "within", "supervise", "encrypt", "route", "endpoint",
-        "durable", "Muid", "Uuid", "Own", "List", "Map", "Set", "TextBuf", "Lock",
-        "ReadWrite", "Atomic", "Option", "Result", "Some", "None", "Ok", "Err",
+        "memory", "allow", "requires", "ensures", "throws", "latest", "or", "fail", "orFail",
+        "always", "onFail", "where", "if", "else", "match", "for", "in", "while", "break",
+        "continue", "test", "return", "send", "to", "table", "record", "enum", "trait",
+        "impl", "fn", "func", "task", "parallel", "race", "within", "supervise", "encrypt",
+        "route", "endpoint", "durable", "Muid", "Uuid", "Own", "List", "Map", "Set", "TextBuf",
+        "Bytes", "Lock", "ReadWrite", "Atomic", "Option", "Result", "Some", "None", "Ok", "Err",
         "noHeap", "heap", "arena", "with", "on", "true", "false",
     ] {
         push_comp_json(&mut items, kw, 14, "keyword", "Mulk language keyword", None, false);
     }
 
     format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","))
+}
+
+fn detect_enclosing_record_literal(text: &str, line0: usize, char0: usize) -> Option<(String, HashSet<String>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut buf = String::new();
+    let start_l = line0.saturating_sub(24);
+    for (idx, line) in lines.iter().enumerate().take(line0 + 1).skip(start_l) {
+        if idx == line0 {
+            let pref: String = line.chars().take(char0).collect();
+            buf.push_str(&pref);
+        } else {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    let bytes = buf.as_bytes();
+    let mut depth = 0isize;
+    let mut open_pos = None;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    open_pos = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let pos = open_pos?;
+    let before = buf[..pos].trim_end();
+    let rec_name: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if rec_name.is_empty() || !rec_name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let inside = &buf[pos + 1..];
+    let mut used = HashSet::new();
+    for seg in inside.split(&[',', '\n'][..]) {
+        if let Some((lhs, _)) = seg.split_once(':') {
+            let fld = lhs.trim();
+            if !fld.is_empty() && fld.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                used.insert(fld.to_string());
+            }
+        }
+    }
+    Some((rec_name, used))
 }
 
 pub fn handle_hover(doc: &DocState, line0: usize, char0: usize) -> String {
@@ -1363,6 +1843,7 @@ fn builtin_hover_doc(word: &str) -> Option<&'static str> {
         "muidNew" | "muidNewTyped" | "muidNewUuidV7" | "muidFrom" | "muidMask" | "muidUnmask" | "muidIsValid" | "muidTimestampMs" => Some("**`std.id` Post-Quantum `MUID-256 PQ` / `MUID-128s`**\n\nZero-heap 256-bit ChaCha20 + atomic nanosecond monotonic Crockford Base32 IDs with CRC-16 check, SHA-256 content addressing & keyed blinding."),
         "webRegisterRoute" | "webTestRequest" | "webDurableStep" | "webActorSend" | "webScittReceipt" | "webMoqPublish" | "webAlpnSelect" | "webTlsHandshake" | "webReactorOpen" | "webReactorPoll" | "webReactorBackend" | "webReactorClose" | "webServeLive" | "webProtoRegister" | "webProtoNegotiate" | "webHttpDetectVersion" | "webH2EncodeFrameHex" | "webH2DecodeFrameHex" | "webH3EncodeHeadersHex" | "webH3DecodeFrameHex" | "webDispatchVersioned" | "webReqPath" | "webReqQueryParam" | "webReqBody" => Some("**`mulk.web` Multi-Version HTTP & 7-Layer Continuum Runtime**\n\nZero-heap HTTP/1.0, 1.1, 1.2, 1.3, RFC 9113 HTTP/2 (`PRI *`/h2c/HPACK), RFC 9114 HTTP/3 (QUIC varints/QPACK/`Alt-Svc`), dynamic `HTTP/4+` protocol registry, HTML UI + query string routing, `kqueue`/`io_uring` reactor, 7 strict security headers, durable WAL steps, virtual actors, SCITT receipts & MOQT framing."),
         "jsonValidate" | "jsonStripComments" | "jsonGetStr" | "jsonGetI64" | "jsonGetF64" | "jsonGetBool" | "jsonMinify" | "ndjsonCount" | "ndjsonAt" | "tomlGetStr" | "tomlGetI64" | "tomlGetBool" | "tomlToJson" | "yamlGetStr" | "yamlGetI64" | "yamlGetBool" | "yamlToJson" | "csvRowCount" | "csvColCount" | "csvCell" | "csvCellByCol" | "csvSumColF64" | "xmlGetText" | "xmlGetAttr" | "iniGetStr" | "iniGetI64" => Some("**`std.fmt.text` Industry Text & Config Formats**\n\nZero-heap RFC 8259 JSON, JSONC/JSON5, NDJSON, TOML v1.0, YAML 1.2, RFC 4180 CSV/TSV, XML & INI parser and converters."),
+        "mdToHtml" | "mdToDocumentHtml" | "mdExtractHeadingsJson" | "mdExtractCodeBlocksJson" | "mdCountWords" => Some("**`std.fmt.markdown` Native Markdown & HTML5 Preview**\n\nZero-heap GitHub-Flavored Markdown parser, XSS-safe HTML5 renderer, heading/TOC extractor, and fenced snippet extractor."),
         "mpackEncodeMap2Hex" | "mpackGetStrHex" | "mpackGetI64Hex" | "cborEncodeMap2Hex" | "cborGetStrHex" | "cborGetI64Hex" | "pbEncodeMsg3Hex" | "pbReadStrHex" | "pbReadI64Hex" | "zcPackHex" | "zcReadI64Hex" | "zcReadF64Hex" | "zcReadStrHex" => Some("**`std.fmt.bin` High-Speed Binary Wire & Zero-Copy Formats**\n\nZero-heap MessagePack, RFC 8949 CBOR, Protocol Buffers varint/ZigZag wire encoder & FlatBuffers-style `MZCF` O(1) offset frames."),
         "stPackF32Weights4Hex" | "stReadHeaderJsonHex" | "stReadF32AtHex" | "stDotF32Hex" | "colOpen" | "colAppendCsv" | "colRowCount" | "colSumF64" | "colDotF64" | "colExportArrowIpcHex" | "colVerifyArrowIpcHex" | "colClose" => Some("**`std.fmt.columnar` ML & Columnar Analytics**\n\nZero-heap HuggingFace `safetensors` IEEE-754 F32 weight packing/dot-product & CSV-to-Arrow IPC (`ARROW1`) columnar streams."),
         "webWsAcceptKey" | "webWsHandshake" | "webWsVerifyHandshake" | "webWsEncodeFrameHex" | "webWsBuildCloseHex" | "webWsDecodeFrameHex" | "webWsChannelOpen" | "webWsSendText" | "webWsRecvText" | "webWsPing" | "webWsPongCount" | "webWsClose" | "webWsListenLocal" | "webWsBoundPort" | "webWsAcceptClient" | "webWsConnectLocal" | "webWsCloseListener" => Some("**`mulk.web` Native RFC 6455 WebSocket**\n\nZero-heap FIPS 180-4 SHA-1 `Sec-WebSocket-Accept` handshake, binary frame XOR masking/unmasking (`0x1`/`0x2`/`0x8`/`0x9`/`0xA`), and live POSIX TCP loopback channels."),
@@ -1700,20 +2181,26 @@ pub fn handle_code_actions(doc: &DocState) -> String {
                         }
                     }
                     if target_allow.is_none() {
-                        for (line_idx, line) in lines.iter().enumerate() {
-                            if let Some(bracket_pos) = line.find("allow: [") {
-                                let after = &line[bracket_pos + "allow: [".len()..];
-                                if let Some(close_rel) = after.find(']') {
-                                    let insert_col = bracket_pos + "allow: [".len() + close_rel;
-                                    let existing = after[..close_rel].trim();
-                                    let new_txt = if existing.is_empty() {
-                                        cap.to_string()
-                                    } else {
-                                        format!(", {}", cap)
-                                    };
-                                    target_allow = Some((line_idx, insert_col, new_txt));
-                                    break;
+                        // Case B: Enclosing `func` lacks an `allow: [...]` clause altogether -> insert `allow: [cap]` before `{`.
+                        for line_idx in (0..=diag_line0).rev() {
+                            let t = lines[line_idx].trim_start();
+                            if t.starts_with("func ") || t.starts_with("task ") || t.starts_with("test ") {
+                                let indent: String = lines[line_idx].chars().take_while(|c| c.is_whitespace()).collect();
+                                for (brace_l, b_line) in lines.iter().enumerate().take(lines.len().min(line_idx + 8)).skip(line_idx) {
+                                    if b_line.trim_start().starts_with('{') {
+                                        actions.push(format!(
+                                            "{{\"title\":\"Quick Fix: Add `allow: [{}]` to enclosing signature\",\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":\"{}    allow: [{}]\\n\"}}]}}}}}}",
+                                            json_escape(cap),
+                                            json_escape(&doc.uri),
+                                            brace_l,
+                                            brace_l,
+                                            json_escape(&indent),
+                                            json_escape(cap)
+                                        ));
+                                        break;
+                                    }
                                 }
+                                break;
                             }
                         }
                     }
@@ -1863,6 +2350,58 @@ pub fn handle_code_actions(doc: &DocState) -> String {
             }
         }
     }
+    // Source Organize & Sort Imports action
+    let import_lines: Vec<(usize, &str)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ln)| {
+            let tr = ln.trim();
+            if tr.starts_with("import ") {
+                Some((idx, tr))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if import_lines.len() >= 2 {
+        let contiguous = import_lines
+            .windows(2)
+            .all(|w| w[1].0 == w[0].0 + 1);
+        if contiguous {
+            let first_l = import_lines[0].0;
+            let last_l = import_lines.last().unwrap().0;
+            let mut sorted: Vec<String> = import_lines.iter().map(|(_, s)| s.to_string()).collect();
+            sorted.sort_by_key(|s| {
+                let tier = if s.starts_with("import c ") {
+                    4
+                } else if s.starts_with("import hal") {
+                    3
+                } else if s.starts_with("import mulk.") {
+                    2
+                } else if s.starts_with("import std.") {
+                    1
+                } else {
+                    0
+                };
+                (tier, s.clone())
+            });
+            sorted.dedup();
+            let orig: Vec<&str> = import_lines.iter().map(|(_, s)| *s).collect();
+            if sorted.iter().map(String::as_str).collect::<Vec<_>>() != orig {
+                let replacement = sorted.join("\n");
+                let last_len = lines[last_l].len();
+                actions.push(format!(
+                    "{{\"title\":\"Source: Organize & Sort Imports\",\"kind\":\"source.organizeImports\",\"edit\":{{\"changes\":{{\"{}\":[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}]}}}}}}",
+                    json_escape(&doc.uri),
+                    first_l,
+                    last_l,
+                    last_len,
+                    json_escape(&replacement)
+                ));
+            }
+        }
+    }
+
     format!("[{}]", actions.join(","))
 }
 
@@ -2043,6 +2582,23 @@ fn builtin_signature(fn_name: &str) -> Option<(&'static str, Vec<&'static str>, 
         "mlkem768DeriveShared" => Some(("mlkem768DeriveShared(secret keySeed: u64, msgSeed: u64) -> u64", vec!["secret keySeed: u64", "msgSeed: u64"], "Derive FIPS 203 ML-KEM-768 shared secret (0 on mismatch).")),
         "mldsa65SignVerify" => Some(("mldsa65SignVerify(secret keySeed: u64, msg: str) -> bool", vec!["secret keySeed: u64", "msg: str"], "Sign and verify message under NIST FIPS 204 ML-DSA-65.")),
         "mldsa65SignDigest" => Some(("mldsa65SignDigest(secret keySeed: u64, msg: str) -> u64", vec!["secret keySeed: u64", "msg: str"], "Compute 64-bit digest of NIST FIPS 204 ML-DSA-65 signature.")),
+        "chachaSealStr" => Some(("chachaSealStr(key: str, nonce: str, plaintext: str) -> str", vec!["key: str", "nonce: str", "plaintext: str"], "Encrypt string with RFC 8439 ChaCha20-Poly1305 AEAD.")),
+        "chachaOpenVerifyStr" => Some(("chachaOpenVerifyStr(key: str, nonce: str, frame: str, aad: str) -> bool", vec!["key: str", "nonce: str", "frame: str", "aad: str"], "Verify RFC 8439 ChaCha20-Poly1305 AEAD frame in constant time.")),
+        "sha256Hex" => Some(("sha256Hex(input: str) -> str", vec!["input: str"], "FIPS 180-4 SHA-256 hex digest.")),
+        "hmacSha256Hex" => Some(("hmacSha256Hex(key: str, data: str) -> str", vec!["key: str", "data: str"], "RFC 2104 HMAC-SHA256 hex digest.")),
+        "strCat" => Some(("strCat(a: str, b: str) -> str", vec!["a: str", "b: str"], "Zero-heap string concatenation.")),
+        "strEq" => Some(("strEq(a: str, b: str) -> bool", vec!["a: str", "b: str"], "Exact UTF-8 string equality comparison.")),
+        "strLen" => Some(("strLen(s: str) -> i64", vec!["s: str"], "UTF-8 byte length of string.")),
+        "strContains" => Some(("strContains(haystack: str, needle: str) -> bool", vec!["haystack: str", "needle: str"], "Substring containment check.")),
+        "strStartsWith" => Some(("strStartsWith(s: str, prefix: str) -> bool", vec!["s: str", "prefix: str"], "Prefix check on string.")),
+        "parseI64" => Some(("parseI64(s: str) -> i64", vec!["s: str"], "Parse signed 64-bit decimal integer (`0` on invalid).")),
+        "transform" => Some(("transform(val: FrameA, to: FrameB) -> FrameB", vec!["val: FrameA", "to: FrameB"], "SE(3) spatial coordinate frame transform (`[E0313]`).")),
+        "webIsUnsafeUrlTarget" => Some(("webIsUnsafeUrlTarget(url: str) -> bool", vec!["url: str"], "SSRF target check against loopback, metadata `169.254.169.254`, and IPv6-mapped IPv4 ranges.")),
+        "webSetRespStatus" => Some(("webSetRespStatus(status: i64)", vec!["status: i64"], "Set HTTP status code for the active `mulk.web` route response.")),
+        "sqliteCount" => Some(("sqliteCount(db: i64, table: str) -> i64", vec!["db: i64", "table: str"], "Count rows in embedded `std.data.sqlite` table.")),
+        "vecBestId" => Some(("vecBestId(col: i64, queryCsv: str, filterKey: str, filterVal: str) -> str", vec!["col: i64", "queryCsv: str", "filterKey: str", "filterVal: str"], "Nearest-neighbor top-1 ID lookup from VectorDB.")),
+        "tensorZeros" => Some(("tensorZeros(shape: [R, C]) -> Tensor<[R, C], f16>", vec!["shape: [R, C]"], "Zero-initialized compile-time shape-verified Tensor.")),
+        "tensorOnes" => Some(("tensorOnes(shape: [R, C]) -> Tensor<[R, C], f16>", vec!["shape: [R, C]"], "Ones-initialized compile-time shape-verified Tensor.")),
         _ => None,
     }
 }
@@ -2139,34 +2695,109 @@ fn is_mulk_keyword_for_rename(w: &str) -> bool {
     )
 }
 
-fn ident_spans_in_doc(doc: &DocState, word: &str) -> Vec<Span> {
-    let sf = SourceFile::new(0, &doc.uri, &doc.text);
+fn ident_spans_in_text(uri: &str, text: &str, word: &str, range_opt: Option<(usize, usize)>) -> Vec<Span> {
+    let sf = SourceFile::new(0, uri, text);
     let lex = tokenize(&sf);
     lex.tokens
         .into_iter()
         .filter_map(|t| match t.kind {
-            TokenKind::Ident(name) if name == word => Some(t.span),
+            TokenKind::Ident(name) if name == word => {
+                if let Some((s, e)) = range_opt {
+                    if t.span.line < s || t.span.line > e {
+                        return None;
+                    }
+                }
+                Some(t.span)
+            }
             _ => None,
         })
         .collect()
 }
 
+fn is_top_level_or_field_symbol(doc: &DocState, word: &str) -> bool {
+    for m in std::iter::once(&doc.module).chain(doc.imported.iter().map(|(_, m)| m)) {
+        for item in &m.items {
+            match item {
+                Item::Func(f) if f.name == word => return true,
+                Item::Task(t) if t.name == word => return true,
+                Item::Enum(e) => {
+                    if e.name == word || e.variants.iter().any(|v| v.name == word) {
+                        return true;
+                    }
+                }
+                Item::Trait(tr) => {
+                    if tr.name == word || tr.methods.iter().any(|mt| mt.name == word) {
+                        return true;
+                    }
+                }
+                Item::Record(r) => {
+                    if r.name == word || r.fields.iter().any(|f| f.name == word) {
+                        return true;
+                    }
+                }
+                Item::Impl(im) if im.methods.iter().any(|mt| mt.name == word) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn collect_workspace_file_texts(docs: &HashMap<String, DocState>, ws_root: &str) -> Vec<(String, String)> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for (_, fpath) in discover_workspace_modules(ws_root) {
+        let canon = fs::canonicalize(&fpath).unwrap_or(fpath);
+        let uri = format!("file://{}", canon.display());
+        if let Ok(src) = fs::read_to_string(&canon) {
+            map.insert(uri, src);
+        }
+    }
+    for (u, d) in docs {
+        map.insert(u.clone(), d.text.clone());
+    }
+    let mut entries: Vec<(String, String)> = map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+#[allow(dead_code)]
 pub fn handle_references(doc: &DocState, line0: usize, char0: usize) -> String {
+    let mut single = HashMap::new();
+    single.insert(doc.uri.clone(), doc.clone());
+    handle_references_workspace(doc, &single, line0, char0)
+}
+
+pub fn handle_references_workspace(
+    doc: &DocState,
+    docs: &HashMap<String, DocState>,
+    line0: usize,
+    char0: usize,
+) -> String {
     let word = word_at_position(&doc.text, line0, char0);
     if word.is_empty() || word.starts_with('@') || is_mulk_keyword_for_rename(&word) {
         return "[]".to_string();
     }
-    let spans = ident_spans_in_doc(doc, &word);
-    let locs: Vec<String> = spans
-        .into_iter()
-        .map(|sp| {
-            format!(
+    let mut locs = Vec::new();
+    if !is_top_level_or_field_symbol(doc, &word) {
+        let scope_range = find_enclosing_item_range(&doc.module, line0 + 1);
+        for sp in ident_spans_in_text(&doc.uri, &doc.text, &word, scope_range) {
+            locs.push(format!(
                 "{{\"uri\":\"{}\",\"range\":{}}}",
                 json_escape(&doc.uri),
                 span_to_range_json(sp)
-            )
-        })
-        .collect();
+            ));
+        }
+    } else {
+        for (furi, ftext) in collect_workspace_file_texts(docs, &doc.workspace_root) {
+            for sp in ident_spans_in_text(&furi, &ftext, &word, None) {
+                locs.push(format!(
+                    "{{\"uri\":\"{}\",\"range\":{}}}",
+                    json_escape(&furi),
+                    span_to_range_json(sp)
+                ));
+            }
+        }
+    }
     format!("[{}]", locs.join(","))
 }
 
@@ -2197,7 +2828,20 @@ pub fn handle_prepare_rename(doc: &DocState, line0: usize, char0: usize) -> Stri
     "null".to_string()
 }
 
+#[allow(dead_code)]
 pub fn handle_rename(doc: &DocState, line0: usize, char0: usize, new_name: &str) -> String {
+    let mut single = HashMap::new();
+    single.insert(doc.uri.clone(), doc.clone());
+    handle_rename_workspace(doc, &single, line0, char0, new_name)
+}
+
+pub fn handle_rename_workspace(
+    doc: &DocState,
+    docs: &HashMap<String, DocState>,
+    line0: usize,
+    char0: usize,
+    new_name: &str,
+) -> String {
     let word = word_at_position(&doc.text, line0, char0);
     if word.is_empty()
         || new_name.is_empty()
@@ -2207,25 +2851,132 @@ pub fn handle_rename(doc: &DocState, line0: usize, char0: usize, new_name: &str)
     {
         return "null".to_string();
     }
-    let spans = ident_spans_in_doc(doc, &word);
-    if spans.is_empty() {
+    let mut per_file_changes = Vec::new();
+    if !is_top_level_or_field_symbol(doc, &word) {
+        let scope_range = find_enclosing_item_range(&doc.module, line0 + 1);
+        let spans = ident_spans_in_text(&doc.uri, &doc.text, &word, scope_range);
+        if spans.is_empty() {
+            return "null".to_string();
+        }
+        let edits: Vec<String> = spans
+            .into_iter()
+            .map(|sp| {
+                format!(
+                    "{{\"range\":{},\"newText\":\"{}\"}}",
+                    span_to_range_json(sp),
+                    json_escape(new_name)
+                )
+            })
+            .collect();
+        per_file_changes.push(format!("\"{}\":[{}]", json_escape(&doc.uri), edits.join(",")));
+    } else {
+        for (furi, ftext) in collect_workspace_file_texts(docs, &doc.workspace_root) {
+            let spans = ident_spans_in_text(&furi, &ftext, &word, None);
+            if !spans.is_empty() {
+                let edits: Vec<String> = spans
+                    .into_iter()
+                    .map(|sp| {
+                        format!(
+                            "{{\"range\":{},\"newText\":\"{}\"}}",
+                            span_to_range_json(sp),
+                            json_escape(new_name)
+                        )
+                    })
+                    .collect();
+                per_file_changes.push(format!("\"{}\":[{}]", json_escape(&furi), edits.join(",")));
+            }
+        }
+    }
+    if per_file_changes.is_empty() {
         return "null".to_string();
     }
-    let edits: Vec<String> = spans
-        .into_iter()
-        .map(|sp| {
-            format!(
-                "{{\"range\":{},\"newText\":\"{}\"}}",
-                span_to_range_json(sp),
-                json_escape(new_name)
-            )
-        })
-        .collect();
-    format!(
-        "{{\"changes\":{{\"{}\":[{}]}}}}",
-        json_escape(&doc.uri),
-        edits.join(",")
-    )
+    format!("{{\"changes\":{{{}}}}}", per_file_changes.join(","))
+}
+
+pub fn handle_document_highlight(doc: &DocState, line0: usize, char0: usize) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty() || word.starts_with('@') || is_mulk_keyword_for_rename(&word) {
+        return "[]".to_string();
+    }
+    let scope_range = if is_top_level_or_field_symbol(doc, &word) {
+        None
+    } else {
+        find_enclosing_item_range(&doc.module, line0 + 1)
+    };
+    let sf = SourceFile::new(0, &doc.uri, &doc.text);
+    let toks = tokenize(&sf).tokens;
+    let mut highlights = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if let TokenKind::Ident(nm) = &t.kind {
+            if nm == &word {
+                if let Some((s, e)) = scope_range {
+                    if t.span.line < s || t.span.line > e {
+                        continue;
+                    }
+                }
+                let is_write = (i > 0
+                    && matches!(
+                        toks[i - 1].kind,
+                        TokenKind::Keyword(Keyword::Let | Keyword::Var | Keyword::Secret)
+                    ))
+                    || toks.get(i + 1).is_some_and(|nt| matches!(nt.kind, TokenKind::Eq));
+                let kind = if is_write { 3 } else { 2 };
+                highlights.push(format!(
+                    "{{\"range\":{},\"kind\":{}}}",
+                    span_to_range_json(t.span),
+                    kind
+                ));
+            }
+        }
+    }
+    format!("[{}]", highlights.join(","))
+}
+
+pub fn handle_type_definition(doc: &DocState, line0: usize, char0: usize) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty() {
+        return "null".to_string();
+    }
+    let raw_ty = resolve_receiver_type(doc, &word).unwrap_or_else(|| word.clone());
+    let mut clean = strip_generic_base(&raw_ty);
+    if let Some(inner) = strip_prefix_generic(&raw_ty, "Own")
+        .or_else(|| strip_prefix_generic(&raw_ty, "Option"))
+        .or_else(|| strip_prefix_generic(&raw_ty, "List"))
+        .or_else(|| strip_prefix_generic(&raw_ty, "Muid"))
+    {
+        clean = strip_generic_base(inner);
+    }
+    for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
+        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
+    {
+        for item in &m.items {
+            match item {
+                Item::Record(r) if r.name == clean => {
+                    return format!(
+                        "{{\"uri\":\"{}\",\"range\":{}}}",
+                        json_escape(uri),
+                        span_to_range_json(r.span)
+                    );
+                }
+                Item::Enum(e) if e.name == clean => {
+                    return format!(
+                        "{{\"uri\":\"{}\",\"range\":{}}}",
+                        json_escape(uri),
+                        span_to_range_json(e.span)
+                    );
+                }
+                Item::Trait(tr) if tr.name == clean => {
+                    return format!(
+                        "{{\"uri\":\"{}\",\"range\":{}}}",
+                        json_escape(uri),
+                        span_to_range_json(tr.span)
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    "null".to_string()
 }
 
 pub fn handle_code_lens(doc: &DocState) -> String {
@@ -2375,19 +3126,33 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
             let ret = return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
             Some(format!("fn({}) -> {}", ps.join(", "), ret))
         }
-        ExprKind::Member { target, member } => {
-            if let ExprKind::Ident(var_name) = &target.kind {
-                if let Some(recv_ty) = resolve_receiver_type(doc, var_name) {
-                    let rec_name = strip_prefix_generic(&recv_ty, "Own")
-                        .map(strip_generic_base)
-                        .unwrap_or_else(|| strip_generic_base(&recv_ty));
-                    for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
-                        if let Item::Record(r) = item {
-                            if r.name == rec_name {
-                                for f in &r.fields {
-                                    if f.name == *member {
-                                        return Some(format_type(&f.ty));
-                                    }
+        ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => {
+            infer_expr_inlay(doc, inner)
+        }
+        ExprKind::OrFail { expr: inner, .. } => {
+            infer_expr_inlay(doc, inner).map(|t| {
+                strip_prefix_generic(&t, "Option")
+                    .or_else(|| strip_prefix_generic(&t, "Result"))
+                    .map(|inner_s| inner_s.split(',').next().unwrap_or(inner_s).trim().to_string())
+                    .unwrap_or_else(|| t.trim_end_matches('?').to_string())
+            })
+        }
+        ExprKind::Latest { fallback, .. } => infer_expr_inlay(doc, fallback),
+        ExprKind::Member { target, member } | ExprKind::OptionalChain { target, member } => {
+            let base_opt = match &target.kind {
+                ExprKind::Ident(var_name) => resolve_receiver_type(doc, var_name),
+                _ => infer_expr_inlay(doc, target),
+            };
+            if let Some(recv_ty) = base_opt {
+                let rec_name = strip_prefix_generic(&recv_ty, "Own")
+                    .map(strip_generic_base)
+                    .unwrap_or_else(|| strip_generic_base(&recv_ty));
+                for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
+                    if let Item::Record(r) = item {
+                        if r.name == rec_name {
+                            for f in &r.fields {
+                                if f.name == *member {
+                                    return Some(format_type(&f.ty));
                                 }
                             }
                         }
@@ -2487,15 +3252,19 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
                     }
                     "encrypt" => Some("Sealed".to_string()),
                     "tensorOnes" | "tensorZeros" => Some("Tensor".to_string()),
-                    "dbOpenSqlite" | "redisConnect" | "queueOpen" | "vecOpen" | "mongoConnect"
-                    | "dynamoOpen" | "pgConnect" | "reactorOpen" | "ringOpen"
-                    | "rtTicks" | "rtP99JitterNs" | "rtElapsedNs" | "rtOverruns" | "rtLastJitterNs"
-                    | "raceWinner" | "superviseRestarts" | "lockMemory" | "unlockMemory"
-                    | "setFifoPriority" | "pinCpu" => {
+                    "dbOpenSqlite" | "dbAutoMigrate" | "dbInsertRecord" | "redisConnect" | "queueOpen"
+                    | "vecOpen" | "mongoConnect" | "dynamoOpen" | "pgConnect" | "reactorOpen"
+                    | "ringOpen" | "strLen" | "parseI64" | "sqliteOpen" | "sqliteInsert"
+                    | "sqliteCount" | "rtTicks" | "rtP99JitterNs" | "rtElapsedNs" | "rtOverruns"
+                    | "rtLastJitterNs" | "raceWinner" | "superviseRestarts" | "lockMemory"
+                    | "unlockMemory" | "setFifoPriority" | "pinCpu" | "monotonicNs" | "unixMs"
+                    | "mdCountWords" => {
                         Some("i64".to_string())
                     }
                     "withinOk" | "raceCancelled" | "fips202SelfTest" | "mlkem768SelfTest"
-                    | "mldsa65SelfTest" | "mldsa65SignVerify" | "mldsa65Verify" | "pqBytesCtEq" => {
+                    | "mldsa65SelfTest" | "mldsa65SignVerify" | "mldsa65Verify" | "pqBytesCtEq"
+                    | "strEq" | "strContains" | "strStartsWith" | "webIsUnsafeUrlTarget"
+                    | "chachaOpenVerifyStr" | "muidIsValid" => {
                         Some("bool".to_string())
                     }
                     "mlkem768KeyGen" => Some("MlKem768KeyPair".to_string()),
@@ -2504,7 +3273,20 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
                     "mlkem768Decaps" | "mldsa65Sign" => Some("Bytes".to_string()),
                     "toKelvin" => Some("Kelvin".to_string()),
                     "toCelsius" => Some("f64".to_string()),
-                    "sha3Digest256Hex" | "sha256Hex" | "hmacSha256Hex" | "chachaSealStr" => Some("str".to_string()),
+                    "sha3Digest256Hex" | "sha256Hex" | "hmacSha256Hex" | "chachaSealStr"
+                    | "strCat" | "vecBestId" | "mpackEncodeMap2Hex" | "cborEncodeMap2Hex"
+                    | "zcPackHex" | "colExportArrowIpcHex" | "webReqBody" | "webReqPath"
+                    | "mdToHtml" | "mdToDocumentHtml" | "mdExtractHeadingsJson"
+                    | "mdExtractCodeBlocksJson" => {
+                        Some("str".to_string())
+                    }
+                    "transform" => args.get(1).and_then(|a| {
+                        if let ExprKind::Ident(frame) = &a.value.kind {
+                            Some(frame.clone())
+                        } else {
+                            None
+                        }
+                    }),
                     "mlkem768DeriveShared" | "mldsa65SignDigest" => Some("u64".to_string()),
                     other => lookup_func_return_type(&doc.module, other).or_else(|| {
                         doc.imported
@@ -2538,9 +3320,10 @@ fn collect_block_inlay_hints(doc: &DocState, block: &Block, out: &mut Vec<String
                         if let Some(rel_idx) = rest.find(name) {
                             let hint_col = start_col0 + rel_idx + name.chars().count();
                             out.push(format!(
-                                "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":\": {}\",\"kind\":1,\"paddingRight\":true}}",
+                                "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":\": {}\",\"kind\":1,\"paddingRight\":true,\"tooltip\":{{\"kind\":\"markdown\",\"value\":\"Inferred static type `{}` by `mulk-lsp`\"}}}}",
                                 line0,
                                 hint_col,
+                                json_escape(&inferred),
                                 json_escape(&inferred)
                             ));
                         }
@@ -2801,9 +3584,32 @@ pub fn handle_workspace_symbols(docs: &HashMap<String, DocState>, query: &str) -
     let q = query.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    let mut open_mods: Vec<(String, Module)> = Vec::new();
 
     for (uri, doc) in docs {
-        for item in &doc.module.items {
+        if !doc.workspace_root.is_empty() {
+            roots.insert(doc.workspace_root.clone());
+        }
+        open_mods.push((uri.clone(), doc.module.clone()));
+    }
+    for root in roots {
+        for (_, fpath) in discover_workspace_modules(&root) {
+            let canon = fs::canonicalize(&fpath).unwrap_or(fpath);
+            let furi = format!("file://{}", canon.display());
+            if docs.contains_key(&furi) {
+                continue;
+            }
+            if let Ok(src) = fs::read_to_string(&canon) {
+                let sf = SourceFile::new(0, canon.to_string_lossy().as_ref(), &src);
+                let parsed = parse_tokens(&tokenize(&sf).tokens);
+                open_mods.push((furi, parsed.module));
+            }
+        }
+    }
+
+    for (uri, module) in &open_mods {
+        for item in &module.items {
             let (name, kind, span) = match item {
                 Item::Func(f) => (f.name.clone(), 12u8, f.span),
                 Item::Task(t) => (t.name.clone(), 12u8, t.span),
@@ -2830,6 +3636,878 @@ pub fn handle_workspace_symbols(docs: &HashMap<String, DocState>, query: &str) -
         }
     }
     format!("[{}]", out.join(","))
+}
+
+fn collect_calls_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(fn_nm) = &callee.kind {
+                out.push((fn_nm.clone(), callee.span));
+            } else if let ExprKind::Member { target, member } = &callee.kind {
+                out.push((member.clone(), expr.span));
+                collect_calls_in_expr(target, out);
+            } else {
+                collect_calls_in_expr(callee, out);
+            }
+            for a in args {
+                collect_calls_in_expr(&a.value, out);
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Ownership { expr: inner, .. }
+        | ExprKind::Secret(inner)
+        | ExprKind::Paren(inner)
+        | ExprKind::Member { target: inner, .. }
+        | ExprKind::OptionalChain { target: inner, .. } => collect_calls_in_expr(inner, out),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right }
+        | ExprKind::OrFail { expr: left, err: right }
+        | ExprKind::Latest { expr: left, fallback: right }
+        | ExprKind::Coalesce { opt: left, fallback: right } => {
+            collect_calls_in_expr(left, out);
+            collect_calls_in_expr(right, out);
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                collect_calls_in_expr(it, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_calls_in_expr(v, out);
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_calls_in_expr(subject, out);
+            for a in arms {
+                collect_calls_in_expr(&a.body, out);
+            }
+        }
+        ExprKind::Closure { body, .. } | ExprKind::Block(body) => collect_calls_in_block(body, out),
+        _ => {}
+    }
+}
+
+fn collect_calls_in_block(block: &Block, out: &mut Vec<(String, Span)>) {
+    for st in &block.stmts {
+        match st {
+            Stmt::Let { value, .. } => collect_calls_in_expr(value, out),
+            Stmt::Assign { target, value, .. } | Stmt::Send { value, target, .. } => {
+                collect_calls_in_expr(target, out);
+                collect_calls_in_expr(value, out);
+            }
+            Stmt::Return { value: Some(v), .. } | Stmt::Expr { expr: v, .. } => {
+                collect_calls_in_expr(v, out);
+            }
+            Stmt::For { start, end, body, .. } => {
+                collect_calls_in_expr(start, out);
+                collect_calls_in_expr(end, out);
+                collect_calls_in_block(body, out);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_calls_in_expr(iter, out);
+                collect_calls_in_block(body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_calls_in_expr(cond, out);
+                collect_calls_in_block(body, out);
+            }
+            Stmt::If { cond, then_block, else_block, .. } => {
+                collect_calls_in_expr(cond, out);
+                collect_calls_in_block(then_block, out);
+                if let Some(eb) = else_block {
+                    collect_calls_in_block(eb, out);
+                }
+            }
+            Stmt::IfLet { expr, then_block, else_block, .. } => {
+                collect_calls_in_expr(expr, out);
+                collect_calls_in_block(then_block, out);
+                if let Some(eb) = else_block {
+                    collect_calls_in_block(eb, out);
+                }
+            }
+            Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => collect_calls_in_block(body, out),
+            _ => {}
+        }
+    }
+}
+
+fn call_hierarchy_item_json(name: &str, detail: &str, uri: &str, span: Span, kind: u8) -> String {
+    let r = span_to_range_json(span);
+    format!(
+        "{{\"name\":\"{}\",\"kind\":{},\"detail\":\"{}\",\"uri\":\"{}\",\"range\":{},\"selectionRange\":{}}}",
+        json_escape(name),
+        kind,
+        json_escape(detail),
+        json_escape(uri),
+        r,
+        r
+    )
+}
+
+pub fn handle_prepare_call_hierarchy(doc: &DocState, line0: usize, char0: usize) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty() {
+        return "[]".to_string();
+    }
+    for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
+        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
+    {
+        for item in &m.items {
+            match item {
+                Item::Func(f) if f.name == word => {
+                    return format!(
+                        "[{}]",
+                        call_hierarchy_item_json(&f.name, "func", uri, f.span, 12)
+                    );
+                }
+                Item::Task(t) if t.name == word => {
+                    return format!(
+                        "[{}]",
+                        call_hierarchy_item_json(&t.name, "task", uri, t.span, 12)
+                    );
+                }
+                Item::Impl(im) => {
+                    for mt in &im.methods {
+                        if mt.name == word {
+                            return format!(
+                                "[{}]",
+                                call_hierarchy_item_json(&mt.name, "method", uri, mt.span, 6)
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    "[]".to_string()
+}
+
+pub fn handle_incoming_calls(docs: &HashMap<String, DocState>, target_name: &str) -> String {
+    if target_name.is_empty() {
+        return "[]".to_string();
+    }
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    let mut all_mods: Vec<(String, Module)> = Vec::new();
+    for (uri, d) in docs {
+        if !d.workspace_root.is_empty() {
+            roots.insert(d.workspace_root.clone());
+        }
+        all_mods.push((uri.clone(), d.module.clone()));
+    }
+    for r in roots {
+        for (_, fpath) in discover_workspace_modules(&r) {
+            let canon = fs::canonicalize(&fpath).unwrap_or(fpath);
+            let furi = format!("file://{}", canon.display());
+            if docs.contains_key(&furi) {
+                continue;
+            }
+            if let Ok(src) = fs::read_to_string(&canon) {
+                let sf = SourceFile::new(0, canon.to_string_lossy().as_ref(), &src);
+                all_mods.push((furi, parse_tokens(&tokenize(&sf).tokens).module));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (uri, m) in &all_mods {
+        for item in &m.items {
+            let (caller_name, detail, span, body) = match item {
+                Item::Func(f) => (f.name.clone(), "func", f.span, &f.body),
+                Item::Task(t) => (t.name.clone(), "task", t.span, &t.body),
+                Item::Test(t) => (t.name.clone(), "test", t.span, &t.body),
+                Item::Route(rt) => (format!("{} {}", rt.method, rt.path), "route", rt.span, &rt.body),
+                _ => continue,
+            };
+            let mut calls = Vec::new();
+            collect_calls_in_block(body, &mut calls);
+            let matching: Vec<String> = calls
+                .into_iter()
+                .filter(|(nm, _)| nm == target_name)
+                .map(|(_, sp)| span_to_range_json(sp))
+                .collect();
+            if !matching.is_empty() {
+                let from_json = call_hierarchy_item_json(&caller_name, detail, uri, span, 12);
+                out.push(format!(
+                    "{{\"from\":{},\"fromRanges\":[{}]}}",
+                    from_json,
+                    matching.join(",")
+                ));
+            }
+        }
+    }
+    format!("[{}]", out.join(","))
+}
+
+pub fn handle_outgoing_calls(doc: &DocState, target_name: &str) -> String {
+    if target_name.is_empty() {
+        return "[]".to_string();
+    }
+    let mut body_opt: Option<&Block> = None;
+    for (_, m) in std::iter::once((doc.uri.as_str(), &doc.module))
+        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
+    {
+        for item in &m.items {
+            match item {
+                Item::Func(f) if f.name == target_name => {
+                    body_opt = Some(&f.body);
+                    break;
+                }
+                Item::Task(t) if t.name == target_name => {
+                    body_opt = Some(&t.body);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if body_opt.is_some() {
+            break;
+        }
+    }
+    let Some(body) = body_opt else {
+        return "[]".to_string();
+    };
+    let mut raw_calls = Vec::new();
+    collect_calls_in_block(body, &mut raw_calls);
+    let mut grouped: HashMap<String, Vec<Span>> = HashMap::new();
+    for (nm, sp) in raw_calls {
+        grouped.entry(nm).or_default().push(sp);
+    }
+    let mut names: Vec<String> = grouped.keys().cloned().collect();
+    names.sort();
+    let mut out = Vec::new();
+    for cname in names {
+        let spans = grouped.remove(&cname).unwrap_or_default();
+        let (target_uri, target_span, detail) = std::iter::once((doc.uri.as_str(), &doc.module))
+            .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
+            .find_map(|(u, m)| {
+                m.items.iter().find_map(|it| match it {
+                    Item::Func(f) if f.name == cname => Some((u, f.span, "func")),
+                    Item::Task(t) if t.name == cname => Some((u, t.span, "task")),
+                    _ => None,
+                })
+            })
+            .unwrap_or((doc.uri.as_str(), spans[0], "callee"));
+        let to_json = call_hierarchy_item_json(&cname, detail, target_uri, target_span, 12);
+        let ranges: Vec<String> = spans.into_iter().map(span_to_range_json).collect();
+        out.push(format!(
+            "{{\"to\":{},\"fromRanges\":[{}]}}",
+            to_json,
+            ranges.join(",")
+        ));
+    }
+    format!("[{}]", out.join(","))
+}
+
+fn collect_declassify_and_secret_sites(
+    block: &Block,
+    scope: &str,
+    secrets: &mut Vec<(String, String, usize)>,
+    declassifies: &mut Vec<(String, usize)>,
+) {
+    fn walk_expr(expr: &Expr, declassifies: &mut Vec<(String, usize)>) {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(fn_nm) = &callee.kind {
+                    if fn_nm == "declassify" {
+                        let reason = args
+                            .get(1)
+                            .and_then(|a| match &a.value.kind {
+                                ExprKind::String(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "audited boundary".to_string());
+                        declassifies.push((reason, expr.span.line));
+                    }
+                }
+                walk_expr(callee, declassifies);
+                for a in args {
+                    walk_expr(&a.value, declassifies);
+                }
+            }
+            ExprKind::Unary { expr: i, .. }
+            | ExprKind::Ownership { expr: i, .. }
+            | ExprKind::Secret(i)
+            | ExprKind::Paren(i)
+            | ExprKind::Member { target: i, .. }
+            | ExprKind::OptionalChain { target: i, .. } => walk_expr(i, declassifies),
+            ExprKind::Binary { left: l, right: r, .. }
+            | ExprKind::OrFail { expr: l, err: r }
+            | ExprKind::Latest { expr: l, fallback: r }
+            | ExprKind::Coalesce { opt: l, fallback: r } => {
+                walk_expr(l, declassifies);
+                walk_expr(r, declassifies);
+            }
+            ExprKind::Closure { body, .. } | ExprKind::Block(body) => {
+                let mut dummy_sec = Vec::new();
+                collect_declassify_and_secret_sites(body, "closure", &mut dummy_sec, declassifies);
+            }
+            _ => {}
+        }
+    }
+    for st in &block.stmts {
+        match st {
+            Stmt::Let { name, is_secret, value, span, .. } => {
+                if *is_secret {
+                    secrets.push((name.clone(), scope.to_string(), span.line));
+                }
+                walk_expr(value, declassifies);
+            }
+            Stmt::Assign { value, .. } | Stmt::Send { value, .. } | Stmt::Expr { expr: value, .. } => {
+                walk_expr(value, declassifies);
+            }
+            Stmt::Return { value: Some(v), .. } => walk_expr(v, declassifies),
+            Stmt::If { cond, then_block, else_block, .. } => {
+                walk_expr(cond, declassifies);
+                collect_declassify_and_secret_sites(then_block, scope, secrets, declassifies);
+                if let Some(eb) = else_block {
+                    collect_declassify_and_secret_sites(eb, scope, secrets, declassifies);
+                }
+            }
+            Stmt::IfLet { expr, then_block, else_block, .. } => {
+                walk_expr(expr, declassifies);
+                collect_declassify_and_secret_sites(then_block, scope, secrets, declassifies);
+                if let Some(eb) = else_block {
+                    collect_declassify_and_secret_sites(eb, scope, secrets, declassifies);
+                }
+            }
+            Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::Structured { body, .. }
+            | Stmt::Cleanup { body, .. }
+            | Stmt::Block(body) => collect_declassify_and_secret_sites(body, scope, secrets, declassifies),
+            _ => {}
+        }
+    }
+}
+
+/// Emits structured architecture, capability, secret taint, ORM, and real-time posture JSON for IDE inspectors.
+pub fn handle_inspect_file(doc: &DocState) -> String {
+    let mod_name = doc
+        .module
+        .path
+        .as_ref()
+        .map(|p| p.path.join("."))
+        .unwrap_or_else(|| "main".to_string());
+    let imports_json: Vec<String> = doc
+        .module
+        .imports
+        .iter()
+        .map(|imp| {
+            let label = imp
+                .c_header
+                .as_ref()
+                .map(|h| format!("c \"{}\"", h))
+                .unwrap_or_else(|| imp.path.join("."));
+            format!(
+                "{{\"path\":\"{}\",\"isC\":{},\"wcetNs\":{},\"line\":{}}}",
+                json_escape(&label),
+                imp.c_header.is_some(),
+                imp.wcet_ns.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+                imp.span.line
+            )
+        })
+        .collect();
+
+    let mut cap_set: BTreeSet<String> = BTreeSet::new();
+    let mut secrets: Vec<(String, String, usize)> = Vec::new();
+    let mut declassifies: Vec<(String, usize)> = Vec::new();
+    let mut items_json = Vec::new();
+    let mut tables_json = Vec::new();
+    let mut rt_json = Vec::new();
+
+    for item in &doc.module.items {
+        match item {
+            Item::Func(f) => {
+                for c in f.allow.iter().flatten() {
+                    cap_set.insert(c.clone());
+                }
+                for p in &f.params {
+                    if p.is_secret {
+                        secrets.push((p.name.clone(), f.name.clone(), p.span.line));
+                    }
+                }
+                collect_declassify_and_secret_sites(&f.body, &f.name, &mut secrets, &mut declassifies);
+                let caps: Vec<String> = f.allow.iter().flatten().map(|c| format!("\"{}\"", json_escape(c))).collect();
+                items_json.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":\"func\",\"line\":{},\"memory\":\"{}\",\"allow\":[{}],\"systemAdmin\":{}}}",
+                    json_escape(&f.name),
+                    f.span.line,
+                    json_escape(f.memory.as_deref().unwrap_or("default")),
+                    caps.join(","),
+                    f.system_admin
+                ));
+                if f.memory.as_deref() == Some("noHeap") {
+                    rt_json.push(format!(
+                        "{{\"name\":\"{}\",\"kind\":\"func\",\"memory\":\"noHeap\",\"every\":null,\"line\":{}}}",
+                        json_escape(&f.name),
+                        f.span.line
+                    ));
+                }
+            }
+            Item::Task(t) => {
+                for c in t.allow.iter().flatten() {
+                    cap_set.insert(c.clone());
+                }
+                collect_declassify_and_secret_sites(&t.body, &t.name, &mut secrets, &mut declassifies);
+                let caps: Vec<String> = t.allow.iter().flatten().map(|c| format!("\"{}\"", json_escape(c))).collect();
+                let every_s = t.every.as_ref().map(|e| format!("{:?}", e.kind)).unwrap_or_default();
+                items_json.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":\"task\",\"line\":{},\"memory\":\"{}\",\"allow\":[{}],\"realtime\":{}}}",
+                    json_escape(&t.name),
+                    t.span.line,
+                    json_escape(t.memory.as_deref().unwrap_or("default")),
+                    caps.join(","),
+                    t.every.is_some()
+                ));
+                if t.every.is_some() || t.memory.as_deref() == Some("noHeap") {
+                    rt_json.push(format!(
+                        "{{\"name\":\"{}\",\"kind\":\"task\",\"memory\":\"{}\",\"every\":{},\"line\":{}}}",
+                        json_escape(&t.name),
+                        json_escape(t.memory.as_deref().unwrap_or("default")),
+                        if t.every.is_some() { format!("\"{}\"", json_escape(&every_s)) } else { "null".to_string() },
+                        t.span.line
+                    ));
+                }
+            }
+            Item::Route(rt) => {
+                for c in rt.allow.iter().flatten() {
+                    cap_set.insert(c.clone());
+                }
+                collect_declassify_and_secret_sites(&rt.body, &rt.path, &mut secrets, &mut declassifies);
+                let caps: Vec<String> = rt.allow.iter().flatten().map(|c| format!("\"{}\"", json_escape(c))).collect();
+                items_json.push(format!(
+                    "{{\"name\":\"{} {}\",\"kind\":\"route\",\"line\":{},\"memory\":\"noHeap\",\"allow\":[{}],\"idempotent\":{}}}",
+                    json_escape(&rt.method),
+                    json_escape(&rt.path),
+                    rt.span.line,
+                    caps.join(","),
+                    rt.idempotent
+                ));
+            }
+            Item::Test(t) => {
+                for c in t.allow.iter().flatten() {
+                    cap_set.insert(c.clone());
+                }
+                collect_declassify_and_secret_sites(&t.body, &t.name, &mut secrets, &mut declassifies);
+                items_json.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":\"test\",\"line\":{},\"memory\":\"default\",\"allow\":[]}}",
+                    json_escape(&t.name),
+                    t.span.line
+                ));
+            }
+            Item::Record(r) => {
+                let mut enc_cols = Vec::new();
+                for fl in &r.fields {
+                    if fl.is_secret {
+                        secrets.push((format!("{}.{}", r.name, fl.name), r.name.clone(), fl.span.line));
+                    }
+                    if fl.annotations.iter().any(|a| a.contains("encrypted")) {
+                        enc_cols.push(format!("\"{}\"", json_escape(&fl.name)));
+                    }
+                }
+                items_json.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":\"{}\",\"line\":{},\"memory\":\"stack\",\"allow\":[]}}",
+                    json_escape(&r.name),
+                    if r.is_table { "table" } else { "record" },
+                    r.span.line
+                ));
+                if r.is_table {
+                    tables_json.push(format!(
+                        "{{\"name\":\"{}\",\"tenantScoped\":{},\"encryptedCols\":[{}],\"line\":{}}}",
+                        json_escape(&r.name),
+                        r.tenant_scope.as_ref().map(|s| format!("\"{}\"", json_escape(s))).unwrap_or_else(|| "null".to_string()),
+                        enc_cols.join(","),
+                        r.span.line
+                    ));
+                }
+            }
+            Item::Enum(e) => {
+                items_json.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":\"enum\",\"line\":{},\"memory\":\"stack\",\"allow\":[]}}",
+                    json_escape(&e.name),
+                    e.span.line
+                ));
+            }
+            Item::Trait(tr) => {
+                items_json.push(format!(
+                    "{{\"name\":\"{}\",\"kind\":\"trait\",\"line\":{},\"memory\":\"none\",\"allow\":[]}}",
+                    json_escape(&tr.name),
+                    tr.span.line
+                ));
+            }
+            Item::Impl(_) => {}
+        }
+    }
+
+    let caps_all: Vec<String> = cap_set.into_iter().map(|c| format!("\"{}\"", json_escape(&c))).collect();
+    let secrets_json: Vec<String> = secrets
+        .into_iter()
+        .map(|(nm, sc, ln)| {
+            format!(
+                "{{\"name\":\"{}\",\"scope\":\"{}\",\"line\":{}}}",
+                json_escape(&nm),
+                json_escape(&sc),
+                ln
+            )
+        })
+        .collect();
+    let decl_json: Vec<String> = declassifies
+        .into_iter()
+        .map(|(rsn, ln)| format!("{{\"reason\":\"{}\",\"line\":{}}}", json_escape(&rsn), ln))
+        .collect();
+    let err_cnt = doc.diags.iter().filter(|d| d.severity == Severity::Error).count();
+    let warn_cnt = doc.diags.iter().filter(|d| d.severity == Severity::Warning).count();
+
+    format!(
+        "{{\"moduleName\":\"{}\",\"uri\":\"{}\",\"workspaceRoot\":\"{}\",\"capabilities\":[{}],\"imports\":[{}],\"items\":[{}],\"secrets\":[{}],\"declassifies\":[{}],\"tables\":[{}],\"rtItems\":[{}],\"errorCount\":{},\"warningCount\":{}}}",
+        json_escape(&mod_name),
+        json_escape(&doc.uri),
+        json_escape(&doc.workspace_root),
+        caps_all.join(","),
+        imports_json.join(","),
+        items_json.join(","),
+        secrets_json.join(","),
+        decl_json.join(","),
+        tables_json.join(","),
+        rt_json.join(","),
+        err_cnt,
+        warn_cnt
+    )
+}
+
+fn find_secret_spans_in_module(module: &Module) -> HashMap<String, Span> {
+    fn walk(b: &Block, out: &mut HashMap<String, Span>) {
+        for st in &b.stmts {
+            match st {
+                Stmt::Let { name, is_secret: true, span, .. } => {
+                    out.entry(name.clone()).or_insert(*span);
+                }
+                Stmt::If { then_block, else_block, .. }
+                | Stmt::IfLet { then_block, else_block, .. } => {
+                    walk(then_block, out);
+                    if let Some(eb) = else_block {
+                        walk(eb, out);
+                    }
+                }
+                Stmt::For { body, .. }
+                | Stmt::ForEach { body, .. }
+                | Stmt::While { body, .. }
+                | Stmt::Structured { body, .. }
+                | Stmt::Cleanup { body, .. }
+                | Stmt::Block(body) => walk(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for item in &module.items {
+        match item {
+            Item::Func(f) => {
+                for p in &f.params {
+                    if p.is_secret {
+                        out.entry(p.name.clone()).or_insert(p.span);
+                    }
+                }
+                walk(&f.body, &mut out);
+            }
+            Item::Task(t) => walk(&t.body, &mut out),
+            Item::Test(t) => walk(&t.body, &mut out),
+            Item::Route(rt) => walk(&rt.body, &mut out),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Formats LSP `publishDiagnostics` including `relatedInformation` pointing to secret declarations.
+pub fn format_publish_diagnostics_enriched(doc: &DocState) -> String {
+    let secret_spans = find_secret_spans_in_module(&doc.module);
+    let lines: Vec<&str> = doc.text.lines().collect();
+    let mut items = Vec::with_capacity(doc.diags.len());
+    for d in &doc.diags {
+        let line0 = d.span.line.saturating_sub(1);
+        let col0 = d.span.col.saturating_sub(1);
+        let end_col0 = col0 + d.span.len.max(1);
+        let sev = match d.severity {
+            Severity::Error => 1,
+            Severity::Warning => 2,
+        };
+        let mut related = Vec::new();
+        if d.code == "E0510" {
+            let line_txt = lines.get(line0).copied().unwrap_or("");
+            for (sec_name, sec_span) in &secret_spans {
+                if line_txt.contains(sec_name.as_str()) {
+                    related.push(format!(
+                        "{{\"location\":{{\"uri\":\"{}\",\"range\":{}}},\"message\":\"secret binding `{}` originally declared here\"}}",
+                        json_escape(&doc.uri),
+                        span_to_range_json(*sec_span),
+                        json_escape(sec_name)
+                    ));
+                }
+            }
+        }
+        items.push(format!(
+            "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":{},\"code\":\"{}\",\"source\":\"mulk\",\"message\":\"{}\",\"relatedInformation\":[{}]}}",
+            line0,
+            col0,
+            line0,
+            end_col0,
+            sev,
+            json_escape(&d.code),
+            json_escape(&d.message),
+            related.join(",")
+        ));
+    }
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{}]}}}}",
+        json_escape(&doc.uri),
+        items.join(",")
+    )
+}
+
+fn type_hierarchy_item_json(name: &str, kind: u8, detail: &str, uri: &str, span: Span) -> String {
+    let r = span_to_range_json(span);
+    format!(
+        "{{\"name\":\"{}\",\"kind\":{},\"detail\":\"{}\",\"uri\":\"{}\",\"range\":{},\"selectionRange\":{}}}",
+        json_escape(name),
+        kind,
+        json_escape(detail),
+        json_escape(uri),
+        r,
+        r
+    )
+}
+
+/// Resolves a `Trait`, `Record`, or `Enum` under the cursor for Type Hierarchy inspection.
+pub fn handle_prepare_type_hierarchy(doc: &DocState, line0: usize, char0: usize) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty() {
+        return "[]".to_string();
+    }
+    for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
+        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
+    {
+        for item in &m.items {
+            match item {
+                Item::Trait(tr) if tr.name == word => {
+                    return format!(
+                        "[{}]",
+                        type_hierarchy_item_json(&tr.name, 11, "trait", uri, tr.span)
+                    );
+                }
+                Item::Record(r) if r.name == word => {
+                    let det = if r.is_table { "table record" } else { "record" };
+                    return format!(
+                        "[{}]",
+                        type_hierarchy_item_json(&r.name, 23, det, uri, r.span)
+                    );
+                }
+                Item::Enum(e) if e.name == word => {
+                    return format!(
+                        "[{}]",
+                        type_hierarchy_item_json(&e.name, 10, "enum", uri, e.span)
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    "[]".to_string()
+}
+
+fn collect_all_type_hierarchy_modules(docs: &HashMap<String, DocState>) -> Vec<(String, Module)> {
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    let mut mods: Vec<(String, Module)> = Vec::new();
+    for (uri, d) in docs {
+        if !d.workspace_root.is_empty() {
+            roots.insert(d.workspace_root.clone());
+        }
+        mods.push((uri.clone(), d.module.clone()));
+    }
+    for r in roots {
+        for (_, fpath) in discover_workspace_modules(&r) {
+            let canon = fs::canonicalize(&fpath).unwrap_or(fpath);
+            let furi = format!("file://{}", canon.display());
+            if docs.contains_key(&furi) {
+                continue;
+            }
+            if let Ok(src) = fs::read_to_string(&canon) {
+                let sf = SourceFile::new(0, canon.to_string_lossy().as_ref(), &src);
+                mods.push((furi, parse_tokens(&tokenize(&sf).tokens).module));
+            }
+        }
+    }
+    mods
+}
+
+/// Returns traits (`supertypes`) implemented by `type_name`.
+pub fn handle_type_hierarchy_supertypes(docs: &HashMap<String, DocState>, type_name: &str) -> String {
+    if type_name.is_empty() {
+        return "[]".to_string();
+    }
+    let mods = collect_all_type_hierarchy_modules(docs);
+    let mut trait_names = BTreeSet::new();
+    for (_, m) in &mods {
+        for item in &m.items {
+            if let Item::Impl(im) = item {
+                if im.target.name == type_name {
+                    if let Some(tr) = &im.trait_name {
+                        trait_names.insert(tr.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for tname in trait_names {
+        for (uri, m) in &mods {
+            if let Some(tr) = m.items.iter().find_map(|it| match it {
+                Item::Trait(t) if t.name == tname => Some(t),
+                _ => None,
+            }) {
+                out.push(type_hierarchy_item_json(&tr.name, 11, "trait", uri, tr.span));
+                break;
+            }
+        }
+    }
+    format!("[{}]", out.join(","))
+}
+
+/// Returns types (`subtypes`) implementing trait `type_name`.
+pub fn handle_type_hierarchy_subtypes(docs: &HashMap<String, DocState>, type_name: &str) -> String {
+    if type_name.is_empty() {
+        return "[]".to_string();
+    }
+    let mods = collect_all_type_hierarchy_modules(docs);
+    let mut impl_targets = BTreeSet::new();
+    for (_, m) in &mods {
+        for item in &m.items {
+            if let Item::Impl(im) = item {
+                if im.trait_name.as_deref() == Some(type_name) {
+                    impl_targets.insert(im.target.name.clone());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for target in impl_targets {
+        for (uri, m) in &mods {
+            let found = m.items.iter().find_map(|it| match it {
+                Item::Record(r) if r.name == target => Some((23u8, "record", r.span)),
+                Item::Enum(e) if e.name == target => Some((10u8, "enum", e.span)),
+                _ => None,
+            });
+            if let Some((kind, det, sp)) = found {
+                out.push(type_hierarchy_item_json(&target, kind, det, uri, sp));
+                break;
+            }
+        }
+    }
+    format!("[{}]", out.join(","))
+}
+
+/// Computes nested structural `SelectionRange` chains (token -> line -> enclosing `{ ... }` blocks -> document).
+pub fn handle_selection_ranges(doc: &DocState, positions: &[(usize, usize)]) -> String {
+    let lines: Vec<&str> = doc.text.lines().collect();
+    let total_lines = lines.len();
+    let last_line_len = lines.last().map(|l| l.chars().count()).unwrap_or(0);
+    let mut brace_pairs: Vec<((usize, usize), (usize, usize))> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for (li, line) in lines.iter().enumerate() {
+        for (ci, ch) in line.chars().enumerate() {
+            if ch == '{' {
+                stack.push((li, ci));
+            } else if ch == '}' {
+                if let Some(open) = stack.pop() {
+                    brace_pairs.push((open, (li, ci + 1)));
+                }
+            }
+        }
+    }
+
+    let make_sr = |sl: usize, sc: usize, el: usize, ec: usize, parent: Option<String>| -> String {
+        let range = format!(
+            "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+            sl, sc, el, ec
+        );
+        match parent {
+            Some(p) => format!("{{\"range\":{},\"parent\":{}}}", range, p),
+            None => format!("{{\"range\":{}}}", range),
+        }
+    };
+
+    let sf = SourceFile::new(0, &doc.uri, &doc.text);
+    let toks = tokenize(&sf).tokens;
+    let mut out = Vec::new();
+
+    for &(l0, c0) in positions {
+        let doc_sr = make_sr(0, 0, total_lines.saturating_sub(1), last_line_len, None);
+        let mut chain = doc_sr;
+
+        // Enclosing brace blocks from outermost to innermost
+        let mut enclosing: Vec<((usize, usize), (usize, usize))> = brace_pairs
+            .iter()
+            .copied()
+            .filter(|&((sl, sc), (el, ec))| {
+                (l0 > sl || (l0 == sl && c0 >= sc)) && (l0 < el || (l0 == el && c0 <= ec))
+            })
+            .collect();
+        enclosing.sort_by_key(|a| std::cmp::Reverse(a.1 .0 - a.0 .0));
+        for ((sl, sc), (el, ec)) in enclosing {
+            chain = make_sr(sl, sc, el, ec, Some(chain));
+        }
+
+        // Line / statement range
+        if let Some(line_s) = lines.get(l0) {
+            let trimmed_start = line_s.chars().take_while(|c| c.is_whitespace()).count();
+            let line_end = line_s.chars().count();
+            if line_end > trimmed_start {
+                chain = make_sr(l0, trimmed_start, l0, line_end, Some(chain));
+            }
+        }
+
+        // Token range under cursor
+        let t_line = l0 + 1;
+        let t_col = c0 + 1;
+        if let Some(tok) = toks.iter().find(|t| {
+            t.span.line == t_line
+                && t_col >= t.span.col
+                && t_col <= t.span.col + t.span.len
+        }) {
+            let tl0 = tok.span.line.saturating_sub(1);
+            let tc0 = tok.span.col.saturating_sub(1);
+            chain = make_sr(tl0, tc0, tl0, tc0 + tok.span.len.max(1), Some(chain));
+        }
+
+        out.push(chain);
+    }
+    format!("[{}]", out.join(","))
+}
+
+/// Synchronized multi-cursor rename for local bindings inside the enclosing function/task/test/route.
+pub fn handle_linked_editing_range(doc: &DocState, line0: usize, char0: usize) -> String {
+    let word = word_at_position(&doc.text, line0, char0);
+    if word.is_empty()
+        || word.starts_with('@')
+        || is_mulk_keyword_for_rename(&word)
+        || is_top_level_or_field_symbol(doc, &word)
+    {
+        return "null".to_string();
+    }
+    let scope_range = find_enclosing_item_range(&doc.module, line0 + 1);
+    let spans = ident_spans_in_text(&doc.uri, &doc.text, &word, scope_range);
+    if spans.is_empty() {
+        return "null".to_string();
+    }
+    let ranges: Vec<String> = spans.into_iter().map(span_to_range_json).collect();
+    format!(
+        "{{\"ranges\":[{}],\"wordPattern\":\"[A-Za-z_][A-Za-z0-9_]*\"}}",
+        ranges.join(",")
+    )
 }
 
 fn collect_secret_vars(doc: &DocState) -> Vec<String> {
@@ -3019,6 +4697,22 @@ pub fn handle_inline_prediction(doc: &DocState, line0: usize, char0: usize) -> S
             )
         };
         return wrap_inline_prediction_json(&pred, line0, char0);
+    }
+
+    // 6b. Record literal next-field inline prediction (`RecordName {\n    field: `)
+    if trimmed.is_empty() || trimmed.ends_with(',') {
+        if let Some((rec_name, used_fields)) = detect_enclosing_record_literal(&doc.text, line0, char0) {
+            for item in doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())) {
+                if let Item::Record(r) = item {
+                    if r.name == rec_name {
+                        if let Some(f) = r.fields.iter().find(|fl| !used_fields.contains(&fl.name)) {
+                            let sep = if trimmed.ends_with(',') { " " } else { "" };
+                            return wrap_inline_prediction_json(&format!("{}{}: ", sep, f.name), line0, char0);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 7. Diagnostic-driven inline repair prediction near cursor

@@ -1,0 +1,22 @@
+module tests.markdown_test
+
+import std.fmt.markdown.{mdToHtml, mdToDocumentHtml, mdExtractHeadingsJson, mdExtractCodeBlocksJson, mdCountWords}
+import std.core.str.{strContains}
+
+test "std.fmt.markdown renders GFM HTML safely and extracts headings and snippets"
+    allow: []
+{
+    let md = "# Hello **Mulk**\n\n- [x] Done\n- [ ] [Bad](javascript:alert(1))\n\n```mulk\nlet x = 1\n```\n"
+    let html = mdToHtml(md)
+    assert(strContains(html, "<h1 id=\"hello-mulk\">Hello <strong>Mulk</strong></h1>"))
+    assert(strContains(html, "<input type=\"checkbox\" checked disabled /> Done"))
+    assert(!strContains(html, "javascript:"))
+    assert(strContains(html, "<pre><code class=\"language-mulk\">"))
+    let docHtml = mdToDocumentHtml("Demo Guide", md)
+    assert(strContains(docHtml, "<!DOCTYPE html>") && strContains(docHtml, "Demo Guide"))
+    let hdJson = mdExtractHeadingsJson(md)
+    assert(strContains(hdJson, "\"slug\":\"hello-mulk\""))
+    let blkJson = mdExtractCodeBlocksJson(md, "mulk")
+    assert(strContains(blkJson, "\"lang\":\"mulk\"") && strContains(blkJson, "let x = 1"))
+    assertEq(mdCountWords("# One two\n```\nignored word\n```\nthree\n"), 3)
+}

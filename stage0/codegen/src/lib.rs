@@ -4987,11 +4987,36 @@ MULK_UNUSED static const int64_t env = 0;
                         ));
                     }
                 } else if let Some(v) = value {
-                    let s = if let Some(CType::Named(ref en)) = self.cur_return_ctype.clone() {
-                        if let Some(alt) = self.try_emit_expected_enum_expr(en, v, level) {
-                            alt
-                        } else {
-                            self.emit_expr_stmt_prep(v, level)
+                    let s = if let Some(ret_cty) = self.cur_return_ctype.clone() {
+                        let is_none_call = matches!(&v.kind, ExprKind::Call { callee, args } if args.is_empty() && matches!(&callee.kind, ExprKind::Ident(id) if id == "none"));
+                        let is_some_call = matches!(&v.kind, ExprKind::Call { callee, args } if args.len() == 1 && matches!(&callee.kind, ExprKind::Ident(id) if id == "some"));
+                        match (&ret_cty, is_none_call, is_some_call) {
+                            (CType::OptF64, true, _) => "mulk_none_f64()".to_string(),
+                            (CType::OptStr, true, _) => "mulk_none_str()".to_string(),
+                            (CType::OptI64, true, _) => "mulk_none_i64()".to_string(),
+                            (CType::OptNamed(rec), true, _) => {
+                                format!("((MulkOpt_{rec}){{ .has_value = false }})")
+                            }
+                            (CType::OptOwn(inner), true, _) => format!(
+                                "((MulkOptOwn_{}){{ .has_value = false, .value = NULL }})",
+                                inner.mangle_suffix()
+                            ),
+                            (CType::OptNamed(rec), false, true) => {
+                                if let ExprKind::Call { args, .. } = &v.kind {
+                                    let arg_s = self.emit_expr_stmt_prep(&args[0].value, level);
+                                    format!("((MulkOpt_{rec}){{ .has_value = true, .value = ({arg_s}) }})")
+                                } else {
+                                    unreachable!()
+                                }
+                            }
+                            (CType::Named(en), _, _) => {
+                                if let Some(alt) = self.try_emit_expected_enum_expr(en, v, level) {
+                                    alt
+                                } else {
+                                    self.emit_expr_stmt_prep(v, level)
+                                }
+                            }
+                            _ => self.emit_expr_stmt_prep(v, level),
                         }
                     } else {
                         self.emit_expr_stmt_prep(v, level)
@@ -5194,7 +5219,7 @@ MULK_UNUSED static const int64_t env = 0;
                     .push_str(&format!("if ({}.{}) {{\n", opt_tmp, ok_field));
                 self.indent(level + 1);
                 self.out.push_str(&format!(
-                    "{} {} = {}.value;\n",
+                    "MULK_UNUSED {} {} = {}.value;\n",
                     inner_ty.as_c(),
                     c_safe_var(name),
                     opt_tmp
@@ -8524,22 +8549,32 @@ impl CGen {
             }
             CType::Atomic(inner) => {
                 let ic = inner.as_c();
-                let fast_add = if **inner == CType::I64 {
-                    format!(
-                        "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ uint64_t prev = atomic_fetch_add_explicit((_Atomic uint64_t*)&a->val, (uint64_t)d, memory_order_relaxed); {ic} next; if (MULK_UNLIKELY(__builtin_add_overflow(({ic})prev, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); return next; }}"
-                    )
+                if matches!(**inner, CType::F32 | CType::F64) {
+                    self.fn_typedef_buf.push_str(&format!(
+                        "typedef struct {key} {{ _Atomic {ic} val; }} {key};\n\
+                         MULK_UNUSED static inline {key} mulk_{m}_new({ic} v) {{ {key} a; atomic_init(&a.val, v); return a; }}\n\
+                         MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ {ic} cur = atomic_load(&a->val); for (;;) {{ {ic} next = cur + d; if (atomic_compare_exchange_weak(&a->val, &cur, next)) return next; }} }}\n\
+                         MULK_UNUSED static inline {ic} mulk_{m}_wrap_add({key}* a, {ic} d) {{ return mulk_{m}_add(a, d); }}\n\
+                         MULK_UNUSED static inline bool mulk_{m}_cas({key}* a, {ic} expected, {ic} desired) {{ return atomic_compare_exchange_strong(&a->val, &expected, desired); }}\n\n"
+                    ));
                 } else {
-                    format!(
-                        "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ {ic} cur = atomic_load(&a->val); for (;;) {{ {ic} next; if (MULK_UNLIKELY(__builtin_add_overflow(cur, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); if (atomic_compare_exchange_weak(&a->val, &cur, next)) return next; }} }}"
-                    )
-                };
-                self.fn_typedef_buf.push_str(&format!(
-                    "typedef struct {key} {{ _Atomic {ic} val; }} {key};\n\
-                     MULK_UNUSED static inline {key} mulk_{m}_new({ic} v) {{ {key} a; atomic_init(&a.val, v); return a; }}\n\
-                     {fast_add}\n\
-                     MULK_UNUSED static inline {ic} mulk_{m}_wrap_add({key}* a, {ic} d) {{ return atomic_fetch_add(&a->val, d) + d; }}\n\
-                     MULK_UNUSED static inline bool mulk_{m}_cas({key}* a, {ic} expected, {ic} desired) {{ return atomic_compare_exchange_strong(&a->val, &expected, desired); }}\n\n"
-                ));
+                    let fast_add = if **inner == CType::I64 {
+                        format!(
+                            "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ uint64_t prev = atomic_fetch_add_explicit((_Atomic uint64_t*)&a->val, (uint64_t)d, memory_order_relaxed); {ic} next; if (MULK_UNLIKELY(__builtin_add_overflow(({ic})prev, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); return next; }}"
+                        )
+                    } else {
+                        format!(
+                            "MULK_UNUSED static inline {ic} mulk_{m}_add({key}* a, {ic} d) {{ {ic} cur = atomic_load(&a->val); for (;;) {{ {ic} next; if (MULK_UNLIKELY(__builtin_add_overflow(cur, d, &next))) mulk_panic_msg(\"panic: signed integer overflow in Atomic.add\"); if (atomic_compare_exchange_weak(&a->val, &cur, next)) return next; }} }}"
+                        )
+                    };
+                    self.fn_typedef_buf.push_str(&format!(
+                        "typedef struct {key} {{ _Atomic {ic} val; }} {key};\n\
+                         MULK_UNUSED static inline {key} mulk_{m}_new({ic} v) {{ {key} a; atomic_init(&a.val, v); return a; }}\n\
+                         {fast_add}\n\
+                         MULK_UNUSED static inline {ic} mulk_{m}_wrap_add({key}* a, {ic} d) {{ return ({ic})((uint64_t)atomic_fetch_add_explicit((_Atomic uint64_t*)&a->val, (uint64_t)d, memory_order_relaxed) + (uint64_t)d); }}\n\
+                         MULK_UNUSED static inline bool mulk_{m}_cas({key}* a, {ic} expected, {ic} desired) {{ return atomic_compare_exchange_strong(&a->val, &expected, desired); }}\n\n"
+                    ));
+                }
             }
             _ => {}
         }
