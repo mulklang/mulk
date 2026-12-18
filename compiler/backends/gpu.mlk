@@ -262,8 +262,9 @@ func collectTensorPlansGpu(read st: SemaCtx, read ir: MulkIrModule, edit pNames:
 {
     var fi: i64 = 0
     while fi < ir.fnNames.len() {
-        if funcUsesTensorGpu(st, ir, fi) {
-            let si = ir.fnSemaIdx.get(fi)
+        let si = ir.fnSemaIdx.get(fi)
+        let fnMod = st.fnMod.get(si)
+        if (fnMod == 0 || st.modIsStd.get(fnMod) == 0) && funcUsesTensorGpu(st, ir, fi) {
             let opK = detectTensorOpKindGpu(ir, ir.fnBodyHeads.get(fi))
             var tMs: List<i64> = List.new()
             var tNs: List<i64> = List.new()
@@ -488,7 +489,7 @@ func emitSsaFuncMlirGpu(read ssa: SsaCfgModule, fi: i64, edit out: TextBuf) -> i
                 let _o1 = out.add("    %r")
                 let _o2 = out.addInt(dst)
                 let _o3 = out.add(" = arith.constant ")
-                let _o4 = out.addInt(opA)
+                let _o4 = appendSsaStr(ssa, opA, edit out)
                 let _o5 = out.addLine(" : i64")
             } else {
                 if ik == 2 {

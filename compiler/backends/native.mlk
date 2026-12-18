@@ -595,20 +595,32 @@ func emitBaremetalElf32Stage2(targetTriple: str, edit out: Bytes) -> i64
     return 0
 }
 
-/// Extracts first `send "..." to console` message string from `st` tasks, returning `1` if found.
-func extractFirstConsoleStringNative(read st: SemaCtx, edit msgOut: TextBuf) -> i64
+/// Validates that `st` fits the standalone static ELF64 subset (at most one `send <lit|const> to console`) and extracts the message.
+/// Returns `0` (no `send`), `1` (single `send`, written to `msgOut`), or `-1` (unsupported constructs -> fail closed with `E0801`).
+func validateAndExtractStandaloneElf64Native(read st: SemaCtx, edit msgOut: TextBuf) -> i64
     memory: heap
     allow: []
 {
+    var taskCount: i64 = 0
+    var sendCount: i64 = 0
     var fi: i64 = 0
     while fi < st.fnKind.len() {
-        if st.fnKind.get(fi) == 0 {
+        let fMod = st.fnMod.get(fi)
+        if fMod >= 0 && fMod < st.modIsStd.len() && st.modIsStd.get(fMod) == 0 {
+            let fk = st.fnKind.get(fi)
+            if fk != 0 {
+                return -1
+            }
+            taskCount = taskCount + 1
+            if taskCount > 1 {
+                return -1
+            }
             let blk = st.fnBodyNd.get(fi)
             if blk >= 0 {
                 let vars: Map<str, str> = Map.new()
                 var s = st.snA.get(blk)
-                var found = false
-                while s >= 0 && !found {
+                var bad = false
+                while s >= 0 && !bad {
                     let sk = st.snKind.get(s)
                     if sk == 41 {
                         let initNd = st.snD.get(s)
@@ -620,40 +632,56 @@ func extractFirstConsoleStringNative(read st: SemaCtx, edit msgOut: TextBuf) -> 
                             let _sv = vars.set(nmTb.asStr(), vlTb.asStr())
                             nmTb.free()
                             vlTb.free()
+                        } else {
+                            bad = true
                         }
                     } else {
                         if sk == 43 {
-                            let valNd = st.snA.get(s)
-                            let tgtNd = st.snB.get(s)
-                            if tgtNd >= 0 && st.snKind.get(tgtNd) == 60 && sidEqStrSema(st, st.snA.get(tgtNd), "console") {
-                                if valNd >= 0 && st.snKind.get(valNd) == 63 {
-                                    let _cl = msgOut.clear()
-                                    let _am = appendSidSema(st, st.snA.get(valNd), edit msgOut)
-                                    found = true
-                                } else {
-                                    if valNd >= 0 && st.snKind.get(valNd) == 60 {
-                                        var vTb = Text.new()
-                                        let _av = appendSidSema(st, st.snA.get(valNd), edit vTb)
-                                        if vars.has(vTb.asStr()) {
-                                            let _cl = msgOut.clear()
-                                            let _am = msgOut.add(vars.getOr(vTb.asStr(), ""))
-                                            found = true
+                            sendCount = sendCount + 1
+                            if sendCount > 1 {
+                                bad = true
+                            } else {
+                                let valNd = st.snA.get(s)
+                                let tgtNd = st.snB.get(s)
+                                if tgtNd >= 0 && st.snKind.get(tgtNd) == 60 && sidEqStrSema(st, st.snA.get(tgtNd), "console") {
+                                    if valNd >= 0 && st.snKind.get(valNd) == 63 {
+                                        let _cl = msgOut.clear()
+                                        let _am = appendSidSema(st, st.snA.get(valNd), edit msgOut)
+                                    } else {
+                                        if valNd >= 0 && st.snKind.get(valNd) == 60 {
+                                            var vTb = Text.new()
+                                            let _av = appendSidSema(st, st.snA.get(valNd), edit vTb)
+                                            if vars.has(vTb.asStr()) {
+                                                let _cl = msgOut.clear()
+                                                let _am = msgOut.add(vars.getOr(vTb.asStr(), ""))
+                                            } else {
+                                                bad = true
+                                            }
+                                            vTb.free()
+                                        } else {
+                                            bad = true
                                         }
-                                        vTb.free()
                                     }
+                                } else {
+                                    bad = true
                                 }
                             }
+                        } else {
+                            bad = true
                         }
                     }
                     s = st.snNext.get(s)
                 }
                 vars.free()
-                if found {
-                    return 1
+                if bad {
+                    return -1
                 }
             }
         }
         fi = fi + 1
+    }
+    if sendCount == 1 {
+        return 1
     }
     return 0
 }
@@ -697,9 +725,14 @@ func tryEmitStandaloneElf64ProgramStage2(read st: SemaCtx, targetTriple: str, ed
         fi = fi + 1
     }
     var msgTb = Text.new()
-    let hasMsg = extractFirstConsoleStringNative(st, edit msgTb) != 0
+    let mode = validateAndExtractStandaloneElf64Native(st, edit msgTb)
+    if mode < 0 {
+        msgTb.free()
+        let _e = errOut.addLine("error[E0801]: standalone-ELF backend only supports a single literal console output (use --target=c or --backend=llvm for full programs)")
+        return 1
+    }
     var rc: i64 = 0
-    if !hasMsg {
+    if mode == 0 {
         rc = emitStandaloneElf64ExitStubStage2(targetTriple, 0, edit out)
     } else {
         rc = emitStandaloneElf64MsgNative(targetTriple, msgTb.asStr(), edit out)

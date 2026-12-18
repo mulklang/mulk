@@ -411,6 +411,38 @@ func ensureContainerCtxC(edit g: CGenCtx, cty: str) -> i64
     g.emittedDefs = ed
     g.preRecBuf = pr
     g.fnTyBuf = ft
+    if !g.freestanding && strStartsWith(cty, "List<") {
+        var mTb = Text.new()
+        let _mm = appendCTypeMangle(cty, edit mTb)
+        var tkey = Text.new()
+        let _tk1 = tkey.add("tojson_")
+        let _tk2 = tkey.add(mTb.asStr())
+        if !g.emittedDefs.has(tkey.asStr()) {
+            var ed2 = g.emittedDefs
+            let _ea = ed2.add(tkey.asStr())
+            g.emittedDefs = ed2
+            var inner = Text.new()
+            let _ei = extractBracketInnerC(cty, 5, edit inner)
+            var keyTb = Text.new()
+            let _kc = appendCTypeAsC(cty, edit keyTb)
+            var elemCode = Text.new()
+            let _ec = appendToJsonValC(g, inner.asStr(), "_l.data[_ji]", 1, edit elemCode)
+            var ft2 = g.fnTyBuf
+            let _a1 = ft2.add("MULK_UNUSED static inline const char* mulk_tojson_")
+            let _a2 = ft2.add(mTb.asStr())
+            let _a3 = ft2.add("(")
+            let _a4 = ft2.add(keyTb.asStr())
+            let _a5 = ft2.add(" _l) { MulkJsonRetBuf _jb = mulk_tojson_begin(); MulkJsonRetBuf* jb = &_jb; mulk_tojson_add(jb, \"[\"); for (int64_t _ji = 0; _ji < _l.len; ++_ji) { if (_ji > 0) mulk_tojson_add(jb, \",\"); ")
+            let _a6 = ft2.add(elemCode.asStr())
+            let _a7 = ft2.addLine("} mulk_tojson_add(jb, \"]\"); return mulk_tojson_finish(jb); }\n")
+            g.fnTyBuf = ft2
+            inner.free()
+            keyTb.free()
+            elemCode.free()
+        }
+        mTb.free()
+        tkey.free()
+    }
     return _r
 }
 
@@ -615,10 +647,197 @@ func scanExprDeclsC(read st: SemaCtx, edit g: CGenCtx, nd: i64) -> i64
     if k == 80 {
         return scanStmtDeclsC(st, edit g, st.snA.get(nd))
     }
+    if k == 82 {
+        let _c = scanExprDeclsC(st, edit g, st.snA.get(nd))
+        let _t = scanExprDeclsC(st, edit g, st.snB.get(nd))
+        return scanExprDeclsC(st, edit g, st.snC.get(nd))
+    }
     return 0
 }
 
 /// Emits C23 `enum` typedef and constructor helpers (simple C `enum` or tagged union struct) for AST node `nd`.
+/// Appends C statements serializing expression `valExpr` of canonical CType `cty` into `MulkJsonRetBuf* jb`.
+func appendToJsonValC(read g: CGenCtx, cty: str, valExpr: str, depth: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if strEq(cty, "i8") || strEq(cty, "i16") || strEq(cty, "i32") || strEq(cty, "i64") {
+        let _1 = out.add("mulk_tojson_add_i64(jb, (int64_t)(")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(")); ")
+        return 0
+    }
+    if strEq(cty, "u8") || strEq(cty, "u16") || strEq(cty, "u32") || strEq(cty, "u64") {
+        let _1 = out.add("mulk_tojson_add_u64(jb, (uint64_t)(")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(")); ")
+        return 0
+    }
+    if strEq(cty, "f32") || strEq(cty, "f64") {
+        let _1 = out.add("mulk_tojson_add_f64(jb, (double)(")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(")); ")
+        return 0
+    }
+    if strEq(cty, "bool") {
+        let _1 = out.add("mulk_tojson_add_bool(jb, (bool)(")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(")); ")
+        return 0
+    }
+    if strEq(cty, "str") {
+        let _1 = out.add("mulk_tojson_add_str(jb, ")
+        let _2 = out.add(valExpr)
+        let _3 = out.add("); ")
+        return 0
+    }
+    if strEq(cty, "TextBuf") {
+        let _1 = out.add("mulk_tojson_add_str(jb, (")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(").data ? (")
+        let _4 = out.add(valExpr)
+        let _5 = out.add(").data : \"\"); ")
+        return 0
+    }
+    if strEq(cty, "OptI64") {
+        let _1 = out.add("if ((")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(").has_value) mulk_tojson_add_i64(jb, (")
+        let _4 = out.add(valExpr)
+        let _5 = out.add(").value); else mulk_tojson_add(jb, \"null\"); ")
+        return 0
+    }
+    if strEq(cty, "OptF64") {
+        let _1 = out.add("if ((")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(").has_value) mulk_tojson_add_f64(jb, (")
+        let _4 = out.add(valExpr)
+        let _5 = out.add(").value); else mulk_tojson_add(jb, \"null\"); ")
+        return 0
+    }
+    if strEq(cty, "OptStr") {
+        let _1 = out.add("if ((")
+        let _2 = out.add(valExpr)
+        let _3 = out.add(").has_value) mulk_tojson_add_str(jb, (")
+        let _4 = out.add(valExpr)
+        let _5 = out.add(").value); else mulk_tojson_add(jb, \"null\"); ")
+        return 0
+    }
+    if strStartsWith(cty, "Named:") {
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var nm = Text.new()
+        always {
+            nm.free()
+        }
+        var i: i64 = 6
+        while i < bs.len() {
+            let _b = nm.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        if g.recordSet.has(nm.asStr()) {
+            let _1 = out.add("mulk_tojson_append_")
+            let _2 = out.add(nm.asStr())
+            let _3 = out.add("(jb, &(")
+            let _4 = out.add(valExpr)
+            let _5 = out.add(")); ")
+            return 0
+        }
+        if g.enumNames.has(nm.asStr()) {
+            let _1 = out.add("mulk_tojson_append_enum_")
+            let _2 = out.add(nm.asStr())
+            let _3 = out.add("(jb, (")
+            let _4 = out.add(valExpr)
+            let _5 = out.add(")); ")
+            return 0
+        }
+    }
+    if strStartsWith(cty, "OptNamed:") {
+        let bs = Bytes.new()
+        bs.addStr(cty)
+        var nm = Text.new()
+        always {
+            nm.free()
+        }
+        var i: i64 = 9
+        while i < bs.len() {
+            let _b = nm.addByte(bs.get(i))
+            i = i + 1
+        }
+        bs.free()
+        if g.recordSet.has(nm.asStr()) {
+            let _1 = out.add("if ((")
+            let _2 = out.add(valExpr)
+            let _3 = out.add(").has_value) mulk_tojson_append_")
+            let _4 = out.add(nm.asStr())
+            let _5 = out.add("(jb, &((")
+            let _6 = out.add(valExpr)
+            let _7 = out.add(").value)); else mulk_tojson_add(jb, \"null\"); ")
+            return 0
+        }
+    }
+    if strStartsWith(cty, "Own<") {
+        var inner = Text.new()
+        always {
+            inner.free()
+        }
+        let _ei = extractBracketInnerC(cty, 4, edit inner)
+        if strStartsWith(inner.asStr(), "Named:") {
+            let bs = Bytes.new()
+            bs.addStr(inner.asStr())
+            var nm = Text.new()
+            always {
+                nm.free()
+            }
+            var i: i64 = 6
+            while i < bs.len() {
+                let _b = nm.addByte(bs.get(i))
+                i = i + 1
+            }
+            bs.free()
+            if g.recordSet.has(nm.asStr()) {
+                let _1 = out.add("if (")
+                let _2 = out.add(valExpr)
+                let _3 = out.add(") mulk_tojson_append_")
+                let _4 = out.add(nm.asStr())
+                let _5 = out.add("(jb, ")
+                let _6 = out.add(valExpr)
+                let _7 = out.add("); else mulk_tojson_add(jb, \"null\"); ")
+                return 0
+            }
+        }
+    }
+    if strStartsWith(cty, "List<") && depth < 4 {
+        var inner = Text.new()
+        let _ei = extractBracketInnerC(cty, 5, edit inner)
+        var itemExpr = Text.new()
+        let _ie1 = itemExpr.add("(")
+        let _ie2 = itemExpr.add(valExpr)
+        let _ie3 = itemExpr.add(").data[_ji")
+        let _ie4 = itemExpr.addInt(depth)
+        let _ie5 = itemExpr.add("]")
+        let _l1 = out.add("{ mulk_tojson_add(jb, \"[\"); for (int64_t _ji")
+        let _l2 = out.addInt(depth)
+        let _l3 = out.add(" = 0; _ji")
+        let _l4 = out.addInt(depth)
+        let _l5 = out.add(" < (")
+        let _l6 = out.add(valExpr)
+        let _l7 = out.add(").len; ++_ji")
+        let _l8 = out.addInt(depth)
+        let _l9 = out.add(") { if (_ji")
+        let _l10 = out.addInt(depth)
+        let _l11 = out.add(" > 0) mulk_tojson_add(jb, \",\"); ")
+        let _lv = appendToJsonValC(g, inner.asStr(), itemExpr.asStr(), depth + 1, edit out)
+        let _l12 = out.add("} mulk_tojson_add(jb, \"]\"); } ")
+        inner.free()
+        itemExpr.free()
+        return 0
+    }
+    let _fb = out.add("mulk_tojson_add(jb, \"null\"); ")
+    return 0
+}
+
 func emitCEnumNode(read st: SemaCtx, edit g: CGenCtx, enumName: str, nd: i64) -> i64
     memory: heap
     allow: []
@@ -654,6 +873,35 @@ func emitCEnumNode(read st: SemaCtx, edit g: CGenCtx, enumName: str, nd: i64) ->
         let _e1 = g.out.add("} ")
         let _e2 = g.out.add(enumName)
         let _e3 = g.out.addLine(";\n")
+        if !g.freestanding {
+            let _j1 = g.out.add("MULK_UNUSED static inline void mulk_tojson_append_enum_")
+            let _j2 = g.out.add(enumName)
+            let _j3 = g.out.add("(MulkJsonRetBuf* jb, ")
+            let _j4 = g.out.add(enumName)
+            let _j5 = g.out.add(" _v) { switch (_v) { ")
+            vr = st.snC.get(nd)
+            while vr >= 0 {
+                var vtb = Text.new()
+                let _a = appendSidSema(st, st.snA.get(vr), edit vtb)
+                let _c1 = g.out.add("case ")
+                let _c2 = g.out.add(enumName)
+                let _c3 = g.out.add("_")
+                let _c4 = g.out.add(vtb.asStr())
+                let _c5 = g.out.add(": mulk_tojson_add_str(jb, ")
+                let _c6 = appendCQuotedStr(vtb.asStr(), edit g.out)
+                let _c7 = g.out.add("); break; ")
+                vtb.free()
+                vr = st.snNext.get(vr)
+            }
+            let _j6 = g.out.addLine("default: mulk_tojson_add_str(jb, \"\"); break; } }")
+            let _k1 = g.out.add("MULK_UNUSED static inline const char* mulk_tojson_enum_")
+            let _k2 = g.out.add(enumName)
+            let _k3 = g.out.add("(")
+            let _k4 = g.out.add(enumName)
+            let _k5 = g.out.add(" _v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_enum_")
+            let _k6 = g.out.add(enumName)
+            let _k7 = g.out.addLine("(&jb, _v); return mulk_tojson_finish(&jb); }\n")
+        }
         return 0
     }
     let _p1 = g.payloadEnums.add(enumName)
@@ -808,10 +1056,76 @@ func emitCEnumNode(read st: SemaCtx, edit g: CGenCtx, enumName: str, nd: i64) ->
         vr = st.snNext.get(vr)
     }
     let _nl = g.out.addByte(10)
+    if !g.freestanding {
+        let _j1 = g.out.add("MULK_UNUSED static inline void mulk_tojson_append_enum_")
+        let _j2 = g.out.add(enumName)
+        let _j3 = g.out.add("(MulkJsonRetBuf* jb, ")
+        let _j4 = g.out.add(enumName)
+        let _j5 = g.out.add(" _v) { switch (_v.tag) { ")
+        vr = st.snC.get(nd)
+        while vr >= 0 {
+            var vtb = Text.new()
+            let _a = appendSidSema(st, st.snA.get(vr), edit vtb)
+            let _c1 = g.out.add("case ")
+            let _c2 = g.out.add(enumName)
+            let _c3 = g.out.add("_Tag_")
+            let _c4 = g.out.add(vtb.asStr())
+            let _c5 = g.out.add(": ")
+            if st.snB.get(vr) < 0 {
+                let _u1 = g.out.add("mulk_tojson_add_str(jb, ")
+                let _u2 = appendCQuotedStr(vtb.asStr(), edit g.out)
+                let _u3 = g.out.add("); break; ")
+            } else {
+                let _p1 = g.out.add("mulk_tojson_add(jb, \"{\\\"variant\\\":\"); mulk_tojson_add_str(jb, ")
+                let _p2 = appendCQuotedStr(vtb.asStr(), edit g.out)
+                let _p3 = g.out.add("); mulk_tojson_add(jb, \",\\\"values\\\":[\"); ")
+                var vf = st.snB.get(vr)
+                var fi: i64 = 0
+                while vf >= 0 {
+                    if fi > 0 {
+                        let _cm = g.out.add("mulk_tojson_add(jb, \",\"); ")
+                    }
+                    var fcty = Text.new()
+                    let _fc = cTypeFromSemaNode(st, st.snB.get(vf), g.activeTparams, g.tparamSubst, g.recordSet, true, edit fcty)
+                    var acc = Text.new()
+                    let _ac1 = acc.add("_v.data.")
+                    let _ac2 = acc.add(vtb.asStr())
+                    let _ac3 = acc.add(".f")
+                    let _ac4 = acc.addInt(fi)
+                    var tmpJ = Text.new()
+                    let _fv = appendToJsonValC(g, fcty.asStr(), acc.asStr(), 0, edit tmpJ)
+                    let _fvo = g.out.add(tmpJ.asStr())
+                    tmpJ.free()
+                    fcty.free()
+                    acc.free()
+                    fi = fi + 1
+                    vf = st.snNext.get(vf)
+                }
+                let _p4 = g.out.add("mulk_tojson_add(jb, \"]}\"); break; ")
+            }
+            vtb.free()
+            vr = st.snNext.get(vr)
+        }
+        let _j6 = g.out.addLine("default: mulk_tojson_add(jb, \"null\"); break; } }")
+        let _k1 = g.out.add("MULK_UNUSED static inline const char* mulk_tojson_enum_")
+        let _k2 = g.out.add(enumName)
+        let _k3 = g.out.add("(")
+        let _k4 = g.out.add(enumName)
+        let _k5 = g.out.add(" _v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_enum_")
+        let _k6 = g.out.add(enumName)
+        let _k7 = g.out.addLine("(&jb, _v); return mulk_tojson_finish(&jb); }\n")
+    }
     return 0
 }
 
-/// Ensures built-in generic enum (`Option_<T>`, `Result_<T>_<E>`) or user generic enum C typedef exists in `fnTyBuf`.
+func isScalarEnumArgC(cty: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strEq(cty, "i8") || strEq(cty, "i16") || strEq(cty, "i32") || strEq(cty, "i64") || strEq(cty, "u8") || strEq(cty, "u16") || strEq(cty, "u32") || strEq(cty, "u64") || strEq(cty, "u128") || strEq(cty, "f32") || strEq(cty, "f64") || strEq(cty, "bool") || strEq(cty, "str") || strEq(cty, "Bytes") || strEq(cty, "void")
+}
+
+/// Ensures built-in generic enum (`Option_<T>`, `Result_<T>_<E>`) or user generic enum C typedef exists.
 func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, baseName: str, argTypesCsv: str) -> i64
     memory: heap
     allow: []
@@ -867,6 +1181,16 @@ func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, bas
         i = i + 1
     }
     abs.free()
+    var allScalar = true
+    var si: i64 = 0
+    while si < args.len() {
+        let sa = args.get(si)
+        if !isScalarEnumArgC(sa.asStr()) {
+            allScalar = false
+        }
+        si = si + 1
+    }
+    var dst = if allScalar { g.preRecBuf } else { g.fnTyBuf }
     if strEq(baseName, "Option") && args.len() >= 1 {
         let a0 = args.get(0)
         var tC = Text.new()
@@ -879,42 +1203,68 @@ func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, bas
         let _eos = frtO.set(efKeyO.asStr(), a0.asStr())
         g.funcRetTypes = frtO
         efKeyO.free()
-        let _1 = g.fnTyBuf.add("typedef enum { ")
-        let _2 = g.fnTyBuf.add(mangled)
-        let _3 = g.fnTyBuf.add("_Tag_Some, ")
-        let _4 = g.fnTyBuf.add(mangled)
-        let _5 = g.fnTyBuf.add("_Tag_None } ")
-        let _6 = g.fnTyBuf.add(mangled)
-        let _7 = g.fnTyBuf.addLine("_Tag;")
-        let _s1 = g.fnTyBuf.add("typedef struct ")
-        let _s2 = g.fnTyBuf.add(mangled)
-        let _s3 = g.fnTyBuf.add(" { ")
-        let _s4 = g.fnTyBuf.add(mangled)
-        let _s5 = g.fnTyBuf.add("_Tag tag; union { struct { ")
-        let _s6 = g.fnTyBuf.add(tC.asStr())
-        let _s7 = g.fnTyBuf.add(" f0; } Some; } data; } ")
-        let _s8 = g.fnTyBuf.add(mangled)
-        let _s9 = g.fnTyBuf.addLine(";")
-        let _f1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
-        let _f2 = g.fnTyBuf.add(mangled)
-        let _f3 = g.fnTyBuf.add(" ")
-        let _f4 = g.fnTyBuf.add(mangled)
-        let _f5 = g.fnTyBuf.add("_Some(")
-        let _f6 = g.fnTyBuf.add(tC.asStr())
-        let _f7 = g.fnTyBuf.add(" f0) { ")
-        let _f8 = g.fnTyBuf.add(mangled)
-        let _f9 = g.fnTyBuf.add(" out = {0}; out.tag = ")
-        let _f10 = g.fnTyBuf.add(mangled)
-        let _f11 = g.fnTyBuf.addLine("_Tag_Some; out.data.Some.f0 = f0; return out; }")
-        let _n1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
-        let _n2 = g.fnTyBuf.add(mangled)
-        let _n3 = g.fnTyBuf.add(" ")
-        let _n4 = g.fnTyBuf.add(mangled)
-        let _n5 = g.fnTyBuf.add("_None(void) { ")
-        let _n6 = g.fnTyBuf.add(mangled)
-        let _n7 = g.fnTyBuf.add(" out = {0}; out.tag = ")
-        let _n8 = g.fnTyBuf.add(mangled)
-        let _n9 = g.fnTyBuf.addLine("_Tag_None; return out; }\n")
+        let _1 = dst.add("typedef enum { ")
+        let _2 = dst.add(mangled)
+        let _3 = dst.add("_Tag_Some, ")
+        let _4 = dst.add(mangled)
+        let _5 = dst.add("_Tag_None } ")
+        let _6 = dst.add(mangled)
+        let _7 = dst.addLine("_Tag;")
+        let _s1 = dst.add("typedef struct ")
+        let _s2 = dst.add(mangled)
+        let _s3 = dst.add(" { ")
+        let _s4 = dst.add(mangled)
+        let _s5 = dst.add("_Tag tag; union { struct { ")
+        let _s6 = dst.add(tC.asStr())
+        let _s7 = dst.add(" f0; } Some; } data; } ")
+        let _s8 = dst.add(mangled)
+        let _s9 = dst.addLine(";")
+        let _f1 = dst.add("MULK_UNUSED static inline ")
+        let _f2 = dst.add(mangled)
+        let _f3 = dst.add(" ")
+        let _f4 = dst.add(mangled)
+        let _f5 = dst.add("_Some(")
+        let _f6 = dst.add(tC.asStr())
+        let _f7 = dst.add(" f0) { ")
+        let _f8 = dst.add(mangled)
+        let _f9 = dst.add(" out = {0}; out.tag = ")
+        let _f10 = dst.add(mangled)
+        let _f11 = dst.addLine("_Tag_Some; out.data.Some.f0 = f0; return out; }")
+        let _n1 = dst.add("MULK_UNUSED static inline ")
+        let _n2 = dst.add(mangled)
+        let _n3 = dst.add(" ")
+        let _n4 = dst.add(mangled)
+        let _n5 = dst.add("_None(void) { ")
+        let _n6 = dst.add(mangled)
+        let _n7 = dst.add(" out = {0}; out.tag = ")
+        let _n8 = dst.add(mangled)
+        let _n9 = dst.addLine("_Tag_None; return out; }")
+        if !g.freestanding {
+            let _j1 = dst.add("MULK_UNUSED static inline void mulk_tojson_append_enum_")
+            let _j2 = dst.add(mangled)
+            let _j3 = dst.add("(MulkJsonRetBuf* jb, ")
+            let _j4 = dst.add(mangled)
+            let _j5 = dst.add(" _v) { switch (_v.tag) { case ")
+            let _j6 = dst.add(mangled)
+            let _j7 = dst.add("_Tag_Some: mulk_tojson_add(jb, \"{\\\"variant\\\":\"); mulk_tojson_add_str(jb, \"Some\"); mulk_tojson_add(jb, \",\\\"values\\\":[\"); ")
+            let _jv = appendToJsonValC(g, a0.asStr(), "_v.data.Some.f0", 0, edit dst)
+            let _j8 = dst.add("mulk_tojson_add(jb, \"]}\"); break; case ")
+            let _j9 = dst.add(mangled)
+            let _j10 = dst.add("_Tag_None: mulk_tojson_add_str(jb, \"None\"); break; default: mulk_tojson_add(jb, \"null\"); break; } }\n")
+            let _k1 = dst.add("MULK_UNUSED static inline const char* mulk_tojson_enum_")
+            let _k2 = dst.add(mangled)
+            let _k3 = dst.add("(")
+            let _k4 = dst.add(mangled)
+            let _k5 = dst.add(" _v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_enum_")
+            let _k6 = dst.add(mangled)
+            let _k7 = dst.addLine("(&jb, _v); return mulk_tojson_finish(&jb); }")
+        }
+        let _nl = dst.addLine("")
+        if allScalar {
+            g.preRecBuf = dst
+        } else {
+            g.fnTyBuf = dst
+        }
         tC.free()
         return 0
     }
@@ -941,46 +1291,74 @@ func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, bas
         let _ers2 = frtR2.set(efKeyR2.asStr(), a1.asStr())
         g.funcRetTypes = frtR2
         efKeyR2.free()
-        let _1 = g.fnTyBuf.add("typedef enum { ")
-        let _2 = g.fnTyBuf.add(mangled)
-        let _3 = g.fnTyBuf.add("_Tag_Ok, ")
-        let _4 = g.fnTyBuf.add(mangled)
-        let _5 = g.fnTyBuf.add("_Tag_Err } ")
-        let _6 = g.fnTyBuf.add(mangled)
-        let _7 = g.fnTyBuf.addLine("_Tag;")
-        let _s1 = g.fnTyBuf.add("typedef struct ")
-        let _s2 = g.fnTyBuf.add(mangled)
-        let _s3 = g.fnTyBuf.add(" { ")
-        let _s4 = g.fnTyBuf.add(mangled)
-        let _s5 = g.fnTyBuf.add("_Tag tag; union { struct { ")
-        let _s6 = g.fnTyBuf.add(tC.asStr())
-        let _s7 = g.fnTyBuf.add(" f0; } Ok; struct { ")
-        let _s8 = g.fnTyBuf.add(eC.asStr())
-        let _s9 = g.fnTyBuf.add(" f0; } Err; } data; } ")
-        let _s10 = g.fnTyBuf.add(mangled)
-        let _s11 = g.fnTyBuf.addLine(";")
-        let _f1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
-        let _f2 = g.fnTyBuf.add(mangled)
-        let _f3 = g.fnTyBuf.add(" ")
-        let _f4 = g.fnTyBuf.add(mangled)
-        let _f5 = g.fnTyBuf.add("_Ok(")
-        let _f6 = g.fnTyBuf.add(tC.asStr())
-        let _f7 = g.fnTyBuf.add(" f0) { ")
-        let _f8 = g.fnTyBuf.add(mangled)
-        let _f9 = g.fnTyBuf.add(" out = {0}; out.tag = ")
-        let _f10 = g.fnTyBuf.add(mangled)
-        let _f11 = g.fnTyBuf.addLine("_Tag_Ok; out.data.Ok.f0 = f0; return out; }")
-        let _n1 = g.fnTyBuf.add("MULK_UNUSED static inline ")
-        let _n2 = g.fnTyBuf.add(mangled)
-        let _n3 = g.fnTyBuf.add(" ")
-        let _n4 = g.fnTyBuf.add(mangled)
-        let _n5 = g.fnTyBuf.add("_Err(")
-        let _n6 = g.fnTyBuf.add(eC.asStr())
-        let _n7 = g.fnTyBuf.add(" f0) { ")
-        let _n8 = g.fnTyBuf.add(mangled)
-        let _n9 = g.fnTyBuf.add(" out = {0}; out.tag = ")
-        let _n10 = g.fnTyBuf.add(mangled)
-        let _n11 = g.fnTyBuf.addLine("_Tag_Err; out.data.Err.f0 = f0; return out; }\n")
+        let _1 = dst.add("typedef enum { ")
+        let _2 = dst.add(mangled)
+        let _3 = dst.add("_Tag_Ok, ")
+        let _4 = dst.add(mangled)
+        let _5 = dst.add("_Tag_Err } ")
+        let _6 = dst.add(mangled)
+        let _7 = dst.addLine("_Tag;")
+        let _s1 = dst.add("typedef struct ")
+        let _s2 = dst.add(mangled)
+        let _s3 = dst.add(" { ")
+        let _s4 = dst.add(mangled)
+        let _s5 = dst.add("_Tag tag; union { struct { ")
+        let _s6 = dst.add(tC.asStr())
+        let _s7 = dst.add(" f0; } Ok; struct { ")
+        let _s8 = dst.add(eC.asStr())
+        let _s9 = dst.add(" f0; } Err; } data; } ")
+        let _s10 = dst.add(mangled)
+        let _s11 = dst.addLine(";")
+        let _f1 = dst.add("MULK_UNUSED static inline ")
+        let _f2 = dst.add(mangled)
+        let _f3 = dst.add(" ")
+        let _f4 = dst.add(mangled)
+        let _f5 = dst.add("_Ok(")
+        let _f6 = dst.add(tC.asStr())
+        let _f7 = dst.add(" f0) { ")
+        let _f8 = dst.add(mangled)
+        let _f9 = dst.add(" out = {0}; out.tag = ")
+        let _f10 = dst.add(mangled)
+        let _f11 = dst.addLine("_Tag_Ok; out.data.Ok.f0 = f0; return out; }")
+        let _n1 = dst.add("MULK_UNUSED static inline ")
+        let _n2 = dst.add(mangled)
+        let _n3 = dst.add(" ")
+        let _n4 = dst.add(mangled)
+        let _n5 = dst.add("_Err(")
+        let _n6 = dst.add(eC.asStr())
+        let _n7 = dst.add(" f0) { ")
+        let _n8 = dst.add(mangled)
+        let _n9 = dst.add(" out = {0}; out.tag = ")
+        let _n10 = dst.add(mangled)
+        let _n11 = dst.addLine("_Tag_Err; out.data.Err.f0 = f0; return out; }")
+        if !g.freestanding {
+            let _j1 = dst.add("MULK_UNUSED static inline void mulk_tojson_append_enum_")
+            let _j2 = dst.add(mangled)
+            let _j3 = dst.add("(MulkJsonRetBuf* jb, ")
+            let _j4 = dst.add(mangled)
+            let _j5 = dst.add(" _v) { switch (_v.tag) { case ")
+            let _j6 = dst.add(mangled)
+            let _j7 = dst.add("_Tag_Ok: mulk_tojson_add(jb, \"{\\\"variant\\\":\"); mulk_tojson_add_str(jb, \"Ok\"); mulk_tojson_add(jb, \",\\\"values\\\":[\"); ")
+            let _jv0 = appendToJsonValC(g, a0.asStr(), "_v.data.Ok.f0", 0, edit dst)
+            let _j8 = dst.add("mulk_tojson_add(jb, \"]}\"); break; case ")
+            let _j9 = dst.add(mangled)
+            let _j10 = dst.add("_Tag_Err: mulk_tojson_add(jb, \"{\\\"variant\\\":\"); mulk_tojson_add_str(jb, \"Err\"); mulk_tojson_add(jb, \",\\\"values\\\":[\"); ")
+            let _jv1 = appendToJsonValC(g, a1.asStr(), "_v.data.Err.f0", 0, edit dst)
+            let _j11 = dst.addLine("mulk_tojson_add(jb, \"]}\"); break; default: mulk_tojson_add(jb, \"null\"); break; } }")
+            let _k1 = dst.add("MULK_UNUSED static inline const char* mulk_tojson_enum_")
+            let _k2 = dst.add(mangled)
+            let _k3 = dst.add("(")
+            let _k4 = dst.add(mangled)
+            let _k5 = dst.add(" _v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_enum_")
+            let _k6 = dst.add(mangled)
+            let _k7 = dst.addLine("(&jb, _v); return mulk_tojson_finish(&jb); }")
+        }
+        let _nl = dst.addLine("")
+        if allScalar {
+            g.preRecBuf = dst
+        } else {
+            g.fnTyBuf = dst
+        }
         tC.free()
         eC.free()
         return 0
@@ -1001,12 +1379,15 @@ func ensureGenericEnumInstC(read st: SemaCtx, edit g: CGenCtx, mangled: str, bas
             ai = ai + 1
             tp = st.snNext.get(tp)
         }
-        // Temporarily emit into fnTyBuf by swapping out & fnTyBuf
         g.tparamSubst = subMap
         let savedOut = g.out
-        g.out = g.fnTyBuf
+        g.out = dst
         let _em = emitCEnumNode(st, edit g, mangled, genNd)
-        g.fnTyBuf = g.out
+        if allScalar {
+            g.preRecBuf = g.out
+        } else {
+            g.fnTyBuf = g.out
+        }
         g.out = savedOut
         var fSub = g.tparamSubst
         let _fs = fSub.free()
@@ -1058,7 +1439,7 @@ func registerTypeNodeF1C(read st: SemaCtx, edit g: CGenCtx, tyNd: i64) -> i64
         tcty.free()
         return 0
     }
-    if strEq(nm, "Fn") || strEq(nm, "List") || strEq(nm, "Set") || strEq(nm, "Map") || strEq(nm, "Lock") || strEq(nm, "ReadWrite") || strEq(nm, "Atomic") || strEq(nm, "Own") || strEq(nm, "Option") || strEq(nm, "Array") {
+    if strEq(nm, "Fn") || strEq(nm, "List") || strEq(nm, "Set") || strEq(nm, "Map") || strEq(nm, "Lock") || strEq(nm, "ReadWrite") || strEq(nm, "Atomic") || strEq(nm, "Own") || strEq(nm, "Array") {
         var cg = g0
         while cg >= 0 {
             let ck = st.snKind.get(cg)
@@ -1964,6 +2345,63 @@ func emitCRecordNode(read st: SemaCtx, edit g: CGenCtx, recName: str, nd: i64) -
     let _u8 = g.out.add(recName)
     let _u9 = g.out.addLine(" fb) { return o.has_value ? o.value : fb; }\n")
     let _sc = emitRecordSchemaFuncsC(st, edit g, recName, nd)
+    if !g.freestanding {
+        var jbody = Text.new()
+        let _jb1 = jbody.add("mulk_tojson_add(jb, \"{\"); ")
+        var jfl = st.snC.get(nd)
+        var jFirst = true
+        while jfl >= 0 {
+            var fnm = Text.new()
+            let _fa = appendSidSema(st, st.snA.get(jfl), edit fnm)
+            if !jFirst {
+                let _cm = jbody.add("mulk_tojson_add(jb, \",\"); ")
+            }
+            jFirst = false
+            let _fk1 = jbody.add("mulk_tojson_add_str(jb, ")
+            let _fk2 = appendCQuotedStr(fnm.asStr(), edit jbody)
+            let _fk3 = jbody.add("); mulk_tojson_add(jb, \":\"); ")
+            var fty = Text.new()
+            let _fc = cTypeFromSemaNode(st, st.snB.get(jfl), g.activeTparams, g.tparamSubst, g.recordSet, true, edit fty)
+            var acc = Text.new()
+            let _ac1 = acc.add("_r->")
+            let _ac2 = appendCSafeField(fnm.asStr(), edit acc)
+            let _fv = appendToJsonValC(g, fty.asStr(), acc.asStr(), 0, edit jbody)
+            fnm.free()
+            fty.free()
+            acc.free()
+            jfl = st.snNext.get(jfl)
+        }
+        let _jb2 = jbody.add("mulk_tojson_add(jb, \"}\");")
+        let _r1 = g.out.add("MULK_UNUSED static inline void mulk_tojson_append_")
+        let _r2 = g.out.add(recName)
+        let _r3 = g.out.add("(MulkJsonRetBuf* jb, const ")
+        let _r4 = g.out.add(recName)
+        let _r5 = g.out.add("* _r) { (void)_r; ")
+        let _r6 = g.out.add(jbody.asStr())
+        let _r7 = g.out.addLine(" }")
+        let _r8 = g.out.add("MULK_UNUSED static inline const char* mulk_tojson_rec_")
+        let _r9 = g.out.add(recName)
+        let _r10 = g.out.add("(")
+        let _r11 = g.out.add(recName)
+        let _r12 = g.out.add(" _v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_")
+        let _r13 = g.out.add(recName)
+        let _r14 = g.out.addLine("(&jb, &_v); return mulk_tojson_finish(&jb); }")
+        let _r15 = g.out.add("MULK_UNUSED static inline const char* mulk_tojson_opt_")
+        let _r16 = g.out.add(recName)
+        let _r17 = g.out.add("(MulkOpt_")
+        let _r18 = g.out.add(recName)
+        let _r19 = g.out.add(" _o) { return _o.has_value ? mulk_tojson_rec_")
+        let _r20 = g.out.add(recName)
+        let _r21 = g.out.addLine("(_o.value) : \"null\"; }")
+        let _r22 = g.out.add("MULK_UNUSED static inline const char* mulk_tojson_own_")
+        let _r23 = g.out.add(recName)
+        let _r24 = g.out.add("(const ")
+        let _r25 = g.out.add(recName)
+        let _r26 = g.out.add("* _p) { if (!_p) return \"null\"; MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_")
+        let _r27 = g.out.add(recName)
+        let _r28 = g.out.addLine("(&jb, _p); return mulk_tojson_finish(&jb); }\n")
+        jbody.free()
+    }
     if (st.snB.get(nd) % 2) != 0 {
         let _db = emitRecordDbFuncsC(st, edit g, recName, nd)
     }

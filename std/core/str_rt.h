@@ -49,34 +49,64 @@ MULK_STR_UNUSED static inline bool mulk_str_contains_ci(const char* haystack, co
 }
 
 MULK_STR_UNUSED static __thread char mulk_str_cat_buf[8][8192];
+MULK_STR_UNUSED static __thread char* mulk_str_cat_dyn[8] = {0};
+MULK_STR_UNUSED static __thread size_t mulk_str_cat_dyn_cap[8] = {0};
 MULK_STR_UNUSED static __thread int mulk_str_cat_slot = 0;
 
-MULK_STR_UNUSED static inline const char* mulk_str_cat(const char* a, const char* b) {
-    char* dst = mulk_str_cat_buf[mulk_str_cat_slot & 7];
+static inline char* mulk_str_slot_ensure(size_t need) {
+    int idx = mulk_str_cat_slot & 7;
     mulk_str_cat_slot = (mulk_str_cat_slot + 1) & 7;
+    if (need <= sizeof(mulk_str_cat_buf[0])) {
+        mulk_str_cat_buf[idx][0] = '\0';
+        return mulk_str_cat_buf[idx];
+    }
+    if (need > mulk_str_cat_dyn_cap[idx]) {
+        size_t ncap = mulk_str_cat_dyn_cap[idx] ? mulk_str_cat_dyn_cap[idx] : 16384u;
+        while (ncap < need) {
+            if (ncap > ((size_t)16u << 20)) return NULL;
+            ncap *= 2u;
+        }
+        char* nb = (char*)realloc(mulk_str_cat_dyn[idx], ncap);
+        if (!nb) return NULL;
+        mulk_str_cat_dyn[idx] = nb;
+        mulk_str_cat_dyn_cap[idx] = ncap;
+    }
+    mulk_str_cat_dyn[idx][0] = '\0';
+    return mulk_str_cat_dyn[idx];
+}
+
+MULK_STR_UNUSED static inline const char* mulk_str_cat(const char* a, const char* b) {
     const char* sa = a ? a : "";
     const char* sb = b ? b : "";
     size_t la = strlen(sa);
     size_t lb = strlen(sb);
-    if (la >= 8191u) la = 8191u;
-    if (lb >= 8191u - la) lb = 8191u - la;
-    memcpy(dst, sa, la);
-    memcpy(dst + la, sb, lb);
+    size_t need = la + lb + 1u;
+    char* dst = mulk_str_slot_ensure(need);
+    if (!dst) {
+        dst = mulk_str_cat_buf[mulk_str_cat_slot & 7];
+        if (la >= 8191u) la = 8191u;
+        if (lb >= 8191u - la) lb = 8191u - la;
+    }
+    if (la > 0u) memcpy(dst, sa, la);
+    if (lb > 0u) memcpy(dst + la, sb, lb);
     dst[la + lb] = '\0';
     return dst;
 }
 
 MULK_STR_UNUSED static inline const char* mulk_str_prefix(const char* s, int64_t n) {
-    char* dst = mulk_str_cat_buf[mulk_str_cat_slot & 7];
-    mulk_str_cat_slot = (mulk_str_cat_slot + 1) & 7;
     if (!s || n <= 0) {
-        dst[0] = '\0';
-        return dst;
+        char* dst = mulk_str_slot_ensure(1u);
+        if (dst) dst[0] = '\0';
+        return dst ? dst : "";
     }
     size_t slen = strlen(s);
     size_t take = ((size_t)n < slen) ? (size_t)n : slen;
-    if (take >= 8191u) take = 8191u;
-    memcpy(dst, s, take);
+    char* dst = mulk_str_slot_ensure(take + 1u);
+    if (!dst) {
+        dst = mulk_str_cat_buf[mulk_str_cat_slot & 7];
+        if (take >= 8191u) take = 8191u;
+    }
+    if (take > 0u) memcpy(dst, s, take);
     dst[take] = '\0';
     return dst;
 }

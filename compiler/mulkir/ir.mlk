@@ -823,6 +823,11 @@ func collectExprOpsIr(read st: SemaCtx, nd: i64, edit ir: MulkIrModule, edit hea
         let sw = allocIrOp(edit ir, 10, armCnt, 0, 0, armHead)
         return pushIrOp(edit ir, edit head, edit tail, sw)
     }
+    if k == 82 {
+        let _c = collectExprOpsIr(st, st.snA.get(nd), edit ir, edit head, edit tail)
+        let _t = collectExprOpsIr(st, st.snB.get(nd), edit ir, edit head, edit tail)
+        return collectExprOpsIr(st, st.snC.get(nd), edit ir, edit head, edit tail)
+    }
     return 0
 }
 
@@ -2938,6 +2943,33 @@ func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: Ss
         let _ld = ssaCfgEmit(edit s, edit c, 4, dst, resSlot, resTySid, 0)
         return dst
     }
+    if k == 82 {
+        var cty = Text.new()
+        let condR = ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit cty)
+        cty.free()
+        let thenBb = ssaCfgNewBb(edit s, edit c, "if_expr_then")
+        let elseBb = ssaCfgNewBb(edit s, edit c, "if_expr_else")
+        let joinBb = ssaCfgNewBb(edit s, edit c, "if_expr_join")
+        let _br = ssaCfgSetTerm(edit s, c, 2, condR, thenBb, elseBb)
+        c.curBb = thenBb
+        let thR = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit tyOut)
+        let resTySid = internSsaCfg(edit s, tyOut.asStr())
+        let resSlot = c.slotTys.len()
+        let _st = c.slotTys.add(resTySid)
+        let _s1 = ssaCfgEmit(edit s, edit c, 5, resSlot, thR, resTySid, 0)
+        let _j1 = ssaCfgSetTerm(edit s, c, 1, joinBb, 0, 0)
+        c.curBb = elseBb
+        var ety = Text.new()
+        let elR = ssaCfgLowerExpr(st, st.snC.get(nd), edit s, edit c, edit ety)
+        ety.free()
+        let _s2 = ssaCfgEmit(edit s, edit c, 5, resSlot, elR, resTySid, 0)
+        let _j2 = ssaCfgSetTerm(edit s, c, 1, joinBb, 0, 0)
+        c.curBb = joinBb
+        let dst = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _ld = ssaCfgEmit(edit s, edit c, 4, dst, resSlot, resTySid, 0)
+        return dst
+    }
     if k == 77 {
         var sty = Text.new()
         let scrutR = ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit sty)
@@ -3024,6 +3056,33 @@ func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: Ss
         }
         let _fab = armBbs.free()
         c.curBb = mergeBb
+        let dst = c.nextReg
+        c.nextReg = c.nextReg + 1
+        let _ld = ssaCfgEmit(edit s, edit c, 4, dst, resSlot, resTySid, 0)
+        return dst
+    }
+    if k == 82 {
+        var cty = Text.new()
+        let condR = ssaCfgLowerExpr(st, st.snA.get(nd), edit s, edit c, edit cty)
+        cty.free()
+        let thenBb = ssaCfgNewBb(edit s, edit c, "if_expr_then")
+        let elseBb = ssaCfgNewBb(edit s, edit c, "if_expr_else")
+        let joinBb = ssaCfgNewBb(edit s, edit c, "if_expr_join")
+        let _br = ssaCfgSetTerm(edit s, c, 2, condR, thenBb, elseBb)
+        c.curBb = thenBb
+        let thR = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit tyOut)
+        let resTySid = internSsaCfg(edit s, tyOut.asStr())
+        let resSlot = c.slotTys.len()
+        let _st = c.slotTys.add(resTySid)
+        let _s1 = ssaCfgEmit(edit s, edit c, 5, resSlot, thR, resTySid, 0)
+        let _j1 = ssaCfgSetTerm(edit s, c, 1, joinBb, 0, 0)
+        c.curBb = elseBb
+        var ety = Text.new()
+        let elR = ssaCfgLowerExpr(st, st.snC.get(nd), edit s, edit c, edit ety)
+        ety.free()
+        let _s2 = ssaCfgEmit(edit s, edit c, 5, resSlot, elR, resTySid, 0)
+        let _j2 = ssaCfgSetTerm(edit s, c, 1, joinBb, 0, 0)
+        c.curBb = joinBb
         let dst = c.nextReg
         c.nextReg = c.nextReg + 1
         let _ld = ssaCfgEmit(edit s, edit c, 4, dst, resSlot, resTySid, 0)

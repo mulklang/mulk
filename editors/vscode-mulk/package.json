@@ -2,7 +2,7 @@
   "name": "mulk-lang",
   "displayName": "Mulk Programming Language",
   "description": "Official super-intelligent & predictive Mulk (.mlk) IDE support: mulk-lsp (predictive inline ghost-text completions, call/type hierarchy, multi-file references/rename, selection range, linked editing, organize imports, signatureHelp, inlay hints, codeLens, E0510/E0402/E0407/E0314/E0311 quick fixes), 3 Live Sidebar Inspectors, Testing Explorer, MulkDbg DAP debugger, Pure-Mulk Stage-2 CLI/MCU/GPU/PQC tools, and Native Markdown (.md) Live Preview with runnable Mulk snippets",
-  "version": "0.7.2",
+  "version": "0.7.5",
   "publisher": "mulklang",
   "license": "Apache-2.0 OR MIT",
   "icon": "icon.png",

@@ -8,6 +8,9 @@ Provides stack-friendly slice descriptors, fixed-capacity bump arenas,
 status results, and pure bounding helpers usable inside `memory: noHeap`
 and hard real-time (`every:`) tasks.
 
+**Imports:**
+- `import c "std/core/core_rt.h"`
+
 - **`record Slice`** — `{ ptr: u64, len: u64 }`
   > Contiguous non-owning view (`ptr`, `len`) over a raw memory slice.
   - `ptr: u64` — Base byte address of the slice.
@@ -23,6 +26,10 @@ and hard real-time (`every:`) tasks.
   - `Err` — Operation failed with a signed status code.
 - **`func clampScalar(value: f64, lo: f64, hi: f64) -> f64`** — `allow: []`
   > Clamps `value` inclusively into `[lo, hi]` with zero heap allocations.
+- **`func i64ToF64(x: i64) -> f64`** — `allow: []`
+  > Converts a signed 64-bit integer `x` cleanly into IEEE-754 `f64` without heap allocation.
+- **`func f64ToI64(x: f64) -> i64`** — `allow: []`
+  > Truncates finite `f64` `x` toward zero into `i64` (returning `0` on NaN and saturating out-of-range magnitudes safely without UB).
 
 ## Module `std.core.env` (`std/core/env.mlk`)
 
@@ -500,6 +507,44 @@ All operations execute over `allow: [net]` without heap allocation.
   > Returns the last string message/result recorded on handle `db`.
 - **`func sqliteClose(db: i64) -> i64`** — `allow: [fs]`
   > Closes SQLite database handle `db`.
+- **`func sqlitePrepare(db: i64, sql: str) -> i64`** — `allow: [fs]`
+  > Prepares a parameterized SQL statement or `SELECT` cursor on database handle `db`.
+  >
+  > **Errors**
+  > Returns `-1` when `db` is invalid or SQL compilation fails; inspect [`sqliteLastError`] for details.
+  >
+  > **Security**
+  > Uses prepared statements (`?1`, `?2`, ...) so bound parameters cannot inject SQL syntax.
+- **`func sqliteBindStr(stmt: i64, pos1: i64, val: str) -> i64`** — `allow: [fs]`
+  > Binds UTF-8 string `val` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+- **`func sqliteBindI64(stmt: i64, pos1: i64, val: i64) -> i64`** — `allow: [fs]`
+  > Binds 64-bit signed integer `val` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+- **`func sqliteBindF64(stmt: i64, pos1: i64, val: f64) -> i64`** — `allow: [fs]`
+  > Binds 64-bit floating-point `val` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+- **`func sqliteBindNull(stmt: i64, pos1: i64) -> i64`** — `allow: [fs]`
+  > Binds SQL `NULL` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+- **`func sqliteStep(stmt: i64) -> i64`** — `allow: [fs]`
+  > Advances cursor `stmt` to the next result row (`1` = row ready, `0` = done, `-1` = error).
+- **`func sqliteColCount(stmt: i64) -> i64`** — `allow: [fs]`
+  > Returns the number of columns produced by prepared cursor `stmt`.
+- **`func sqliteColName(stmt: i64, col0: i64) -> str`** — `allow: [fs]`
+  > Returns the SQL result column name at zero-based index `col0`.
+- **`func sqliteColIsNull(stmt: i64, col0: i64) -> bool`** — `allow: [fs]`
+  > Returns `true` when column `col0` of the current row in `stmt` is SQL `NULL`.
+- **`func sqliteColStr(stmt: i64, col0: i64) -> str`** — `allow: [fs]`
+  > Reads column `col0` of the current row in `stmt` as a dynamically sized UTF-8 string.
+- **`func sqliteColI64(stmt: i64, col0: i64) -> i64`** — `allow: [fs]`
+  > Reads column `col0` of the current row in `stmt` as an `i64`.
+- **`func sqliteColF64(stmt: i64, col0: i64) -> f64`** — `allow: [fs]`
+  > Reads column `col0` of the current row in `stmt` as an `f64`.
+- **`func sqliteReset(stmt: i64) -> i64`** — `allow: [fs]`
+  > Resets cursor `stmt` and clears parameter bindings for reuse.
+- **`func sqliteFinalize(stmt: i64) -> i64`** — `allow: [fs]`
+  > Finalizes and releases prepared cursor `stmt`.
+- **`func sqliteChanges(db: i64) -> i64`** — `allow: [fs]`
+  > Returns the number of rows modified by the most recent DML statement on `db`.
+- **`func sqliteLastError() -> str`** — `allow: [fs]`
+  > Returns the last SQLite diagnostic error message captured on this thread.
 
 ## Module `mulk.db` (`std/db/db.mlk`)
 
@@ -719,7 +764,9 @@ Paired with compiler passes (`[E0601]`–`[E0605]`) that enforce parameterized b
 - **`func jsonStripComments(jsonc: str) -> str`** — `allow: []`
   > Strips `//` and `/* */` comments plus trailing commas from JSONC/JSON5 into strict JSON.
 - **`func jsonGetStr(json: str, path: str) -> str`** — `allow: []`
-  > Extracts string or literal at nested dot/array `path` inside `json`.
+  > Extracts string or literal at nested dot/array `path` inside `json` (returns `""` for JSON `null`).
+- **`func jsonIsNull(json: str, path: str) -> bool`** — `allow: []`
+  > Returns `true` when the resolved JSON value at `path` is literal `null`.
 - **`func jsonGetI64(json: str, path: str, defVal: i64) -> i64`** — `allow: []`
   > Extracts integer at nested JSON `path`, returning `defVal` when absent or non-numeric.
 - **`func jsonGetF64(json: str, path: str, defVal: f64) -> f64`** — `allow: []`
@@ -1158,7 +1205,7 @@ Environment and filesystem inspection require explicit `allow: [env]` / `allow: 
 
 **Imports:**
 - `import c "std/os/os_rt.h"`
-- `import hal.{env, fs}`
+- `import hal.{console, env, fs}`
 
 - **`func osArgsCount() -> i64`** — `allow: [env]`
   > Returns total command-line argument count (`argc`).
@@ -1182,6 +1229,8 @@ Environment and filesystem inspection require explicit `allow: [env]` / `allow: 
   > Replaces the current process with `exePath` on Unix (`exec`) or runs synchronously on Windows (`allow: [env, fs]`).
 - **`func osExit(code: i64) -> i64`** — `allow: [env]`
   > Terminates the process immediately with exit status `code`.
+- **`func readLineStdin() -> str`** — `allow: [console]`
+  > Reads a single line from standard input (`stdin`), stripping trailing `\r\n` or returning `""` on EOF.
 
 ## Module `std.robot` (`std/robot/bus.mlk`)
 
@@ -1573,6 +1622,10 @@ The compiler also provides built-in dimensional (`Meters`, `Radians`, `NewtonMet
   > Reads an HTTP request header `name` (case-insensitive) inside an active `mulk.web` route handler.
 - **`func webSetRespStatus(status: i64) -> i64`** — `allow: []`
   > Sets the per-request HTTP response status code (`100..599`) for the current `mulk.web` handler thread.
+- **`func webSetRespHeader(name: str, value: str) -> i64`** — `allow: []`
+  > Sets a sanitized HTTP response header (`name: value`, overriding `Content-Type` or adding custom headers; returns `-1` on CRLF injection).
+- **`func webStreamWrite(chunk: str) -> i64`** — `allow: []`
+  > Streams a live HTTP/1.1 chunk (`Transfer-Encoding: chunked`) or SSE frame immediately over the active client socket.
 - **`func webIsUnsafeUrlTarget(targetUrl: str) -> bool`** — `allow: []`
   > Checks whether URL `targetUrl` resolves to loopback, private RFC 1918/ULA, cloud IMDS, or a restricted scheme (`true` unsafe).
 - **`func webContainsNormalized(text: str, needle: str) -> bool`** — `allow: []`

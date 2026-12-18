@@ -403,6 +403,11 @@ pub enum ExprKind {
         subject: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    IfExpr {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
     LeadingDot(String),
     Closure {
         params: Vec<String>,
@@ -851,6 +856,20 @@ fn dump_expr_inline(expr: &Expr, out: &mut String) {
             out.push_str("match ");
             dump_expr_inline(subject, out);
             out.push_str(&format!(" ({} arms)", arms.len()));
+        }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            out.push_str("if ");
+            dump_expr_inline(cond, out);
+            out.push_str(" { ");
+            dump_expr_inline(then_expr, out);
+            out.push_str(" } else ");
+            if matches!(else_expr.kind, ExprKind::IfExpr { .. }) {
+                dump_expr_inline(else_expr, out);
+            } else {
+                out.push_str("{ ");
+                dump_expr_inline(else_expr, out);
+                out.push_str(" }");
+            }
         }
         ExprKind::LeadingDot(name) => {
             out.push('.');

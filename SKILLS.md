@@ -39,7 +39,7 @@ bash examples/guarantee_rover/verify.sh   # soundness acceptance suite; must sta
 JSON shape (abridged):
 
 ```json
-{"tool":"mulk","version":"0.1.0-alpha-4","ok":false,"diagnostics":[
+{"tool":"mulk","version":"0.1.0-alpha.6","ok":false,"diagnostics":[
   {"code":"E0305","severity":"error","message":"undefined identifier `foo`",
    "file":"app.mlk","line":7,"col":20,"hint":"declare with `let` / `var` or import the defining module"}]}
 ```
@@ -62,6 +62,7 @@ JSON shape (abridged):
 | R8 | Do not edit generated C in `.mulk-cache/`. A C compiler error there is a **compiler bug** (`E9000`): report it, don't work around it. | Principle 8 in `feedback.md`. |
 | R9 | Do not set `allowBuildScripts = true` or `requireSignedPackages = false` in `Mulk.toml` without explicit human approval. | Supply-chain defaults are secure on purpose. |
 | R10 | New guarantees need a negative test: a `.mlk.neg` file in `examples/guarantee_rover/negative/` with an `// expect-reject: E0xxx` header. | No guarantee without a test. |
+| R11 | Never weaken or delete a `requires:`/`ensures:` to make a check pass. Also guard run-time values in the body: a contract the compiler cannot decide is **not enforced yet** (`P0-32`). | `mulk check` gives no warning for an undecided contract. |
 
 ---
 
@@ -163,14 +164,16 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | Construct | Write it like this | Notes |
 |---|---|---|
 | Module | `module org.area.name` | First line. Not `std.*` / `mulk.*`. |
-| Import | `import hal.{console, radio}` · `import std.units.{Meters}` | Missing module → `E0290`; missing name in `{…}` → `E0306`. |
+| Import | `import hal.{console, radio}` · `import std.units.{Meters, Microseconds}` | Missing module → `E0290`; missing name in `{…}` → `E0306`. Use type `Microseconds` (`f64` for microseconds). |
 | Function header | `func f(x: i64) -> i64` then `memory: noHeap`, `allow: [...]`, optional `requires:`/`ensures:`, then `{ }` | Clauses go on their own indented lines. |
 | Task | `task main` / `task control` + `every: 10.ms` | `every:` makes it hard real-time. |
 | Bindings | `let x = 1` (immutable) · `var y: i64 = 0` | Assigning to `let` → `E0304`. |
-| Borrow modes | `read p: P` (shared) · `edit p: P` (exclusive, writes through) · `take p: P` (move) | Call site repeats the mode: `bump(edit pkt, 2)`, `eat(take pkt)`. |
+| Borrow modes | `read p: P` (shared) · `edit p: P` (exclusive, writes through) · `take p: P` (move) | Call site repeats the mode: `bump(edit pkt, 2)`, `eat(take pkt)`. Note: `take` is a reserved keyword — never use it as a variable or parameter name. |
 | Record | `record P { a: i64 \n b: Text }` · literal `P { a: 1, b: "x" }` | Methods in `impl P { func m(read self: P) ... }`. |
 | Enum | one variant per line: `Drive(i64)`, `Stop` | Construct `Command.Drive(5)`, `Command.Stop`. |
 | Match | `match c { Drive(mm) => mm, Stop => 0 }` | Must be exhaustive (`E0314`). |
+| If expression | `let tag = if ok { "yes" } else if retry { "retry" } else { "no" }` | Value-returning conditional (`E0308` if condition != `bool` or mismatched branch types; `E0510` on `secret` condition). |
+| JSON serialize | `let body = toJson(myRecord)` | Serializes records, enums, `Option`, `TextBuf`, `List`, and primitives into compact JSON (`E0510` blocks `secret` values/fields). For custom assembly use `Text.new()` directly: `out.add("...")`, `out.addInt(n)`, `out.addBool(b)`, `out.addF64(x)`, `out.addJsonStr(s)`. |
 | Optional | `T?` · `if let v = maybe { ... }` · `latest x or fallback` | |
 | Loops | `for i in 0..<10 { }` · `while cond { }` (not in real-time code) | Conditions must be `bool` (`E0308`). |
 | Errors | `-> i64 throws(Text)` · `let v = f() or fail "reason"` | `or fail` outside `throws` → `E0319`. |
@@ -211,7 +214,7 @@ Output of `MULK_TICKS=1 mulk run`: `[console] 1000.250`, `[console] 500`, `[radi
 | `E0402` | unbounded `while` loop forbidden in real-time / `noHeap` task | Use `for i in 0..<N` with a fixed bound | Removing `every:` |
 | `E0403` | recursion in real-time call graph | Make it iterative and bounded | |
 | `E0407` | WCET exceeds `every:` deadline, or unannotated FFI | Reduce the work, raise the period with human approval, or add `@wcet(ns: N)` to the C import | Inventing a tiny `@wcet` value |
-| `E0315` / `E0316` | contract violation / index out of bounds | Fix the caller's value or the bound | Deleting the contract |
+| `E0315` / `E0316` | contract known to be false / index out of bounds | Fix the caller's value or the bound | Deleting the contract |
 | `E0318` | type `R` does not implement trait `Order` (in `where`) · unknown trait | Implement the trait for the type, or call with a type that has it | Deleting the `where` bound |
 | `E0320` | `break`/`continue` used outside of a loop | Move it inside the loop, or use `return` | |
 | `E0401` | `List.new` / `Own.new` in `noHeap` or `every:` code | Pre-allocate outside the real-time task, or use fixed arrays `[T; N]` | Removing `every:` or `memory: noHeap` |
@@ -227,7 +230,7 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
 - Host builds of `canBus.jointAngles()` and `aiPolicy.predict(...)` are **simulated**, and they print a `simulated` notice on stderr. Real hardware needs a HAL binding.
 - **Ship from the C backend.** `--emit-llvm`, `--target=wasm32-wasip3` and `--emit-standalone-elf` cover part of the language and refuse unsupported constructs with `E0801`; see [docs.md §5.2a](docs.md#52a-backend-support-read-before-shipping-a-non-c-build).
 - **Two compilers.** `mulk` uses `stage2` when it finds `compiler/` (installed under `share/mulk/compiler/` by all installers and release archives), and `stage0` otherwise. If a result looks wrong, compare `--compiler=stage0` and `--compiler=stage2` before blaming the user's code.
-- **There is no string interpolation.** `"{name}"` is literal text on both compilers (`mulk lint` emits `L0105` when `name` is a variable in scope). Build strings with `Text` (`add`, `addInt`).
+- **There is no string interpolation.** `"{name}"` is literal text on both compilers (`mulk lint` emits `L0105` when `name` is a variable in scope). Serialize records/values directly with `toJson(val)`, or build strings with `Text` calls written directly as clean statements (`out.add("k=")`, `out.addInt(n)`, `out.addBool(ok)`, `out.addF64(x)`, `out.addJsonStr(s)`) — **never** write noisy `let _o1 = out.add(...)` / `let _1 = xs.add(...)` throwaway bindings unless you actually inspect the returned count! When returning a built string across `always { out.free() }` without returning a borrowed view (`E0302`), call `return out.toStrOwned()`; early-return/loop-exit `.free()` branches (`if err { buf.free(); return ... }`, `if skip { tmp.free(); continue }`) are understood cleanly by the ownership checker. Use `std.core.{i64ToF64, f64ToI64}` for explicit integer/float conversions and `std.data.sqlite.{sqlitePrepare, sqliteBindStr, sqliteBindI64, sqliteStep, sqliteColStr, sqliteFinalize}` for general parameterized SQL cursors. Also never write a 5-line `if flag { out.add("true") } else { out.add("false") }` when `out.addBool(flag)` or `let lbl = if flag { "true" } else { "false" }` works cleanly.
 - **`examples/request_intelligence_system`** requires `JWT_SECRET` at startup, rejects missing `Authorization` with `401`, decodes `\uXXXX` JSON escapes, and blocks octal/IPv6-mapped SSRF targets (`P1-50` closed). A client of any security gateway should still allow only an explicit `"ALLOW"` verdict rather than a bare `200`.
 - `mulk debug`, `mulk sim`, `mulk flash` and `mulk play` are `[preview]`. `mulk flash` accepts `--board=` and `--memory-map=`, needs an installed cross GCC, and refuses unlinked images without `--dry-run`. Firmware has booted in QEMU only, not on real hardware.
 - `std.crypto.pq`: key generation, `Encaps`, `Decaps` and `Sign` return `throws(str)`; handle them with `or fail "..."` or `??`. Pass the shared secret straight to `encrypt`/`decrypt(..., using:)`. Never use the 64-bit-seed helpers outside tests.
@@ -240,6 +243,7 @@ The full code list is in [docs.md §8.2](docs.md#82-compiler-diagnostic-codes-e0
   - Functions whose every return path is public or explicitly `declassify(...)`d return clean values at call sites without requiring double declassification (`P1-18`).
   - Statement `send x to ch` traps loudly if the channel is full or closed; use `ch.send(x) -> bool` for explicit non-trapping backpressure handling (`P1-19`).
   - `parse(Record, ...)` traps loudly on invalid input instead of returning zeroed fields, and `tryParse(Record, ...) -> Record?` provides fallible `Optional` parsing (`P1-21`).
+- **Recent `0.1.0-alpha.6` ergonomics (`pr100`, `pr101`, `mulk-lang v0.7.5`):** Value-returning `if <cond> { <expr> } else { <expr> }` expressions, first-class `toJson(val) -> str` (`[E0510]` secret-taint checked), `TextBuf.{addBool, addF64, addJsonStr, toStrOwned}`, diverging/early-return & returning-loop `.free()` ownership relaxation (`[E0301]`), `std.core.{i64ToF64, f64ToI64}`, and `std.data.sqlite` parameterized `SELECT` cursors (`sqlitePrepare`, `sqliteBind*`, `sqliteStep`, `sqliteCol*`, `sqliteReset`, `sqliteFinalize`).
 - **Recent Round 5–6 fixes (`0.1.0-alpha-4`, `guarantee_rover/verify.sh` 114/114 green):**
   - Fixed-size array parameters check length at declarations and call sites (`E0316`), SPSC `Channel` enforces single producer across `parallel`/`race` (`E0303`), and local `Channel` cannot be returned out of scope (`E0302`).
   - Argument labels are validated (`E0318` on unknown/duplicate/misordered labels) and reordered to parameter order (`P0-23`).

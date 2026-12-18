@@ -298,6 +298,41 @@ func emitWatExprStage2(read st: SemaCtx, nd: i64, read locals: Set<str>, edit ou
         let _1 = out.add("call $")
         return out.addLine(fn)
     }
+    if k == 82 {
+        let _ce = emitWatExprStage2(st, st.snA.get(nd), locals, edit out, indent)
+        var sp: i64 = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _z1 = out.addLine("i64.eqz")
+        sp = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _z2 = out.addLine("i32.eqz")
+        sp = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _if1 = out.addLine("if (result i64)")
+        let _te = emitWatExprStage2(st, st.snB.get(nd), locals, edit out, indent + 2)
+        sp = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        let _el1 = out.addLine("else")
+        let _ee = emitWatExprStage2(st, st.snC.get(nd), locals, edit out, indent + 2)
+        sp = 0
+        while sp < indent {
+            let _s = out.add(" ")
+            sp = sp + 1
+        }
+        return out.addLine("end")
+    }
     var sp: i64 = 0
     while sp < indent {
         let _s = out.add(" ")

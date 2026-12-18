@@ -74,18 +74,33 @@ fn cmd_web_project(args: &[String], mode: &str) -> ExitCode {
 
     let json = match mode {
         "openapi" => {
-            let paths_json: Vec<String> = routes
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{:?}:{{\"{}\":{{\"summary\":\"Mulk {} route\",\"x-durable\":{},\"x-idempotent\":{},\"responses\":{{\"200\":{{\"description\":\"OK\"}}}}}}}}",
-                        r.path,
-                        r.method.to_lowercase(),
-                        r.method,
-                        r.durable,
-                        r.idempotent
-                    )
-                })
+            let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+            for r in &routes {
+                let op_json = format!(
+                    "{:?}:{{\"{}\":{{\"summary\":\"Mulk {} route\",\"x-durable\":{},\"x-idempotent\":{},\"responses\":{{\"200\":{{\"description\":\"OK\"}}}}}}}}",
+                    "", // unused
+                    r.method.to_lowercase(),
+                    r.method,
+                    r.durable,
+                    r.idempotent
+                );
+                let _ = op_json;
+                let meth_entry = format!(
+                    "{:?}:{{\"summary\":\"Mulk {} route\",\"x-durable\":{},\"x-idempotent\":{},\"responses\":{{\"200\":{{\"description\":\"OK\"}}}}}}",
+                    r.method.to_lowercase(),
+                    r.method,
+                    r.durable,
+                    r.idempotent
+                );
+                if let Some((_, ops)) = grouped.iter_mut().find(|(p, _)| p == &r.path) {
+                    ops.push(meth_entry);
+                } else {
+                    grouped.push((r.path.clone(), vec![meth_entry]));
+                }
+            }
+            let paths_json: Vec<String> = grouped
+                .into_iter()
+                .map(|(path_k, ops)| format!("{:?}:{{{}}}", path_k, ops.join(",")))
                 .collect();
             format!(
                 "{{\"openapi\":\"3.1.0\",\"info\":{{\"title\":\"{}\",\"version\":\"0.1.0\"}},\"paths\":{{{}}}}}",

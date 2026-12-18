@@ -1030,6 +1030,19 @@ impl<'a> UnitChecker<'a> {
                     _ => UnitType::Unknown,
                 }
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let _ = self.eval_expr(cond, env, var_records);
+                let t = self.eval_expr(then_expr, env, var_records);
+                let e = self.eval_expr(else_expr, env, var_records);
+                match (t, e) {
+                    (UnitType::Known(d), _) | (_, UnitType::Known(d)) => UnitType::Known(d),
+                    _ => UnitType::Unknown,
+                }
+            }
             ExprKind::Match { subject, arms } => {
                 let _ = self.eval_expr(subject, env, var_records);
                 for arm in arms {
@@ -1417,6 +1430,14 @@ impl<'a> FrameChecker<'a> {
                 expr: primary,
                 err: fallback,
             } => self.eval_expr(primary, env).or_else(|| self.eval_expr(fallback, env)),
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let _ = self.eval_expr(cond, env);
+                self.eval_expr(then_expr, env).or_else(|| self.eval_expr(else_expr, env))
+            }
             _ => None,
         }
     }

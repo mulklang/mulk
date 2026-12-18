@@ -638,10 +638,62 @@ func cliCmdOta() -> i64
     return ret
 }
 
-/// Emits W3C TraceContext / OTLP telemetry spans with `mulk.secrets_redacted: true` (`mulk otel`).
+/// Validates that an OTLP endpoint URL uses `http://` or `https://` and contains no shell metacharacters or control bytes.
+func isSafeOtlpEndpointCli(ep: str) -> bool
+    memory: heap
+    allow: []
+{
+    var schemeLen: i64 = 0
+    if strStartsWith(ep, "http://") {
+        schemeLen = 7
+    } else {
+        if strStartsWith(ep, "https://") {
+            schemeLen = 8
+        } else {
+            return false
+        }
+    }
+    let bs = Bytes.new()
+    bs.addStr(ep)
+    let n = bs.len()
+    var ok = n > schemeLen
+    var i: i64 = 0
+    while i < n && ok {
+        let c = bs.get(i)
+        if c <= 32 || c == 127 || c == 34 || c == 35 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41 || c == 59 || c == 60 || c == 62 || c == 92 || c == 96 || c == 124 {
+            ok = false
+        }
+        i = i + 1
+    }
+    bs.free()
+    return ok
+}
+
+/// Copies `ep` into `out`, removing trailing `/` characters.
+func stripTrailingSlashesCli(ep: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _cl = out.clear()
+    let bs = Bytes.new()
+    bs.addStr(ep)
+    var end = bs.len()
+    while end > 0 && bs.get(end - 1) == 47 {
+        end = end - 1
+    }
+    var i: i64 = 0
+    while i < end {
+        let _b = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    bs.free()
+    return end
+}
+
+/// Emits W3C TraceContext / OTLP telemetry spans and metrics with `mulk.secrets_redacted: true` (`mulk otel`).
 func cliCmdOtel() -> i64
     memory: heap
-    allow: [console, fs, env, ffi]
+    allow: [console, fs, env, clock, ffi]
 {
     let argc = osArgsCount()
     var filePath = Text.new()
@@ -650,8 +702,9 @@ func cliCmdOtel() -> i64
     var endpoint = Text.new()
     var valTmp = Text.new()
     var diagJson = false
+    var badFlag = false
     var i: i64 = 2
-    while i < argc {
+    while i < argc && !badFlag {
         let a = osArg(i)
         var consumed = false
         if strEq(a, "--diag=json") {
@@ -668,68 +721,134 @@ func cliCmdOtel() -> i64
             let _x = endpoint.add(valTmp.asStr())
             consumed = true
         }
-        if !consumed && !strStartsWith(a, "-") && filePath.len() == 0 {
+        if !consumed && strStartsWith(a, "-") {
+            var eMsg = Text.new()
+            let _em1 = eMsg.add("error: unknown otel flag `")
+            let _em2 = eMsg.add(a)
+            let _em3 = eMsg.add("`")
+            let _ep = mulk_io_eprintln(eMsg.asStr())
+            eMsg.free()
+            badFlag = true
+            consumed = true
+        }
+        if !consumed && filePath.len() == 0 {
             let _f = filePath.add(a)
         }
         i = i + 1
     }
     valTmp.free()
+    if endpoint.len() == 0 {
+        let envEp = envString("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+        if strLen(envEp) > 0 {
+            let _ee = endpoint.add(envEp)
+        }
+    }
     var ret: i64 = 0
-    if filePath.len() == 0 {
-        let _ep = mulk_io_eprintln("usage: mulk otel <file.mlk> [--service=robot] [--endpoint=http://host:4318]")
+    if badFlag {
         ret = 1
     } else {
-        var st = newSemaCtx()
-        let errs = runFullSemaPassesOnCtxCli(filePath.asStr(), edit st)
-        if errs > 0 {
-            let _ep = mulk_io_eprintln(st.diagsOut.asStr())
+        if filePath.len() == 0 {
+            let _ep = mulk_io_eprintln("usage: mulk otel <file.mlk> [--service=robot] [--endpoint=http://host:4318]")
             ret = 1
         } else {
-            var spanJson = Text.new()
-            let _s1 = spanJson.add("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"")
-            let _s2 = appendJsonEscCli(service.asStr(), edit spanJson)
-            let _s3 = spanJson.add("\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"mulk.telemetry\"},\"spans\":[{\"name\":\"mulk.verify\",\"attributes\":[{\"key\":\"mulk.secrets_redacted\",\"value\":{\"boolValue\":true}}]}]}]}]}")
-            var exported = false
+            var baseEp = Text.new()
+            var epOk = true
             if endpoint.len() > 0 {
-                let _mk = fsMkdirAll(".mulk-cache")
-                var tmpSp = Text.new()
-                let _t1 = tmpSp.add(".mulk-cache/s2_otlp_")
-                let _t2 = tmpSp.addInt(osPid())
-                let _t3 = tmpSp.add(".json")
-                let _wr = writeFileStr(tmpSp.asStr(), spanJson.asStr())
-                var curlCmd = Text.new()
-                let _c1 = curlCmd.add("curl -sf -X POST -H 'Content-Type: application/json' --data-binary @\"")
-                let _c2 = curlCmd.add(tmpSp.asStr())
-                let _c3 = curlCmd.add("\" \"")
-                let _c4 = curlCmd.add(endpoint.asStr())
-                let _c5 = curlCmd.add("/v1/traces\" >/dev/null 2>&1")
-                exported = osExecStatus(curlCmd.asStr()) == 0
-                curlCmd.free()
-                let _dl = deleteFile(tmpSp.asStr())
-                tmpSp.free()
-            }
-            if diagJson {
-                var jb = Text.new()
-                let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"otel\",\"ok\":true,\"service.name\":\"")
-                let _j2 = appendJsonEscCli(service.asStr(), edit jb)
-                let _j3 = jb.add("\",\"mulk.secrets_redacted\":true")
-                if endpoint.len() > 0 {
-                    let _je = jb.add(",\"exported\":")
-                    if exported {
-                        let _et = jb.add("true")
-                    } else {
-                        let _ef = jb.add("false")
-                    }
+                if !isSafeOtlpEndpointCli(endpoint.asStr()) {
+                    let _ep = mulk_io_eprintln("error: invalid OTLP --endpoint URL (expected http:// or https:// without shell metacharacters)")
+                    epOk = false
+                } else {
+                    let _st = stripTrailingSlashesCli(endpoint.asStr(), edit baseEp)
                 }
-                let _j4 = jb.add("}")
-                send jb.asStr() to console
-                jb.free()
-            } else {
-                send spanJson.asStr() to console
             }
-            spanJson.free()
+            if !epOk {
+                ret = 1
+            } else {
+                var st = newSemaCtx()
+                let t0 = monotonicNs()
+                let errs = runFullSemaPassesOnCtxCli(filePath.asStr(), edit st)
+                let durNs = monotonicNs() - t0
+                if errs > 0 {
+                    let _ep = mulk_io_eprintln(st.diagsOut.asStr())
+                    ret = 1
+                } else {
+                    var spanJson = Text.new()
+                    let _s1 = spanJson.add("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"")
+                    let _s2 = appendJsonEscCli(service.asStr(), edit spanJson)
+                    let _s3 = spanJson.add("\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"mulk.telemetry\"},\"spans\":[{\"name\":\"mulk.verify\",\"attributes\":[{\"key\":\"mulk.secrets_redacted\",\"value\":{\"boolValue\":true}},{\"key\":\"mulk.duration_ns\",\"value\":{\"intValue\":\"")
+                    let _s4 = spanJson.addInt(durNs)
+                    let _s5 = spanJson.add("\"}}]}]}]}]}")
+                    var metricJson = Text.new()
+                    let _m1 = metricJson.add("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"")
+                    let _m2 = appendJsonEscCli(service.asStr(), edit metricJson)
+                    let _m3 = metricJson.add("\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"mulk.otel\"},\"metrics\":[{\"name\":\"mulk.exec.duration_ns\",\"gauge\":{\"dataPoints\":[{\"asInt\":\"")
+                    let _m4 = metricJson.addInt(durNs)
+                    let _m5 = metricJson.add("\"}]}}]}]}]}")
+                    var exported = false
+                    if baseEp.len() > 0 {
+                        let _mk = fsMkdirAll(".mulk-cache")
+                        var tmpSp = Text.new()
+                        let _t1 = tmpSp.add(".mulk-cache/s2_otlp_sp_")
+                        let _t2 = tmpSp.addInt(osPid())
+                        let _t3 = tmpSp.add(".json")
+                        var tmpMt = Text.new()
+                        let _tm1 = tmpMt.add(".mulk-cache/s2_otlp_mt_")
+                        let _tm2 = tmpMt.addInt(osPid())
+                        let _tm3 = tmpMt.add(".json")
+                        let _wrSp = writeFileStr(tmpSp.asStr(), spanJson.asStr())
+                        let _wrMt = writeFileStr(tmpMt.asStr(), metricJson.asStr())
+                        var curlSp = Text.new()
+                        let _c1 = curlSp.add("curl -sf -X POST -H 'Content-Type: application/json' --data-binary '")
+                        let _c1a = curlSp.add("@")
+                        let _c2 = curlSp.add(tmpSp.asStr())
+                        let _c3 = curlSp.add("' '")
+                        let _c4 = curlSp.add(baseEp.asStr())
+                        let _c5 = curlSp.add("/v1/traces' >/dev/null 2>&1")
+                        let tracesOk = osExecStatus(curlSp.asStr()) == 0
+                        curlSp.free()
+                        var curlMt = Text.new()
+                        let _cm1 = curlMt.add("curl -sf -X POST -H 'Content-Type: application/json' --data-binary '")
+                        let _cm1a = curlMt.add("@")
+                        let _cm2 = curlMt.add(tmpMt.asStr())
+                        let _cm3 = curlMt.add("' '")
+                        let _cm4 = curlMt.add(baseEp.asStr())
+                        let _cm5 = curlMt.add("/v1/metrics' >/dev/null 2>&1")
+                        let metricsOk = osExecStatus(curlMt.asStr()) == 0
+                        curlMt.free()
+                        exported = tracesOk && metricsOk
+                        let _dl1 = deleteFile(tmpSp.asStr())
+                        let _dl2 = deleteFile(tmpMt.asStr())
+                        tmpSp.free()
+                        tmpMt.free()
+                    }
+                    if diagJson {
+                        var jb = Text.new()
+                        let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"otel\",\"ok\":true,\"service.name\":\"")
+                        let _j2 = appendJsonEscCli(service.asStr(), edit jb)
+                        let _j3 = jb.add("\",\"durationNs\":")
+                        let _jd = jb.addInt(durNs)
+                        let _j3b = jb.add(",\"mulk.secrets_redacted\":true")
+                        if baseEp.len() > 0 {
+                            let _je = jb.add(",\"exported\":")
+                            if exported {
+                                let _et = jb.add("true")
+                            } else {
+                                let _ef = jb.add("false")
+                            }
+                        }
+                        let _j4 = jb.add("}")
+                        send jb.asStr() to console
+                        jb.free()
+                    } else {
+                        send spanJson.asStr() to console
+                    }
+                    metricJson.free()
+                    spanJson.free()
+                }
+                let _fs = freeSemaCtx(edit st)
+            }
+            baseEp.free()
         }
-        let _fs = freeSemaCtx(edit st)
     }
     endpoint.free()
     service.free()

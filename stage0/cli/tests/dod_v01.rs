@@ -2,6 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod common;
+
 fn mulk_bin() -> &'static str {
     env!("CARGO_BIN_EXE_mulk")
 }
@@ -1820,18 +1822,7 @@ fn alpha6_stage2_selfhost_dap_mulkhub_sim_ota_otel_abi_end_to_end() {
     assert!(c_src.contains("/* @abi(stable) */"));
 
     // 2. Stage-2 self-hosting bootstrap (`stage2.c == stage3.c` byte-for-byte)
-    let sh_out = Command::new(mulk_bin())
-        .current_dir(&root)
-        .args(["selfhost", "--diag=json"])
-        .output()
-        .unwrap();
-    assert!(
-        sh_out.status.success(),
-        "mulk selfhost failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&sh_out.stdout),
-        String::from_utf8_lossy(&sh_out.stderr)
-    );
-    let sh_stdout = String::from_utf8_lossy(&sh_out.stdout);
+    let sh_stdout = common::selfhost_report(mulk_bin(), &root);
     assert!(sh_stdout.contains(r#""stage2_eq_stage3":true"#), "selfhost: {sh_stdout}");
     assert!(sh_stdout.contains(r#""template_bootstrap":false"#), "selfhost: {sh_stdout}");
 

@@ -4,7 +4,7 @@
 module std.os.os
 
 import c "std/os/os_rt.h"
-import hal.{env, fs}
+import hal.{console, env, fs}
 
 /// Returns total command-line argument count (`argc`).
 func osArgsCount() -> i64
@@ -95,4 +95,12 @@ func osExit(code: i64) -> i64
     allow: [env]
 {
     return mulk_os_exit_code(code + (env - env))
+}
+
+/// Reads a single line from standard input (`stdin`), stripping trailing `\r\n` or returning `""` on EOF.
+func readLineStdin() -> str
+    memory: noHeap
+    allow: [console]
+{
+    return mulk_os_read_line_stdin()
 }

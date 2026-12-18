@@ -682,10 +682,42 @@ fn cmd_db_verify(args: &[String]) -> ExitCode {
         }
     }
     for f in &files {
-        let Ok((_, _, diags)) = crate::check_pipeline(f) else {
-            return ExitCode::FAILURE;
+        let (src, _, diags) = match crate::check_pipeline(f) {
+            Ok(res) => res,
+            Err(code) => {
+                if diag_json {
+                    println!(
+                        "{{\"tool\":\"mulk\",\"command\":\"db verify\",\"ok\":false,\"error\":{:?}}}",
+                        format!("failed checking `{}`", f)
+                    );
+                } else {
+                    eprintln!("error: `mulk db verify` failed checking `{}`", f);
+                }
+                return code;
+            }
         };
         if diags.iter().any(|d| d.severity == Severity::Error) {
+            if diag_json {
+                let first_msg = diags
+                    .iter()
+                    .find(|d| d.severity == Severity::Error)
+                    .map(|d| format!("[{}] {} ({}:{})", d.code, d.message, d.span.line, d.span.col))
+                    .unwrap_or_else(|| "verification error".to_string());
+                println!(
+                    "{{\"tool\":\"mulk\",\"command\":\"db verify\",\"ok\":false,\"error\":{:?}}}",
+                    first_msg
+                );
+            } else {
+                for d in &diags {
+                    if d.severity == Severity::Error {
+                        let line_txt = src.src.lines().nth(d.span.line.saturating_sub(1)).unwrap_or("");
+                        eprintln!(
+                            "error[{}]: {} ({}:{}:{})\n  {}\n",
+                            d.code, d.message, f, d.span.line, d.span.col, line_txt
+                        );
+                    }
+                }
+            }
             return ExitCode::FAILURE;
         }
     }

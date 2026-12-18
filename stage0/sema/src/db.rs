@@ -660,6 +660,15 @@ fn check_expr_db_inner(
             check_expr_db_inner(inner, tables, records, ctx, row_envs, check_builder, diags);
             check_expr_db(err, tables, records, ctx, row_envs, diags);
         }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            check_expr_db(cond, tables, records, ctx, row_envs, diags);
+            check_expr_db(then_expr, tables, records, ctx, row_envs, diags);
+            check_expr_db(else_expr, tables, records, ctx, row_envs, diags);
+        }
         ExprKind::Paren(inner) => {
             check_expr_db_inner(inner, tables, records, ctx, row_envs, check_builder, diags);
         }

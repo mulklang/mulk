@@ -672,6 +672,18 @@ impl VmSession {
                     other => Ok(other),
                 }
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.eval_expr(cond, frame_idx)?;
+                if c.truthy() {
+                    self.eval_expr(then_expr, frame_idx)
+                } else {
+                    self.eval_expr(else_expr, frame_idx)
+                }
+            }
             ExprKind::OrFail { expr: inner, err } => {
                 let v = self.eval_expr(inner, frame_idx)?;
                 match v {
@@ -728,7 +740,7 @@ impl VmSession {
                             Ok(vs[idx as usize].clone())
                         }
                         (DbgVal::Str(s), "len") => Ok(DbgVal::Int(s.len() as i64, None)),
-                        (DbgVal::Str(s), "asStr") => Ok(DbgVal::Str(s)),
+                        (DbgVal::Str(s), "asStr" | "toStrOwned") => Ok(DbgVal::Str(s)),
                         _ => Ok(DbgVal::Opaque(format!("<method .{}()>", member))),
                     };
                 }
@@ -824,6 +836,8 @@ impl VmSession {
                 Ok(DbgVal::Unit)
             }
             "declassify" | "encrypt" => Ok(args.into_iter().next().unwrap_or(DbgVal::Unit)),
+            "monotonicNs" => Ok(DbgVal::Int(1_000_000, None)),
+            "unixMs" => Ok(DbgVal::Int(1_735_689_600_000, None)),
             _ => {
                 if let Some((fpath, func)) = self.program.funcs.get(fn_name).cloned() {
                     return self.eval_user_func_inline(&fpath, &func, args);
@@ -917,6 +931,12 @@ impl VmSession {
                     b.val.clone(),
                 );
             }
+            if let Some(dv) = fr.declared_vars.iter().find(|d| d.name == trim) {
+                if dv.is_secret && !self.allow_secrets {
+                    return ("<REDACTED: secret>".to_string(), true, DbgVal::Unit);
+                }
+                return ("<pending initialization>".to_string(), false, DbgVal::Unit);
+            }
         }
         let wrap = format!("func __dbg_eval() allow: [] {{\n  return {}\n}}\n", trim);
         let sf = SourceFile::new(0, "__dbg_eval.mlk", &wrap);
@@ -1006,20 +1026,17 @@ impl VmSession {
         out
     }
 
-    fn step_one_internal(&mut self, logs: &mut Vec<String>) -> Result<Option<DbgVal>, String> {
-        let fidx = self.stack.len().checked_sub(1).ok_or("empty call stack")?;
-        let next_st = loop {
+    fn advance_cursors_to_next(&mut self, fidx: usize) -> Result<Option<usize>, String> {
+        loop {
             let popped_cursor = {
                 let fr = &mut self.stack[fidx];
                 if fr.cursors.is_empty() {
-                    break None;
+                    return Ok(None);
                 }
                 let top_idx = fr.cursors.len() - 1;
                 let pc = fr.cursors[top_idx].pc;
                 if pc < fr.cursors[top_idx].stmts.len() {
-                    let st = fr.cursors[top_idx].stmts[pc].clone();
-                    fr.cursors[top_idx].pc += 1;
-                    break Some(st);
+                    return Ok(Some(stmt_line(&fr.cursors[top_idx].stmts[pc])));
                 }
                 fr.cursors.pop()
             };
@@ -1081,6 +1098,20 @@ impl VmSession {
                     }
                 }
             }
+        }
+    }
+
+    fn step_one_internal(&mut self, logs: &mut Vec<String>) -> Result<Option<DbgVal>, String> {
+        let fidx = self.stack.len().checked_sub(1).ok_or("empty call stack")?;
+        let next_st = if self.advance_cursors_to_next(fidx)?.is_some() {
+            let fr = &mut self.stack[fidx];
+            let top_idx = fr.cursors.len() - 1;
+            let pc = fr.cursors[top_idx].pc;
+            let st = fr.cursors[top_idx].stmts[pc].clone();
+            fr.cursors[top_idx].pc += 1;
+            Some(st)
+        } else {
+            None
         };
 
         let Some(st) = next_st else {
@@ -1108,10 +1139,12 @@ impl VmSession {
                 );
             }
             Stmt::Assign { target, value, .. } => {
+                let sec = expr_references_secret(&value, self.stack.get(fidx));
                 let val = self.eval_expr(&value, fidx)?;
                 if let ExprKind::Ident(nm) = target.kind {
                     if let Some(b) = self.stack[fidx].vars.get_mut(&nm) {
                         b.val = val;
+                        b.is_secret |= sec;
                     }
                 }
             }
@@ -1176,13 +1209,14 @@ impl VmSession {
                 else_block,
                 ..
             } => {
+                let sec = expr_references_secret(&expr, self.stack.get(fidx));
                 let val = self.eval_expr(&expr, fidx)?;
                 if let DbgVal::OptSome(inner) | DbgVal::ResOk(inner) = val {
                     self.stack[fidx].vars.insert(
                         name,
                         Binding {
                             val: *inner,
-                            is_secret: false,
+                            is_secret: sec,
                         },
                     );
                     self.stack[fidx].cursors.push(ExecCursor {
@@ -1377,29 +1411,24 @@ impl VmSession {
             }
             first_iter = false;
 
-            if let Some(top) = self.stack.last() {
-                if let Some(pending_line) = top
-                    .cursors
-                    .last()
-                    .and_then(|c| c.stmts.get(c.pc).map(stmt_line))
-                {
-                    let cur_path = top.source_path.clone();
-                    if let Ok(true) = self.check_breakpoint_hit(&cur_path, pending_line, logs) {
-                        if let Some(f) = self.stack.last_mut() {
-                            f.line = pending_line;
-                        }
-                        return EvalFlow::BreakpointHit;
-                    }
-                }
-            }
-
             match self.step_one_internal(logs) {
-                Ok(Some(_)) => {
+                Ok(_) => {
                     if self.stack.is_empty() {
                         return EvalFlow::Terminated;
                     }
+                    let top_idx = self.stack.len() - 1;
+                    match self.advance_cursors_to_next(top_idx) {
+                        Ok(Some(nl)) => self.stack[top_idx].line = nl,
+                        Ok(None) => {}
+                        Err(trap) => {
+                            self.last_exception = Some(trap.clone());
+                            if self.break_on_traps {
+                                return EvalFlow::Exception(trap);
+                            }
+                            return EvalFlow::Terminated;
+                        }
+                    }
                 }
-                Ok(None) => {}
                 Err(trap) => {
                     if let Some(pause_flow) = self.pending_pause.take() {
                         return pause_flow;
@@ -1519,17 +1548,53 @@ fn expr_references_secret(expr: &Expr, frame: Option<&LiveFrame>) -> bool {
         }
         ExprKind::Unary { expr: i, .. }
         | ExprKind::Paren(i)
+        | ExprKind::Ownership { expr: i, .. }
         | ExprKind::Member { target: i, .. }
         | ExprKind::OptionalChain { target: i, .. } => expr_references_secret(i, frame),
-        ExprKind::Call { callee, args } => {
-            if let ExprKind::Ident(fnm) = &callee.kind {
-                if fnm == "declassify" {
-                    return false;
-                }
-            }
-            args.iter().any(|a| expr_references_secret(&a.value, frame))
+        ExprKind::Index { target, index } => {
+            expr_references_secret(target, frame) || expr_references_secret(index, frame)
         }
-        _ => false,
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_references_secret(cond, frame)
+                || expr_references_secret(then_expr, frame)
+                || expr_references_secret(else_expr, frame)
+        }
+        ExprKind::Latest { expr: a, fallback: b }
+        | ExprKind::Coalesce { opt: a, fallback: b }
+        | ExprKind::OrFail { expr: a, err: b } => {
+            expr_references_secret(a, frame) || expr_references_secret(b, frame)
+        }
+        ExprKind::List(items) => items.iter().any(|it| expr_references_secret(it, frame)),
+        ExprKind::RecordLit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_references_secret(v, frame))
+        }
+        ExprKind::Match { subject, arms } => {
+            expr_references_secret(subject, frame)
+                || arms.iter().any(|a| expr_references_secret(&a.body, frame))
+        }
+        ExprKind::Call { callee, args } => {
+            expr_references_secret(callee, frame)
+                || args.iter().any(|a| expr_references_secret(&a.value, frame))
+        }
+        ExprKind::Block(b) | ExprKind::Closure { body: b, .. } => b.stmts.iter().any(|s| match s {
+            Stmt::Let { is_secret, value, .. } => *is_secret || expr_references_secret(value, frame),
+            Stmt::Assign { target, value, .. } => {
+                expr_references_secret(target, frame) || expr_references_secret(value, frame)
+            }
+            Stmt::Return { value: Some(v), .. } | Stmt::Expr { expr: v, .. } => {
+                expr_references_secret(v, frame)
+            }
+            _ => false,
+        }),
+        ExprKind::Int { .. }
+        | ExprKind::Float { .. }
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::LeadingDot(_) => false,
     }
 }
 
@@ -2379,5 +2444,121 @@ task main allow: [] {
         assert!(resp.contains("\"reason\":\"exception\""), "expected exception stop: {resp}");
         assert!(resp.contains("division by zero"), "expected div-zero exceptionInfo: {resp}");
         assert!(resp.contains("top-secret-42"), "expected allowSecrets=true to reveal value: {resp}");
+    }
+
+    #[test]
+    fn dap_batch2_next_from_entry_binds_local_and_advances_line() {
+        let dir = std::env::temp_dir().join(format!("mulk_dap_batch2_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let prog = dir.join("step_entry.mlk");
+        let src = r#"module dbg.step_entry
+task main
+    allow: []
+{
+    let x = 10
+    let y = x + 5
+}
+"#;
+        fs::write(&prog, src).unwrap();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"mulkdbg"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":{},\"stopOnEntry\":true}}}}",
+            serde_quote(&prog.to_string_lossy())
+        );
+        let cfg_done = r#"{"seq":3,"type":"request","command":"configurationDone"}"#;
+        let next_1 = r#"{"seq":4,"type":"request","command":"next","arguments":{"threadId":1}}"#;
+        let stack_1 = r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#;
+        let vars_1 = r#"{"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1001}}"#;
+        let eval_x = r#"{"seq":7,"type":"request","command":"evaluate","arguments":{"expression":"x","frameId":1}}"#;
+        let disc = r#"{"seq":8,"type":"request","command":"disconnect"}"#;
+
+        let input = [init, &launch, cfg_done, next_1, stack_1, vars_1, eval_x, disc]
+            .into_iter()
+            .map(dap_msg)
+            .collect::<String>();
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        run_dap_server(&mut reader, &mut out, None, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(
+            resp.contains("\"reason\":\"entry\""),
+            "expected entry stop: {resp}"
+        );
+        assert!(
+            resp.contains("\"reason\":\"step\""),
+            "expected step stop: {resp}"
+        );
+        assert!(
+            resp.contains("\"line\":6"),
+            "expected stackTrace line to advance from line 5 to line 6 after next: {resp}"
+        );
+        assert!(
+            resp.contains("\"name\":\"x\",\"value\":\"10\""),
+            "expected x=10 live after single next from entry: {resp}"
+        );
+        assert!(
+            resp.contains("\"result\":\"10\""),
+            "expected evaluate(x) == 10: {resp}"
+        );
+    }
+
+    #[test]
+    fn dap_batch3_redacts_declassify_receiver_and_assign_taint() {
+        let dir = std::env::temp_dir().join(format!("mulk_dap_batch3_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let prog = dir.join("secret_bypass.mlk");
+        let src = r#"module dbg.secret_bypass
+task main
+    allow: []
+{
+    let secret apiKey = "super-secret-token"
+    var copy = "public"
+    copy = apiKey
+    let plain = declassify(apiKey)
+    let echoed = if true { apiKey } else { "nope" }
+    let kept = plain
+}
+"#;
+        fs::write(&prog, src).unwrap();
+
+        let init = r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"mulkdbg"}}"#;
+        let launch = format!(
+            "{{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{{\"program\":{},\"stopOnEntry\":true}}}}",
+            serde_quote(&prog.to_string_lossy())
+        );
+        let cfg_done = r#"{"seq":3,"type":"request","command":"configurationDone"}"#;
+        let bp = format!(
+            "{{\"seq\":4,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":{}}},\"breakpoints\":[{{\"line\":10}}]}}}}",
+            serde_quote(&prog.to_string_lossy())
+        );
+        let cont = r#"{"seq":5,"type":"request","command":"continue","arguments":{"threadId":1}}"#;
+        let vars = r#"{"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1001}}"#;
+        let eval_dec = r#"{"seq":7,"type":"request","command":"evaluate","arguments":{"expression":"declassify(apiKey)","frameId":1}}"#;
+        let eval_recv = r#"{"seq":8,"type":"request","command":"evaluate","arguments":{"expression":"apiKey.asStr()","frameId":1}}"#;
+        let disc = r#"{"seq":9,"type":"request","command":"disconnect"}"#;
+
+        let input = [init, &launch, cfg_done, &bp, cont, vars, eval_dec, eval_recv, disc]
+            .into_iter()
+            .map(dap_msg)
+            .collect::<String>();
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        run_dap_server(&mut reader, &mut out, None, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(
+            !resp.contains("super-secret-token"),
+            "secret leaked in DAP output: {resp}"
+        );
+        assert!(
+            resp.contains("<REDACTED: secret>"),
+            "expected redacted placeholder in DAP output: {resp}"
+        );
     }
 }

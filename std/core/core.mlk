@@ -5,6 +5,8 @@
 //! and hard real-time (`every:`) tasks.
 module std.core
 
+import c "std/core/core_rt.h"
+
 /// Contiguous non-owning view (`ptr`, `len`) over a raw memory slice.
 record Slice {
     /// Base byte address of the slice.
@@ -43,4 +45,20 @@ func clampScalar(value: f64, lo: f64, hi: f64) -> f64
         return hi
     }
     return value
+}
+
+/// Converts a signed 64-bit integer `x` cleanly into IEEE-754 `f64` without heap allocation.
+func i64ToF64(x: i64) -> f64
+    memory: noHeap
+    allow: []
+{
+    return mulk_core_i64_to_f64(x)
+}
+
+/// Truncates finite `f64` `x` toward zero into `i64` (returning `0` on NaN and saturating out-of-range magnitudes safely without UB).
+func f64ToI64(x: f64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_core_f64_to_i64(x)
 }

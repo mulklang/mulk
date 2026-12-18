@@ -2,7 +2,7 @@
 
 Hands-on labs for the [Mulk Professional Engineer curriculum](../README.md). Each lab is a **broken starter program**. You fix it so it compiles, behaves as specified, and still keeps its safety guarantees. A script grades the result. Multiple-choice answers don't count here; a lab passes only when the program does.
 
-Verified against `mulk 0.1.0-alpha-4` on 2026-12-07 (`bash course/labs/grade.sh --selfcheck`: 11 labs, 0 problems).
+Verified against `mulk 0.1.0-alpha.6` on 2026-12-18 (`bash course/labs/grade.sh --selfcheck`: 11 labs, 0 problems).
 
 ## How to take a lab
 
@@ -68,7 +68,7 @@ Answer keys are in [answers/](answers/). Instructors: try a lab before opening i
 
 All issues listed in the previous version of this table (P0-16 to P0-19, P1-16 to P1-21) were **fixed by the team and re-verified in Round 5**. The labs still pass with the fixes in place. Labs L3-02 and L3-03 now benefit directly: `send x to ch` traps on a full channel, `parse` traps on invalid input, and `send r.apiToken` is rejected with `E0510`.
 
-All issues found in Rounds 5 and 6 (P0-20 to P0-26, P1-22 to P1-27) were **fixed by the team and re-verified on 2026-12-10**: `guarantee_rover/verify.sh` reports 114 passed, 0 failed. Re-checked on 2026-12-16 with both compilers: self-check 11 labs, 0 problems. The issues open on that date do not affect the labs. If you find one, report it through [feedback.md](../../feedback.md) with a minimal repro.
+All issues found in Rounds 5 and 6 (P0-20 to P0-26, P1-22 to P1-27) were **fixed by the team and re-verified on 2026-12-10**: `guarantee_rover/verify.sh` reports 114 passed, 0 failed. Re-checked on 2026-12-18 on `0.1.0-alpha.6`: self-check 11 labs, 0 problems. The issues open on that date (`P0-32`, `P1-52`) do not affect the labs. If you find one, report it through [feedback.md](../../feedback.md) with a minimal repro.
 
 ## For maintainers
 

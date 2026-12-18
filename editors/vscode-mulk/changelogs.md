@@ -5,6 +5,30 @@ The extension follows [Semantic Versioning](https://semver.org/): every feature 
 
 ---
 
+## [0.7.5] — 2026-12-18
+
+### Added — Loop/Early-Return RAII Ergonomics, `TextBuf.toStrOwned`, SQLite Cursor & Scalar Casts
+- **`TextBuf.toStrOwned()` LSP Intelligence (`mulk-lsp`):** Added `toStrOwned() -> str` dot-completion, hover docs, and snippet hints for returning safe TLS-pooled owned strings past `always { tb.free() }` cleanup blocks without triggering borrowed-view `[E0302]`.
+- **Ownership & Stdlib Backlog Convergence:** Synced IDE extension with Stage-0/Stage-2 `E0301` relaxation for diverging/early-return `.free()` branches, `std.core.{i64ToF64, f64ToI64}`, and `std.data.sqlite` parameterized `SELECT` cursor helpers (`sqlitePrepare`, `sqliteBind*`, `sqliteStep`, `sqliteCol*`, `sqliteReset`, `sqliteFinalize`).
+
+---
+
+## [0.7.4] — 2026-12-18
+
+### Added — Clean Ergonomics Syntax, First-Class `toJson`, and `TextBuf` Helpers
+- **TextMate Grammar & LSP Completion Sync:** Added `toJson(val) -> str` to builtin highlights/completions and `addBool`, `addF64`, `addJsonStr` (plus `addLine`) to `TextBuf` method highlights, signature hover, and dot-completions in `mulk-lsp`.
+- **Value-Returning `if/else` Expressions:** Added LSP inlay type inference, call/declassify walkers, DAP evaluation, and Stage-0/Stage-2 parity support for `if <cond> { <expr> } else if ... { ... } else { <expr> }`.
+
+---
+
+## [0.7.3] — 2026-12-18
+
+### Fixed — Workspace Test Runner & Language Server Intelligence Parity
+- **Bug E6 (`mulk.testWorkspace`):** Changed `mulk.testWorkspace` command in `extension.js` from `mulk test examples` to `mulk test .` so running workspace tests executes tests in the user's actual workspace root instead of requiring an `examples/` folder.
+- **Super-Intelligence `mulk-lsp` & `MulkDbg` Integration:** Upgraded backing `mulk-lsp` scoped dot-completion (`http.`, `Result`, `StaticArena`, `Channel`, zero global fallback), UTF-8 `prepareRename`, `typeDefinition`/`prepareCallHierarchy`/`prepareTypeHierarchy` workspace resolution, `linkedEditingRange`, `mulk/predictCompletion`, and `MulkDbg` single-step line progression.
+
+---
+
 ## [0.7.2] — 2026-12-18
 
 ### Changed — Redesigned Interlocking Geometric `M` Extension Logo & Activity Emblem

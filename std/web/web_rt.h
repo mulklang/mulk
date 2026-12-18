@@ -53,13 +53,175 @@
 #define MULK_ROUTE_CAPTURE_DEFINED 1
 MULK_WEB_UNUSED static __thread int mulk_route_capture_on = 0;
 MULK_WEB_UNUSED static __thread char mulk_route_capture_buf[65536] = {0};
+MULK_WEB_UNUSED static __thread char* mulk_route_capture_dyn = NULL;
+MULK_WEB_UNUSED static __thread size_t mulk_route_capture_dyn_len = 0;
+MULK_WEB_UNUSED static __thread size_t mulk_route_capture_dyn_cap = 0;
+MULK_WEB_UNUSED static __thread int mulk_route_capture_use_dyn = 0;
+#endif
+
+#ifndef MULK_ROUTE_CAPTURE_APPEND_DEFINED
+#define MULK_ROUTE_CAPTURE_APPEND_DEFINED 1
+MULK_WEB_UNUSED static inline void mulk_route_capture_reset(void) {
+    mulk_route_capture_buf[0] = '\0';
+    mulk_route_capture_dyn_len = 0;
+    mulk_route_capture_use_dyn = 0;
+}
+MULK_WEB_UNUSED static inline const char* mulk_route_capture_ptr(void) {
+    return (mulk_route_capture_use_dyn && mulk_route_capture_dyn) ? mulk_route_capture_dyn : mulk_route_capture_buf;
+}
+MULK_WEB_UNUSED static inline size_t mulk_route_capture_len(void) {
+    return (mulk_route_capture_use_dyn && mulk_route_capture_dyn) ? mulk_route_capture_dyn_len : strlen(mulk_route_capture_buf);
+}
+MULK_WEB_UNUSED static inline void mulk_route_capture_append(const char* s) {
+    if (!s) return;
+    size_t slen = strlen(s);
+    if (!mulk_route_capture_use_dyn) {
+        size_t cur = strlen(mulk_route_capture_buf);
+        size_t sep = (cur > 0u) ? 1u : 0u;
+        if (cur + sep + slen + 1u <= sizeof(mulk_route_capture_buf)) {
+            if (sep) mulk_route_capture_buf[cur++] = '\n';
+            if (slen > 0u) memcpy(mulk_route_capture_buf + cur, s, slen);
+            mulk_route_capture_buf[cur + slen] = '\0';
+            return;
+        }
+#ifndef MULK_FREESTANDING
+        size_t need = cur + sep + slen + 1u;
+        if (need <= (size_t)16777216u) {
+            size_t ncap = mulk_route_capture_dyn_cap ? mulk_route_capture_dyn_cap : 131072u;
+            while (ncap < need && ncap < (size_t)16777216u) ncap *= 2u;
+            if (ncap < need) ncap = need;
+            char* nb = (char*)realloc(mulk_route_capture_dyn, ncap);
+            if (nb) {
+                mulk_route_capture_dyn = nb;
+                mulk_route_capture_dyn_cap = ncap;
+                if (cur > 0u) memcpy(mulk_route_capture_dyn, mulk_route_capture_buf, cur);
+                if (sep) mulk_route_capture_dyn[cur++] = '\n';
+                if (slen > 0u) memcpy(mulk_route_capture_dyn + cur, s, slen);
+                mulk_route_capture_dyn[cur + slen] = '\0';
+                mulk_route_capture_dyn_len = cur + slen;
+                mulk_route_capture_use_dyn = 1;
+                return;
+            }
+        }
+#endif
+        if (cur > 0u && cur + 2u < sizeof(mulk_route_capture_buf)) {
+            mulk_route_capture_buf[cur++] = '\n';
+            mulk_route_capture_buf[cur] = '\0';
+        }
+        size_t rem = sizeof(mulk_route_capture_buf) - cur;
+        if (rem > 1u) {
+            size_t cpy = (slen < rem) ? slen : (rem - 1u);
+            if (cpy > 0u) memcpy(mulk_route_capture_buf + cur, s, cpy);
+            mulk_route_capture_buf[cur + cpy] = '\0';
+        }
+        return;
+    }
+#ifndef MULK_FREESTANDING
+    size_t cur = mulk_route_capture_dyn_len;
+    size_t sep = (cur > 0u) ? 1u : 0u;
+    size_t need = cur + sep + slen + 1u;
+    if (need > (size_t)16777216u) need = (size_t)16777216u;
+    if (need > mulk_route_capture_dyn_cap) {
+        size_t ncap = mulk_route_capture_dyn_cap ? mulk_route_capture_dyn_cap : 131072u;
+        while (ncap < need && ncap < (size_t)16777216u) ncap *= 2u;
+        if (ncap < need) ncap = need;
+        char* nb = (char*)realloc(mulk_route_capture_dyn, ncap);
+        if (!nb) return;
+        mulk_route_capture_dyn = nb;
+        mulk_route_capture_dyn_cap = ncap;
+    }
+    size_t avail = mulk_route_capture_dyn_cap - cur;
+    if (sep && avail > 1u) { mulk_route_capture_dyn[cur++] = '\n'; avail--; }
+    if (avail > 1u) {
+        size_t cpy = (slen < avail) ? slen : (avail - 1u);
+        if (cpy > 0u) memcpy(mulk_route_capture_dyn + cur, s, cpy);
+        mulk_route_capture_dyn[cur + cpy] = '\0';
+        mulk_route_capture_dyn_len = cur + cpy;
+    }
+#endif
+}
 #endif
 
 MULK_WEB_UNUSED static __thread char mulk_req_path_buf[1024] = "";
 MULK_WEB_UNUSED static __thread char mulk_req_query_buf[4096] = "";
 MULK_WEB_UNUSED static __thread char mulk_req_body_buf[65536] = "";
+MULK_WEB_UNUSED static __thread char* mulk_req_body_dyn = NULL;
+MULK_WEB_UNUSED static __thread size_t mulk_req_body_dyn_cap = 0;
+MULK_WEB_UNUSED static __thread size_t mulk_req_body_dyn_len = 0;
+MULK_WEB_UNUSED static __thread int mulk_req_body_use_dyn = 0;
 MULK_WEB_UNUSED static __thread char mulk_req_headers_buf[8192] = "";
 MULK_WEB_UNUSED static __thread int mulk_web_req_status = 0;
+MULK_WEB_UNUSED static __thread char mulk_web_resp_ctype[128] = "";
+MULK_WEB_UNUSED static __thread char mulk_web_resp_custom_headers[4096] = "";
+MULK_WEB_UNUSED static __thread void* mulk_web_active_conn = NULL;
+MULK_WEB_UNUSED static __thread int mulk_web_stream_active = 0;
+MULK_WEB_UNUSED static __thread const char* mulk_web_active_rx_backend = "poll";
+
+static inline void mulk_req_body_reset(void) {
+    mulk_req_body_buf[0] = '\0';
+    mulk_req_body_dyn_len = 0;
+    mulk_req_body_use_dyn = 0;
+}
+
+static inline void mulk_req_body_append_bytes(const char* data, size_t len) {
+    if (!data || len == 0u) return;
+    if (!mulk_req_body_use_dyn) {
+        size_t cur = strlen(mulk_req_body_buf);
+        if (cur + len + 1u <= sizeof(mulk_req_body_buf)) {
+            memcpy(mulk_req_body_buf + cur, data, len);
+            mulk_req_body_buf[cur + len] = '\0';
+            return;
+        }
+        size_t need = cur + len + 1u;
+        if (need <= (size_t)16777216u) {
+            size_t ncap = mulk_req_body_dyn_cap ? mulk_req_body_dyn_cap : 131072u;
+            while (ncap < need && ncap < (size_t)16777216u) ncap *= 2u;
+            if (ncap < need) ncap = need;
+            char* nb = (char*)realloc(mulk_req_body_dyn, ncap);
+            if (nb) {
+                mulk_req_body_dyn = nb;
+                mulk_req_body_dyn_cap = ncap;
+                if (cur > 0u) memcpy(mulk_req_body_dyn, mulk_req_body_buf, cur);
+                memcpy(mulk_req_body_dyn + cur, data, len);
+                mulk_req_body_dyn[cur + len] = '\0';
+                mulk_req_body_dyn_len = cur + len;
+                mulk_req_body_use_dyn = 1;
+                return;
+            }
+        }
+        size_t rem = sizeof(mulk_req_body_buf) - cur;
+        if (rem > 1u) {
+            size_t cpy = (len < rem) ? len : (rem - 1u);
+            memcpy(mulk_req_body_buf + cur, data, cpy);
+            mulk_req_body_buf[cur + cpy] = '\0';
+        }
+        return;
+    }
+    size_t cur = mulk_req_body_dyn_len;
+    size_t need = cur + len + 1u;
+    if (need > (size_t)16777216u) need = (size_t)16777216u;
+    if (need > mulk_req_body_dyn_cap) {
+        size_t ncap = mulk_req_body_dyn_cap ? mulk_req_body_dyn_cap : 131072u;
+        while (ncap < need && ncap < (size_t)16777216u) ncap *= 2u;
+        if (ncap < need) ncap = need;
+        char* nb = (char*)realloc(mulk_req_body_dyn, ncap);
+        if (!nb) return;
+        mulk_req_body_dyn = nb;
+        mulk_req_body_dyn_cap = ncap;
+    }
+    size_t avail = mulk_req_body_dyn_cap - cur;
+    if (avail > 1u) {
+        size_t cpy = (len < avail) ? len : (avail - 1u);
+        memcpy(mulk_req_body_dyn + cur, data, cpy);
+        mulk_req_body_dyn[cur + cpy] = '\0';
+        mulk_req_body_dyn_len = cur + cpy;
+    }
+}
+
+static inline void mulk_req_body_set(const char* data, size_t len) {
+    mulk_req_body_reset();
+    mulk_req_body_append_bytes(data, len);
+}
 
 #define MULK_WEB_ARENA_CAP 65536
 MULK_WEB_UNUSED static __thread uint8_t mulk_web_req_arena[MULK_WEB_ARENA_CAP];
@@ -386,8 +548,9 @@ static inline int mulk_web_format_http_response_ka(
     const char* ver = (version && version[0] && !strchr(version, '\r') && !strchr(version, '\n')) ? version : "HTTP/1.1";
     const char* b = body ? body : "{\"ok\":true}";
     int is_html = (strncmp(b, "<!DOCTYPE", 9) == 0 || strncmp(b, "<html", 5) == 0 || strncmp(b, "<HTML", 5) == 0);
-    const char* ctype = is_html ? "text/html; charset=utf-8" : "application/json";
+    const char* ctype = mulk_web_resp_ctype[0] ? mulk_web_resp_ctype : (is_html ? "text/html; charset=utf-8" : "application/json");
     const char* csp = is_html ? "default-src 'self' 'unsafe-inline'" : "default-src 'none'";
+    const char* xhdrs = mulk_web_resp_custom_headers[0] ? mulk_web_resp_custom_headers : "";
     if (include_len) {
         if (keep_alive) {
             return snprintf(
@@ -404,7 +567,7 @@ static inline int mulk_web_format_http_response_ka(
                 "X-Mulk-Http-Version: %s\r\n"
                 "X-Mulk-Reactor: %s\r\n"
                 "X-SCITT-Receipt: %s\r\n"
-                "Content-Type: %s\r\n"
+                "%sContent-Type: %s\r\n"
                 "Content-Length: %zu\r\n"
                 "Connection: keep-alive\r\n"
                 "Keep-Alive: timeout=%d, max=%d\r\n"
@@ -412,7 +575,7 @@ static inline int mulk_web_format_http_response_ka(
                 ver, status, status_txt, csp, ver,
                 rx_backend ? rx_backend : "poll",
                 receipt ? receipt : "none",
-                ctype, strlen(b), ka_timeout_s > 0 ? ka_timeout_s : 5, ka_max > 0 ? ka_max : 100, b
+                xhdrs, ctype, strlen(b), ka_timeout_s > 0 ? ka_timeout_s : 5, ka_max > 0 ? ka_max : 100, b
             );
         }
         return snprintf(
@@ -429,14 +592,14 @@ static inline int mulk_web_format_http_response_ka(
             "X-Mulk-Http-Version: %s\r\n"
             "X-Mulk-Reactor: %s\r\n"
             "X-SCITT-Receipt: %s\r\n"
-            "Content-Type: %s\r\n"
+            "%sContent-Type: %s\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n"
             "\r\n%s",
             ver, status, status_txt, csp, ver,
             rx_backend ? rx_backend : "poll",
             receipt ? receipt : "none",
-            ctype, strlen(b), b
+            xhdrs, ctype, strlen(b), b
         );
     }
     return snprintf(
@@ -451,9 +614,9 @@ static inline int mulk_web_format_http_response_ka(
         "Cache-Control: no-store\r\n"
         "Alt-Svc: h3=\":443\"; ma=86400\r\n"
         "X-Mulk-Http-Version: %s\r\n"
-        "Content-Type: %s\r\n"
+        "%sContent-Type: %s\r\n"
         "\r\n%s",
-        ver, status, status_txt, csp, ver, ctype, b
+        ver, status, status_txt, csp, ver, xhdrs, ctype, b
     );
 }
 
@@ -739,6 +902,55 @@ static inline int mulk_web_conn_wait_read(MulkWebConn* c, int timeout_ms) {
     return mulk_compat_sock_poll1(c->fd, POLLIN, timeout_ms, NULL);
 }
 
+MULK_WEB_UNUSED static inline int64_t mulk_web_stream_write(const char* chunk) {
+    if (!chunk) chunk = "";
+    size_t clen = strlen(chunk);
+    MulkWebConn* conn = (MulkWebConn*)mulk_web_active_conn;
+    if (!conn || conn->fd < 0) {
+        mulk_route_capture_append(chunk);
+        return (int64_t)clen;
+    }
+    if (!mulk_web_stream_active) {
+        int st = (mulk_web_req_status >= 100 && mulk_web_req_status <= 599) ? mulk_web_req_status : 200;
+        const char* st_txt = mulk_web_status_text(st);
+        const char* ctype = mulk_web_resp_ctype[0] ? mulk_web_resp_ctype : "text/event-stream; charset=utf-8";
+        const char* xhdrs = mulk_web_resp_custom_headers[0] ? mulk_web_resp_custom_headers : "";
+        const char* rx = mulk_web_active_rx_backend ? mulk_web_active_rx_backend : "poll";
+        char hdr[4608];
+        int hl = snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 %d %s\r\n"
+            "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: DENY\r\n"
+            "Referrer-Policy: no-referrer\r\n"
+            "Cache-Control: no-cache\r\n"
+            "X-Mulk-Http-Version: HTTP/1.1\r\n"
+            "X-Mulk-Reactor: %s\r\n"
+            "%sContent-Type: %s\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n",
+            st, st_txt, rx, xhdrs, ctype
+        );
+        if (hl <= 0 || mulk_web_conn_send_all(conn, hdr, (size_t)hl) < 0) return -1;
+        mulk_web_stream_active = 1;
+    }
+    if (clen == 0u) return 0;
+    char ch_hdr[32];
+    int chl = snprintf(ch_hdr, sizeof(ch_hdr), "%zx\r\n", clen);
+    if (chl <= 0 || mulk_web_conn_send_all(conn, ch_hdr, (size_t)chl) < 0) return -1;
+    if (mulk_web_conn_send_all(conn, chunk, clen) < 0) return -1;
+    if (mulk_web_conn_send_all(conn, "\r\n", 2u) < 0) return -1;
+    return (int64_t)clen;
+}
+
+static inline void mulk_web_stream_finish(MulkWebConn* conn) {
+    if (mulk_web_stream_active && conn && conn->fd >= 0) {
+        (void)mulk_web_conn_send_all(conn, "0\r\n\r\n", 5u);
+    }
+}
+
 static inline MulkWebRoute* mulk_web_match_route(const char* method, const char* path) {
     MulkWebRoute* matched = NULL;
     for (int pass = 0; pass < 2 && !matched; ++pass) {
@@ -801,21 +1013,26 @@ static inline void mulk_web_exec_route_capture(
         }
         return;
     }
-    mulk_route_capture_buf[0] = '\0';
+    mulk_route_capture_reset();
     mulk_web_req_status = 0;
+    mulk_web_resp_ctype[0] = '\0';
+    mulk_web_resp_custom_headers[0] = '\0';
+    mulk_web_stream_active = 0;
     mulk_web_req_used = 0;
     if (rt->handler) {
         mulk_route_capture_on = 1;
         rt->handler();
         mulk_route_capture_on = 0;
     }
-    if (mulk_route_capture_buf[0]) {
-        if (mulk_route_capture_buf[0] == '{' || mulk_route_capture_buf[0] == '[' || mulk_route_capture_buf[0] == '<') {
-            size_t len = strlen(mulk_route_capture_buf);
+    const char* cap_ptr = mulk_route_capture_ptr();
+    size_t cap_len = mulk_route_capture_len();
+    if (cap_ptr[0]) {
+        if (cap_ptr[0] == '{' || cap_ptr[0] == '[' || cap_ptr[0] == '<' || mulk_web_resp_ctype[0]) {
+            size_t cpy = cap_len;
             if (cap > 1u) {
-                if (len >= cap) len = cap - 1u;
-                memcpy(out_json, mulk_route_capture_buf, len);
-                out_json[len] = '\0';
+                if (cpy >= cap) cpy = cap - 1u;
+                memcpy(out_json, cap_ptr, cpy);
+                out_json[cpy] = '\0';
             }
             return;
         }
@@ -824,7 +1041,7 @@ static inline void mulk_web_exec_route_capture(
         char esc[4096];
         mulk_web_json_escape(method ? method : rt->method, esc_method, sizeof(esc_method));
         mulk_web_json_escape(path ? path : rt->pattern, esc_path, sizeof(esc_path));
-        mulk_web_json_escape(mulk_route_capture_buf, esc, sizeof(esc));
+        mulk_web_json_escape(cap_ptr, esc, sizeof(esc));
         snprintf(
             out_json, cap,
             "{\"route\":\"%s %s\",\"result\":\"%s\",\"ok\":true}",
@@ -901,7 +1118,7 @@ MULK_WEB_UNUSED static inline const char* mulk_web_req_path(void) {
 }
 
 MULK_WEB_UNUSED static inline const char* mulk_web_req_body(void) {
-    return mulk_req_body_buf;
+    return (mulk_req_body_use_dyn && mulk_req_body_dyn) ? mulk_req_body_dyn : mulk_req_body_buf;
 }
 
 MULK_WEB_UNUSED static inline const char* mulk_web_req_header(const char* name) {
@@ -915,6 +1132,43 @@ MULK_WEB_UNUSED static inline void mulk_web_set_resp_status(int64_t code) {
     if (code >= 100 && code <= 599) {
         mulk_web_req_status = (int)code;
     }
+}
+
+MULK_WEB_UNUSED static inline int64_t mulk_web_set_resp_header(const char* name, const char* value) {
+    if (!name || !name[0] || !value) return -1;
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i < nlen; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '\r' || c == '\n' || c == ':' || c <= 0x20u || c >= 0x7fu) return -1;
+    }
+    size_t vlen = strlen(value);
+    for (size_t i = 0; i < vlen; ++i) {
+        unsigned char c = (unsigned char)value[i];
+        if (c == '\r' || c == '\n' || c == '\0') return -1;
+    }
+    if ((nlen == 14u && mulk_web_strncasecmp(name, "Content-Length", 14) == 0) ||
+        (nlen == 17u && mulk_web_strncasecmp(name, "Transfer-Encoding", 17) == 0) ||
+        (nlen == 10u && mulk_web_strncasecmp(name, "Connection", 10) == 0)) {
+        return -1;
+    }
+    if (nlen == 12u && mulk_web_strncasecmp(name, "Content-Type", 12) == 0) {
+        if (vlen >= sizeof(mulk_web_resp_ctype)) return -1;
+        memcpy(mulk_web_resp_ctype, value, vlen + 1u);
+        return 0;
+    }
+    size_t cur = strlen(mulk_web_resp_custom_headers);
+    size_t add = nlen + 2u + vlen + 2u;
+    if (cur + add + 1u >= sizeof(mulk_web_resp_custom_headers)) return -1;
+    memcpy(mulk_web_resp_custom_headers + cur, name, nlen);
+    cur += nlen;
+    mulk_web_resp_custom_headers[cur++] = ':';
+    mulk_web_resp_custom_headers[cur++] = ' ';
+    memcpy(mulk_web_resp_custom_headers + cur, value, vlen);
+    cur += vlen;
+    mulk_web_resp_custom_headers[cur++] = '\r';
+    mulk_web_resp_custom_headers[cur++] = '\n';
+    mulk_web_resp_custom_headers[cur] = '\0';
+    return 0;
 }
 
 MULK_WEB_UNUSED static inline int mulk_web_ascii_eq_ci(const char* a, const char* b) {
@@ -1298,13 +1552,82 @@ static inline int mulk_web_wants_keepalive(const char* req, const char* wire_ver
     return 1;
 }
 
+/* RFC 9112 Transfer-Encoding: chunked decoder.
+ * Returns:
+ *   1 if complete (sets *out_consumed to wire bytes consumed, optionally stores body via mulk_req_body_set),
+ *   0 if incomplete (need more bytes),
+ *  -1 if malformed chunk framing.
+ */
+static inline int mulk_web_decode_chunked(
+    const char* src, size_t len, size_t* out_consumed, int store_body
+) {
+    if (out_consumed) *out_consumed = 0u;
+    if (store_body) mulk_req_body_reset();
+    size_t pos = 0u;
+    size_t total_decoded = 0u;
+    for (;;) {
+        if (pos >= len) return 0;
+        const char* nl = (const char*)memchr(src + pos, '\n', len - pos);
+        if (!nl) return 0;
+        size_t nl_idx = (size_t)(nl - src);
+        size_t line_end = (nl_idx > pos && src[nl_idx - 1u] == '\r') ? (nl_idx - 1u) : nl_idx;
+        if (nl_idx == pos) return -1;
+        size_t hex_end = pos;
+        while (hex_end < line_end && src[hex_end] != ';' && src[hex_end] != ' ' && src[hex_end] != '\t') {
+            hex_end++;
+        }
+        if (hex_end == pos) return -1;
+        size_t chunk_sz = 0u;
+        for (size_t i = pos; i < hex_end; ++i) {
+            char hc = src[i];
+            int hv = (hc >= '0' && hc <= '9') ? (hc - '0')
+                   : (hc >= 'a' && hc <= 'f') ? (10 + (hc - 'a'))
+                   : (hc >= 'A' && hc <= 'F') ? (10 + (hc - 'A')) : -1;
+            if (hv < 0) return -1;
+            if (chunk_sz > (((size_t)16u << 20) >> 4)) return -1;
+            chunk_sz = (chunk_sz << 4) | (size_t)hv;
+        }
+        if (chunk_sz > ((size_t)16u << 20) || total_decoded + chunk_sz > ((size_t)16u << 20)) return -1;
+        pos = nl_idx + 1u;
+        if (chunk_sz == 0u) {
+            for (;;) {
+                if (pos >= len) return 0;
+                const char* tnl = (const char*)memchr(src + pos, '\n', len - pos);
+                if (!tnl) return 0;
+                size_t line_start = pos;
+                size_t tnl_idx = (size_t)(tnl - src);
+                size_t t_end = (tnl_idx > line_start && src[tnl_idx - 1u] == '\r') ? (tnl_idx - 1u) : tnl_idx;
+                pos = tnl_idx + 1u;
+                if (t_end == line_start) break;
+            }
+            if (out_consumed) *out_consumed = pos;
+            return 1;
+        }
+        if (pos + chunk_sz >= len) return 0;
+        if (store_body) mulk_req_body_append_bytes(src + pos, chunk_sz);
+        total_decoded += chunk_sz;
+        pos += chunk_sz;
+        if (src[pos] == '\r') {
+            if (pos + 1u >= len) return 0;
+            if (src[pos + 1u] != '\n') return -1;
+            pos += 2u;
+        } else if (src[pos] == '\n') {
+            pos += 1u;
+        } else {
+            return -1;
+        }
+    }
+}
+
 static inline ssize_t mulk_web_read_http_message(
     MulkWebConn* conn, char* buf, size_t cap, int timeout_ms, size_t* io_carry
 ) {
     size_t total = (io_carry && *io_carry < cap) ? *io_carry : 0;
     if (io_carry) *io_carry = 0;
     size_t expected_total = 0;
+    size_t hdr_bytes_found = 0;
     int headers_done = 0;
+    int is_chunked = 0;
     if (!conn || !buf || cap < 2u) return -1;
     buf[total] = '\0';
 
@@ -1322,20 +1645,38 @@ static inline ssize_t mulk_web_read_http_message(
             const char* hdr_end = strstr(buf, "\r\n\r\n");
             if (hdr_end) {
                 headers_done = 1;
-                size_t hdr_bytes = (size_t)(hdr_end - buf) + 4u;
+                hdr_bytes_found = (size_t)(hdr_end - buf) + 4u;
                 char cl_buf[32] = {0};
+                char te_buf[64] = {0};
                 size_t content_len = 0;
+                if (mulk_ws_extract_header(buf, "Transfer-Encoding", te_buf, sizeof(te_buf)) &&
+                    mulk_ws_find_ci(te_buf, "chunked") != NULL) {
+                    is_chunked = 1;
+                }
                 if (mulk_ws_extract_header(buf, "Content-Length", cl_buf, sizeof(cl_buf))) {
                     long long v = strtoll(cl_buf, NULL, 10);
                     if (v > 0) content_len = (size_t)v;
                 }
-                expected_total = hdr_bytes + content_len;
+                expected_total = hdr_bytes_found + content_len;
                 if (expected_total + 1u > cap) expected_total = cap - 1u;
             }
         }
-        if (headers_done && total >= expected_total) {
-            if (io_carry) *io_carry = total - expected_total;
-            return (ssize_t)expected_total;
+        if (headers_done) {
+            if (is_chunked) {
+                size_t consumed = 0u;
+                int cr = mulk_web_decode_chunked(buf + hdr_bytes_found, total - hdr_bytes_found, &consumed, 0);
+                if (cr == 1) {
+                    expected_total = hdr_bytes_found + consumed;
+                    if (io_carry) *io_carry = total - expected_total;
+                    return (ssize_t)expected_total;
+                }
+                if (cr < 0) {
+                    return (ssize_t)total;
+                }
+            } else if (total >= expected_total) {
+                if (io_carry) *io_carry = total - expected_total;
+                return (ssize_t)expected_total;
+            }
         }
         if (total + 1u >= cap) break;
         if (mulk_web_conn_wait_read(conn, timeout_ms) <= 0) {
@@ -1501,13 +1842,30 @@ static inline void mulk_web_handle_client(
         const char* hdr_end = strstr(req, "\r\n\r\n");
         if (hdr_end) {
             size_t hlen = (size_t)(hdr_end - req) + 4u;
-            if (hlen >= sizeof(mulk_req_headers_buf)) hlen = sizeof(mulk_req_headers_buf) - 1u;
-            memcpy(mulk_req_headers_buf, req, hlen);
-            mulk_req_headers_buf[hlen] = '\0';
-            snprintf(mulk_req_body_buf, sizeof(mulk_req_body_buf), "%s", hdr_end + 4);
+            size_t hcopy = (hlen < sizeof(mulk_req_headers_buf)) ? hlen : (sizeof(mulk_req_headers_buf) - 1u);
+            memcpy(mulk_req_headers_buf, req, hcopy);
+            mulk_req_headers_buf[hcopy] = '\0';
+            char te_hdr[64] = {0};
+            if (mulk_ws_extract_header(mulk_req_headers_buf, "Transfer-Encoding", te_hdr, sizeof(te_hdr)) &&
+                mulk_ws_find_ci(te_hdr, "chunked") != NULL) {
+                size_t consumed = 0u;
+                size_t raw_blen = ((size_t)rn > hlen) ? ((size_t)rn - hlen) : 0u;
+                if (mulk_web_decode_chunked(hdr_end + 4, raw_blen, &consumed, 1) < 0) {
+                    static const char BAD_CHK[] =
+                        "HTTP/1.1 400 Bad Request\r\n"
+                        "Connection: close\r\n"
+                        "X-Content-Type-Options: nosniff\r\n"
+                        "\r\n{\"error\":\"malformed_chunked_encoding\"}";
+                    (void)mulk_web_conn_send_all(conn, BAD_CHK, sizeof(BAD_CHK) - 1u);
+                    break;
+                }
+            } else {
+                size_t raw_blen = ((size_t)rn > hlen) ? ((size_t)rn - hlen) : 0u;
+                mulk_req_body_set(hdr_end + 4, raw_blen);
+            }
         } else {
             snprintf(mulk_req_headers_buf, sizeof(mulk_req_headers_buf), "%s", req);
-            mulk_req_body_buf[0] = '\0';
+            mulk_req_body_reset();
         }
 
         int is_h2c_req = (!is_tls &&
@@ -1607,15 +1965,42 @@ static inline void mulk_web_handle_client(
         MulkWebRoute* matched = mulk_web_match_route(method, path);
         int status = 404;
         const char* receipt = "none";
+        mulk_web_active_conn = (void*)conn;
+        mulk_web_active_rx_backend = rx_backend;
+        mulk_web_stream_active = 0;
+        const char* out_body_ptr = body_buf;
+        size_t out_body_len = 0u;
         if (matched) {
             mulk_web_exec_route_capture(matched, method, path, body_buf, body_cap);
             status = (mulk_web_req_status > 0) ? mulk_web_req_status : matched->status;
-            if (matched->has_receipt) {
-                receipt = mulk_web_scitt_receipt(matched->pattern, body_buf);
+            const char* cap_ptr = mulk_route_capture_ptr();
+            size_t cap_len = mulk_route_capture_len();
+            if (!mulk_web_stream_active && cap_len >= body_cap &&
+                (cap_ptr[0] == '{' || cap_ptr[0] == '[' || cap_ptr[0] == '<' || mulk_web_resp_ctype[0])) {
+                out_body_ptr = cap_ptr;
+                out_body_len = cap_len;
+            } else {
+                out_body_len = strlen(body_buf);
             }
-        } else if (!mulk_web_builtin_health(method, path, rx_backend, workers, route_count, &status, body_buf, body_cap)) {
-            status = 404;
-            snprintf(body_buf, body_cap, "{\"error\":\"not_found\"}");
+            if (matched->has_receipt) {
+                receipt = mulk_web_scitt_receipt(matched->pattern, out_body_ptr);
+            }
+        } else {
+            mulk_web_req_status = 0;
+            mulk_web_resp_ctype[0] = '\0';
+            mulk_web_resp_custom_headers[0] = '\0';
+            if (!mulk_web_builtin_health(method, path, rx_backend, workers, route_count, &status, body_buf, body_cap)) {
+                status = 404;
+                snprintf(body_buf, body_cap, "{\"error\":\"not_found\"}");
+            }
+            out_body_len = strlen(body_buf);
+        }
+        mulk_web_active_conn = NULL;
+        if (mulk_web_stream_active) {
+            mulk_web_stream_finish(conn);
+            mulk_web_stream_active = 0;
+            mulk_web_log_access_json(method, path, status, mulk_web_mono_us() - t0, 0, is_tls);
+            break;
         }
         const char* status_txt = mulk_web_status_text(status);
         const char* wire_ver = mulk_hm_detect_version(req);
@@ -1625,13 +2010,46 @@ static inline void mulk_web_handle_client(
         if (atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire) || req_idx + 1 >= ka_max) {
             keep_alive = 0;
         }
-        int rn_out = mulk_web_format_http_response_ka(
-            resp, resp_cap, wire_ver, status, status_txt, rx_backend, receipt, body_buf, 1,
-            keep_alive, ka_timeout_s, ka_max
-        );
-        if (rn_out > 0) {
-            size_t send_len = ((size_t)rn_out < resp_cap) ? (size_t)rn_out : (resp_cap - 1u);
-            if (mulk_web_conn_send_all(conn, resp, send_len) < 0) keep_alive = 0;
+        if (out_body_len + 2048u >= resp_cap) {
+            const char* ctype = mulk_web_resp_ctype[0]
+                ? mulk_web_resp_ctype
+                : ((out_body_ptr[0] == '<') ? "text/html; charset=utf-8" : "application/json");
+            const char* csp = (out_body_ptr[0] == '<') ? "default-src 'self' 'unsafe-inline'" : "default-src 'none'";
+            const char* xhdrs = mulk_web_resp_custom_headers[0] ? mulk_web_resp_custom_headers : "";
+            int hl = snprintf(
+                resp, resp_cap,
+                "%s %d %s\r\n"
+                "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\n"
+                "Content-Security-Policy: %s\r\n"
+                "X-Content-Type-Options: nosniff\r\n"
+                "X-Frame-Options: DENY\r\n"
+                "Referrer-Policy: no-referrer\r\n"
+                "Permissions-Policy: geolocation=(), microphone=()\r\n"
+                "Cache-Control: no-store\r\n"
+                "Alt-Svc: h3=\":443\"; ma=86400\r\n"
+                "X-Mulk-Http-Version: %s\r\n"
+                "X-Mulk-Reactor: %s\r\n"
+                "X-SCITT-Receipt: %s\r\n"
+                "%sContent-Type: %s\r\n"
+                "Content-Length: %zu\r\n"
+                "Connection: %s\r\n\r\n",
+                wire_ver, status, status_txt, csp, wire_ver,
+                rx_backend ? rx_backend : "poll", receipt ? receipt : "none",
+                xhdrs, ctype, out_body_len, keep_alive ? "keep-alive" : "close"
+            );
+            if (hl <= 0 || mulk_web_conn_send_all(conn, resp, (size_t)hl) < 0 ||
+                mulk_web_conn_send_all(conn, out_body_ptr, out_body_len) < 0) {
+                keep_alive = 0;
+            }
+        } else {
+            int rn_out = mulk_web_format_http_response_ka(
+                resp, resp_cap, wire_ver, status, status_txt, rx_backend, receipt, out_body_ptr, 1,
+                keep_alive, ka_timeout_s, ka_max
+            );
+            if (rn_out > 0) {
+                size_t send_len = ((size_t)rn_out < resp_cap) ? (size_t)rn_out : (resp_cap - 1u);
+                if (mulk_web_conn_send_all(conn, resp, send_len) < 0) keep_alive = 0;
+            }
         }
         mulk_web_log_access_json(method, path, status, mulk_web_mono_us() - t0, keep_alive, is_tls);
         if (!keep_alive) break;
@@ -1728,7 +2146,8 @@ static inline int mulk_web_format_h1_fast(
     size_t rxlen = strlen(rx);
     size_t rcptlen = strlen(rcpt);
 
-    if (cap < 512u + vlen * 2u + stlen + sec_len + rxlen + rcptlen + blen) {
+    if (mulk_web_resp_ctype[0] || mulk_web_resp_custom_headers[0] ||
+        cap < 512u + vlen * 2u + stlen + sec_len + rxlen + rcptlen + blen) {
         return mulk_web_format_http_response_ka(
             out, cap, ver, status, status_txt, rx, rcpt, b, 1, keep_alive, ka_timeout_s, ka_max
         );
@@ -1786,6 +2205,7 @@ typedef struct {
     int handoff;
     int wants_close;
     int wants_ka;
+    int is_chunked;
     size_t hdr_bytes;
     size_t content_len;
     char method[16];
@@ -1921,6 +2341,7 @@ static inline int mulk_web_scan_h1_fast(const char* buf, size_t fill, MulkH1Pars
             out->content_len = cl;
         } else if (name_len == 17u && mulk_web_strncasecmp(line, "Transfer-Encoding", 17) == 0) {
             seen_te++;
+            if (mulk_web_contains_ci_n(v, vlen, "chunked", 7)) out->is_chunked = 1;
         } else if (name_len == 10u && mulk_web_strncasecmp(line, "Connection", 10) == 0) {
             if (mulk_web_contains_ci_n(v, vlen, "close", 5)) out->wants_close = 1;
             else if (mulk_web_contains_ci_n(v, vlen, "keep-alive", 10)) out->wants_ka = 1;
@@ -1987,43 +2408,113 @@ static inline int mulk_web_serve_fast_h1(
     size_t hlen_fast = (hp->hdr_bytes < sizeof(mulk_req_headers_buf)) ? hp->hdr_bytes : (sizeof(mulk_req_headers_buf) - 1u);
     memcpy(mulk_req_headers_buf, req, hlen_fast);
     mulk_req_headers_buf[hlen_fast] = '\0';
-    if (hp->content_len > 0u && rn > hp->hdr_bytes) {
-        size_t bl = rn - hp->hdr_bytes;
-        if (bl >= sizeof(mulk_req_body_buf)) bl = sizeof(mulk_req_body_buf) - 1u;
-        memcpy(mulk_req_body_buf, req + hp->hdr_bytes, bl);
-        mulk_req_body_buf[bl] = '\0';
+    if (hp->is_chunked && rn > hp->hdr_bytes) {
+        size_t consumed = 0u;
+        if (mulk_web_decode_chunked(req + hp->hdr_bytes, rn - hp->hdr_bytes, &consumed, 1) < 0) {
+            static const char BAD_CHK[] =
+                "HTTP/1.1 400 Bad Request\r\n"
+                "Connection: close\r\n"
+                "X-Content-Type-Options: nosniff\r\n"
+                "\r\n{\"error\":\"malformed_chunked_encoding\"}";
+            (void)mulk_web_send_fd_nb(fd, BAD_CHK, sizeof(BAD_CHK) - 1u);
+            *out_keep_alive = 0;
+            return 0;
+        }
+    } else if (hp->content_len > 0u && rn > hp->hdr_bytes) {
+        mulk_req_body_set(req + hp->hdr_bytes, rn - hp->hdr_bytes);
     } else {
-        mulk_req_body_buf[0] = '\0';
+        mulk_req_body_reset();
     }
 
+    MulkWebConn fast_conn = { fd, NULL, 5000 };
     MulkWebRoute* matched = mulk_web_match_route(hp->method, path);
     int status = 404;
     const char* receipt = "none";
+    mulk_web_active_conn = (void*)&fast_conn;
+    mulk_web_active_rx_backend = rx_backend;
+    mulk_web_stream_active = 0;
+    const char* out_body_ptr = body_buf;
+    size_t blen = 0u;
     if (matched) {
         mulk_web_exec_route_capture(matched, hp->method, path, body_buf, body_cap);
         status = (mulk_web_req_status > 0) ? mulk_web_req_status : matched->status;
-        if (matched->has_receipt) {
-            receipt = mulk_web_scitt_receipt(matched->pattern, body_buf);
+        const char* cap_ptr = mulk_route_capture_ptr();
+        size_t cap_len = mulk_route_capture_len();
+        if (!mulk_web_stream_active && cap_len >= body_cap &&
+            (cap_ptr[0] == '{' || cap_ptr[0] == '[' || cap_ptr[0] == '<' || mulk_web_resp_ctype[0])) {
+            out_body_ptr = cap_ptr;
+            blen = cap_len;
+        } else {
+            blen = strlen(body_buf);
         }
-    } else if (!mulk_web_builtin_health(hp->method, path, rx_backend, workers, route_count, &status, body_buf, body_cap)) {
-        status = 404;
-        static const char NF[] = "{\"error\":\"not_found\"}";
-        memcpy(body_buf, NF, sizeof(NF));
+        if (matched->has_receipt) {
+            receipt = mulk_web_scitt_receipt(matched->pattern, out_body_ptr);
+        }
+    } else {
+        mulk_web_req_status = 0;
+        mulk_web_resp_ctype[0] = '\0';
+        mulk_web_resp_custom_headers[0] = '\0';
+        if (!mulk_web_builtin_health(hp->method, path, rx_backend, workers, route_count, &status, body_buf, body_cap)) {
+            status = 404;
+            static const char NF[] = "{\"error\":\"not_found\"}";
+            memcpy(body_buf, NF, sizeof(NF));
+        }
+        blen = strlen(body_buf);
     }
-    size_t blen = strlen(body_buf);
+    mulk_web_active_conn = NULL;
+    if (mulk_web_stream_active) {
+        mulk_web_stream_finish(&fast_conn);
+        mulk_web_stream_active = 0;
+        if (t0 > 0) mulk_web_log_access_json(hp->method, path, status, mulk_web_mono_us() - t0, 0, 0);
+        *out_keep_alive = 0;
+        return 0;
+    }
     const char* status_txt = mulk_web_status_text(status);
     const char* wire_ver = (memcmp(hp->ver, "HTTP/", 5) == 0) ? hp->ver : "HTTP/1.1";
     int keep_alive = hp->wants_close ? 0 : (hp->wants_ka ? 1 : (strcmp(wire_ver, "HTTP/1.0") == 0 ? 0 : 1));
     if (atomic_load_explicit(&mulk_web_stop_requested, memory_order_acquire) || req_idx + 1 >= ka_max) {
         keep_alive = 0;
     }
-    int rn_out = mulk_web_format_h1_fast(
-        resp, resp_cap, wire_ver, status, status_txt, rx_backend, receipt, body_buf, blen,
-        keep_alive, ka_timeout_s, ka_max
-    );
-    if (rn_out > 0) {
-        size_t send_len = ((size_t)rn_out < resp_cap) ? (size_t)rn_out : (resp_cap - 1u);
-        if (mulk_web_send_fd_nb(fd, resp, send_len) < 0) keep_alive = 0;
+    if (blen + 2048u >= resp_cap) {
+        const char* ctype = mulk_web_resp_ctype[0]
+            ? mulk_web_resp_ctype
+            : ((out_body_ptr[0] == '<') ? "text/html; charset=utf-8" : "application/json");
+        const char* csp = (out_body_ptr[0] == '<') ? "default-src 'self' 'unsafe-inline'" : "default-src 'none'";
+        const char* xhdrs = mulk_web_resp_custom_headers[0] ? mulk_web_resp_custom_headers : "";
+        int hl = snprintf(
+            resp, resp_cap,
+            "%s %d %s\r\n"
+            "Strict-Transport-Security: max-age=63072000; includeSubDomains\r\n"
+            "Content-Security-Policy: %s\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: DENY\r\n"
+            "Referrer-Policy: no-referrer\r\n"
+            "Permissions-Policy: geolocation=(), microphone=()\r\n"
+            "Cache-Control: no-store\r\n"
+            "Alt-Svc: h3=\":443\"; ma=86400\r\n"
+            "X-Mulk-Http-Version: %s\r\n"
+            "X-Mulk-Reactor: %s\r\n"
+            "X-SCITT-Receipt: %s\r\n"
+            "%sContent-Type: %s\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: %s\r\n\r\n",
+            wire_ver, status, status_txt, csp, wire_ver,
+            rx_backend ? rx_backend : "poll", receipt ? receipt : "none",
+            xhdrs, ctype, blen, keep_alive ? "keep-alive" : "close"
+        );
+        if (hl <= 0 || mulk_web_send_fd_nb(fd, resp, (size_t)hl) < 0 ||
+            mulk_web_send_fd_nb(fd, out_body_ptr, blen) < 0) {
+            keep_alive = 0;
+        }
+    } else {
+        int rn_out = mulk_web_format_h1_fast(
+            resp, resp_cap, wire_ver, status, status_txt, rx_backend, receipt, out_body_ptr, blen,
+            keep_alive, ka_timeout_s, ka_max
+        );
+        if (rn_out > 0) {
+            size_t send_len = ((size_t)rn_out < resp_cap) ? (size_t)rn_out : (resp_cap - 1u);
+            if (mulk_web_send_fd_nb(fd, resp, send_len) < 0) keep_alive = 0;
+        }
     }
     if (t0 > 0) mulk_web_log_access_json(hp->method, path, status, mulk_web_mono_us() - t0, keep_alive, 0);
     *out_keep_alive = keep_alive;
@@ -2188,7 +2679,7 @@ static void* mulk_web_mux_worker_main(void* arg) {
             int closed_peer = 0;
             for (;;) {
                 if (s->fill + 1u >= s->cap) {
-                    if (s->cap >= 65536u) break;
+                    if (s->cap >= 4194304u) break;
                     size_t ncap = s->cap * 2u;
                     char* nbuf = (char*)realloc(s->req, ncap);
                     if (!nbuf) break;
@@ -2212,7 +2703,7 @@ static void* mulk_web_mux_worker_main(void* arg) {
                 s->req[s->fill] = '\0';
                 if (s->fill >= 24u && memcmp(s->req, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0) {
                     int hfd = s->fd;
-                    size_t hfill = s->fill;
+                    size_t hfill = (s->fill < 65535u) ? s->fill : 65535u;
                     memcpy(handoff_req, s->req, hfill);
                     handoff_req[hfill] = '\0';
                     mulk_mux_del_fd(w->mux_fd, hfd);
@@ -2250,9 +2741,25 @@ static void* mulk_web_mux_worker_main(void* arg) {
                 }
                 MulkH1Parsed hp;
                 if (!mulk_web_scan_h1_fast(s->req, s->fill, &hp)) break;
-                size_t msg_len = hp.valid ? (hp.hdr_bytes + hp.content_len) : hp.hdr_bytes;
-                if (hp.valid && msg_len > s->fill) break;
-                if (msg_len > s->fill) msg_len = s->fill;
+                size_t msg_len = hp.hdr_bytes;
+                if (hp.valid) {
+                    if (hp.is_chunked) {
+                        size_t c_cons = 0u;
+                        int cr = mulk_web_decode_chunked(s->req + hp.hdr_bytes, s->fill - hp.hdr_bytes, &c_cons, 0);
+                        if (cr == 0) break;
+                        if (cr < 0) {
+                            hp.valid = 0;
+                            msg_len = s->fill;
+                        } else {
+                            msg_len = hp.hdr_bytes + c_cons;
+                        }
+                    } else {
+                        msg_len = hp.hdr_bytes + hp.content_len;
+                        if (msg_len > s->fill) break;
+                    }
+                } else {
+                    if (msg_len > s->fill) msg_len = s->fill;
+                }
                 char saved = s->req[msg_len];
                 s->req[msg_len] = '\0';
                 int ka = 1, handoff = 0;
@@ -2264,8 +2771,9 @@ static void* mulk_web_mux_worker_main(void* arg) {
                     int hfd = s->fd;
                     size_t hfill = msg_len;
                     s->req[msg_len] = saved;
-                    memcpy(handoff_req, s->req, s->fill);
-                    handoff_req[s->fill] = '\0';
+                    size_t hcopy = (s->fill < 65535u) ? s->fill : 65535u;
+                    memcpy(handoff_req, s->req, hcopy);
+                    handoff_req[hcopy] = '\0';
                     mulk_mux_del_fd(w->mux_fd, hfd);
                     s->fd = -1;
                     mulk_mux_close_slot(w->mux_fd, s, &active);
@@ -2378,10 +2886,10 @@ static void* mulk_web_worker_main(void* arg) {
     char resp[12288];
     size_t req_cap = sizeof(req), body_cap = sizeof(body_buf), resp_cap = sizeof(resp);
 #else
-    char* req = (char*)malloc(65536u);
+    char* req = (char*)malloc(262144u);
     char* body_buf = (char*)malloc(65536u);
     char* resp = (char*)malloc(73728u);
-    size_t req_cap = 65536u, body_cap = 65536u, resp_cap = 73728u;
+    size_t req_cap = 262144u, body_cap = 65536u, resp_cap = 73728u;
     if (!req || !body_buf || !resp) {
         free(req); free(body_buf); free(resp);
         return NULL;

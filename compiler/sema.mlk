@@ -678,6 +678,13 @@ func ingestExprSema(edit st: SemaCtx, read a: FmtArena, nd: i64) -> i64
         let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
         return out
     }
+    if k == 82 {
+        let out = allocSemaNode(edit st, 82, ln, cl)
+        let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
+        let _2 = st.snB.set(out, ingestExprSema(edit st, a, a.ndB.get(nd)))
+        let _3 = st.snC.set(out, ingestExprSema(edit st, a, a.ndC.get(nd)))
+        return out
+    }
     if k == 77 {
         let out = allocSemaNode(edit st, 77, ln, cl)
         let _1 = st.snA.set(out, ingestExprSema(edit st, a, a.ndA.get(nd)))
@@ -1167,7 +1174,7 @@ func isBuiltinIntrinsicSema(read st: SemaCtx, nameSid: i64) -> bool
     if strEq(s, "wrappingAdd") || strEq(s, "wrappingSub") || strEq(s, "wrappingMul") || strEq(s, "saturatingAdd") || strEq(s, "saturatingSub") || strEq(s, "saturatingMul") || strEq(s, "checkedAdd") || strEq(s, "checkedSub") || strEq(s, "checkedMul") {
         return true
     }
-    if strEq(s, "sha256") || strEq(s, "blake3") || strEq(s, "check") || strEq(s, "parse") || strEq(s, "tryParse") || strEq(s, "toJsonSchema") || strEq(s, "toOpenApiSchema") || strEq(s, "schemaLastError") || strEq(s, "schemaAgentHint") || strEq(s, "checkForm") || strEq(s, "parseForm") || strEq(s, "checkEnv") || strEq(s, "parseEnv") || strEq(s, "checkWire") {
+    if strEq(s, "sha256") || strEq(s, "blake3") || strEq(s, "check") || strEq(s, "parse") || strEq(s, "tryParse") || strEq(s, "toJson") || strEq(s, "toJsonSchema") || strEq(s, "toOpenApiSchema") || strEq(s, "schemaLastError") || strEq(s, "schemaAgentHint") || strEq(s, "checkForm") || strEq(s, "parseForm") || strEq(s, "checkEnv") || strEq(s, "parseEnv") || strEq(s, "checkWire") {
         return true
     }
     if strEq(s, "fromFrames") || strEq(s, "transform") || strEq(s, "transformFrame") || strEq(s, "supervisorTick") || strEq(s, "dbAutoMigrate") || strEq(s, "dbInsertRecord") || strEq(s, "sql") || strEq(s, "dbTransaction") || strEq(s, "step") || strEq(s, "waitSignal") || strEq(s, "declassify") {
@@ -1680,7 +1687,7 @@ func capEntrySatisfiesSema(allowStr: str, reqStr: str) -> bool
     if strEq(allowStr, "db") && strEq(reqStr, "dbReadOnly") {
         return true
     }
-    // Dotted prefix: allowStr `db` satisfies `db.only(...)`, or `allowStr = db.only(...)` has base `db`
+    // Dotted prefix: allowStr `db` satisfies `db.only(...)` (never the reverse: scoped `allow` must not satisfy unscoped `db`/`dbReadOnly`).
     let bs = Bytes.new()
     bs.addStr(reqStr)
     var dotAt: i64 = -1
@@ -1692,6 +1699,7 @@ func capEntrySatisfiesSema(allowStr: str, reqStr: str) -> bool
         }
         i = i + 1
     }
+    var ok = false
     if dotAt > 0 {
         let pref = Text.new()
         var j: i64 = 0
@@ -1699,40 +1707,11 @@ func capEntrySatisfiesSema(allowStr: str, reqStr: str) -> bool
             let _ = pref.addByte(bs.get(j))
             j = j + 1
         }
-        let ok = strEq(allowStr, pref.asStr())
+        ok = strEq(allowStr, pref.asStr())
         pref.free()
-        bs.free()
-        if ok {
-            return true
-        }
-    } else {
-        bs.free()
     }
-    // Also check if allowStr itself is `db.only(...)` matching `db` or `dbReadOnly`
-    let abs = Bytes.new()
-    abs.addStr(allowStr)
-    var aDot: i64 = -1
-    var k: i64 = 0
-    while k < abs.len() {
-        if abs.get(k) == 46 || abs.get(k) == 40 {
-            aDot = k
-            break
-        }
-        k = k + 1
-    }
-    var ok2 = false
-    if aDot > 0 {
-        let apref = Text.new()
-        var j2: i64 = 0
-        while j2 < aDot {
-            let _ = apref.addByte(abs.get(j2))
-            j2 = j2 + 1
-        }
-        ok2 = strEq(apref.asStr(), reqStr) || (strEq(apref.asStr(), "db") && strEq(reqStr, "dbReadOnly"))
-        apref.free()
-    }
-    abs.free()
-    return ok2
+    bs.free()
+    return ok
 }
 
 /// Checks if declared allow list `allowHead` satisfies `reqCapSid`.
@@ -1760,8 +1739,55 @@ func allowListSatisfiesSema(read st: SemaCtx, allowHead: i64, reqCapSid: i64) ->
     return ok
 }
 
-/// Resolves callee expression node `calleeNd` in module `modIdx` to matching callable IDs (`head` list of `snA = fnId`).
-func resolveCalleeIdsSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
+/// Looks up the most recent inferred/declared type name SID for variable `varSid` in `varTypesHead`.
+func lookupVarTypeSidSema(read st: SemaCtx, varTypesHead: i64, varSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = varTypesHead
+    while cur >= 0 {
+        if st.snA.get(cur) == varSid {
+            return st.snB.get(cur)
+        }
+        cur = st.snNext.get(cur)
+    }
+    return -1
+}
+
+/// Pushes a `(varSid -> typeSid)` binding node onto `varTypesHead`.
+func pushVarTypeSema(edit st: SemaCtx, head: i64, varSid: i64, typeSid: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let nd = allocSemaNode(edit st, 1, 0, 0)
+    let _1 = st.snA.set(nd, varSid)
+    let _2 = st.snB.set(nd, typeSid)
+    let _3 = st.snNext.set(nd, head)
+    return nd
+}
+
+/// Seeds `(paramNameSid -> paramTypeNameSid)` bindings from callable metadata node `metaNd`.
+func seedParamTypesSema(edit st: SemaCtx, metaNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    if metaNd < 0 {
+        return -1
+    }
+    var head: i64 = -1
+    var pm = st.snA.get(metaNd)
+    while pm >= 0 {
+        let pTy = st.snD.get(pm)
+        if pTy >= 0 && st.snKind.get(pTy) == 10 {
+            head = pushVarTypeSema(edit st, head, st.snC.get(pm), st.snA.get(pTy))
+        }
+        pm = st.snNext.get(pm)
+    }
+    return head
+}
+
+/// Resolves callee expression node `calleeNd` in module `modIdx`, using `varTypesHead` for `instance.method()` receivers.
+func resolveCalleeIdsWithTypesSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64, varTypesHead: i64) -> i64
     memory: heap
     allow: []
 {
@@ -1813,11 +1839,16 @@ func resolveCalleeIdsSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
         let tgt = st.snA.get(calleeNd)
         let memSid = st.snB.get(calleeNd)
         if tgt >= 0 && st.snKind.get(tgt) == 60 {
-            let prefSid = st.snA.get(tgt)
+            let rawPrefSid = st.snA.get(tgt)
+            let recvTySid = lookupVarTypeSidSema(st, varTypesHead, rawPrefSid)
+            var prefSid = rawPrefSid
+            if recvTySid >= 0 {
+                prefSid = recvTySid
+            }
             var head: i64 = -1
             var fi: i64 = 0
             while fi < st.fnKind.len() {
-                if st.fnKind.get(fi) == 2 && st.fnMod.get(fi) == modIdx && st.fnTargetSid.get(fi) == prefSid && st.fnNameSid.get(fi) == memSid {
+                if st.fnKind.get(fi) == 2 && st.fnMod.get(fi) == modIdx && (st.fnTargetSid.get(fi) == rawPrefSid || st.fnTargetSid.get(fi) == prefSid) && st.fnNameSid.get(fi) == memSid {
                     head = pushSidNodeSema(edit st, head, fi)
                 }
                 fi = fi + 1
@@ -1826,7 +1857,7 @@ func resolveCalleeIdsSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
             while ii < st.impMod.len() {
                 if st.impMod.get(ii) == modIdx && st.impPathSid.get(ii) >= 0 {
                     let syms = st.impSymHead.get(ii)
-                    let symOk = syms < 0 || sidListHasSema(st, syms, prefSid) || sidListHasSema(st, syms, memSid)
+                    let symOk = syms < 0 || sidListHasSema(st, syms, rawPrefSid) || sidListHasSema(st, syms, prefSid) || sidListHasSema(st, syms, memSid)
                     if symOk {
                         let impPathSid = st.impPathSid.get(ii)
                         var mi: i64 = 0
@@ -1834,7 +1865,7 @@ func resolveCalleeIdsSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
                             if st.modNameSid.get(mi) == impPathSid {
                                 var fj: i64 = 0
                                 while fj < st.fnKind.len() {
-                                    if st.fnKind.get(fj) == 2 && st.fnMod.get(fj) == mi && st.fnTargetSid.get(fj) == prefSid && st.fnNameSid.get(fj) == memSid {
+                                    if st.fnKind.get(fj) == 2 && st.fnMod.get(fj) == mi && (st.fnTargetSid.get(fj) == rawPrefSid || st.fnTargetSid.get(fj) == prefSid) && st.fnNameSid.get(fj) == memSid {
                                         head = pushSidNodeSema(edit st, head, fj)
                                     }
                                     fj = fj + 1
@@ -1852,8 +1883,60 @@ func resolveCalleeIdsSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
     return -1
 }
 
+/// Resolves callee expression node `calleeNd` in module `modIdx` to matching callable IDs (`head` list of `snA = fnId`).
+func resolveCalleeIdsSema(edit st: SemaCtx, modIdx: i64, calleeNd: i64) -> i64
+    memory: heap
+    allow: []
+{
+    return resolveCalleeIdsWithTypesSema(edit st, modIdx, calleeNd, -1)
+}
+
+/// Infers a nominal type name SID for expression `nd` from annotation/record-lit/ident/call return type.
+func inferExprTypeSidSema(edit st: SemaCtx, modIdx: i64, nd: i64, varTypesHead: i64) -> i64
+    memory: heap
+    allow: []
+{
+    var cur = nd
+    var depth: i64 = 0
+    while cur >= 0 && depth < 16 {
+        let k = st.snKind.get(cur)
+        if k == 66 || k == 73 {
+            cur = st.snB.get(cur)
+            depth = depth + 1
+        } else {
+            if k == 74 || k == 81 {
+                cur = st.snA.get(cur)
+                depth = depth + 1
+            } else {
+                if k == 65 {
+                    return st.snA.get(cur)
+                }
+                if k == 60 {
+                    return lookupVarTypeSidSema(st, varTypesHead, st.snA.get(cur))
+                }
+                if k == 72 {
+                    let ids = resolveCalleeIdsWithTypesSema(edit st, modIdx, st.snA.get(cur), varTypesHead)
+                    if ids >= 0 {
+                        let fnId = st.snA.get(ids)
+                        let meta = st.fnMetaNd.get(fnId)
+                        if meta >= 0 {
+                            let retTy = st.snB.get(meta)
+                            if retTy >= 0 && st.snKind.get(retTy) == 10 {
+                                return st.snA.get(retTy)
+                            }
+                        }
+                    }
+                    return -1
+                }
+                return -1
+            }
+        }
+    }
+    return -1
+}
+
 /// Collects direct capability accesses (`outCapNodes`: `snA = capSid`, line/col copied) and callee edges (`outCallNodes`: `snA = fnId`) inside an AST subtree.
-func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64, edit outCaps: List<i64>, edit outCalls: List<i64>) -> i64
+func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64, varTypesHead: i64, edit outCaps: List<i64>, edit outCalls: List<i64>) -> i64
     memory: heap
     allow: []
 {
@@ -1875,7 +1958,7 @@ func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64
     if k == 64 {
         var it = st.snA.get(nd)
         while it >= 0 {
-            let _ = collectCapsExprSema(edit st, modIdx, it, localsHead, edit outCaps, edit outCalls)
+            let _ = collectCapsExprSema(edit st, modIdx, it, localsHead, varTypesHead, edit outCaps, edit outCalls)
             it = st.snNext.get(it)
         }
         return 0
@@ -1883,7 +1966,7 @@ func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64
     if k == 65 {
         var rf = st.snB.get(nd)
         while rf >= 0 {
-            let _ = collectCapsExprSema(edit st, modIdx, st.snB.get(rf), localsHead, edit outCaps, edit outCalls)
+            let _ = collectCapsExprSema(edit st, modIdx, st.snB.get(rf), localsHead, varTypesHead, edit outCaps, edit outCalls)
             rf = st.snNext.get(rf)
         }
         return 0
@@ -1891,21 +1974,21 @@ func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64
     if k == 66 || k == 68 || k == 69 || k == 73 || k == 74 || k == 81 {
         let inner = st.snA.get(nd)
         if k == 66 || k == 73 {
-            return collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, edit outCaps, edit outCalls)
+            return collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
         }
-        return collectCapsExprSema(edit st, modIdx, inner, localsHead, edit outCaps, edit outCalls)
+        return collectCapsExprSema(edit st, modIdx, inner, localsHead, varTypesHead, edit outCaps, edit outCalls)
     }
     if k == 67 {
-        let _1 = collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, edit outCaps, edit outCalls)
-        return collectCapsExprSema(edit st, modIdx, st.snC.get(nd), localsHead, edit outCaps, edit outCalls)
+        let _1 = collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
+        return collectCapsExprSema(edit st, modIdx, st.snC.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
     }
     if k == 70 || k == 71 || k == 75 || k == 76 {
-        let _1 = collectCapsExprSema(edit st, modIdx, st.snA.get(nd), localsHead, edit outCaps, edit outCalls)
-        return collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, edit outCaps, edit outCalls)
+        let _1 = collectCapsExprSema(edit st, modIdx, st.snA.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
+        return collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
     }
     if k == 72 {
         let callee = st.snA.get(nd)
-        let resolved = resolveCalleeIdsSema(edit st, modIdx, callee)
+        let resolved = resolveCalleeIdsWithTypesSema(edit st, modIdx, callee, varTypesHead)
         if resolved >= 0 {
             var rcur = resolved
             while rcur >= 0 {
@@ -1926,20 +2009,21 @@ func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64
                     let _2 = outCaps.add(rec)
                 }
             }
-            let _ce = collectCapsExprSema(edit st, modIdx, callee, localsHead, edit outCaps, edit outCalls)
+            let _ce = collectCapsExprSema(edit st, modIdx, callee, localsHead, varTypesHead, edit outCaps, edit outCalls)
         }
         var arg = st.snB.get(nd)
         while arg >= 0 {
-            let _ae = collectCapsExprSema(edit st, modIdx, st.snB.get(arg), localsHead, edit outCaps, edit outCalls)
+            let _ae = collectCapsExprSema(edit st, modIdx, st.snB.get(arg), localsHead, varTypesHead, edit outCaps, edit outCalls)
             arg = st.snNext.get(arg)
         }
         return 0
     }
     if k == 77 {
-        let _s = collectCapsExprSema(edit st, modIdx, st.snA.get(nd), localsHead, edit outCaps, edit outCalls)
+        let _s = collectCapsExprSema(edit st, modIdx, st.snA.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
         var arm = st.snB.get(nd)
         while arm >= 0 {
             var alocs = localsHead
+            var aTypes = varTypesHead
             var bd = st.snB.get(arm)
             while bd >= 0 {
                 let bSid = st.snA.get(bd)
@@ -1948,34 +2032,42 @@ func collectCapsExprSema(edit st: SemaCtx, modIdx: i64, nd: i64, localsHead: i64
                     let _1 = st.snA.set(bnd, bSid)
                     let _2 = st.snNext.set(bnd, alocs)
                     alocs = bnd
+                    aTypes = pushVarTypeSema(edit st, aTypes, bSid, -1)
                 }
                 bd = st.snNext.get(bd)
             }
-            let _ae = collectCapsExprSema(edit st, modIdx, st.snC.get(arm), alocs, edit outCaps, edit outCalls)
+            let _ae = collectCapsExprSema(edit st, modIdx, st.snC.get(arm), alocs, aTypes, edit outCaps, edit outCalls)
             arm = st.snNext.get(arm)
         }
         return 0
     }
+    if k == 82 {
+        let _c = collectCapsExprSema(edit st, modIdx, st.snA.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
+        let _t = collectCapsExprSema(edit st, modIdx, st.snB.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
+        return collectCapsExprSema(edit st, modIdx, st.snC.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
+    }
     if k == 79 {
         var clocs = localsHead
+        var cTypes = varTypesHead
         var cp = st.snB.get(nd)
         while cp >= 0 {
             let pnd = allocSemaNode(edit st, 1, 0, 0)
             let _1 = st.snA.set(pnd, st.snA.get(cp))
             let _2 = st.snNext.set(pnd, clocs)
             clocs = pnd
+            cTypes = pushVarTypeSema(edit st, cTypes, st.snA.get(cp), -1)
             cp = st.snNext.get(cp)
         }
-        return collectCapsBlockSema(edit st, modIdx, st.snC.get(nd), clocs, edit outCaps, edit outCalls)
+        return collectCapsBlockSema(edit st, modIdx, st.snC.get(nd), clocs, cTypes, edit outCaps, edit outCalls)
     }
     if k == 80 {
-        return collectCapsBlockSema(edit st, modIdx, st.snA.get(nd), localsHead, edit outCaps, edit outCalls)
+        return collectCapsBlockSema(edit st, modIdx, st.snA.get(nd), localsHead, varTypesHead, edit outCaps, edit outCalls)
     }
     return 0
 }
 
 /// Collects direct capabilities and outgoing calls across all statements in block node `blkNd`.
-func collectCapsBlockSema(edit st: SemaCtx, modIdx: i64, blkNd: i64, localsIn: i64, edit outCaps: List<i64>, edit outCalls: List<i64>) -> i64
+func collectCapsBlockSema(edit st: SemaCtx, modIdx: i64, blkNd: i64, localsIn: i64, varTypesIn: i64, edit outCaps: List<i64>, edit outCalls: List<i64>) -> i64
     memory: heap
     allow: []
 {
@@ -1983,64 +2075,78 @@ func collectCapsBlockSema(edit st: SemaCtx, modIdx: i64, blkNd: i64, localsIn: i
         return 0
     }
     var curLocals = localsIn
+    var curTypes = varTypesIn
     var s = st.snA.get(blkNd)
     while s >= 0 {
         let sk = st.snKind.get(s)
         if sk == 40 {
-            let _ = collectCapsBlockSema(edit st, modIdx, s, curLocals, edit outCaps, edit outCalls)
+            let _ = collectCapsBlockSema(edit st, modIdx, s, curLocals, curTypes, edit outCaps, edit outCalls)
         } else {
             if sk == 41 {
-                let _v = collectCapsExprSema(edit st, modIdx, st.snD.get(s), curLocals, edit outCaps, edit outCalls)
+                let initNd = st.snD.get(s)
+                let _v = collectCapsExprSema(edit st, modIdx, initNd, curLocals, curTypes, edit outCaps, edit outCalls)
+                let varSid = st.snA.get(s)
                 let lnd = allocSemaNode(edit st, 1, 0, 0)
-                let _1 = st.snA.set(lnd, st.snA.get(s))
+                let _1 = st.snA.set(lnd, varSid)
                 let _2 = st.snNext.set(lnd, curLocals)
                 curLocals = lnd
+                var tySid: i64 = -1
+                let annTy = st.snC.get(s)
+                if annTy >= 0 && st.snKind.get(annTy) == 10 {
+                    tySid = st.snA.get(annTy)
+                } else {
+                    tySid = inferExprTypeSidSema(edit st, modIdx, initNd, curTypes)
+                }
+                curTypes = pushVarTypeSema(edit st, curTypes, varSid, tySid)
             } else {
                 if sk == 42 || sk == 43 {
-                    let _a = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
-                    let _b = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                    let _a = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
+                    let _b = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                 } else {
                     if sk == 44 || sk == 54 {
-                        let _a = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
+                        let _a = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                     } else {
                         if sk == 45 {
-                            let _s1 = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
-                            let _s2 = collectCapsExprSema(edit st, modIdx, st.snC.get(s), curLocals, edit outCaps, edit outCalls)
+                            let _s1 = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
+                            let _s2 = collectCapsExprSema(edit st, modIdx, st.snC.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                             let lnd = allocSemaNode(edit st, 1, 0, 0)
                             let _1 = st.snA.set(lnd, st.snA.get(s))
                             let _2 = st.snNext.set(lnd, curLocals)
-                            let _b = collectCapsBlockSema(edit st, modIdx, st.snD.get(s), lnd, edit outCaps, edit outCalls)
+                            let tnd = pushVarTypeSema(edit st, curTypes, st.snA.get(s), -1)
+                            let _b = collectCapsBlockSema(edit st, modIdx, st.snD.get(s), lnd, tnd, edit outCaps, edit outCalls)
                         } else {
                             if sk == 46 {
-                                let _it = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                let _it = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                                 let lnd = allocSemaNode(edit st, 1, 0, 0)
                                 let _1 = st.snA.set(lnd, st.snA.get(s))
                                 let _2 = st.snNext.set(lnd, curLocals)
-                                let _b = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), lnd, edit outCaps, edit outCalls)
+                                let tnd = pushVarTypeSema(edit st, curTypes, st.snA.get(s), -1)
+                                let _b = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), lnd, tnd, edit outCaps, edit outCalls)
                             } else {
                                 if sk == 47 {
-                                    let _c = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
-                                    let _b = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                    let _c = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
+                                    let _b = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                                 } else {
                                     if sk == 50 {
-                                        let _c = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, edit outCaps, edit outCalls)
-                                        let _t = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
-                                        let _e = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), curLocals, edit outCaps, edit outCalls)
+                                        let _c = collectCapsExprSema(edit st, modIdx, st.snA.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
+                                        let _t = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
+                                        let _e = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                                     } else {
                                         if sk == 51 {
-                                            let _ex = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                            let _ex = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                                             let lnd = allocSemaNode(edit st, 1, 0, 0)
                                             let _1 = st.snA.set(lnd, st.snA.get(s))
                                             let _2 = st.snNext.set(lnd, curLocals)
-                                            let _t = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), lnd, edit outCaps, edit outCalls)
-                                            let _e = collectCapsBlockSema(edit st, modIdx, st.snD.get(s), curLocals, edit outCaps, edit outCalls)
+                                            let tnd = pushVarTypeSema(edit st, curTypes, st.snA.get(s), -1)
+                                            let _t = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), lnd, tnd, edit outCaps, edit outCalls)
+                                            let _e = collectCapsBlockSema(edit st, modIdx, st.snD.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                                         } else {
                                             if sk == 52 {
-                                                let _d = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
-                                                let _b = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), curLocals, edit outCaps, edit outCalls)
+                                                let _d = collectCapsExprSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
+                                                let _b = collectCapsBlockSema(edit st, modIdx, st.snC.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                                             } else {
                                                 if sk == 53 {
-                                                    let _b = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, edit outCaps, edit outCalls)
+                                                    let _b = collectCapsBlockSema(edit st, modIdx, st.snB.get(s), curLocals, curTypes, edit outCaps, edit outCalls)
                                                 }
                                             }
                                         }
@@ -2079,7 +2185,8 @@ func checkCapabilitiesSema(edit st: SemaCtx) -> i64
         let _clr1 = directCaps.clear()
         let _clr2 = directCalls.clear()
         let midx = st.fnMod.get(i)
-        let _col = collectCapsBlockSema(edit st, midx, st.fnBodyNd.get(i), st.fnParamsHead.get(i), edit directCaps, edit directCalls)
+        let pTypes = seedParamTypesSema(edit st, st.fnMetaNd.get(i))
+        let _col = collectCapsBlockSema(edit st, midx, st.fnBodyNd.get(i), st.fnParamsHead.get(i), pTypes, edit directCaps, edit directCalls)
         var ch: i64 = -1
         var ci: i64 = 0
         while ci < directCalls.len() {
@@ -2145,7 +2252,8 @@ func checkCapabilitiesSema(edit st: SemaCtx) -> i64
             let _clr2 = directCalls.clear()
             let midx = st.fnMod.get(fi)
             let aHead = st.fnAllowHead.get(fi)
-            let _col = collectCapsBlockSema(edit st, midx, st.fnBodyNd.get(fi), st.fnParamsHead.get(fi), edit directCaps, edit directCalls)
+            let pTypes = seedParamTypesSema(edit st, st.fnMetaNd.get(fi))
+            let _col = collectCapsBlockSema(edit st, midx, st.fnBodyNd.get(fi), st.fnParamsHead.get(fi), pTypes, edit directCaps, edit directCalls)
             var dc: i64 = 0
             while dc < directCaps.len() {
                 let rec = directCaps.get(dc)
@@ -2202,15 +2310,17 @@ func checkCapabilitiesSema(edit st: SemaCtx) -> i64
                                 var cCaps: List<i64> = List.new()
                                 var cCalls: List<i64> = List.new()
                                 var cLocs = st.fnParamsHead.get(fi)
+                                var cTypes = seedParamTypesSema(edit st, st.fnMetaNd.get(fi))
                                 var cp = st.snB.get(aVal)
                                 while cp >= 0 {
                                     let pnd = allocSemaNode(edit st, 1, 0, 0)
                                     let _1 = st.snA.set(pnd, st.snA.get(cp))
                                     let _2 = st.snNext.set(pnd, cLocs)
                                     cLocs = pnd
+                                    cTypes = pushVarTypeSema(edit st, cTypes, st.snA.get(cp), -1)
                                     cp = st.snNext.get(cp)
                                 }
-                                let _cc = collectCapsBlockSema(edit st, midx, st.snC.get(aVal), cLocs, edit cCaps, edit cCalls)
+                                let _cc = collectCapsBlockSema(edit st, midx, st.snC.get(aVal), cLocs, cTypes, edit cCaps, edit cCalls)
                                 var k0: i64 = 0
                                 while k0 < cCaps.len() {
                                     let crc = cCaps.get(k0)

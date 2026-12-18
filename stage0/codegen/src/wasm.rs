@@ -1262,6 +1262,20 @@ fn emit_wat_expr(expr: &Expr, ctx: &mut WatEmitCtx<'_>, indent: usize) {
                 ctx.out.push(format!("{}end", p));
             }
         }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            emit_wat_expr(cond, ctx, indent);
+            ctx.out.push(format!("{}i64.eqz", pad));
+            ctx.out.push(format!("{}i32.eqz", pad));
+            ctx.out.push(format!("{}if (result i64)", pad));
+            emit_wat_expr(then_expr, ctx, indent + 2);
+            ctx.out.push(format!("{}else", pad));
+            emit_wat_expr(else_expr, ctx, indent + 2);
+            ctx.out.push(format!("{}end", pad));
+        }
         ExprKind::Paren(inner) | ExprKind::Ownership { expr: inner, .. } | ExprKind::Secret(inner) => {
             emit_wat_expr(inner, ctx, indent);
         }
@@ -2355,6 +2369,18 @@ impl<'a> WasmCodegen<'a> {
                 for _ in 0..opened {
                     self.code.push(0x0b);
                 }
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.emit_expr(cond);
+                self.code.extend_from_slice(&[0x50, 0x45, 0x04, 0x7e]); // i64.eqz; i32.eqz; if (result i64)
+                self.emit_expr(then_expr);
+                self.code.push(0x05); // else
+                self.emit_expr(else_expr);
+                self.code.push(0x0b); // end
             }
             ExprKind::Paren(inner)
             | ExprKind::Ownership { expr: inner, .. }

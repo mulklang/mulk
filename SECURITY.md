@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `v0.1.0-alpha.5` (latest public release, `stage0/` + `compiler/`) | Active security fixes |
-| `v0.1-alpha` .. `v0.1.0-alpha-4` (earlier releases) | Superseded by `v0.1.0-alpha.5` |
+| `v0.1.0-alpha.6` (latest public release, `stage0/` + `compiler/`) | Active security fixes |
+| `v0.1-alpha` .. `v0.1.0-alpha.5` (earlier releases) | Superseded by `v0.1.0-alpha.6` |
 
 ## Reporting a Vulnerability
 

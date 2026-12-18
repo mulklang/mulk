@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/ci-changes.sh
-# Decides how much CI a change needs and writes `code`, `docker` and `matrix`
+# Decides how much CI a change needs and writes `code`, `docker`, `linux` and `macos`
 # to $GITHUB_OUTPUT (or stdout when run locally).
 #
 # Inputs (environment):
@@ -8,10 +8,10 @@
 #   BASE_SHA  base commit (PR base; empty on nightly and manual runs)
 #   HEAD_SHA  head commit
 #
-# Matrix:
-#   docs-only change          -> Linux x86_64 "docs" job (still reports the required check)
-#   pull request with code    -> Linux x86_64 "full" + macOS "quick"
-#   nightly / manual run      -> "full" on Linux x86_64, Linux arm64 and macOS
+# `linux` is the list of runners for the full, sharded suite; `macos` is none, quick or full:
+#   docs-only change          -> no test runners (the docs job runs instead)
+#   pull request with code    -> Linux x86_64, macOS quick
+#   nightly / manual run      -> Linux x86_64 and arm64, macOS full
 set -euo pipefail
 
 EVENT="${EVENT:-workflow_dispatch}"
@@ -69,18 +69,21 @@ if [ "$EVENT" != "pull_request" ] && [ "$code" = true ]; then
 fi
 
 if [ "$code" = false ]; then
-  matrix='[{"os":"ubuntu-24.04","mode":"docs"}]'
+  linux='[]'
+  macos=none
 elif [ "$EVENT" = "pull_request" ]; then
-  matrix='[{"os":"ubuntu-24.04","mode":"full"},{"os":"macos-latest","mode":"quick"}]'
+  linux='["ubuntu-24.04"]'
+  macos=quick
 else
-  matrix='[{"os":"ubuntu-24.04","mode":"full"},{"os":"ubuntu-24.04-arm","mode":"full"},{"os":"macos-latest","mode":"full"}]'
+  linux='["ubuntu-24.04","ubuntu-24.04-arm"]'
+  macos=full
 fi
 
 {
   echo "code=$code"
   echo "docker=$docker"
-  echo "matrix=$matrix"
+  echo "linux=$linux"
+  echo "macos=$macos"
 } >> "$OUT"
 
-echo "event=$EVENT code=$code docker=$docker" >&2
-echo "matrix=$matrix" >&2
+echo "event=$EVENT code=$code docker=$docker linux=$linux macos=$macos" >&2

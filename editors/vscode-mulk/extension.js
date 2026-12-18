@@ -1789,7 +1789,7 @@ function activate(context) {
         }
       }),
       vscode.commands.registerCommand('mulk.testWorkspace', () => {
-        runMulkTerminalCommand(['test', 'examples']);
+        runMulkTerminalCommand(['test', '.']);
       }),
       vscode.commands.registerCommand('mulk.testFile', () => {
         const ed = vscode.window.activeTextEditor;

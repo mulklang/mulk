@@ -1185,6 +1185,16 @@ pub fn emit_cyclonedx_sbom(package_name: &str, module: &Module) -> String {
 
 /// Generates an extended CycloneDX 1.6-compatible Multi-BOM JSON report (SBOM + CBOM + ML-BOM + HBOM).
 pub fn emit_multi_bom_audit(package_name: &str, module: &Module, target_triple: &str) -> String {
+    emit_multi_bom_audit_program(package_name, module, &[], target_triple)
+}
+
+/// Generates a Multi-BOM JSON report scanning both `module` and non-stdlib `imported` project modules.
+pub fn emit_multi_bom_audit_program(
+    package_name: &str,
+    module: &Module,
+    imported: &[Module],
+    target_triple: &str,
+) -> String {
     let mod_name = module
         .path
         .as_ref()
@@ -1196,42 +1206,81 @@ pub fn emit_multi_bom_audit(package_name: &str, module: &Module, target_triple: 
     let mut ml_shapes = Vec::new();
     let mut secret_count = 0usize;
 
-    for item in &module.items {
-        match item {
-            Item::Task(t) => {
-                if let Some(a) = &t.allow {
-                    for c in a {
-                        if !caps.contains(c) {
-                            caps.push(c.clone());
+    let user_mods = std::iter::once(module).chain(imported.iter().filter(|m| {
+        !m.path.as_ref().is_some_and(|p| {
+            matches!(
+                p.path.first().map(|s| s.as_str()),
+                Some("std") | Some("mulk")
+            )
+        })
+    }));
+
+    for m in user_mods {
+        for imp in &m.imports {
+            let mp = imp.path.join(".");
+            let add_alg = |alg: &str, ops: &mut Vec<String>| {
+                if !ops.iter().any(|x| x == alg) {
+                    ops.push(alg.to_string());
+                }
+            };
+            if mp == "std.crypto" || mp == "std.crypto.aead" {
+                add_alg("ChaCha20-Poly1305", &mut crypto_ops);
+            }
+            if mp == "std.crypto.pq" {
+                add_alg("ML-KEM-768", &mut crypto_ops);
+                add_alg("ML-DSA-65", &mut crypto_ops);
+            }
+        }
+        for item in &m.items {
+            match item {
+                Item::Task(t) => {
+                    if let Some(a) = &t.allow {
+                        for c in a {
+                            if !caps.contains(c) {
+                                caps.push(c.clone());
+                            }
+                        }
+                    }
+                    collect_bom_signals_in_block(&t.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
+                }
+                Item::Route(rt) => {
+                    if let Some(a) = &rt.allow {
+                        for c in a {
+                            if !caps.contains(c) {
+                                caps.push(c.clone());
+                            }
+                        }
+                    }
+                    collect_bom_signals_in_block(&rt.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
+                }
+                Item::Func(f) => {
+                    for p in &f.params {
+                        if p.is_secret {
+                            secret_count += 1;
+                        }
+                        if p.ty.name == "Tensor" {
+                            ml_shapes.push(format!("{}:Tensor", p.name));
+                        }
+                    }
+                    collect_bom_signals_in_block(&f.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
+                }
+                Item::Record(r) => {
+                    for fl in &r.fields {
+                        if fl.is_secret {
+                            secret_count += 1;
                         }
                     }
                 }
-                collect_bom_signals_in_block(&t.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
-            }
-            Item::Func(f) => {
-                for p in &f.params {
-                    if p.is_secret {
-                        secret_count += 1;
-                    }
-                    if p.ty.name == "Tensor" {
-                        ml_shapes.push(format!("{}:Tensor", p.name));
+                Item::Impl(im) => {
+                    for f in &im.methods {
+                        collect_bom_signals_in_block(&f.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
                     }
                 }
-                collect_bom_signals_in_block(&f.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
-            }
-            Item::Record(r) => {
-                for fl in &r.fields {
-                    if fl.is_secret {
-                        secret_count += 1;
-                    }
+                Item::Test(t) => {
+                    collect_bom_signals_in_block(&t.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
                 }
+                Item::Enum(_) | Item::Trait(_) => {}
             }
-            Item::Impl(im) => {
-                for f in &im.methods {
-                    collect_bom_signals_in_block(&f.body, &mut crypto_ops, &mut ml_shapes, &mut secret_count);
-                }
-            }
-            Item::Enum(_) | Item::Trait(_) | Item::Test(_) | Item::Route(_) => {}
         }
     }
 
@@ -1322,10 +1371,24 @@ fn collect_bom_signals_in_expr(
                 ExprKind::Member { member, .. } => Some(member.as_str()),
                 _ => None,
             } {
-                if matches!(name, "encrypt" | "aeadSeal" | "sealTelemetry" | "seal" | "sha256" | "ed25519")
-                    && !crypto_ops.iter().any(|x| x == name)
-                {
-                    crypto_ops.push(name.to_string());
+                let alg_opt = match name {
+                    "sha256" | "sha256Hex" => Some("SHA-256"),
+                    "hmacSha256" | "hmacSha256Hex" | "jwtSignHs256" | "jwtVerifyHs256" => Some("HMAC-SHA256"),
+                    "encrypt" | "decrypt" | "aeadSeal" | "aeadOpen" | "sealTelemetry" | "seal"
+                    | "chachaSealStr" | "chachaOpenVerifyStr" => Some("ChaCha20-Poly1305"),
+                    "x25519PublicHex" | "x25519SharedHex" => Some("X25519"),
+                    "sha3Digest256Hex" | "fips202SelfTest" => Some("SHA3-256"),
+                    "mlkem768KeyGen" | "mlkem768Encaps" | "mlkem768Decaps"
+                    | "mlkem768DeriveShared" | "mlkem768SelfTest" => Some("ML-KEM-768"),
+                    "mldsa65KeyGen" | "mldsa65Sign" | "mldsa65Verify"
+                    | "mldsa65SignDigest" | "mldsa65SignVerify" | "mldsa65SelfTest" => Some("ML-DSA-65"),
+                    "ed25519" | "ed25519Sign" | "ed25519Verify" => Some("Ed25519"),
+                    _ => None,
+                };
+                if let Some(alg) = alg_opt {
+                    if !crypto_ops.iter().any(|x| x == alg) {
+                        crypto_ops.push(alg.to_string());
+                    }
                 }
                 if matches!(name, "matmul" | "tensorZeros" | "tensorOnes" | "predict")
                     && !ml_shapes.iter().any(|x| x == name)
@@ -1342,6 +1405,15 @@ fn collect_bom_signals_in_expr(
         | ExprKind::Coalesce { opt: left, fallback: right } => {
             collect_bom_signals_in_expr(left, crypto_ops, ml_shapes, secret_count);
             collect_bom_signals_in_expr(right, crypto_ops, ml_shapes, secret_count);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_bom_signals_in_expr(cond, crypto_ops, ml_shapes, secret_count);
+            collect_bom_signals_in_expr(then_expr, crypto_ops, ml_shapes, secret_count);
+            collect_bom_signals_in_expr(else_expr, crypto_ops, ml_shapes, secret_count);
         }
         ExprKind::Unary { expr: inner, .. } | ExprKind::Paren(inner) => {
             collect_bom_signals_in_expr(inner, crypto_ops, ml_shapes, secret_count);
@@ -1707,6 +1779,15 @@ impl CGen {
                 self.collect_mono_in_expr(left, queue);
                 self.collect_mono_in_expr(right, queue);
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.collect_mono_in_expr(cond, queue);
+                self.collect_mono_in_expr(then_expr, queue);
+                self.collect_mono_in_expr(else_expr, queue);
+            }
             ExprKind::List(items) => {
                 for it in items {
                     self.collect_mono_in_expr(it, queue);
@@ -2034,6 +2115,12 @@ impl CGen {
                     self.records.insert(r.name.clone(), r.clone());
                     if fwd_recs.insert(r.name.clone()) {
                         self.out.push_str(&format!("typedef struct {} {};\n", r.name, r.name));
+                        if !self.freestanding {
+                            self.out.push_str(&format!(
+                                "MULK_UNUSED static inline void mulk_tojson_append_{}(MulkJsonRetBuf* jb, const struct {}* _r);\n",
+                                r.name, r.name
+                            ));
+                        }
                     }
                 }
             }
@@ -3559,6 +3646,10 @@ MULK_UNUSED static inline double mulk_div_f64(double a, double b, int line) {
 #define MULK_ROUTE_CAPTURE_DEFINED 1
 static __thread int mulk_route_capture_on = 0;
 static __thread char mulk_route_capture_buf[65536] = {0};
+static __thread char* mulk_route_capture_dyn = NULL;
+static __thread size_t mulk_route_capture_dyn_len = 0;
+static __thread size_t mulk_route_capture_dyn_cap = 0;
+static __thread int mulk_route_capture_use_dyn = 0;
 #endif
 
 #ifndef MULK_OS_ARGV_DEFINED
@@ -3567,21 +3658,88 @@ MULK_UNUSED static int mulk_os_argc = 0;
 MULK_UNUSED static char** mulk_os_argv = NULL;
 #endif
 
+#ifndef MULK_ROUTE_CAPTURE_APPEND_DEFINED
+#define MULK_ROUTE_CAPTURE_APPEND_DEFINED 1
+MULK_UNUSED static inline void mulk_route_capture_reset(void) {
+    mulk_route_capture_buf[0] = '\0';
+    mulk_route_capture_dyn_len = 0;
+    mulk_route_capture_use_dyn = 0;
+}
+MULK_UNUSED static inline const char* mulk_route_capture_ptr(void) {
+    return (mulk_route_capture_use_dyn && mulk_route_capture_dyn) ? mulk_route_capture_dyn : mulk_route_capture_buf;
+}
+MULK_UNUSED static inline size_t mulk_route_capture_len(void) {
+    return (mulk_route_capture_use_dyn && mulk_route_capture_dyn) ? mulk_route_capture_dyn_len : strlen(mulk_route_capture_buf);
+}
 MULK_UNUSED static inline void mulk_route_capture_append(const char* s) {
     if (!s) return;
-    size_t cur = strlen(mulk_route_capture_buf);
-    if (cur > 0u && cur + 2u < sizeof(mulk_route_capture_buf)) {
-        mulk_route_capture_buf[cur++] = '\n';
-        mulk_route_capture_buf[cur] = '\0';
-    }
     size_t slen = strlen(s);
-    size_t rem = sizeof(mulk_route_capture_buf) - cur;
-    if (rem > 1u) {
-        size_t cpy = (slen < rem) ? slen : (rem - 1u);
-        if (cpy > 0u) memcpy(mulk_route_capture_buf + cur, s, cpy);
-        mulk_route_capture_buf[cur + cpy] = '\0';
+    if (!mulk_route_capture_use_dyn) {
+        size_t cur = strlen(mulk_route_capture_buf);
+        size_t sep = (cur > 0u) ? 1u : 0u;
+        if (cur + sep + slen + 1u <= sizeof(mulk_route_capture_buf)) {
+            if (sep) mulk_route_capture_buf[cur++] = '\n';
+            if (slen > 0u) memcpy(mulk_route_capture_buf + cur, s, slen);
+            mulk_route_capture_buf[cur + slen] = '\0';
+            return;
+        }
+#ifndef MULK_FREESTANDING
+        size_t need = cur + sep + slen + 1u;
+        if (need <= (size_t)16777216u) {
+            size_t ncap = mulk_route_capture_dyn_cap ? mulk_route_capture_dyn_cap : 131072u;
+            while (ncap < need && ncap < (size_t)16777216u) ncap *= 2u;
+            if (ncap < need) ncap = need;
+            char* nb = (char*)realloc(mulk_route_capture_dyn, ncap);
+            if (nb) {
+                mulk_route_capture_dyn = nb;
+                mulk_route_capture_dyn_cap = ncap;
+                if (cur > 0u) memcpy(mulk_route_capture_dyn, mulk_route_capture_buf, cur);
+                if (sep) mulk_route_capture_dyn[cur++] = '\n';
+                if (slen > 0u) memcpy(mulk_route_capture_dyn + cur, s, slen);
+                mulk_route_capture_dyn[cur + slen] = '\0';
+                mulk_route_capture_dyn_len = cur + slen;
+                mulk_route_capture_use_dyn = 1;
+                return;
+            }
+        }
+#endif
+        if (cur > 0u && cur + 2u < sizeof(mulk_route_capture_buf)) {
+            mulk_route_capture_buf[cur++] = '\n';
+            mulk_route_capture_buf[cur] = '\0';
+        }
+        size_t rem = sizeof(mulk_route_capture_buf) - cur;
+        if (rem > 1u) {
+            size_t cpy = (slen < rem) ? slen : (rem - 1u);
+            if (cpy > 0u) memcpy(mulk_route_capture_buf + cur, s, cpy);
+            mulk_route_capture_buf[cur + cpy] = '\0';
+        }
+        return;
     }
+#ifndef MULK_FREESTANDING
+    size_t cur = mulk_route_capture_dyn_len;
+    size_t sep = (cur > 0u) ? 1u : 0u;
+    size_t need = cur + sep + slen + 1u;
+    if (need > (size_t)16777216u) need = (size_t)16777216u;
+    if (need > mulk_route_capture_dyn_cap) {
+        size_t ncap = mulk_route_capture_dyn_cap ? mulk_route_capture_dyn_cap : 131072u;
+        while (ncap < need && ncap < (size_t)16777216u) ncap *= 2u;
+        if (ncap < need) ncap = need;
+        char* nb = (char*)realloc(mulk_route_capture_dyn, ncap);
+        if (!nb) return;
+        mulk_route_capture_dyn = nb;
+        mulk_route_capture_dyn_cap = ncap;
+    }
+    size_t avail = mulk_route_capture_dyn_cap - cur;
+    if (sep && avail > 1u) { mulk_route_capture_dyn[cur++] = '\n'; avail--; }
+    if (avail > 1u) {
+        size_t cpy = (slen < avail) ? slen : (avail - 1u);
+        if (cpy > 0u) memcpy(mulk_route_capture_dyn + cur, s, cpy);
+        mulk_route_capture_dyn[cur + cpy] = '\0';
+        mulk_route_capture_dyn_len = cur + cpy;
+    }
+#endif
 }
+#endif
 
 MULK_UNUSED static inline void mulk_send_console_str(const char* s) {
     if (mulk_route_capture_on && s) {
@@ -3626,6 +3784,98 @@ MULK_UNUSED static inline void mulk_send_canbus_f64(double v) {
     printf("[canBus] tx torque=%.3f Nm\n", v);
 }
 
+#ifndef MULK_TOJSON_RT_DEFINED
+#define MULK_TOJSON_RT_DEFINED 1
+#ifdef MULK_FREESTANDING
+#define MULK_TOJSON_TLS
+#else
+#define MULK_TOJSON_TLS __thread
+#endif
+typedef struct MulkJsonRetBuf { char* data; int64_t len; int64_t cap; int slot; } MulkJsonRetBuf;
+MULK_UNUSED static MULK_TOJSON_TLS char mulk_tojson_tls_buf[8][4096];
+MULK_UNUSED static MULK_TOJSON_TLS char* mulk_tojson_dyn[8] = {0};
+MULK_UNUSED static MULK_TOJSON_TLS int64_t mulk_tojson_dyn_cap[8] = {0};
+MULK_UNUSED static MULK_TOJSON_TLS int mulk_tojson_slot = 0;
+MULK_UNUSED static inline MulkJsonRetBuf mulk_tojson_begin(void) {
+    int s = (mulk_tojson_slot++) & 7;
+    char* p = mulk_tojson_dyn[s] ? mulk_tojson_dyn[s] : mulk_tojson_tls_buf[s];
+    int64_t c = mulk_tojson_dyn[s] ? mulk_tojson_dyn_cap[s] : (int64_t)sizeof(mulk_tojson_tls_buf[s]);
+    p[0] = '\0';
+    return (MulkJsonRetBuf){ p, 0, c, s };
+}
+MULK_UNUSED static inline void mulk_tojson_grow(MulkJsonRetBuf* jb, int64_t extra) {
+    int64_t need = jb->len + extra + 1;
+    if (need <= jb->cap) return;
+#ifndef MULK_FREESTANDING
+    int s = jb->slot & 7;
+    int64_t ncap = jb->cap ? jb->cap * 2 : 8192;
+    while (ncap < need) ncap *= 2;
+    char* nb = (char*)realloc(mulk_tojson_dyn[s], (size_t)ncap);
+    if (nb) {
+        if (!mulk_tojson_dyn[s] && jb->len > 0) memcpy(nb, mulk_tojson_tls_buf[s], (size_t)jb->len + 1u);
+        mulk_tojson_dyn[s] = nb; mulk_tojson_dyn_cap[s] = ncap;
+        jb->data = nb; jb->cap = ncap;
+    }
+#endif
+}
+MULK_UNUSED static inline void mulk_tojson_add(MulkJsonRetBuf* jb, const char* s) {
+    if (!s) s = "";
+    int64_t sl = (int64_t)strlen(s);
+    mulk_tojson_grow(jb, sl);
+    int64_t avail = jb->cap - jb->len - 1;
+    if (avail < 0) avail = 0;
+    int64_t cp = (sl < avail) ? sl : avail;
+    if (cp > 0) memcpy(jb->data + jb->len, s, (size_t)cp);
+    jb->len += cp; jb->data[jb->len] = '\0';
+}
+MULK_UNUSED static inline void mulk_tojson_add_str(MulkJsonRetBuf* jb, const char* s) {
+    if (!s) s = "";
+    int64_t sl = (int64_t)strlen(s);
+    mulk_tojson_grow(jb, sl * 6 + 2);
+    static const char hx[] = "0123456789abcdef";
+    mulk_tojson_add(jb, "\"");
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        unsigned char c = *p;
+        if (c == '"') mulk_tojson_add(jb, "\\\"");
+        else if (c == '\\') mulk_tojson_add(jb, "\\\\");
+        else if (c == '\b') mulk_tojson_add(jb, "\\b");
+        else if (c == '\f') mulk_tojson_add(jb, "\\f");
+        else if (c == '\n') mulk_tojson_add(jb, "\\n");
+        else if (c == '\r') mulk_tojson_add(jb, "\\r");
+        else if (c == '\t') mulk_tojson_add(jb, "\\t");
+        else if (c < 0x20) { char u[7]; u[0]='\\'; u[1]='u'; u[2]='0'; u[3]='0'; u[4]=hx[(c>>4)&15]; u[5]=hx[c&15]; u[6]='\0'; mulk_tojson_add(jb, u); }
+        else if (jb->len + 1 < jb->cap) { jb->data[jb->len++] = (char)c; jb->data[jb->len] = '\0'; }
+    }
+    mulk_tojson_add(jb, "\"");
+}
+MULK_UNUSED static inline void mulk_tojson_add_i64(MulkJsonRetBuf* jb, int64_t n) {
+    char buf[33]; size_t i = 32; buf[32] = '\0'; uint64_t u = (n < 0) ? (0ULL - (uint64_t)n) : (uint64_t)n;
+    do { buf[--i] = (char)('0' + (u % 10ULL)); u /= 10ULL; } while (u > 0ULL);
+    if (n < 0) buf[--i] = '-';
+    mulk_tojson_add(jb, buf + i);
+}
+MULK_UNUSED static inline void mulk_tojson_add_u64(MulkJsonRetBuf* jb, uint64_t u) {
+    char buf[33]; size_t i = 32; buf[32] = '\0';
+    do { buf[--i] = (char)('0' + (u % 10ULL)); u /= 10ULL; } while (u > 0ULL);
+    mulk_tojson_add(jb, buf + i);
+}
+MULK_UNUSED static inline void mulk_tojson_add_f64(MulkJsonRetBuf* jb, double v) {
+    if (v != v || (v - v) != 0.0) { mulk_tojson_add(jb, "null"); return; }
+    if (v == 0.0) v = 0.0;
+    char buf[64]; snprintf(buf, sizeof(buf), "%.17g", v); mulk_tojson_add(jb, buf);
+}
+MULK_UNUSED static inline void mulk_tojson_add_bool(MulkJsonRetBuf* jb, bool b) { mulk_tojson_add(jb, b ? "true" : "false"); }
+MULK_UNUSED static inline const char* mulk_tojson_finish(const MulkJsonRetBuf* jb) { return jb->data ? jb->data : "null"; }
+MULK_UNUSED static inline const char* mulk_tojson_i64(int64_t v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_add_i64(&jb, v); return mulk_tojson_finish(&jb); }
+MULK_UNUSED static inline const char* mulk_tojson_u64(uint64_t v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_add_u64(&jb, v); return mulk_tojson_finish(&jb); }
+MULK_UNUSED static inline const char* mulk_tojson_f64(double v) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_add_f64(&jb, v); return mulk_tojson_finish(&jb); }
+MULK_UNUSED static inline const char* mulk_tojson_bool(bool b) { return b ? "true" : "false"; }
+MULK_UNUSED static inline const char* mulk_tojson_str(const char* s) { MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_add_str(&jb, s); return mulk_tojson_finish(&jb); }
+MULK_UNUSED static inline const char* mulk_tojson_opt_i64(MulkOptI64 o) { return o.has_value ? mulk_tojson_i64(o.value) : "null"; }
+MULK_UNUSED static inline const char* mulk_tojson_opt_f64(MulkOptF64 o) { return o.has_value ? mulk_tojson_f64(o.value) : "null"; }
+MULK_UNUSED static inline const char* mulk_tojson_opt_str(MulkOptStr o) { return o.has_value ? mulk_tojson_str(o.value) : "null"; }
+#endif
+
 MULK_UNUSED static const int64_t npu0 = 0;
 MULK_UNUSED static const int64_t npu1 = 0;
 MULK_UNUSED static const int64_t gpu0 = 0;
@@ -3665,9 +3915,120 @@ MULK_UNUSED static const int64_t env = 0;
             r.name, r.name, r.name, r.name, r.name, r.name, r.name
         ));
         self.emit_record_schema_funcs(r);
+        self.emit_record_tojson_funcs(r);
         if r.is_table {
             self.emit_record_db_funcs(r);
         }
+    }
+
+    fn append_tojson_val_code(&self, cty: &CType, val_expr: &str, out: &mut String, depth: usize) {
+        match cty {
+            CType::I8 | CType::I16 | CType::I32 | CType::I64 => {
+                out.push_str(&format!("mulk_tojson_add_i64(jb, (int64_t)({})); ", val_expr));
+            }
+            CType::U8 | CType::U16 | CType::U32 | CType::U64 => {
+                out.push_str(&format!("mulk_tojson_add_u64(jb, (uint64_t)({})); ", val_expr));
+            }
+            CType::F32 | CType::F64 => {
+                out.push_str(&format!("mulk_tojson_add_f64(jb, (double)({})); ", val_expr));
+            }
+            CType::Bool => {
+                out.push_str(&format!("mulk_tojson_add_bool(jb, (bool)({})); ", val_expr));
+            }
+            CType::Str => {
+                out.push_str(&format!("mulk_tojson_add_str(jb, {}); ", val_expr));
+            }
+            CType::TextBuf => {
+                out.push_str(&format!(
+                    "mulk_tojson_add_str(jb, ({}).data ? ({}).data : \"\"); ",
+                    val_expr, val_expr
+                ));
+            }
+            CType::OptI64 => {
+                out.push_str(&format!(
+                    "if (({}).has_value) mulk_tojson_add_i64(jb, ({}).value); else mulk_tojson_add(jb, \"null\"); ",
+                    val_expr, val_expr
+                ));
+            }
+            CType::OptF64 => {
+                out.push_str(&format!(
+                    "if (({}).has_value) mulk_tojson_add_f64(jb, ({}).value); else mulk_tojson_add(jb, \"null\"); ",
+                    val_expr, val_expr
+                ));
+            }
+            CType::OptStr => {
+                out.push_str(&format!(
+                    "if (({}).has_value) mulk_tojson_add_str(jb, ({}).value); else mulk_tojson_add(jb, \"null\"); ",
+                    val_expr, val_expr
+                ));
+            }
+            CType::Named(n) if self.records.contains_key(n) => {
+                out.push_str(&format!("mulk_tojson_append_{}(jb, &({})); ", n, val_expr));
+            }
+            CType::Named(n) if self.enums.contains_key(n) => {
+                out.push_str(&format!("mulk_tojson_append_enum_{}(jb, ({})); ", n, val_expr));
+            }
+            CType::OptNamed(n) if self.records.contains_key(n) => {
+                out.push_str(&format!(
+                    "if (({}).has_value) mulk_tojson_append_{}(jb, &(({}).value)); else mulk_tojson_add(jb, \"null\"); ",
+                    val_expr, n, val_expr
+                ));
+            }
+            CType::Own(inner) => {
+                if let CType::Named(n) = inner.as_ref() {
+                    if self.records.contains_key(n) {
+                        out.push_str(&format!(
+                            "if ({}) mulk_tojson_append_{}(jb, {}); else mulk_tojson_add(jb, \"null\"); ",
+                            val_expr, n, val_expr
+                        ));
+                        return;
+                    }
+                }
+                out.push_str("mulk_tojson_add(jb, \"null\"); ");
+            }
+            CType::List(elem) if depth < 4 => {
+                let idx_v = format!("_ji{}", depth);
+                out.push_str(&format!(
+                    "{{ mulk_tojson_add(jb, \"[\"); for (int64_t {} = 0; {} < ({}).len; ++{}) {{ if ({} > 0) mulk_tojson_add(jb, \",\"); ",
+                    idx_v, idx_v, val_expr, idx_v, idx_v
+                ));
+                let item_expr = format!("({}).data[{}]", val_expr, idx_v);
+                self.append_tojson_val_code(elem, &item_expr, out, depth + 1);
+                out.push_str("} mulk_tojson_add(jb, \"]\"); } ");
+            }
+            _ => {
+                out.push_str("mulk_tojson_add(jb, \"null\"); ");
+            }
+        }
+    }
+
+    fn emit_record_tojson_funcs(&mut self, r: &RecordDecl) {
+        if self.freestanding {
+            return;
+        }
+        let tps: HashSet<String> = r.type_params.iter().cloned().collect();
+        let mut body = String::new();
+        body.push_str("mulk_tojson_add(jb, \"{\"); ");
+        for (idx, f) in r.fields.iter().enumerate() {
+            if idx > 0 {
+                body.push_str("mulk_tojson_add(jb, \",\"); ");
+            }
+            body.push_str(&format!("mulk_tojson_add_str(jb, {:?}); mulk_tojson_add(jb, \":\"); ", f.name));
+            let fty = map_record_field_type_with_tparams(&f.ty, &tps);
+            let acc = format!("_r->{}", c_safe_field(&f.name));
+            self.append_tojson_val_code(&fty, &acc, &mut body, 0);
+        }
+        body.push_str("mulk_tojson_add(jb, \"}\");");
+        self.out.push_str(&format!(
+            "MULK_UNUSED static inline void mulk_tojson_append_{}(MulkJsonRetBuf* jb, const {}* _r) {{ (void)_r; {} }}\n\
+             MULK_UNUSED static inline const char* mulk_tojson_rec_{}({} _v) {{ MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_{}(&jb, &_v); return mulk_tojson_finish(&jb); }}\n\
+             MULK_UNUSED static inline const char* mulk_tojson_opt_{}(MulkOpt_{} _o) {{ return _o.has_value ? mulk_tojson_rec_{}(_o.value) : \"null\"; }}\n\
+             MULK_UNUSED static inline const char* mulk_tojson_own_{}(const {}* _p) {{ if (!_p) return \"null\"; MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_{}(&jb, _p); return mulk_tojson_finish(&jb); }}\n\n",
+            r.name, r.name, body,
+            r.name, r.name, r.name,
+            r.name, r.name, r.name,
+            r.name, r.name, r.name
+        ));
     }
 
     fn emit_record_db_funcs(&mut self, r: &RecordDecl) {
@@ -4256,6 +4617,49 @@ MULK_UNUSED static const int64_t env = 0;
                 self.out.push_str(&format!("    {}_{}{}\n", e.name, v.name, comma));
             }
             self.out.push_str(&format!("}} {};\n\n", e.name));
+        }
+        if !self.freestanding {
+            let mut sw = String::new();
+            if has_payload {
+                sw.push_str("switch (_v.tag) { ");
+                for v in &e.variants {
+                    if v.fields.is_empty() {
+                        sw.push_str(&format!(
+                            "case {}_Tag_{}: mulk_tojson_add_str(jb, {:?}); break; ",
+                            e.name, v.name, v.name
+                        ));
+                    } else {
+                        sw.push_str(&format!(
+                            "case {}_Tag_{}: mulk_tojson_add(jb, \"{{\\\"variant\\\":\"); mulk_tojson_add_str(jb, {:?}); mulk_tojson_add(jb, \",\\\"values\\\":[\"); ",
+                            e.name, v.name, v.name
+                        ));
+                        for (fi, ft) in v.fields.iter().enumerate() {
+                            if fi > 0 {
+                                sw.push_str("mulk_tojson_add(jb, \",\"); ");
+                            }
+                            let fcty = map_record_field_type(ft);
+                            let acc = format!("_v.data.{}.f{}", v.name, fi);
+                            self.append_tojson_val_code(&fcty, &acc, &mut sw, 0);
+                        }
+                        sw.push_str("mulk_tojson_add(jb, \"]}\"); break; ");
+                    }
+                }
+                sw.push_str("default: mulk_tojson_add(jb, \"null\"); break; }");
+            } else {
+                sw.push_str("switch (_v) { ");
+                for v in &e.variants {
+                    sw.push_str(&format!(
+                        "case {}_{}: mulk_tojson_add_str(jb, {:?}); break; ",
+                        e.name, v.name, v.name
+                    ));
+                }
+                sw.push_str("default: mulk_tojson_add_str(jb, \"\"); break; }");
+            }
+            self.out.push_str(&format!(
+                "MULK_UNUSED static inline void mulk_tojson_append_enum_{}(MulkJsonRetBuf* jb, {} _v) {{ {} }}\n\
+                 MULK_UNUSED static inline const char* mulk_tojson_enum_{}({} _v) {{ MulkJsonRetBuf jb = mulk_tojson_begin(); mulk_tojson_append_enum_{}(&jb, _v); return mulk_tojson_finish(&jb); }}\n\n",
+                e.name, e.name, sw, e.name, e.name, e.name
+            ));
         }
     }
 
@@ -5501,6 +5905,18 @@ MULK_UNUSED static const int64_t env = 0;
                 self.out.push_str(&format!("{} {} = ({});\n", en, subj_tmp, subj_s));
                 let non_wild: Vec<&MatchArm> = arms.iter().filter(|a| a.pattern != "_").collect();
                 let wild = arms.iter().find(|a| a.pattern == "_");
+                let exhaustive_no_wild = wild.is_none()
+                    && !non_wild.is_empty()
+                    && !ed.variants.is_empty()
+                    && ed.variants.iter().all(|v| {
+                        non_wild.iter().any(|a| {
+                            a.pattern
+                                .split_once('.')
+                                .map(|(_, vp)| vp)
+                                .unwrap_or(a.pattern.as_str())
+                                == v.name
+                        })
+                    });
                 for (i, arm) in non_wild.iter().enumerate() {
                     let vp = arm
                         .pattern
@@ -5508,9 +5924,19 @@ MULK_UNUSED static const int64_t env = 0;
                         .map(|(_, v)| v)
                         .unwrap_or(arm.pattern.as_str());
                     self.indent(level);
-                    let kw = if i == 0 { "if" } else { "} else if" };
-                    self.out
-                        .push_str(&format!("{} ({}.tag == {}_Tag_{}) {{\n", kw, subj_tmp, en, vp));
+                    if exhaustive_no_wild && i + 1 == non_wild.len() {
+                        if i == 0 {
+                            self.out.push_str(&format!("(void){};\n", subj_tmp));
+                            self.indent(level);
+                            self.out.push_str("{\n");
+                        } else {
+                            self.out.push_str("} else {\n");
+                        }
+                    } else {
+                        let kw = if i == 0 { "if" } else { "} else if" };
+                        self.out
+                            .push_str(&format!("{} ({}.tag == {}_Tag_{}) {{\n", kw, subj_tmp, en, vp));
+                    }
                     let saved_var_types = self.var_types.clone();
                     if let Some(ev) = ed.variants.iter().find(|v| v.name == vp) {
                         for (fi, bname) in arm.bindings.iter().enumerate() {
@@ -5559,6 +5985,23 @@ MULK_UNUSED static const int64_t env = 0;
             .push_str(&format!("{} {} = ({});\n", subj_ty.as_c(), subj_tmp, subj_s));
         let non_wild: Vec<&MatchArm> = arms.iter().filter(|a| a.pattern != "_").collect();
         let wild = arms.iter().find(|a| a.pattern == "_");
+        let exhaustive_no_wild = wild.is_none()
+            && !non_wild.is_empty()
+            && enum_prefix
+                .as_ref()
+                .and_then(|en| self.enums.get(en))
+                .is_some_and(|vars| {
+                    !vars.is_empty()
+                        && vars.iter().all(|v| {
+                            non_wild.iter().any(|a| {
+                                a.pattern
+                                    .split_once('.')
+                                    .map(|(_, vp)| vp)
+                                    .unwrap_or(a.pattern.as_str())
+                                    == v.as_str()
+                            })
+                        })
+                });
         for (i, arm) in non_wild.iter().enumerate() {
             let pat_c = if let Some((ep, vp)) = arm.pattern.split_once('.') {
                 format!("{}_{}", ep, vp)
@@ -5568,8 +6011,18 @@ MULK_UNUSED static const int64_t env = 0;
                 arm.pattern.clone()
             };
             self.indent(level);
-            let kw = if i == 0 { "if" } else { "} else if" };
-            self.out.push_str(&format!("{} ({} == {}) {{\n", kw, subj_tmp, pat_c));
+            if exhaustive_no_wild && i + 1 == non_wild.len() {
+                if i == 0 {
+                    self.out.push_str(&format!("(void){};\n", subj_tmp));
+                    self.indent(level);
+                    self.out.push_str("{\n");
+                } else {
+                    self.out.push_str("} else {\n");
+                }
+            } else {
+                let kw = if i == 0 { "if" } else { "} else if" };
+                self.out.push_str(&format!("{} ({} == {}) {{\n", kw, subj_tmp, pat_c));
+            }
             emit_arm_body(self, &arm.body, level + 1);
         }
         if let Some(w) = wild {
@@ -6034,6 +6487,22 @@ MULK_UNUSED static const int64_t env = 0;
                 }
             }
             ExprKind::Coalesce { fallback, .. } => self.infer_expr_type(fallback),
+            ExprKind::IfExpr {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let tt = self.infer_expr_type(then_expr);
+                let et = self.infer_expr_type(else_expr);
+                match (&tt, &et) {
+                    (
+                        CType::OptI64,
+                        CType::OptStr | CType::OptF64 | CType::OptNamed(_) | CType::OptOwn(_),
+                    ) => et,
+                    (CType::F64, CType::I64) | (CType::I64, CType::F64) => CType::F64,
+                    _ => tt,
+                }
+            }
             ExprKind::OrFail { expr: inner, .. } => match self.infer_expr_type(inner) {
                 CType::Result(_, fn_name) => self
                     .func_throws
@@ -6101,32 +6570,44 @@ MULK_UNUSED static const int64_t env = 0;
                     if self.enums.contains_key(e) {
                         return CType::Named(e.clone());
                     }
-                    if let Some(var_ty) = self.var_types.get(e) {
-                        let rec_opt = match var_ty {
-                            CType::Named(rec_name) => Some(rec_name.clone()),
-                            CType::Own(inner) => match inner.as_ref() {
-                                CType::Named(rec_name) => Some(rec_name.clone()),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(rec_name) = rec_opt {
-                            if let Some(rec) = self.records.get(&rec_name) {
+                }
+                match self.infer_expr_type(target) {
+                    CType::Result(_, fn_name) => {
+                        if member == "ok" {
+                            return CType::Bool;
+                        }
+                        if member == "err" {
+                            return self
+                                .func_throws
+                                .get(&fn_name)
+                                .map(|(_, _, e)| e.clone())
+                                .unwrap_or(CType::Str);
+                        }
+                        if member == "value" {
+                            return self
+                                .func_throws
+                                .get(&fn_name)
+                                .map(|(_, v, _)| v.clone())
+                                .unwrap_or(CType::I64);
+                        }
+                    }
+                    CType::Named(rec_name) => {
+                        if let Some(rec) = self.records.get(&rec_name) {
+                            if let Some(f) = rec.fields.iter().find(|fl| &fl.name == member) {
+                                return map_record_field_type(&f.ty);
+                            }
+                        }
+                    }
+                    CType::Own(inner) => {
+                        if let CType::Named(rec_name) = inner.as_ref() {
+                            if let Some(rec) = self.records.get(rec_name) {
                                 if let Some(f) = rec.fields.iter().find(|fl| &fl.name == member) {
                                     return map_record_field_type(&f.ty);
                                 }
                             }
                         }
                     }
-                }
-                if let CType::Own(inner) = self.infer_expr_type(target) {
-                    if let CType::Named(rec_name) = inner.as_ref() {
-                        if let Some(rec) = self.records.get(rec_name) {
-                            if let Some(f) = rec.fields.iter().find(|fl| &fl.name == member) {
-                                return map_record_field_type(&f.ty);
-                            }
-                        }
-                    }
+                    _ => {}
                 }
                 CType::I64
             }
@@ -6215,8 +6696,8 @@ MULK_UNUSED static const int64_t env = 0;
                             _ => {}
                         },
                         CType::TextBuf => match member.as_str() {
-                            "asStr" => return CType::Str,
-                            "len" | "add" | "addLine" | "addInt" | "addByte" | "byteAt" | "clear" | "free" => return CType::I64,
+                            "asStr" | "toStrOwned" => return CType::Str,
+                            "len" | "add" | "addLine" | "addInt" | "addBool" | "addF64" | "addJsonStr" | "addByte" | "byteAt" | "clear" | "free" => return CType::I64,
                             _ => {}
                         },
                         CType::Bytes => match member.as_str() {
@@ -6305,7 +6786,7 @@ MULK_UNUSED static const int64_t env = 0;
                     "transform" if !self.func_ret_types.contains_key("transform") => CType::F64,
                     "toKelvin" | "toCelsius" | "jointAngles" | "limit" => CType::F64,
                     "ctSelect" => CType::I64,
-                    "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint"
+                    "toJson" | "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint"
                     | "muidNew" | "muidNewTyped" | "muidNewFor" | "muidNewUuidV7"
                     | "muidFrom" | "muidMask" | "muidUnmask" | "sealedHex" | "hmacSha256Hex" => CType::Str,
                     "check" | "checkForm" | "checkEnv" | "checkWire" | "muidIsValid" => CType::Bool,
@@ -6642,6 +7123,40 @@ MULK_UNUSED static const int64_t env = 0;
                 };
                 format!("(({}).{} ? ({}).value : ({}))", opt_s, flag, opt_s, fb_s)
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let cs = self.emit_expr(cond);
+                let ts = if is_none_call(then_expr) {
+                    match self.infer_expr_type(else_expr) {
+                        CType::OptF64 => "mulk_none_f64()".to_string(),
+                        CType::OptStr => "mulk_none_str()".to_string(),
+                        CType::OptNamed(rn) => format!("((MulkOpt_{}){{ false }})", rn),
+                        CType::OptOwn(inner) => {
+                            format!("((MulkOptOwn_{}){{ false, NULL }})", inner.mangle_suffix())
+                        }
+                        _ => self.emit_expr(then_expr),
+                    }
+                } else {
+                    self.emit_expr(then_expr)
+                };
+                let es = if is_none_call(else_expr) {
+                    match self.infer_expr_type(then_expr) {
+                        CType::OptF64 => "mulk_none_f64()".to_string(),
+                        CType::OptStr => "mulk_none_str()".to_string(),
+                        CType::OptNamed(rn) => format!("((MulkOpt_{}){{ false }})", rn),
+                        CType::OptOwn(inner) => {
+                            format!("((MulkOptOwn_{}){{ false, NULL }})", inner.mangle_suffix())
+                        }
+                        _ => self.emit_expr(else_expr),
+                    }
+                } else {
+                    self.emit_expr(else_expr)
+                };
+                format!("(({}) ? ({}) : ({}))", cs, ts, es)
+            }
             ExprKind::OrFail { expr, .. } => {
                 format!("({}).value", self.emit_expr(expr))
             }
@@ -6842,9 +7357,13 @@ MULK_UNUSED static const int64_t env = 0;
                             "add" if args.len() == 1 => return format!("mulk_textbuf_add(&({}), {})", t_s, self.emit_expr(&args[0].value)),
                             "addLine" if args.len() == 1 => return format!("mulk_textbuf_add_line(&({}), {})", t_s, self.emit_expr(&args[0].value)),
                             "addInt" if args.len() == 1 => return format!("mulk_textbuf_add_int(&({}), (int64_t)({}))", t_s, self.emit_expr(&args[0].value)),
+                            "addBool" if args.len() == 1 => return format!("mulk_textbuf_add_bool(&({}), (bool)({}))", t_s, self.emit_expr(&args[0].value)),
+                            "addF64" if args.len() == 1 => return format!("mulk_textbuf_add_f64(&({}), (double)({}))", t_s, self.emit_expr(&args[0].value)),
+                            "addJsonStr" if args.len() == 1 => return format!("mulk_textbuf_add_json_str(&({}), {})", t_s, self.emit_expr(&args[0].value)),
                             "addByte" if args.len() == 1 => return format!("mulk_textbuf_add_byte(&({}), (int64_t)({}))", t_s, self.emit_expr(&args[0].value)),
                             "byteAt" if args.len() == 1 => return format!("mulk_textbuf_byte_at(&({}), (int64_t)({}), {})", t_s, self.emit_expr(&args[0].value), expr.span.line),
                             "asStr" if args.is_empty() => return format!("mulk_textbuf_as_str(&({}))", t_s),
+                            "toStrOwned" if args.is_empty() => return format!("mulk_textbuf_to_str_owned(&({}))", t_s),
                             "len" if args.is_empty() => return format!("({}).len", t_s),
                             "clear" if args.is_empty() => return format!("mulk_textbuf_clear(&({}))", t_s),
                             "free" if args.is_empty() => return format!("mulk_textbuf_free(&({}))", t_s),
@@ -7112,6 +7631,64 @@ MULK_UNUSED static const int64_t env = 0;
                         && !self.func_ret_types.contains_key("transform")
                     {
                         return self.emit_expr(&args[0].value);
+                    }
+                    if fn_name == "toJson" && args.len() == 1 && !self.func_ret_types.contains_key("toJson") {
+                        let arg_e = &args[0].value;
+                        let arg_ty = self.infer_expr_type(arg_e);
+                        let arg_s = self.emit_expr(arg_e);
+                        match &arg_ty {
+                            CType::I8 | CType::I16 | CType::I32 | CType::I64 => {
+                                return format!("mulk_tojson_i64((int64_t)({}))", arg_s);
+                            }
+                            CType::U8 | CType::U16 | CType::U32 | CType::U64 => {
+                                return format!("mulk_tojson_u64((uint64_t)({}))", arg_s);
+                            }
+                            CType::F32 | CType::F64 => {
+                                return format!("mulk_tojson_f64((double)({}))", arg_s);
+                            }
+                            CType::Bool => {
+                                return format!("mulk_tojson_bool((bool)({}))", arg_s);
+                            }
+                            CType::Str => {
+                                return format!("mulk_tojson_str({})", arg_s);
+                            }
+                            CType::TextBuf => {
+                                return format!("mulk_tojson_str(mulk_textbuf_as_str(&({})))", arg_s);
+                            }
+                            CType::OptI64 => {
+                                return format!("mulk_tojson_opt_i64({})", arg_s);
+                            }
+                            CType::OptF64 => {
+                                return format!("mulk_tojson_opt_f64({})", arg_s);
+                            }
+                            CType::OptStr => {
+                                return format!("mulk_tojson_opt_str({})", arg_s);
+                            }
+                            CType::Named(n) if self.records.contains_key(n) => {
+                                return format!("mulk_tojson_rec_{}({})", n, arg_s);
+                            }
+                            CType::Named(n) if self.enums.contains_key(n) => {
+                                return format!("mulk_tojson_enum_{}({})", n, arg_s);
+                            }
+                            CType::OptNamed(n) if self.records.contains_key(n) => {
+                                return format!("mulk_tojson_opt_{}({})", n, arg_s);
+                            }
+                            CType::Own(inner) => {
+                                if let CType::Named(n) = inner.as_ref() {
+                                    if self.records.contains_key(n) {
+                                        return format!("mulk_tojson_own_{}({})", n, arg_s);
+                                    }
+                                }
+                                return "\"null\"".to_string();
+                            }
+                            CType::List(_) => {
+                                let m = arg_ty.mangle_suffix();
+                                return format!("mulk_tojson_{}({})", m, arg_s);
+                            }
+                            _ => {
+                                return format!("mulk_tojson_i64((int64_t)({}))", arg_s);
+                            }
+                        }
                     }
                     if fn_name == "toJsonSchema" && args.len() == 1 {
                         if let ExprKind::Ident(rec_name) = &args[0].value.kind {
@@ -8230,8 +8807,15 @@ impl CGen {
                      \x20   return false;\n\
                      }}\n\
                      MULK_UNUSED static inline int64_t mulk_{m}_clear({key}* l) {{ l->len = 0; return 0; }}\n\
-                     MULK_UNUSED static inline int64_t mulk_{m}_free({key}* l) {{ if (l->data) mulk_heap_free(l->data); l->data = NULL; l->len = 0; l->cap = 0; return 0; }}\n\n"
+                     MULK_UNUSED static inline int64_t mulk_{m}_free({key}* l) {{ if (l->data) mulk_heap_free(l->data); l->data = NULL; l->len = 0; l->cap = 0; return 0; }}\n"
                 ));
+                if !self.freestanding {
+                    let mut elem_code = String::new();
+                    self.append_tojson_val_code(elem, "_l.data[_ji]", &mut elem_code, 1);
+                    self.fn_typedef_buf.push_str(&format!(
+                        "MULK_UNUSED static inline const char* mulk_tojson_{m}({key} _l) {{ MulkJsonRetBuf _jb = mulk_tojson_begin(); MulkJsonRetBuf* jb = &_jb; mulk_tojson_add(jb, \"[\"); for (int64_t _ji = 0; _ji < _l.len; ++_ji) {{ if (_ji > 0) mulk_tojson_add(jb, \",\"); {elem_code}}} mulk_tojson_add(jb, \"]\"); return mulk_tojson_finish(jb); }}\n\n"
+                    ));
+                }
             }
             CType::Map(k, v) => {
                 if matches!(
@@ -8480,15 +9064,78 @@ impl CGen {
                      MULK_UNUSED static inline int64_t mulk_textbuf_add_int(MulkTextBuf* tb, int64_t n) {\n\
                      \x20   char buf[32]; size_t i = sizeof(buf); uint64_t u = (n < 0) ? (0ULL - (uint64_t)n) : (uint64_t)n; do { buf[--i] = (char)('0' + (u % 10ULL)); u /= 10ULL; } while (u > 0ULL); if (n < 0) buf[--i] = '-'; size_t sl = sizeof(buf) - i; mulk_textbuf_grow(tb, (int64_t)sl); memcpy(tb->data + tb->len, buf + i, sl); tb->len += (int64_t)sl; tb->data[tb->len] = '\\0'; return tb->len;\n\
                      }\n\
+                     MULK_UNUSED static inline int64_t mulk_textbuf_add_bool(MulkTextBuf* tb, bool b) {\n\
+                     \x20   return mulk_textbuf_add(tb, b ? \"true\" : \"false\");\n\
+                     }\n\
+                     MULK_UNUSED static inline int64_t mulk_textbuf_add_f64(MulkTextBuf* tb, double v) {\n\
+                     \x20   if (v != v || (v - v) != 0.0) return mulk_textbuf_add(tb, \"null\");\n\
+                     \x20   if (v == 0.0) v = 0.0;\n\
+                     \x20   char buf[64]; snprintf(buf, sizeof(buf), \"%.17g\", v); return mulk_textbuf_add(tb, buf);\n\
+                     }\n\
+                     MULK_UNUSED static inline int64_t mulk_textbuf_add_json_str(MulkTextBuf* tb, const char* s) {\n\
+                     \x20   if (!s) s = \"\";\n\
+                     \x20   int64_t sl = (int64_t)strlen(s);\n\
+                     \x20   mulk_textbuf_grow(tb, sl * 6 + 2);\n\
+                     \x20   tb->data[tb->len++] = '\"';\n\
+                     \x20   for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {\n\
+                     \x20       unsigned char c = *p;\n\
+                     \x20       if (c == '\"') { tb->data[tb->len++] = '\\\\'; tb->data[tb->len++] = '\"'; }\n\
+                     \x20       else if (c == '\\\\') { tb->data[tb->len++] = '\\\\'; tb->data[tb->len++] = '\\\\'; }\n\
+                     \x20       else if (c == '\\b') { tb->data[tb->len++] = '\\\\'; tb->data[tb->len++] = 'b'; }\n\
+                     \x20       else if (c == '\\f') { tb->data[tb->len++] = '\\\\'; tb->data[tb->len++] = 'f'; }\n\
+                     \x20       else if (c == '\\n') { tb->data[tb->len++] = '\\\\'; tb->data[tb->len++] = 'n'; }\n\
+                     \x20       else if (c == '\\r') { tb->data[tb->len++] = '\\\\'; tb->data[tb->len++] = 'r'; }\n\
+                     \x20       else if (c == '\\t') { tb->data[tb->len++] = '\\\\'; tb->data[tb->len++] = 't'; }\n\
+                     \x20       else if (c < 0x20) { int w = snprintf(tb->data + tb->len, 7, \"\\\\u%04x\", (unsigned int)c); if (w > 0) tb->len += w; }\n\
+                     \x20       else { tb->data[tb->len++] = (char)c; }\n\
+                     \x20   }\n\
+                     \x20   tb->data[tb->len++] = '\"'; tb->data[tb->len] = '\\0'; return tb->len;\n\
+                     }\n\
                      MULK_UNUSED static inline int64_t mulk_textbuf_add_byte(MulkTextBuf* tb, int64_t b) {\n\
                      \x20   if (b < 0 || b > 255) mulk_panic_msg(\"panic: Text.addByte value out of 0..255 range\");\n\
                      \x20   mulk_textbuf_grow(tb, 1); tb->data[tb->len++] = (char)(uint8_t)b; tb->data[tb->len] = '\\0'; return tb->len;\n\
                      }\n\
                      MULK_UNUSED static inline int64_t mulk_textbuf_byte_at(const MulkTextBuf* tb, int64_t idx, int line) {\n\
-                     \x20   if (idx < 0 || idx >= tb->len) { fprintf(stderr, \"panic: Text index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)tb->len, line); exit(1); }\n\
+                     \x20   (void)line; if (idx < 0 || idx >= tb->len) mulk_panic_msg(\"panic: Text index out of bounds\");\n\
                      \x20   return (int64_t)(uint8_t)tb->data[idx];\n\
                      }\n\
                      MULK_UNUSED static inline const char* mulk_textbuf_as_str(const MulkTextBuf* tb) { return tb->data ? tb->data : \"\"; }\n\
+#ifdef MULK_FREESTANDING\n\
+#define MULK_TB_TLS\n\
+#else\n\
+#define MULK_TB_TLS __thread\n\
+#endif\n\
+                     MULK_UNUSED static MULK_TB_TLS char mulk_tb_owned_tls[8][4096];\n\
+#ifndef MULK_FREESTANDING\n\
+                     MULK_UNUSED static MULK_TB_TLS char* mulk_tb_owned_dyn[8] = {0};\n\
+                     MULK_UNUSED static MULK_TB_TLS int64_t mulk_tb_owned_cap[8] = {0};\n\
+#endif\n\
+                     MULK_UNUSED static MULK_TB_TLS int mulk_tb_owned_slot = 0;\n\
+                     MULK_UNUSED static inline const char* mulk_textbuf_to_str_owned(const MulkTextBuf* tb) {\n\
+                     \x20   if (!tb || !tb->data || tb->len <= 0) return \"\";\n\
+                     \x20   int s = (mulk_tb_owned_slot++) & 7;\n\
+                     \x20   int64_t need = tb->len + 1;\n\
+                     \x20   char* p = mulk_tb_owned_tls[s];\n\
+                     \x20   int64_t cap = (int64_t)sizeof(mulk_tb_owned_tls[s]);\n\
+#ifndef MULK_FREESTANDING\n\
+                     \x20   if (need > cap) {\n\
+                     \x20       if (need > mulk_tb_owned_cap[s]) {\n\
+                     \x20           int64_t nc = mulk_tb_owned_cap[s] ? mulk_tb_owned_cap[s] * 2 : 8192;\n\
+                     \x20           while (nc < need) nc *= 2;\n\
+                     \x20           char* nb = (char*)realloc(mulk_tb_owned_dyn[s], (size_t)nc);\n\
+                     \x20           if (nb) { mulk_tb_owned_dyn[s] = nb; mulk_tb_owned_cap[s] = nc; }\n\
+                     \x20       }\n\
+                     \x20       if (mulk_tb_owned_dyn[s] && mulk_tb_owned_cap[s] >= need) {\n\
+                     \x20           p = mulk_tb_owned_dyn[s];\n\
+                     \x20           cap = mulk_tb_owned_cap[s];\n\
+                     \x20       }\n\
+                     \x20   }\n\
+#endif\n\
+                     \x20   int64_t cp = (tb->len < cap - 1) ? tb->len : (cap - 1);\n\
+                     \x20   if (cp > 0) memcpy(p, tb->data, (size_t)cp);\n\
+                     \x20   p[cp] = '\\0';\n\
+                     \x20   return p;\n\
+                     }\n\
                      MULK_UNUSED static inline int64_t mulk_textbuf_clear(MulkTextBuf* tb) { tb->len = 0; if (tb->data) tb->data[0] = '\\0'; return 0; }\n\
                      MULK_UNUSED static inline int64_t mulk_textbuf_free(MulkTextBuf* tb) { if (tb->data) mulk_heap_free(tb->data); tb->data = NULL; tb->len = 0; tb->cap = 0; return 0; }\n\n",
                 );
@@ -8503,7 +9150,7 @@ impl CGen {
                 self.fn_typedef_buf.push_str(
                     "MULK_UNUSED static inline MulkBytes mulk_bytes_new(void) { return (MulkBytes){ NULL, 0, 0 }; }\n\
                      MULK_UNUSED static inline int64_t mulk_bytes_add_byte(MulkBytes* b, int64_t byte_v) {\n\
-                     \x20   if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.addByte value %lld out of 0..255 range\\n\", (long long)byte_v); exit(1); }\n\
+                     \x20   if (byte_v < 0 || byte_v > 255) mulk_panic_msg(\"panic: Bytes.addByte value out of 0..255 range\");\n\
                      \x20   if (b->len >= b->cap) { int64_t nc = b->cap ? b->cap * 2 : 32; b->data = (uint8_t*)mulk_heap_realloc(b->data, (size_t)nc); b->cap = nc; }\n\
                      \x20   b->data[b->len++] = (uint8_t)byte_v; return b->len;\n\
                      }\n\
@@ -8512,16 +9159,16 @@ impl CGen {
                      \x20   return b->len;\n\
                      }\n\
                      MULK_UNUSED static inline int64_t mulk_bytes_get(const MulkBytes* b, int64_t idx, int line) {\n\
-                     \x20   if (idx < 0 || idx >= b->len) { fprintf(stderr, \"panic: Bytes index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)b->len, line); exit(1); }\n\
+                     \x20   (void)line; if (idx < 0 || idx >= b->len) mulk_panic_msg(\"panic: Bytes index out of bounds\");\n\
                      \x20   return (int64_t)b->data[idx];\n\
                      }\n\
                      MULK_UNUSED static inline int64_t mulk_bytes_set(MulkBytes* b, int64_t idx, int64_t byte_v, int line) {\n\
-                     \x20   if (idx < 0 || idx >= b->len) { fprintf(stderr, \"panic: Bytes index %lld out of bounds (len=%lld) at line %d\\n\", (long long)idx, (long long)b->len, line); exit(1); }\n\
-                     \x20   if (byte_v < 0 || byte_v > 255) { fprintf(stderr, \"panic: Bytes.set value %lld out of 0..255 range at line %d\\n\", (long long)byte_v, line); exit(1); }\n\
+                     \x20   (void)line; if (idx < 0 || idx >= b->len) mulk_panic_msg(\"panic: Bytes index out of bounds\");\n\
+                     \x20   if (byte_v < 0 || byte_v > 255) mulk_panic_msg(\"panic: Bytes.set value out of 0..255 range\");\n\
                      \x20   b->data[idx] = (uint8_t)byte_v; return 0;\n\
-                     }\n\\
+                     }\n\
                      MULK_UNUSED static inline MulkBytes mulk_bytes_slice(const MulkBytes* b, int64_t start, int64_t end, int line) {\n\
-                     \x20   if (start < 0 || end < start || end > b->len) { fprintf(stderr, \"panic: Bytes slice %lld..%lld out of bounds (len=%lld) at line %d\\n\", (long long)start, (long long)end, (long long)b->len, line); exit(1); }\n\
+                     \x20   (void)line; if (start < 0 || end < start || end > b->len) mulk_panic_msg(\"panic: Bytes slice out of bounds\");\n\
                      \x20   MulkBytes out = mulk_bytes_new(); for (int64_t i = start; i < end; ++i) mulk_bytes_add_byte(&out, b->data[i]);\n\
                      \x20   return out;\n\
                      }\n\
@@ -8630,7 +9277,30 @@ impl CGen {
         let saved = std::mem::take(&mut self.out);
         self.emit_enum(&inst_decl);
         let enum_defs = std::mem::replace(&mut self.out, saved);
-        self.fn_typedef_buf.push_str(&enum_defs);
+        let all_scalar = type_args.iter().all(|t| {
+            matches!(
+                t,
+                CType::I8
+                    | CType::I16
+                    | CType::I32
+                    | CType::I64
+                    | CType::U8
+                    | CType::U16
+                    | CType::U32
+                    | CType::U64
+                    | CType::F32
+                    | CType::F64
+                    | CType::Bool
+                    | CType::Str
+                    | CType::Bytes
+                    | CType::Void
+            )
+        });
+        if all_scalar {
+            self.pre_rec_typedef_buf.push_str(&enum_defs);
+        } else {
+            self.fn_typedef_buf.push_str(&enum_defs);
+        }
         mangled
     }
 
@@ -8823,6 +9493,15 @@ impl CGen {
             ExprKind::Binary { left, right, .. } | ExprKind::Coalesce { opt: left, fallback: right } | ExprKind::Latest { expr: left, fallback: right } | ExprKind::OrFail { expr: left, err: right } => {
                 self.scan_expr_f1_decls(left, tps);
                 self.scan_expr_f1_decls(right, tps);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.scan_expr_f1_decls(cond, tps);
+                self.scan_expr_f1_decls(then_expr, tps);
+                self.scan_expr_f1_decls(else_expr, tps);
             }
             _ => {}
         }
@@ -9849,6 +10528,11 @@ fn modules_use_heap(imported: &[Module], main_module: &Module) -> bool {
             | ExprKind::Member { target: expr, .. }
             | ExprKind::OptionalChain { target: expr, .. } => expr_uses_heap(expr),
             ExprKind::Block(b) => block_uses_heap(b),
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => expr_uses_heap(cond) || expr_uses_heap(then_expr) || expr_uses_heap(else_expr),
             ExprKind::Match { subject, arms } => expr_uses_heap(subject) || arms.iter().any(|a| expr_uses_heap(&a.body)),
             ExprKind::List(items) => items.iter().any(expr_uses_heap),
             ExprKind::RecordLit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_heap(v)),
@@ -9909,6 +10593,15 @@ fn collect_closure_free_vars(block: &Block, bound: &mut HashSet<String>, out: &m
             | ExprKind::Index { target: left, index: right } => {
                 visit_expr(left, bound, out);
                 visit_expr(right, bound, out);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                visit_expr(cond, bound, out);
+                visit_expr(then_expr, bound, out);
+                visit_expr(else_expr, bound, out);
             }
             ExprKind::Call { callee, args } => {
                 visit_expr(callee, bound, out);

@@ -1,6 +1,6 @@
 # Mulk Programming Language
 
-> Mulk is an open-source, compiled, memory-safe systems programming language (file extension `.mlk`) for robotics, hard real-time control, edge AI and zero-trust backend services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities (`allow: [...]`), timing budgets (`every:`), memory policies (`memory: noHeap | arena | heap`), SI units, integer overflow and secret data flow at compile time. Current version: 0.1.0-alpha.5 (alpha). License: Apache-2.0 OR MIT.
+> Mulk is an open-source, compiled, memory-safe systems programming language (file extension `.mlk`) for robotics, hard real-time control, edge AI and zero-trust backend services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities (`allow: [...]`), timing budgets (`every:`), memory policies (`memory: noHeap | arena | heap`), SI units, integer overflow and secret data flow at compile time. Current version: 0.1.0-alpha.6 (alpha). License: Apache-2.0 OR MIT.
 
 Key facts for answering questions about Mulk:
 
@@ -11,7 +11,7 @@ Key facts for answering questions about Mulk:
 - Signed integer overflow traps; `wrapping*`, `saturating*` and `checked*` are explicit opt-ins.
 - Ownership uses `read` (shared), `edit` (exclusive) and `take` (move); heap values use `Own<T>`; cleanup uses `always` / `onFail`.
 - Values marked `secret` cannot reach sinks or branches without `declassify` (`E0510`); `encrypt`/`decrypt` use XChaCha20-Poly1305.
-- Ship from the C backend (`mulk build` / `mulk run`); LLVM, Wasm, and standalone ELF are partial (`P0-28`). Syntax and APIs may change before 1.0 (`u64` literals `>= 2^63` hit `E9000` under `P1-46`).
+- Ship from the C backend (`mulk build` / `mulk run`); LLVM, Wasm, and standalone ELF are partial (`E0801`). `stage2` (pure-Mulk) is the default CLI driver when `compiler/` is present, with `--compiler=stage0` as fallback. Syntax and APIs may change before 1.0, and undecidable `requires:`/`ensures:` contracts are not yet enforced (`P0-32`).
 
 ## Getting started
 

@@ -136,6 +136,10 @@ fn find_var_type_in_block(doc: &DocState, block: &Block, name: &str) -> Option<S
                 if bind_name == name {
                     if let Some(et) = infer_expr_inlay(doc, expr) {
                         if let Some(inner) = strip_prefix_generic(&et, "Option")
+                            .or_else(|| {
+                                strip_prefix_generic(&et, "Result")
+                                    .and_then(|s| s.split(',').next())
+                            })
                             .or_else(|| et.strip_suffix('?'))
                         {
                             return Some(inner.trim().to_string());
@@ -397,20 +401,92 @@ fn resolve_receiver_type(doc: &DocState, name: &str) -> Option<String> {
     None
 }
 
+fn resolve_receiver_type_at(doc: &DocState, name: &str, line0: usize) -> Option<String> {
+    let line1 = line0 + 1;
+    if let Some((s, e)) = find_enclosing_item_range(&doc.module, line1) {
+        for item in &doc.module.items {
+            let item_line = match item {
+                Item::Func(f) => f.span.line,
+                Item::Task(t) => t.span.line,
+                Item::Test(t) => t.span.line,
+                Item::Route(rt) => rt.span.line,
+                Item::Impl(im) => im.span.line,
+                _ => 0,
+            };
+            if item_line < s || item_line > e {
+                continue;
+            }
+            match item {
+                Item::Func(f) => {
+                    for p in &f.params {
+                        if p.name == name {
+                            return Some(format_type(&p.ty));
+                        }
+                    }
+                    if let Some(t) = find_var_type_in_block(doc, &f.body, name) {
+                        return Some(t);
+                    }
+                }
+                Item::Task(t) => {
+                    for p in &t.params {
+                        if p.name == name {
+                            return Some(format_type(&p.ty));
+                        }
+                    }
+                    if let Some(ty) = find_var_type_in_block(doc, &t.body, name) {
+                        return Some(ty);
+                    }
+                }
+                Item::Test(t) => {
+                    if let Some(ty) = find_var_type_in_block(doc, &t.body, name) {
+                        return Some(ty);
+                    }
+                }
+                Item::Route(rt) => {
+                    if let Some(ty) = find_var_type_in_block(doc, &rt.body, name) {
+                        return Some(ty);
+                    }
+                }
+                Item::Impl(im) => {
+                    if name == "self" {
+                        return Some(format_type(&im.target));
+                    }
+                    for m in &im.methods {
+                        if m.span.line <= line1 {
+                            for p in &m.params {
+                                if p.name == name {
+                                    return Some(format_type(&p.ty));
+                                }
+                            }
+                            if let Some(ty) = find_var_type_in_block(doc, &m.body, name) {
+                                return Some(ty);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    resolve_receiver_type(doc, name)
+}
+
+fn line_at_index(text: &str, line0: usize) -> Option<&str> {
+    text.split('\n').nth(line0).map(|l| l.trim_end_matches('\r'))
+}
+
 fn line_prefix(text: &str, line0: usize, char0: usize) -> String {
-    let Some(line_str) = text.lines().nth(line0) else {
+    let Some(line_str) = line_at_index(text, line0) else {
         return String::new();
     };
     line_str.chars().take(char0).collect()
 }
 
-pub fn word_at_position(text: &str, line0: usize, char0: usize) -> String {
-    let Some(line_str) = text.lines().nth(line0) else {
-        return String::new();
-    };
+pub fn word_span_at_position(text: &str, line0: usize, char0: usize) -> Option<(String, usize, usize)> {
+    let line_str = line_at_index(text, line0)?;
     let chars: Vec<char> = line_str.chars().collect();
     if chars.is_empty() {
-        return String::new();
+        return None;
     }
     let mut idx = char0.min(chars.len().saturating_sub(1));
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@';
@@ -418,7 +494,7 @@ pub fn word_at_position(text: &str, line0: usize, char0: usize) -> String {
         idx -= 1;
     }
     if !is_word(chars[idx]) {
-        return String::new();
+        return None;
     }
     let mut start = idx;
     while start > 0 && is_word(chars[start - 1]) {
@@ -428,7 +504,13 @@ pub fn word_at_position(text: &str, line0: usize, char0: usize) -> String {
     while end < chars.len() && is_word(chars[end]) {
         end += 1;
     }
-    chars[start..end].iter().collect()
+    Some((chars[start..end].iter().collect(), start, end))
+}
+
+pub fn word_at_position(text: &str, line0: usize, char0: usize) -> String {
+    word_span_at_position(text, line0, char0)
+        .map(|(w, _, _)| w)
+        .unwrap_or_default()
 }
 
 struct CompItem<'a> {
@@ -712,8 +794,26 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
     }
 
-    // 3. Dot-triggered completion (unit literals, namespaces, receiver-typed methods, AST record fields)
-    if let Some(before_dot) = prefix.strip_suffix('.') {
+    // 3. Dot-triggered completion (unit literals, namespaces, imported module qualifiers, receiver-typed methods, AST record fields)
+    let dot_ctx: Option<(&str, &str)> = prefix.strip_suffix('.').map(|b| (b, "")).or_else(|| {
+        let (before, after) = prefix.rsplit_once('.')?;
+        if !after.is_empty() && after.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            let has_prev = before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let prev_digits_only = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .all(|c| c.is_ascii_digit() || c == '_');
+            if has_prev && !prev_digits_only {
+                return Some((before, after));
+            }
+        }
+        None
+    });
+    if let Some((before_dot, partial_after_dot)) = dot_ctx {
         let tok: String = before_dot
             .chars()
             .rev()
@@ -722,6 +822,12 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             .chars()
             .rev()
             .collect();
+        let matches_partial = |cand: &str| {
+            partial_after_dot.is_empty()
+                || cand
+                    .to_ascii_lowercase()
+                    .starts_with(&partial_after_dot.to_ascii_lowercase())
+        };
         if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit() || c == '_') {
             let units = [
                 ("us", "Microseconds (`every: 500.us`)"),
@@ -791,6 +897,36 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             _ => {}
         }
 
+        // Imported module qualifier completion (`http.` after `import std.net.http`)
+        if !tok.is_empty() {
+            let mut mod_items = Vec::new();
+            for (idx, (_, imp_mod)) in doc.imported.iter().enumerate() {
+                let imp_name = imp_mod.path.as_ref().map(|p| p.path.join(".")).unwrap_or_default();
+                let leaf = imp_name.rsplit('.').next().unwrap_or("");
+                if !imp_name.is_empty() && (leaf == tok || imp_name == tok) {
+                    let empty = ModuleDocs::default();
+                    let imp_docs = doc.imported_docs.get(idx).unwrap_or(&empty);
+                    for (i_idx, item) in imp_mod.items.iter().enumerate() {
+                        let sum = imp_docs.doc_for_item(imp_mod, i_idx).map(first_summary_line).unwrap_or_default();
+                        match item {
+                            Item::Func(f) if matches_partial(&f.name) => {
+                                let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type(&p.ty))).collect();
+                                let ret = f.return_type.as_ref().map(format_type).unwrap_or_else(|| "void".to_string());
+                                push_comp_json(&mut mod_items, &f.name, 3, &format!("func {}({}) -> {}", f.name, ps.join(", "), ret), &sum, None, false);
+                            }
+                            Item::Record(r) if matches_partial(&r.name) => push_comp_json(&mut mod_items, &r.name, 7, "record", &sum, None, false),
+                            Item::Enum(e) if matches_partial(&e.name) => push_comp_json(&mut mod_items, &e.name, 13, "enum", &sum, None, false),
+                            Item::Trait(tr) if matches_partial(&tr.name) => push_comp_json(&mut mod_items, &tr.name, 8, "trait", &sum, None, false),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !mod_items.is_empty() {
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", mod_items.join(","));
+            }
+        }
+
         // Enum variant completion (`EnumName.`)
         if let Some(variants) = collect_enum_variants(doc, &tok) {
             for (vname, arity) in variants {
@@ -810,7 +946,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         }
 
         // Receiver-type-aware method & field suggestions
-        let recv_ty = resolve_receiver_type(doc, &tok);
+        let recv_ty = resolve_receiver_type_at(doc, &tok, line0);
         let base_ty = recv_ty.as_deref().map(strip_generic_base).unwrap_or("");
         let inner_own = recv_ty
             .as_deref()
@@ -873,13 +1009,21 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             }
             if base_ty == "TextBuf" || ty == "Text" {
                 for (meth, sig, doc_s, ins) in [
-                    ("push", "push(s: str)", "Append UTF-8 slice to `TextBuf`", "push(${1:s})"),
                     ("add", "add(s: str) -> i64", "Append UTF-8 slice returning new length", "add(${1:s})"),
+                    ("addLine", "addLine(s: str) -> i64", "Append UTF-8 line + newline onto `TextBuf`", "addLine(${1:s})"),
                     ("addInt", "addInt(n: i64) -> i64", "Format integer onto `TextBuf` zero-alloc", "addInt(${1:n})"),
+                    ("addBool", "addBool(b: bool) -> i64", "Append `true` or `false` onto `TextBuf`", "addBool(${1:b})"),
+                    ("addF64", "addF64(x: f64) -> i64", "Format `f64` cleanly onto `TextBuf`", "addF64(${1:x})"),
+                    ("addJsonStr", "addJsonStr(s: str) -> i64", "Append JSON-quoted and escaped string (`\"...\"`) onto `TextBuf`", "addJsonStr(${1:s})"),
+                    ("addByte", "addByte(b: i64) -> i64", "Append byte `0..255` onto `TextBuf`", "addByte(${1:b})"),
+                    ("byteAt", "byteAt(idx: i64) -> i64", "Read byte at bounds-checked index", "byteAt(${1:0})"),
                     ("asStr", "asStr() -> str", "Borrow temporary `str` view (lifetime-checked `[E0302]`)", "asStr()"),
+                    ("toStrOwned", "toStrOwned() -> str", "Copy `TextBuf` contents into a safe TLS-pooled `str` (survives `.free()`)", "toStrOwned()"),
                     ("len", "len() -> i64", "Byte length of text buffer", "len()"),
                     ("isEmpty", "isEmpty() -> bool", "True if empty", "isEmpty()"),
                     ("clear", "clear()", "Clear text buffer contents", "clear()"),
+                    ("free", "free()", "Release owned `TextBuf` buffer cleanly", "free()"),
+                    ("push", "push(s: str)", "Append UTF-8 slice to `TextBuf`", "push(${1:s})"),
                     ("toBytes", "toBytes() -> Bytes", "Copy UTF-8 bytes into `Bytes`", "toBytes()"),
                 ] {
                     push_comp_json(&mut items, meth, 2, sig, doc_s, Some(ins), true);
@@ -962,6 +1106,36 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
                 }
                 return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
             }
+            if base_ty == "Result" {
+                for (fld, sig, doc_s) in [
+                    ("ok", "ok: bool", "True when fallible call succeeded without `fail`"),
+                    ("value", "value: T", "Success payload when `.ok` is true"),
+                    ("err", "err: E", "Typed error value when `.ok` is false"),
+                ] {
+                    push_comp_json(&mut items, fld, 5, sig, doc_s, None, false);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "StaticArena" {
+                for (meth, sig, doc_s) in [
+                    ("alloc", "alloc(bytes: i64) -> i64", "Allocate fixed bytes in `StaticArena<N>` (zero heap)"),
+                    ("remaining", "remaining() -> i64", "Remaining scratchpad bytes in `StaticArena<N>`"),
+                    ("reset", "reset() -> void", "Reset `StaticArena<N>` cursor"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, None, false);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
+            if base_ty == "Channel" {
+                for (meth, sig, doc_s) in [
+                    ("send", "send(val: T) -> bool", "Push message onto bounded `Channel<T, limit: N>`"),
+                    ("recv", "recv() -> T?", "Pop optional message from `Channel<T, limit: N>`"),
+                    ("tryRecv", "tryRecv() -> T?", "Non-blocking atomic pop returning `T?`"),
+                ] {
+                    push_comp_json(&mut items, meth, 2, sig, doc_s, None, false);
+                }
+                return format!("{{\"isIncomplete\":false,\"items\":[{}]}}", items.join(","));
+            }
             let target_rec = if !inner_own.is_empty() {
                 push_comp_json(&mut items, "free", 2, "free()", "Release owned heap box (`E0301` guards UAF/double-free)", Some("free()"), true);
                 push_comp_json(&mut items, "get", 2, &format!("get() -> {}", inner_own), "Borrow value inside `Own<T>`", Some("get()"), true);
@@ -1001,7 +1175,11 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
             }
         }
 
-        // Fallback record fields + ORM / Channel / Arena methods when receiver type isn't narrowed
+        if !tok.is_empty() {
+            // Do not dump unrelated global record fields/ORM methods onto unrecognized dot receivers (e.g. `http.`).
+            return "{\"isIncomplete\":false,\"items\":[]}".to_string();
+        }
+        // Fallback record fields + ORM / Channel / Arena methods when using leading `.` or chain without receiver token
         for item in &doc.module.items {
             if let Item::Record(r) = item {
                 for f in &r.fields {
@@ -1408,6 +1586,7 @@ pub fn handle_completion(doc: &DocState, line0: usize, char0: usize) -> String {
         CompItem { label: "parse", kind: 3, detail: "parse(Record, json|form|env: src) -> Record", doc: "Zero-heap boundary decode into typed Mulk `record` (traps if validation fails).", insert: Some("parse(${1:Record}, ${2:json}: ${3:payload})"), is_snippet: true },
         CompItem { label: "tryParse", kind: 3, detail: "tryParse(Record, json|form|env: src) -> Record?", doc: "Zero-heap fallible boundary decode returning `Some(Record)` or `None`.", insert: Some("tryParse(${1:Record}, ${2:json}: ${3:payload})"), is_snippet: true },
         CompItem { label: "toOpenApiSchema", kind: 3, detail: "toOpenApiSchema(Record) -> str", doc: "Compile-time OpenAPI 3.1 schema document generation.", insert: None, is_snippet: false },
+        CompItem { label: "toJson", kind: 3, detail: "toJson(val) -> str", doc: "Serialize a record, enum, Option, TextBuf, or primitive value to compact JSON.", insert: Some("toJson(${1:val})"), is_snippet: true },
         CompItem { label: "toJsonSchema", kind: 3, detail: "toJsonSchema(Record) -> str", doc: "Compile-time JSON Schema Draft 2020-12 string.", insert: None, is_snippet: false },
         CompItem { label: "sealPostQuantum", kind: 3, detail: "sealPostQuantum(secret key: u64, msg: u64, nonce: u64) -> u64", doc: "Constant-time ChaCha20 AEAD + ML-KEM sealing.", insert: None, is_snippet: false },
         CompItem { label: "ctSelect", kind: 3, detail: "ctSelect(cond, a, b) -> i64", doc: "Constant-time branchless `CMOV`/`CSEL` selection allowed on `secret` flags.", insert: None, is_snippet: false },
@@ -2155,7 +2334,7 @@ pub fn handle_formatting(doc: &DocState) -> String {
 pub fn handle_code_actions(doc: &DocState) -> String {
     let mut actions = Vec::new();
     let lines: Vec<&str> = doc.text.lines().collect();
-    for d in &doc.diags {
+    for d in doc.diags.iter().filter(|d| d.span.file_id == 0) {
         if d.severity == Severity::Error && d.code == "E0501" {
             if let Some(cap_start) = d.message.rfind("undeclared capability `") {
                 let rest = &d.message[cap_start + "undeclared capability `".len()..];
@@ -2715,7 +2894,7 @@ fn ident_spans_in_text(uri: &str, text: &str, word: &str, range_opt: Option<(usi
 }
 
 fn is_top_level_or_field_symbol(doc: &DocState, word: &str) -> bool {
-    for m in std::iter::once(&doc.module).chain(doc.imported.iter().map(|(_, m)| m)) {
+    let check_mod = |m: &Module| -> bool {
         for item in &m.items {
             match item {
                 Item::Func(f) if f.name == word => return true,
@@ -2737,6 +2916,18 @@ fn is_top_level_or_field_symbol(doc: &DocState, word: &str) -> bool {
                 }
                 Item::Impl(im) if im.methods.iter().any(|mt| mt.name == word) => return true,
                 _ => {}
+            }
+        }
+        false
+    };
+    if check_mod(&doc.module) || doc.imported.iter().any(|(_, m)| check_mod(m)) {
+        return true;
+    }
+    for (_, fpath) in discover_workspace_modules(&doc.workspace_root) {
+        if let Ok(src) = fs::read_to_string(&fpath) {
+            let sf = SourceFile::new(0, fpath.to_string_lossy().as_ref(), &src);
+            if check_mod(&parse_tokens(&tokenize(&sf).tokens).module) {
+                return true;
             }
         }
     }
@@ -2802,30 +2993,20 @@ pub fn handle_references_workspace(
 }
 
 pub fn handle_prepare_rename(doc: &DocState, line0: usize, char0: usize) -> String {
-    let word = word_at_position(&doc.text, line0, char0);
+    let Some((word, start_c, end_c)) = word_span_at_position(&doc.text, line0, char0) else {
+        return "null".to_string();
+    };
     if word.is_empty() || word.starts_with('@') || is_mulk_keyword_for_rename(&word) {
         return "null".to_string();
     }
-    let sf = SourceFile::new(0, &doc.uri, &doc.text);
-    let lex = tokenize(&sf);
-    let target_line = line0 + 1;
-    let target_col = char0 + 1;
-    for t in lex.tokens {
-        if let TokenKind::Ident(name) = t.kind {
-            if name == word && t.span.line == target_line {
-                let start_c = t.span.col;
-                let end_c = t.span.col + t.span.len;
-                if target_col >= start_c && target_col <= end_c {
-                    return format!(
-                        "{{\"range\":{},\"placeholder\":\"{}\"}}",
-                        span_to_range_json(t.span),
-                        json_escape(&word)
-                    );
-                }
-            }
-        }
-    }
-    "null".to_string()
+    format!(
+        "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"placeholder\":\"{}\"}}",
+        line0,
+        start_c,
+        line0,
+        end_c,
+        json_escape(&word)
+    )
 }
 
 #[allow(dead_code)]
@@ -2937,42 +3118,61 @@ pub fn handle_type_definition(doc: &DocState, line0: usize, char0: usize) -> Str
     if word.is_empty() {
         return "null".to_string();
     }
-    let raw_ty = resolve_receiver_type(doc, &word).unwrap_or_else(|| word.clone());
-    let mut clean = strip_generic_base(&raw_ty);
-    if let Some(inner) = strip_prefix_generic(&raw_ty, "Own")
+    let raw_ty = resolve_receiver_type_at(doc, &word, line0).unwrap_or_else(|| word.clone());
+    let mut clean = strip_generic_base(raw_ty.trim_end_matches('?'));
+    if let Some(res_inner) = strip_prefix_generic(&raw_ty, "Result") {
+        clean = strip_generic_base(res_inner.split(',').next().unwrap_or(res_inner).trim());
+    } else if let Some(inner) = strip_prefix_generic(&raw_ty, "Own")
         .or_else(|| strip_prefix_generic(&raw_ty, "Option"))
         .or_else(|| strip_prefix_generic(&raw_ty, "List"))
         .or_else(|| strip_prefix_generic(&raw_ty, "Muid"))
     {
-        clean = strip_generic_base(inner);
+        clean = strip_generic_base(inner.trim_end_matches('?'));
     }
-    for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
-        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
-    {
+    let find_in_mod = |uri: &str, m: &Module| -> Option<String> {
         for item in &m.items {
             match item {
                 Item::Record(r) if r.name == clean => {
-                    return format!(
+                    return Some(format!(
                         "{{\"uri\":\"{}\",\"range\":{}}}",
                         json_escape(uri),
                         span_to_range_json(r.span)
-                    );
+                    ));
                 }
                 Item::Enum(e) if e.name == clean => {
-                    return format!(
+                    return Some(format!(
                         "{{\"uri\":\"{}\",\"range\":{}}}",
                         json_escape(uri),
                         span_to_range_json(e.span)
-                    );
+                    ));
                 }
                 Item::Trait(tr) if tr.name == clean => {
-                    return format!(
+                    return Some(format!(
                         "{{\"uri\":\"{}\",\"range\":{}}}",
                         json_escape(uri),
                         span_to_range_json(tr.span)
-                    );
+                    ));
                 }
                 _ => {}
+            }
+        }
+        None
+    };
+    for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
+        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
+    {
+        if let Some(hit) = find_in_mod(uri, m) {
+            return hit;
+        }
+    }
+    for (_, fpath) in discover_workspace_modules(&doc.workspace_root) {
+        let canon = fs::canonicalize(&fpath).unwrap_or(fpath);
+        let furi = format!("file://{}", canon.display());
+        if let Ok(src) = fs::read_to_string(&canon) {
+            let sf = SourceFile::new(0, canon.to_string_lossy().as_ref(), &src);
+            let m = parse_tokens(&tokenize(&sf).tokens).module;
+            if let Some(hit) = find_in_mod(&furi, &m) {
+                return hit;
             }
         }
     }
@@ -3083,15 +3283,23 @@ fn infer_unit_type(unit: &str) -> &'static str {
 }
 
 fn lookup_func_return_type(module: &Module, fn_name: &str) -> Option<String> {
+    let format_ret = |f: &FuncDecl| -> Option<String> {
+        let base = f.return_type.as_ref().map(format_type);
+        if let Some(err) = &f.throws {
+            let val_s = base.unwrap_or_else(|| "i64".to_string());
+            return Some(format!("Result<{}, {}>", val_s, format_type(err)));
+        }
+        base
+    };
     for item in &module.items {
         match item {
             Item::Func(f) if f.name == fn_name => {
-                return f.return_type.as_ref().map(format_type);
+                return format_ret(f);
             }
             Item::Impl(im) => {
                 for m in &im.methods {
                     if m.name == fn_name {
-                        return m.return_type.as_ref().map(format_type);
+                        return format_ret(m);
                     }
                 }
             }
@@ -3138,12 +3346,29 @@ fn infer_expr_inlay(doc: &DocState, expr: &Expr) -> Option<String> {
             })
         }
         ExprKind::Latest { fallback, .. } => infer_expr_inlay(doc, fallback),
+        ExprKind::IfExpr { then_expr, else_expr, .. } => {
+            infer_expr_inlay(doc, then_expr).or_else(|| infer_expr_inlay(doc, else_expr))
+        }
         ExprKind::Member { target, member } | ExprKind::OptionalChain { target, member } => {
             let base_opt = match &target.kind {
                 ExprKind::Ident(var_name) => resolve_receiver_type(doc, var_name),
                 _ => infer_expr_inlay(doc, target),
             };
             if let Some(recv_ty) = base_opt {
+                if let Some(res_inner) = strip_prefix_generic(&recv_ty, "Result") {
+                    let mut parts = res_inner.split(',');
+                    let val_ty = parts.next().unwrap_or("i64").trim();
+                    let err_ty = parts.next().unwrap_or("str").trim();
+                    if member == "ok" {
+                        return Some("bool".to_string());
+                    }
+                    if member == "value" {
+                        return Some(val_ty.to_string());
+                    }
+                    if member == "err" {
+                        return Some(err_ty.to_string());
+                    }
+                }
                 let rec_name = strip_prefix_generic(&recv_ty, "Own")
                     .map(strip_generic_base)
                     .unwrap_or_else(|| strip_generic_base(&recv_ty));
@@ -3667,6 +3892,15 @@ fn collect_calls_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
             collect_calls_in_expr(left, out);
             collect_calls_in_expr(right, out);
         }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_calls_in_expr(cond, out);
+            collect_calls_in_expr(then_expr, out);
+            collect_calls_in_expr(else_expr, out);
+        }
         ExprKind::List(items) => {
             for it in items {
                 collect_calls_in_expr(it, out);
@@ -3752,34 +3986,50 @@ pub fn handle_prepare_call_hierarchy(doc: &DocState, line0: usize, char0: usize)
     if word.is_empty() {
         return "[]".to_string();
     }
-    for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
-        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
-    {
+    let find_call_in = |uri: &str, m: &Module| -> Option<String> {
         for item in &m.items {
             match item {
                 Item::Func(f) if f.name == word => {
-                    return format!(
+                    return Some(format!(
                         "[{}]",
                         call_hierarchy_item_json(&f.name, "func", uri, f.span, 12)
-                    );
+                    ));
                 }
                 Item::Task(t) if t.name == word => {
-                    return format!(
+                    return Some(format!(
                         "[{}]",
                         call_hierarchy_item_json(&t.name, "task", uri, t.span, 12)
-                    );
+                    ));
                 }
                 Item::Impl(im) => {
                     for mt in &im.methods {
                         if mt.name == word {
-                            return format!(
+                            return Some(format!(
                                 "[{}]",
                                 call_hierarchy_item_json(&mt.name, "method", uri, mt.span, 6)
-                            );
+                            ));
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        None
+    };
+    for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
+        .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
+    {
+        if let Some(hit) = find_call_in(uri, m) {
+            return hit;
+        }
+    }
+    for (_, fpath) in discover_workspace_modules(&doc.workspace_root) {
+        let canon = fs::canonicalize(&fpath).unwrap_or(fpath);
+        let furi = format!("file://{}", canon.display());
+        if let Ok(src) = fs::read_to_string(&canon) {
+            let sf = SourceFile::new(0, canon.to_string_lossy().as_ref(), &src);
+            if let Some(hit) = find_call_in(&furi, &parse_tokens(&tokenize(&sf).tokens).module) {
+                return hit;
             }
         }
     }
@@ -3940,6 +4190,15 @@ fn collect_declassify_and_secret_sites(
                 walk_expr(l, declassifies);
                 walk_expr(r, declassifies);
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                walk_expr(cond, declassifies);
+                walk_expr(then_expr, declassifies);
+                walk_expr(else_expr, declassifies);
+            }
             ExprKind::Closure { body, .. } | ExprKind::Block(body) => {
                 let mut dummy_sec = Vec::new();
                 collect_declassify_and_secret_sites(body, "closure", &mut dummy_sec, declassifies);
@@ -4080,7 +4339,7 @@ pub fn handle_inspect_file(doc: &DocState) -> String {
                 collect_declassify_and_secret_sites(&rt.body, &rt.path, &mut secrets, &mut declassifies);
                 let caps: Vec<String> = rt.allow.iter().flatten().map(|c| format!("\"{}\"", json_escape(c))).collect();
                 items_json.push(format!(
-                    "{{\"name\":\"{} {}\",\"kind\":\"route\",\"line\":{},\"memory\":\"noHeap\",\"allow\":[{}],\"idempotent\":{}}}",
+                    "{{\"name\":\"{} {}\",\"kind\":\"route\",\"line\":{},\"memory\":\"default\",\"allow\":[{}],\"idempotent\":{}}}",
                     json_escape(&rt.method),
                     json_escape(&rt.path),
                     rt.span.line,
@@ -4228,7 +4487,7 @@ pub fn format_publish_diagnostics_enriched(doc: &DocState) -> String {
     let secret_spans = find_secret_spans_in_module(&doc.module);
     let lines: Vec<&str> = doc.text.lines().collect();
     let mut items = Vec::with_capacity(doc.diags.len());
-    for d in &doc.diags {
+    for d in doc.diags.iter().filter(|d| d.span.file_id == 0) {
         let line0 = d.span.line.saturating_sub(1);
         let col0 = d.span.col.saturating_sub(1);
         let end_col0 = col0 + d.span.len.max(1);
@@ -4288,31 +4547,61 @@ pub fn handle_prepare_type_hierarchy(doc: &DocState, line0: usize, char0: usize)
     if word.is_empty() {
         return "[]".to_string();
     }
+    let resolved_name = resolve_receiver_type_at(doc, &word, line0)
+        .map(|raw| {
+            let mut clean = strip_generic_base(raw.trim_end_matches('?'));
+            if let Some(res_inner) = strip_prefix_generic(&raw, "Result") {
+                clean = strip_generic_base(res_inner.split(',').next().unwrap_or(res_inner).trim());
+            } else if let Some(inner) = strip_prefix_generic(&raw, "Own")
+                .or_else(|| strip_prefix_generic(&raw, "Option"))
+                .or_else(|| strip_prefix_generic(&raw, "List"))
+            {
+                clean = strip_generic_base(inner.trim_end_matches('?'));
+            }
+            clean.to_string()
+        })
+        .unwrap_or_else(|| word.clone());
+    let find_type_in = |uri: &str, m: &Module| -> Option<String> {
+        for item in &m.items {
+            match item {
+                Item::Trait(tr) if tr.name == resolved_name || tr.name == word => {
+                    return Some(format!(
+                        "[{}]",
+                        type_hierarchy_item_json(&tr.name, 11, "trait", uri, tr.span)
+                    ));
+                }
+                Item::Record(r) if r.name == resolved_name || r.name == word => {
+                    let det = if r.is_table { "table record" } else { "record" };
+                    return Some(format!(
+                        "[{}]",
+                        type_hierarchy_item_json(&r.name, 23, det, uri, r.span)
+                    ));
+                }
+                Item::Enum(e) if e.name == resolved_name || e.name == word => {
+                    return Some(format!(
+                        "[{}]",
+                        type_hierarchy_item_json(&e.name, 10, "enum", uri, e.span)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    };
     for (uri, m) in std::iter::once((doc.uri.as_str(), &doc.module))
         .chain(doc.imported.iter().map(|(u, m)| (u.as_str(), m)))
     {
-        for item in &m.items {
-            match item {
-                Item::Trait(tr) if tr.name == word => {
-                    return format!(
-                        "[{}]",
-                        type_hierarchy_item_json(&tr.name, 11, "trait", uri, tr.span)
-                    );
-                }
-                Item::Record(r) if r.name == word => {
-                    let det = if r.is_table { "table record" } else { "record" };
-                    return format!(
-                        "[{}]",
-                        type_hierarchy_item_json(&r.name, 23, det, uri, r.span)
-                    );
-                }
-                Item::Enum(e) if e.name == word => {
-                    return format!(
-                        "[{}]",
-                        type_hierarchy_item_json(&e.name, 10, "enum", uri, e.span)
-                    );
-                }
-                _ => {}
+        if let Some(hit) = find_type_in(uri, m) {
+            return hit;
+        }
+    }
+    for (_, fpath) in discover_workspace_modules(&doc.workspace_root) {
+        let canon = fs::canonicalize(&fpath).unwrap_or(fpath);
+        let furi = format!("file://{}", canon.display());
+        if let Ok(src) = fs::read_to_string(&canon) {
+            let sf = SourceFile::new(0, canon.to_string_lossy().as_ref(), &src);
+            if let Some(hit) = find_type_in(&furi, &parse_tokens(&tokenize(&sf).tokens).module) {
+                return hit;
             }
         }
     }
@@ -4488,17 +4777,17 @@ pub fn handle_selection_ranges(doc: &DocState, positions: &[(usize, usize)]) -> 
     format!("[{}]", out.join(","))
 }
 
-/// Synchronized multi-cursor rename for local bindings inside the enclosing function/task/test/route.
+/// Synchronized multi-cursor rename for local bindings (or within-file symbol occurrences).
 pub fn handle_linked_editing_range(doc: &DocState, line0: usize, char0: usize) -> String {
     let word = word_at_position(&doc.text, line0, char0);
-    if word.is_empty()
-        || word.starts_with('@')
-        || is_mulk_keyword_for_rename(&word)
-        || is_top_level_or_field_symbol(doc, &word)
-    {
+    if word.is_empty() || word.starts_with('@') || is_mulk_keyword_for_rename(&word) {
         return "null".to_string();
     }
-    let scope_range = find_enclosing_item_range(&doc.module, line0 + 1);
+    let scope_range = if is_top_level_or_field_symbol(doc, &word) {
+        None
+    } else {
+        find_enclosing_item_range(&doc.module, line0 + 1)
+    };
     let spans = ident_spans_in_text(&doc.uri, &doc.text, &word, scope_range);
     if spans.is_empty() {
         return "null".to_string();
@@ -4576,7 +4865,7 @@ fn wrap_inline_prediction_json(insert_text: &str, line0: usize, char0: usize) ->
 
 /// Predicts deterministic next-line or inline ghost-text completions from AST, types, and diagnostics.
 pub fn handle_inline_prediction(doc: &DocState, line0: usize, char0: usize) -> String {
-    let lines: Vec<&str> = doc.text.lines().collect();
+    let lines: Vec<&str> = doc.text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
     let cur_line = lines.get(line0).copied().unwrap_or("");
     let prefix: String = cur_line.chars().take(char0).collect();
     let trimmed = prefix.trim_start();
@@ -4716,7 +5005,7 @@ pub fn handle_inline_prediction(doc: &DocState, line0: usize, char0: usize) -> S
     }
 
     // 7. Diagnostic-driven inline repair prediction near cursor
-    for d in &doc.diags {
+    for d in doc.diags.iter().filter(|d| d.span.file_id == 0) {
         let dl0 = d.span.line.saturating_sub(1);
         if dl0.abs_diff(line0) <= 1 && d.severity == Severity::Error {
             if d.code == "E0407" && trimmed.starts_with("import c \"") && !trimmed.contains("@wcet") {
@@ -4729,6 +5018,108 @@ pub fn handle_inline_prediction(doc: &DocState, line0: usize, char0: usize) -> S
                     line0,
                     char0,
                 );
+            }
+        }
+    }
+
+    // 8. Type annotation prediction (`let att:` / `var x:` / `param:` / `-> `)
+    if (trimmed.starts_with("let ") || trimmed.starts_with("var ") || trimmed.starts_with("func "))
+        && (trimmed.ends_with(':') || trimmed.ends_with(": ") || trimmed.ends_with("->") || trimmed.ends_with("-> "))
+    {
+        let pad = if trimmed.ends_with(':') || trimmed.ends_with("->") { " " } else { "" };
+        if let Some(rec) = doc.module.items.iter().chain(doc.imported.iter().flat_map(|(_, m)| m.items.iter())).find_map(|it| match it {
+            Item::Record(r) => Some(r.name.as_str()),
+            _ => None,
+        }) {
+            if trimmed.contains("att") || trimmed.contains("Att") {
+                return wrap_inline_prediction_json(&format!("{}{}", pad, rec), line0, char0);
+            }
+        }
+        let guess = if trimmed.contains("name") || trimmed.contains("msg") || trimmed.contains("key") || trimmed.contains("url") {
+            "str"
+        } else if trimmed.contains("ok") || trimmed.contains("is") || trimmed.contains("has") {
+            "bool"
+        } else {
+            "i64"
+        };
+        return wrap_inline_prediction_json(&format!("{}{}", pad, guess), line0, char0);
+    }
+
+    // 9. Partial token ghost-text predictions (`ret`, `alw`, `mem`, `all`, `req`, `ens`, `thr`, or local/fn prefix)
+    let partial_tok: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if !partial_tok.is_empty() && partial_tok == trimmed {
+        for (kw_full, insert_full) in [
+            ("return", "return "),
+            ("always", "always {\n"),
+            ("memory", "memory: noHeap"),
+            ("allow", "allow: []"),
+            ("requires", "requires: "),
+            ("ensures", "ensures: "),
+            ("throws", "throws(str)"),
+            ("func", "func "),
+        ] {
+            if kw_full.starts_with(&partial_tok) && kw_full.len() > partial_tok.len() {
+                let suffix = &insert_full[partial_tok.len()..];
+                return wrap_inline_prediction_json(suffix, line0, char0);
+            }
+        }
+        for (lname, _, _) in collect_local_vars_in_scope(doc, line0) {
+            if lname.starts_with(&partial_tok) && lname.len() > partial_tok.len() {
+                return wrap_inline_prediction_json(&lname[partial_tok.len()..], line0, char0);
+            }
+        }
+        for item in &doc.module.items {
+            if let Item::Func(f) = item {
+                if f.name.starts_with(&partial_tok) && f.name.len() > partial_tok.len() {
+                    return wrap_inline_prediction_json(&format!("{}(", &f.name[partial_tok.len()..]), line0, char0);
+                }
+            }
+        }
+    }
+
+    // 10. Empty line inside an active block -> contextual `return` or `send ... to console`
+    if trimmed.is_empty() {
+        let line1 = line0 + 1;
+        for item in &doc.module.items {
+            match item {
+                Item::Func(f) if find_enclosing_item_range(&doc.module, line1).is_some_and(|(s, _)| s == f.span.line) => {
+                    if let Some(rt) = &f.return_type {
+                        let rname = format_type(rt);
+                        let locals = collect_local_vars_in_scope(doc, line0);
+                        if let Some((v, _, _)) = locals.iter().rev().find(|(_, ty, _)| ty.as_deref() == Some(rname.as_str())) {
+                            return wrap_inline_prediction_json(&format!("return {}", v), line0, char0);
+                        }
+                        let def_val = match rname.as_str() {
+                            "bool" => "true",
+                            "str" => "\"\"",
+                            "f64" | "f32" => "0.0",
+                            _ => "0",
+                        };
+                        return wrap_inline_prediction_json(&format!("return {}", def_val), line0, char0);
+                    }
+                }
+                Item::Task(t)
+                    if find_enclosing_item_range(&doc.module, line1)
+                        .is_some_and(|(s, _)| s == t.span.line)
+                        && t.allow.iter().flatten().any(|c| c == "console") =>
+                {
+                    return wrap_inline_prediction_json("send \"ok\" to console", line0, char0);
+                }
+                Item::Route(rt)
+                    if find_enclosing_item_range(&doc.module, line1)
+                        .is_some_and(|(s, _)| s == rt.span.line)
+                        && rt.allow.iter().flatten().any(|c| c == "console") =>
+                {
+                    return wrap_inline_prediction_json("send \"{\\\"ok\\\":true}\" to console", line0, char0);
+                }
+                _ => {}
             }
         }
     }

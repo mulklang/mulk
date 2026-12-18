@@ -1,6 +1,8 @@
 name: Mulk Deep CI
 
 # Cost and reliability rules (see docs.md section 1.2d, "Continuous integration"):
+# - The full suite is split into parallel jobs (scripts/ci-shard.sh). `build` compiles
+#   once and shares the binaries; `verify (ubuntu-24.04)` is the required result.
 # - Pull requests: full suite on Linux x86_64, quick suite on macOS.
 # - No run on push to master: master only accepts up-to-date PRs that passed CI,
 #   so a push run would test the same code again.
@@ -41,7 +43,8 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       docker: ${{ steps.diff.outputs.docker }}
-      matrix: ${{ steps.diff.outputs.matrix }}
+      linux: ${{ steps.diff.outputs.linux }}
+      macos: ${{ steps.diff.outputs.macos }}
       skip: ${{ steps.nightly.outputs.skip }}
     steps:
       - uses: actions/checkout@v7
@@ -66,7 +69,7 @@ jobs:
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
-      - name: Classify changed files and pick the test matrix
+      - name: Classify changed files and pick the runners
         id: diff
         env:
           EVENT: ${{ github.event_name }}
@@ -112,17 +115,125 @@ jobs:
             clang -std=c17 -fwrapv -Wall -Wextra -Werror -DMULK_NO_HEAP -I. -Istd -x c-header -fsyntax-only "$h"
           done
 
-  verify:
-    # Keep this name stable: "verify (ubuntu-24.04)" is a required check.
-    name: verify (${{ matrix.os }})
-    needs: [changes, static-analysis]
-    if: needs.changes.outputs.skip != 'true'
+  docs:
+    needs: changes
+    if: needs.changes.outputs.skip != 'true' && needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stage0 -> target
+          shared-key: build
+          save-if: false
+
+      - name: Build release Mulk CLI
+        run: cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+
+      - name: Docs checks (formatting, docstrings, snippets, links, labs)
+        run: bash scripts/ci-shard.sh docs
+
+  # Compiles everything the test shards need, once per platform.
+  build:
+    name: build (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.skip != 'true' && needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.changes.outputs.matrix) }}
+        os: ${{ fromJSON(needs.changes.outputs.linux) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.mode == 'docs' && 20 || 90 }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set job environment
+        run: echo "MULK_STAGE2_CACHE=$RUNNER_TEMP/mulk-stage2-cache" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stage0 -> target
+          shared-key: build
+          cache-on-failure: true
+
+      - name: Restore stage-2 compiler
+        id: stage2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mulk-stage2-cache
+          key: stage2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('compiler/**', 'stage0/**/*.rs', 'stage0/**/Cargo.toml', 'std/**/*.h') }}
+
+      - name: Build binaries, tests and stage-2 compiler
+        run: bash scripts/ci-shard.sh build
+
+      # Saved here, not at the end of a test job, so a failing test never loses the cache.
+      - name: Save stage-2 compiler
+        if: steps.stage2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mulk-stage2-cache
+          key: ${{ steps.stage2.outputs.cache-primary-key }}
+
+      # A tar file keeps the executable bits, which upload-artifact drops.
+      - name: Pack binaries for the test jobs
+        run: |
+          tar -czf "$RUNNER_TEMP/ci-build.tgz" \
+            -C "$GITHUB_WORKSPACE" stage0/target/release/mulk stage0/target/release/mulk-lsp stage0/target/ci-bin \
+            -C "$RUNNER_TEMP" mulk-stage2-cache
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/ci-build.tgz
+          retention-days: 1
+          compression-level: 0
+
+  unit:
+    name: unit (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.skip != 'true' && needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.linux) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stage0 -> target
+          shared-key: unit
+          cache-on-failure: true
+
+      - name: Unit tests (debug and release)
+        run: bash scripts/ci-shard.sh unit
+
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.shard }})
+    needs: [changes, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.linux) }}
+        shard: [fast, selfhost, stage2, checks, backends]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -130,96 +241,125 @@ jobs:
         run: |
           {
             echo "MULK_STAGE2_CACHE=$RUNNER_TEMP/mulk-stage2-cache"
+            echo "MULK_REQUIRE_SPIRV_VAL=1"
             echo "LOG_DIR=$RUNNER_TEMP/ci-logs"
-            # macOS runners have 3 cores; parallel timing-sensitive tests were flaky there.
-            if [ "$RUNNER_OS" = "macOS" ]; then echo "RUST_TEST_THREADS=1"; fi
           } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ci-logs"
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-build-${{ matrix.os }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack binaries
+        run: |
+          tar -xzf "$RUNNER_TEMP/ci-build.tgz" -C "$GITHUB_WORKSPACE" stage0
+          tar -xzf "$RUNNER_TEMP/ci-build.tgz" -C "$RUNNER_TEMP" mulk-stage2-cache
+
+      - name: Install sanitizer runtime, SPIR-V tools & SQLite headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y spirv-tools libsqlite3-dev
+          if ! echo 'int main(void){return 0;}' | clang -x c -fsanitize=address,undefined - -lm -lpthread -o "$RUNNER_TEMP/san_probe" 2>/dev/null; then
+            ver="$(clang -dumpversion | cut -d. -f1)"
+            sudo apt-get install -y "libclang-rt-${ver}-dev" || sudo apt-get install -y libclang-rt-dev
+          fi
+
+      - name: Run ${{ matrix.shard }} tests
+        run: |
+          set -o pipefail
+          bash scripts/ci-shard.sh "${{ matrix.shard }}" 2>&1 | tee "$LOG_DIR/${{ matrix.shard }}.log"
+
+      - name: Upload logs on failure
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ci-logs
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # One job on purpose: GitHub has few free macOS runners, so more jobs would only queue longer.
+  macos:
+    name: macos (${{ needs.changes.outputs.macos }})
+    needs: changes
+    if: needs.changes.outputs.skip != 'true' && needs.changes.outputs.code == 'true'
+    runs-on: macos-latest
+    timeout-minutes: ${{ needs.changes.outputs.macos == 'full' && 75 || 45 }}
+    env:
+      # 3 cores; parallel timing-sensitive tests were flaky there.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v7
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: stage0 -> target
-          shared-key: verify-${{ matrix.mode }}
+          shared-key: macos
+          cache-on-failure: true
 
-      - name: Cache Stage-2 compiler
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/mulk-stage2-cache
-          key: stage2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('compiler/**', 'stage0/**/*.rs', 'stage0/**/Cargo.toml', 'std/**/*.h') }}
-
-      - name: Ensure sanitizer runtime libs (Linux)
-        if: runner.os == 'Linux' && matrix.mode == 'full'
-        run: |
-          if ! echo 'int main(void){return 0;}' | clang -x c -fsanitize=address,undefined - -lm -lpthread -o /tmp/san_probe 2>/dev/null; then
-            ver="$(clang -dumpversion | cut -d. -f1)"
-            sudo apt-get update
-            sudo apt-get install -y "libclang-rt-${ver}-dev" || sudo apt-get install -y libclang-rt-dev
-          fi
-          rm -f /tmp/san_probe
-
-      - name: Install SPIR-V tools & SQLite headers (Linux)
-        if: runner.os == 'Linux' && matrix.mode != 'docs'
-        run: sudo apt-get update && sudo apt-get install -y spirv-tools libsqlite3-dev
-
-      - name: Build release Mulk CLI
-        run: |
-          cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
-
-      - name: Docs checks (formatting, docstrings, snippets, links, labs)
-        if: matrix.mode == 'docs'
-        run: |
-          set -o pipefail
-          bash scripts/pre-push-check.sh --skip-cargo 2>&1 | tee "$LOG_DIR/docs.log"
-          bash course/labs/grade.sh --selfcheck 2>&1 | tee -a "$LOG_DIR/docs.log"
+      - name: Build
+        run: bash scripts/ci-shard.sh build
 
       - name: Quick suite (unit, dod_v01, architect_probes, std tests)
-        if: matrix.mode == 'quick'
-        run: |
-          set -o pipefail
-          {
-            cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
-            cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test dod_v01
-            cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test architect_probes
-            ./stage0/target/release/mulk test tests
-          } 2>&1 | tee "$LOG_DIR/quick.log"
+        run: bash scripts/ci-shard.sh quick
 
-      - name: Full 9-phase Deep CI (runs every test suite once)
-        if: matrix.mode == 'full'
+      - name: Debug unit tests
+        if: needs.changes.outputs.macos == 'full'
+        run: bash scripts/ci-shard.sh unit
+
+      - name: Checks, labs and docs
+        if: needs.changes.outputs.macos == 'full'
+        run: bash scripts/ci-shard.sh checks
+
+      - name: Sanitizers, emitters and packaging
+        if: needs.changes.outputs.macos == 'full'
+        run: bash scripts/ci-shard.sh backends
+
+  verify:
+    # Keep this name stable: "verify (ubuntu-24.04)" is a required check.
+    name: verify (ubuntu-24.04)
+    needs: [changes, static-analysis, docs, build, unit, test]
+    # always(): a skipped required check counts as passed, so this must run even when others fail.
+    if: always() && github.event.action != 'closed' && needs.changes.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every required job passed
         env:
-          MULK_REQUIRE_SPIRV_VAL: ${{ runner.os == 'Linux' && '1' || '0' }}
+          CODE: ${{ needs.changes.outputs.code }}
+          CHANGES: ${{ needs.changes.result }}
+          STATIC: ${{ needs.static-analysis.result }}
+          DOCS: ${{ needs.docs.result }}
+          BUILD: ${{ needs.build.result }}
+          UNIT: ${{ needs.unit.result }}
+          TEST: ${{ needs.test.result }}
         run: |
-          set -o pipefail
-          bash scripts/ci-deep.sh --ci 2>&1 | tee "$LOG_DIR/ci-deep.log"
-
-      - name: Labs, formatting, std reference and links
-        if: matrix.mode == 'full'
-        run: |
-          set -o pipefail
-          {
-            bash course/labs/grade.sh --selfcheck
-            bash scripts/pre-push-check.sh --skip-cargo
-          } 2>&1 | tee "$LOG_DIR/pre-push.log"
-
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-logs-${{ matrix.os }}-${{ matrix.mode }}
-          path: ${{ runner.temp }}/ci-logs
-          retention-days: 7
-          if-no-files-found: ignore
+          ok=true
+          need() {
+            echo "$1: $2"
+            if [ "$2" != "success" ]; then ok=false; fi
+          }
+          need changes "$CHANGES"
+          need static-analysis "$STATIC"
+          if [ "$CODE" = "false" ]; then
+            need docs "$DOCS"
+          else
+            need build "$BUILD"
+            need unit "$UNIT"
+            need test "$TEST"
+          fi
+          [ "$ok" = true ]
 
   docker:
     needs: [changes, static-analysis]
     if: needs.changes.outputs.skip != 'true' && needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 

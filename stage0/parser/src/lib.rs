@@ -2199,6 +2199,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Keyword(Keyword::Match) => self.parse_match_expr(),
+            TokenKind::Keyword(Keyword::If) => self.parse_if_expr(),
             TokenKind::Ident(name) => {
                 if name == "fn" && self.peek_next().map(|t| &t.kind) == Some(&TokenKind::LParen) {
                     return self.parse_fn_closure();
@@ -2510,6 +2511,47 @@ impl<'a> Parser<'a> {
                 arms,
             },
             span: start.merge(end),
+        })
+    }
+
+    fn parse_if_expr(&mut self) -> Option<Expr> {
+        let start = self.advance().span; // `if`
+        let cond = self.parse_header_expr()?;
+        self.expect(
+            &TokenKind::LBrace,
+            "expected `{` after `if` expression condition",
+        )?;
+        let then_expr = self.parse_expr()?;
+        self.expect(
+            &TokenKind::RBrace,
+            "expected `}` closing `if` expression branch",
+        )?;
+        self.expect(
+            &TokenKind::Keyword(Keyword::Else),
+            "expected `else` in value-returning `if` expression",
+        )?;
+        let else_expr = if self.check_kw(Keyword::If) {
+            self.parse_if_expr()?
+        } else {
+            self.expect(
+                &TokenKind::LBrace,
+                "expected `{` after `else` in `if` expression",
+            )?;
+            let e = self.parse_expr()?;
+            self.expect(
+                &TokenKind::RBrace,
+                "expected `}` closing `else` expression branch",
+            )?;
+            e
+        };
+        let span = start.merge(else_expr.span);
+        Some(Expr {
+            kind: ExprKind::IfExpr {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            },
+            span,
         })
     }
 }

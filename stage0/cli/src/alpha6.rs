@@ -1220,6 +1220,15 @@ pub fn cmd_selfhost(args: &[String]) -> ExitCode {
                             count_expr_metrics(&arm.body, total_stmts, matches_cnt, arms_cnt, closures_cnt);
                         }
                     }
+                    EK::IfExpr {
+                        cond,
+                        then_expr,
+                        else_expr,
+                    } => {
+                        count_expr_metrics(cond, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        count_expr_metrics(then_expr, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                        count_expr_metrics(else_expr, total_stmts, matches_cnt, arms_cnt, closures_cnt);
+                    }
                     EK::Closure { body, .. } => {
                         *closures_cnt += 1;
                         count_block_metrics(body, total_stmts, matches_cnt, arms_cnt, closures_cnt);

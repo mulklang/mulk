@@ -19,12 +19,20 @@ func jsonStripComments(jsonc: str) -> str
     return mulk_json_strip_comments(jsonc)
 }
 
-/// Extracts string or literal at nested dot/array `path` inside `json`.
+/// Extracts string or literal at nested dot/array `path` inside `json` (returns `""` for JSON `null`).
 func jsonGetStr(json: str, path: str) -> str
     memory: noHeap
     allow: []
 {
     return mulk_json_get_str(json, path)
+}
+
+/// Returns `true` when the resolved JSON value at `path` is literal `null`.
+func jsonIsNull(json: str, path: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_json_is_null(json, path)
 }
 
 /// Extracts integer at nested JSON `path`, returning `defVal` when absent or non-numeric.

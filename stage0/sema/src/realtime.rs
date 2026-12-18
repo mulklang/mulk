@@ -273,21 +273,7 @@ pub fn check_realtime_program_with_ffi_for_target(
                     }
                 }
             }
-            Item::Record(_) | Item::Enum(_) | Item::Trait(_) | Item::Test(_) => {}
-            Item::Route(rt) => {
-                let mut checker = RtChecker {
-                    func_map: &func_map,
-                    qualified_func_map: &qualified_func_map,
-                    c_symbol_set: &c_symbol_set,
-                    c_wcets,
-                    arena_vars: HashSet::new(),
-                    is_hard_rt: false,
-                    profile,
-                    diags,
-                };
-                let mut call_stack = vec![rt.path.clone()];
-                let _ = checker.verify_block(&rt.body, &mut call_stack);
-            }
+            Item::Record(_) | Item::Enum(_) | Item::Trait(_) | Item::Test(_) | Item::Route(_) => {}
         }
     }
     first_wcet_ns
@@ -501,6 +487,16 @@ impl<'a> RtChecker<'a> {
                 let p = self.verify_expr(primary, call_stack);
                 let f = self.verify_expr(fallback, call_stack);
                 250u64.saturating_add(p.max(f))
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.verify_expr(cond, call_stack);
+                let t = self.verify_expr(then_expr, call_stack);
+                let e = self.verify_expr(else_expr, call_stack);
+                20u64.saturating_add(c).saturating_add(t.max(e))
             }
             ExprKind::Match { subject, arms } => {
                 let s = self.verify_expr(subject, call_stack);

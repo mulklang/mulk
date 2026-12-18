@@ -59,3 +59,137 @@ func sqliteClose(db: i64) -> i64
 {
     return mulk_sqlite_close(db) + (fs - fs)
 }
+
+/// Prepares a parameterized SQL statement or `SELECT` cursor on database handle `db`.
+///
+/// # Errors
+/// Returns `-1` when `db` is invalid or SQL compilation fails; inspect [`sqliteLastError`] for details.
+///
+/// # Security
+/// Uses prepared statements (`?1`, `?2`, ...) so bound parameters cannot inject SQL syntax.
+func sqlitePrepare(db: i64, sql: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_prepare(db, sql) + (fs - fs)
+}
+
+/// Binds UTF-8 string `val` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+func sqliteBindStr(stmt: i64, pos1: i64, val: str) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_bind_str(stmt, pos1, val) + (fs - fs)
+}
+
+/// Binds 64-bit signed integer `val` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+func sqliteBindI64(stmt: i64, pos1: i64, val: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_bind_i64(stmt, pos1, val) + (fs - fs)
+}
+
+/// Binds 64-bit floating-point `val` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+func sqliteBindF64(stmt: i64, pos1: i64, val: f64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_bind_f64(stmt, pos1, val) + (fs - fs)
+}
+
+/// Binds SQL `NULL` at 1-based parameter slot `pos1` on prepared cursor `stmt`.
+func sqliteBindNull(stmt: i64, pos1: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_bind_null(stmt, pos1) + (fs - fs)
+}
+
+/// Advances cursor `stmt` to the next result row (`1` = row ready, `0` = done, `-1` = error).
+func sqliteStep(stmt: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_step(stmt) + (fs - fs)
+}
+
+/// Returns the number of columns produced by prepared cursor `stmt`.
+func sqliteColCount(stmt: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_col_count(stmt) + (fs - fs)
+}
+
+/// Returns the SQL result column name at zero-based index `col0`.
+func sqliteColName(stmt: i64, col0: i64) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_col_name(stmt, col0)
+}
+
+/// Returns `true` when column `col0` of the current row in `stmt` is SQL `NULL`.
+func sqliteColIsNull(stmt: i64, col0: i64) -> bool
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_col_is_null(stmt, col0)
+}
+
+/// Reads column `col0` of the current row in `stmt` as a dynamically sized UTF-8 string.
+func sqliteColStr(stmt: i64, col0: i64) -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_col_str(stmt, col0)
+}
+
+/// Reads column `col0` of the current row in `stmt` as an `i64`.
+func sqliteColI64(stmt: i64, col0: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_col_i64(stmt, col0) + (fs - fs)
+}
+
+/// Reads column `col0` of the current row in `stmt` as an `f64`.
+func sqliteColF64(stmt: i64, col0: i64) -> f64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_col_f64(stmt, col0)
+}
+
+/// Resets cursor `stmt` and clears parameter bindings for reuse.
+func sqliteReset(stmt: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_reset(stmt) + (fs - fs)
+}
+
+/// Finalizes and releases prepared cursor `stmt`.
+func sqliteFinalize(stmt: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_finalize(stmt) + (fs - fs)
+}
+
+/// Returns the number of rows modified by the most recent DML statement on `db`.
+func sqliteChanges(db: i64) -> i64
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_changes(db) + (fs - fs)
+}
+
+/// Returns the last SQLite diagnostic error message captured on this thread.
+func sqliteLastError() -> str
+    memory: noHeap
+    allow: [fs]
+{
+    return mulk_sqlite_last_error()
+}

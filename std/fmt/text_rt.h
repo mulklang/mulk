@@ -5,6 +5,7 @@
 #define MULK_FMT_TEXT_RT_H
 
 #include <ctype.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,18 +19,46 @@
 
 enum {
     MULK_FMT_SLOTS = 32,
-    MULK_FMT_BUF = 4096
+    MULK_FMT_BUF = 4096,
+    MULK_FMT_MAX_DYN = 16777216
 };
 
 MULK_FMT_UNUSED static _Thread_local char mulk_fmt_slots[MULK_FMT_SLOTS][MULK_FMT_BUF];
+MULK_FMT_UNUSED static _Thread_local char* mulk_fmt_dyn_slots[MULK_FMT_SLOTS] = {0};
+MULK_FMT_UNUSED static _Thread_local size_t mulk_fmt_dyn_caps[MULK_FMT_SLOTS] = {0};
 MULK_FMT_UNUSED static _Thread_local size_t mulk_fmt_slot_idx = 0;
 
-static inline char* mulk_fmt_next_slot(void) {
+static inline char* mulk_fmt_next_slot_sized(size_t need, size_t* out_cap) {
     size_t idx = mulk_fmt_slot_idx;
     mulk_fmt_slot_idx = (idx + 1u) % MULK_FMT_SLOTS;
-    char* s = mulk_fmt_slots[idx];
-    s[0] = '\0';
-    return s;
+    if (need <= (size_t)MULK_FMT_BUF) {
+        char* s = mulk_fmt_slots[idx];
+        s[0] = '\0';
+        if (out_cap) *out_cap = (size_t)MULK_FMT_BUF;
+        return s;
+    }
+    if (need > (size_t)MULK_FMT_MAX_DYN) need = (size_t)MULK_FMT_MAX_DYN;
+    if (need > mulk_fmt_dyn_caps[idx]) {
+        size_t ncap = mulk_fmt_dyn_caps[idx] ? mulk_fmt_dyn_caps[idx] : 8192u;
+        while (ncap < need && ncap < (size_t)MULK_FMT_MAX_DYN) ncap *= 2u;
+        if (ncap < need) ncap = need;
+        char* nb = (char*)realloc(mulk_fmt_dyn_slots[idx], ncap);
+        if (!nb) {
+            char* s = mulk_fmt_slots[idx];
+            s[0] = '\0';
+            if (out_cap) *out_cap = (size_t)MULK_FMT_BUF;
+            return s;
+        }
+        mulk_fmt_dyn_slots[idx] = nb;
+        mulk_fmt_dyn_caps[idx] = ncap;
+    }
+    mulk_fmt_dyn_slots[idx][0] = '\0';
+    if (out_cap) *out_cap = mulk_fmt_dyn_caps[idx];
+    return mulk_fmt_dyn_slots[idx];
+}
+
+static inline char* mulk_fmt_next_slot(void) {
+    return mulk_fmt_next_slot_sized((size_t)MULK_FMT_BUF, NULL);
 }
 
 #define MULK_FMT_IS_WS(c) ((unsigned char)(c) <= ' ' && ((c) == ' ' || (c) == '\t' || (c) == '\r' || (c) == '\n'))
@@ -128,14 +157,14 @@ static inline const char* mulk_json_skip_value(const char* p) {
 }
 
 enum {
-    MULK_JIDX_SLOTS = 64,
-    MULK_JIDX_BUF = 2048
+    MULK_JIDX_SLOTS = 512,
+    MULK_JIDX_BUF = 16777216
 };
 
 typedef struct {
     uint64_t hash;
-    uint16_t off;
-    uint16_t vlen;
+    size_t off;
+    size_t vlen;
     uint8_t plen;
     uint8_t kind; /* 1=str, 2=num, 3=true, 4=false, 5=null */
     char path[64];
@@ -145,7 +174,8 @@ typedef struct {
     int valid;
     size_t len;
     const char* last_src;
-    char copy[MULK_JIDX_BUF + 1];
+    char* copy;
+    size_t copy_cap;
     MulkJsonIdxEntry entries[MULK_JIDX_SLOTS];
 } MulkJsonIdxCache;
 
@@ -161,7 +191,7 @@ static inline uint64_t mulk_json_fnv1a(const char* s, size_t n) {
 }
 
 static inline void mulk_jidx_insert(
-    MulkJsonIdxCache* c, const char* path, size_t plen, uint16_t off, uint16_t vlen, uint8_t kind
+    MulkJsonIdxCache* c, const char* path, size_t plen, size_t off, size_t vlen, uint8_t kind
 ) {
     if (plen == 0u || plen >= 64u) return;
     uint64_t h = mulk_json_fnv1a(path, plen);
@@ -202,6 +232,25 @@ static inline const MulkJsonIdxEntry* mulk_jidx_lookup(const MulkJsonIdxCache* c
     return NULL;
 }
 
+static inline int mulk_jidx_store_copy(MulkJsonIdxCache* c, const char* json, size_t total) {
+    if (total >= (size_t)MULK_JIDX_BUF) return 0;
+    size_t need = total + 1u;
+    if (need > c->copy_cap) {
+        size_t ncap = c->copy_cap ? c->copy_cap : 4096u;
+        while (ncap < need && ncap < (size_t)MULK_JIDX_BUF) ncap *= 2u;
+        if (ncap < need) ncap = need;
+        char* nb = (char*)realloc(c->copy, ncap);
+        if (!nb) return 0;
+        c->copy = nb;
+        c->copy_cap = ncap;
+    }
+    memcpy(c->copy, json, total + 1u);
+    c->len = total;
+    c->last_src = json;
+    c->valid = 1;
+    return 1;
+}
+
 static inline int mulk_json_parse_validate_index(const char* json) {
     if (!json) return 0;
     const char* p = mulk_fmt_skip_ws(json);
@@ -235,12 +284,7 @@ static inline int mulk_json_parse_validate_index(const char* json) {
         p = mulk_fmt_skip_ws(p + 1);
         if (*p != '\0') return 0;
         size_t total = (size_t)(p - json);
-        if (total < MULK_JIDX_BUF) {
-            memcpy(c->copy, json, total + 1u);
-            c->len = total;
-            c->last_src = json;
-            c->valid = 1;
-        }
+        (void)mulk_jidx_store_copy(c, json, total);
         return 1;
     }
     stack[sp].is_arr = 0;
@@ -337,7 +381,7 @@ static inline int mulk_json_parse_validate_index(const char* json) {
             size_t voff = (size_t)(vstart - json);
             size_t vlen = (size_t)(vend - vstart);
             if (arr_depth == 0u && path_len > saved_len && voff < MULK_JIDX_BUF && vlen < MULK_JIDX_BUF) {
-                mulk_jidx_insert(c, path_buf, path_len, (uint16_t)voff, (uint16_t)vlen, kind);
+                mulk_jidx_insert(c, path_buf, path_len, voff, vlen, kind);
             }
             p = vend;
             path_len = saved_len;
@@ -362,12 +406,9 @@ static inline int mulk_json_parse_validate_index(const char* json) {
 done_parse:
     p = mulk_fmt_skip_ws(p);
     if (*p != '\0') return 0;
-    size_t total = (size_t)(p - json);
-    if (total < MULK_JIDX_BUF) {
-        memcpy(c->copy, json, total + 1u);
-        c->len = total;
-        c->last_src = json;
-        c->valid = 1;
+    {
+        size_t total = (size_t)(p - json);
+        (void)mulk_jidx_store_copy(c, json, total);
     }
     return 1;
 }
@@ -375,7 +416,7 @@ done_parse:
 static inline const MulkJsonIdxCache* mulk_jidx_match_or_warm(const char* json) {
     if (!json) return NULL;
     MulkJsonIdxCache* c = &mulk_jidx_cache;
-    if (c->valid && c->copy[0] == json[0]) {
+    if (c->valid && c->copy && c->copy[0] == json[0]) {
         const char* nul = (const char*)memchr(json, '\0', c->len + 1u);
         if (nul && (size_t)(nul - json) == c->len && memcmp(c->copy, json, c->len) == 0) {
             return c;
@@ -393,15 +434,17 @@ MULK_FMT_UNUSED static inline int64_t mulk_json_validate(const char* json) {
 
 /* Strip JSONC/JSON5 comments and trailing commas outside strings -> strict RFC 8259 JSON */
 MULK_FMT_UNUSED static inline const char* mulk_json_strip_comments(const char* src) {
-    char* out = mulk_fmt_next_slot();
-    if (!src) return out;
+    if (!src) return mulk_fmt_next_slot();
+    size_t slen = strlen(src);
+    size_t cap = 0;
+    char* out = mulk_fmt_next_slot_sized(slen + 2u, &cap);
     size_t w = 0;
     int in_str = 0;
-    for (size_t i = 0; src[i] && w + 2u < MULK_FMT_BUF; ++i) {
+    for (size_t i = 0; src[i] && w + 2u < cap; ++i) {
         char c = src[i];
         if (in_str) {
             out[w++] = c;
-            if (c == '\\' && src[i + 1u] && w + 2u < MULK_FMT_BUF) {
+            if (c == '\\' && src[i + 1u] && w + 2u < cap) {
                 out[w++] = src[++i];
             } else if (c == '"') {
                 in_str = 0;
@@ -568,37 +611,66 @@ static inline const char* mulk_json_resolve_fast(
     return mulk_json_find_path(json, path);
 }
 
-MULK_FMT_UNUSED static inline const char* mulk_json_get_str(const char* json, const char* path) {
-    char* out = mulk_fmt_next_slot();
+static inline int mulk_json_val_is_null(const char* v) {
+    if (!v || memcmp(v, "null", 4) != 0) return 0;
+    char nxt = v[4];
+    return nxt == '\0' || MULK_FMT_IS_WS(nxt) || nxt == ',' || nxt == '}' || nxt == ']';
+}
+
+MULK_FMT_UNUSED static inline bool mulk_json_is_null(const char* json, const char* path) {
     const MulkJsonIdxEntry* e = NULL;
     const char* v = mulk_json_resolve_fast(json, path, &e);
-    if (!v) return out;
+    if (!v) return false;
+    if (e) return e->kind == 5u;
+    return mulk_json_val_is_null(v) ? true : false;
+}
+
+MULK_FMT_UNUSED static inline const char* mulk_json_get_str(const char* json, const char* path) {
+    const MulkJsonIdxEntry* e = NULL;
+    const char* v = mulk_json_resolve_fast(json, path, &e);
+    if (!v) return mulk_fmt_next_slot();
+    if ((e && e->kind == 5u) || mulk_json_val_is_null(v)) {
+        return mulk_fmt_next_slot();
+    }
     if (e && e->kind == 1u && e->vlen >= 2u) {
         size_t inner = (size_t)e->vlen - 2u;
         if (memchr(v + 1, '\\', inner) == NULL) {
-            if (inner >= MULK_FMT_BUF) inner = MULK_FMT_BUF - 1u;
+            size_t cap = 0;
+            char* out = mulk_fmt_next_slot_sized(inner + 1u, &cap);
+            if (inner >= cap) inner = cap - 1u;
             if (inner > 0u) memcpy(out, v + 1, inner);
             out[inner] = '\0';
             return out;
         }
     }
     if (*v == '"') {
-        mulk_json_decode_str(v, out, MULK_FMT_BUF);
-    } else if (e && e->vlen > 0u) {
+        const char* end = mulk_json_skip_string(v);
+        size_t need = end && end > v ? (size_t)(end - v) + 1u : (size_t)MULK_FMT_BUF;
+        size_t cap = 0;
+        char* out = mulk_fmt_next_slot_sized(need, &cap);
+        mulk_json_decode_str(v, out, cap);
+        return out;
+    }
+    if (e && e->vlen > 0u) {
         size_t len = (size_t)e->vlen;
-        if (len >= MULK_FMT_BUF) len = MULK_FMT_BUF - 1u;
+        size_t cap = 0;
+        char* out = mulk_fmt_next_slot_sized(len + 1u, &cap);
+        if (len >= cap) len = cap - 1u;
         memcpy(out, v, len);
         out[len] = '\0';
-    } else {
-        const char* end = mulk_json_skip_value(v);
-        if (end && end > v) {
-            size_t len = (size_t)(end - v);
-            if (len >= MULK_FMT_BUF) len = MULK_FMT_BUF - 1u;
-            memcpy(out, v, len);
-            out[len] = '\0';
-        }
+        return out;
     }
-    return out;
+    const char* end = mulk_json_skip_value(v);
+    if (end && end > v) {
+        size_t len = (size_t)(end - v);
+        size_t cap = 0;
+        char* out = mulk_fmt_next_slot_sized(len + 1u, &cap);
+        if (len >= cap) len = cap - 1u;
+        memcpy(out, v, len);
+        out[len] = '\0';
+        return out;
+    }
+    return mulk_fmt_next_slot();
 }
 
 MULK_FMT_UNUSED static inline int64_t mulk_json_get_i64(const char* json, const char* path, int64_t def_val) {
@@ -632,15 +704,17 @@ MULK_FMT_UNUSED static inline int64_t mulk_json_get_bool(const char* json, const
 }
 
 MULK_FMT_UNUSED static inline const char* mulk_json_minify(const char* json) {
-    char* out = mulk_fmt_next_slot();
-    if (!json) return out;
+    if (!json) return mulk_fmt_next_slot();
+    size_t slen = strlen(json);
+    size_t cap = 0;
+    char* out = mulk_fmt_next_slot_sized(slen + 1u, &cap);
     size_t w = 0;
     int in_str = 0;
-    for (size_t i = 0; json[i] && w + 1u < MULK_FMT_BUF; ++i) {
+    for (size_t i = 0; json[i] && w + 1u < cap; ++i) {
         char c = json[i];
         if (in_str) {
             out[w++] = c;
-            if (c == '\\' && json[i + 1u] && w + 1u < MULK_FMT_BUF) out[w++] = json[++i];
+            if (c == '\\' && json[i + 1u] && w + 1u < cap) out[w++] = json[++i];
             else if (c == '"') in_str = 0;
         } else {
             if (c == '"') in_str = 1;

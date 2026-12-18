@@ -17,7 +17,7 @@
 #define MULK_SQ_UNUSED
 #endif
 
-#define MULK_SQLITE_MAX_DBS 8
+#define MULK_SQLITE_MAX_DBS 64
 
 typedef struct MulkSqliteDb {
     bool open;
@@ -28,7 +28,8 @@ typedef struct MulkSqliteDb {
     int64_t st_find;
     int64_t st_find_tbl;
     int64_t st_sum;
-    char last_query_str[512];
+    char* last_query_str;
+    size_t last_query_cap;
 } MulkSqliteDb;
 
 static MulkSqliteDb mulk_sqlite_dbs[MULK_SQLITE_MAX_DBS];
@@ -88,6 +89,7 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_open(const char* path) {
         return -1;
     }
     MulkSqliteDb* db = &mulk_sqlite_dbs[slot];
+    if (db->last_query_str) free(db->last_query_str);
     memset(db, 0, sizeof(MulkSqliteDb));
     db->open = true;
     db->sq3 = sq3;
@@ -179,9 +181,9 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_exec(int64_t handle, const char
         mulk_sq3_bind_str(st, 1, tbl);
         mulk_sq3_bind_str(st, 2, wkey);
         int64_t matched = 0;
-        db->last_query_str[0] = '\0';
+        if (db->last_query_str) db->last_query_str[0] = '\0';
         while (mulk_sq3_step(st) == 1) {
-            snprintf(db->last_query_str, sizeof(db->last_query_str), "%s", mulk_sq3_col_str(st, 0));
+            mulk_sq3_col_copy_dyn(st, 0, &db->last_query_str, &db->last_query_cap);
             matched++;
         }
         mulk_sq3_finish(st);
@@ -346,13 +348,84 @@ MULK_SQ_UNUSED static inline const char* mulk_sqlite_find_val(int64_t handle, co
         }
         st = db->st_find;
     }
-    mulk_sq3_exec_kv_find(st, tbl_arg, key, db->last_query_str, sizeof(db->last_query_str));
-    return db->last_query_str;
+    mulk_sq3_exec_kv_find_dyn(st, tbl_arg, key, &db->last_query_str, &db->last_query_cap);
+    return db->last_query_str ? db->last_query_str : "";
 }
 
 MULK_SQ_UNUSED static inline const char* mulk_sqlite_last_str(int64_t handle) {
     MulkSqliteDb* db = mulk_sqlite_slot(handle);
-    return db ? db->last_query_str : "";
+    return (db && db->last_query_str) ? db->last_query_str : "";
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_prepare(int64_t handle, const char* sql) {
+    MulkSqliteDb* db = mulk_sqlite_slot(handle);
+    if (!db || !sql) return -1;
+    return mulk_sq3_prepare(db->sq3, sql);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_bind_str(int64_t st, int64_t pos1, const char* val) {
+    return mulk_sq3_bind_str(st, pos1, val);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_bind_i64(int64_t st, int64_t pos1, int64_t val) {
+    return mulk_sq3_bind_i64(st, pos1, val);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_bind_f64(int64_t st, int64_t pos1, double val) {
+    return mulk_sq3_bind_f64(st, pos1, val);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_bind_null(int64_t st, int64_t pos1) {
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use) return -1;
+    return mulk_sq3_api.bind_null(mulk_sq3_stmts[st].stmt, (int)pos1) == 0 ? 0 : -1;
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_step(int64_t st) {
+    return mulk_sq3_step(st);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_col_count(int64_t st) {
+    return mulk_sq3_col_count(st);
+}
+
+MULK_SQ_UNUSED static inline const char* mulk_sqlite_col_name(int64_t st, int64_t col0) {
+    return mulk_sq3_col_name(st, col0);
+}
+
+MULK_SQ_UNUSED static inline bool mulk_sqlite_col_is_null(int64_t st, int64_t col0) {
+    return mulk_sq3_col_is_null(st, col0) != 0;
+}
+
+MULK_SQ_UNUSED static inline const char* mulk_sqlite_col_str(int64_t st, int64_t col0) {
+    return mulk_sq3_col_str_dyn(st, col0);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_col_i64(int64_t st, int64_t col0) {
+    return mulk_sq3_col_i64(st, col0);
+}
+
+MULK_SQ_UNUSED static inline double mulk_sqlite_col_f64(int64_t st, int64_t col0) {
+    return mulk_sq3_col_f64(st, col0);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_reset(int64_t st) {
+    int64_t rc = mulk_sq3_reset(st);
+    (void)mulk_sq3_clear_bindings(st);
+    return rc;
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_finalize(int64_t st) {
+    return mulk_sq3_finish(st);
+}
+
+MULK_SQ_UNUSED static inline int64_t mulk_sqlite_changes(int64_t handle) {
+    MulkSqliteDb* db = mulk_sqlite_slot(handle);
+    if (!db) return 0;
+    return mulk_sq3_changes(db->sq3);
+}
+
+MULK_SQ_UNUSED static inline const char* mulk_sqlite_last_error(void) {
+    return mulk_sq3_last_error();
 }
 
 MULK_SQ_UNUSED static inline int64_t mulk_sqlite_close(int64_t handle) {
@@ -365,6 +438,9 @@ MULK_SQ_UNUSED static inline int64_t mulk_sqlite_close(int64_t handle) {
     if (db->st_find_tbl >= 0) { mulk_sq3_finish(db->st_find_tbl); db->st_find_tbl = -1; }
     if (db->st_sum >= 0) { mulk_sq3_finish(db->st_sum); db->st_sum = -1; }
     if (db->sq3 >= 0) mulk_sq3_close(db->sq3);
+    free(db->last_query_str);
+    db->last_query_str = NULL;
+    db->last_query_cap = 0;
     db->open = false;
     db->sq3 = -1;
     return 1;

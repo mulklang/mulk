@@ -859,7 +859,7 @@ func cliCmdCheckEx(targetArg: str, depKey: str, dumpTokens: bool, dumpAst: bool,
     let lockErr = verifyManifestAndLockCli(mfPath.asStr(), lkPath.asStr(), strictLock, edit lockMsg)
     if lockErr != 0 {
         if diagJson {
-            send "{\"tool\":\"mulk\",\"version\":\"0.1.0-alpha.5\",\"ok\":false,\"diagnostics\":[{\"code\":\"E0503\",\"severity\":\"error\",\"message\":\"lockfile verification failed\"}]}" to console
+            send "{\"tool\":\"mulk\",\"version\":\"0.1.0-alpha.6\",\"ok\":false,\"diagnostics\":[{\"code\":\"E0503\",\"severity\":\"error\",\"message\":\"lockfile verification failed\"}]}" to console
         } else {
             let _ep = mulk_io_eprintln(lockMsg.asStr())
         }
@@ -1798,8 +1798,31 @@ func cliCmdBuildEx(targetArg: str, outPathArg: str, releaseMode: bool, emitC: bo
     return cliCmdBuildFull(targetArg, outPathArg, releaseMode, false, -1, false, false, emitC, emitLlvm, emitWat, emitWasm, emitIr, emitMlir, emitPtx, emitSpirv, false, emitStandaloneElf, freestanding, targetTriple, linkerArg, sysrootArg, signKeyArg, boardArg, memMapArg, diagJson)
 }
 
+/// Appends POSIX single-quoted `arg` onto `out` for shell passthrough in `mulk run`.
+func appendShellQuotedCli(arg: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _q1 = out.addByte(39)
+    let bs = Bytes.new()
+    bs.addStr(arg)
+    var i: i64 = 0
+    while i < bs.len() {
+        let ch = bs.get(i)
+        if ch == 39 {
+            let _esc = out.add("'\\''")
+        } else {
+            let _b = out.addByte(ch)
+        }
+        i = i + 1
+    }
+    bs.free()
+    let _q2 = out.addByte(39)
+    return 0
+}
+
 /// Compiles and immediately executes `targetArg` in pure Mulk (`mulk run`).
-func cliCmdRun(targetArg: str, releaseMode: bool) -> i64
+func cliCmdRun(targetArg: str, releaseMode: bool, read passArgs: List<TextBuf>) -> i64
     memory: heap
     allow: [console, fs, env, ffi]
 {
@@ -1820,6 +1843,13 @@ func cliCmdRun(targetArg: str, releaseMode: bool) -> i64
     let _r1 = runCmd.add("\"")
     let _r2 = runCmd.add(tmpBin.asStr())
     let _r3 = runCmd.add("\"")
+    var pi: i64 = 0
+    while pi < passArgs.len() {
+        let _sp = runCmd.add(" ")
+        let pa = passArgs.get(pi)
+        let _sq = appendShellQuotedCli(pa.asStr(), edit runCmd)
+        pi = pi + 1
+    }
     let rc = osExecStatus(runCmd.asStr())
     runCmd.free()
     let _del = deleteFile(tmpBin.asStr())
@@ -1998,13 +2028,25 @@ func cliCmdFmtTargets(read targets: List<TextBuf>, checkOnly: bool, toStdout: bo
     let _t2 = tmpOut.addInt(osPid())
     let _t3 = tmpOut.add(".mlk")
     var unformatted: i64 = 0
+    var syntaxErrors: i64 = 0
     var i: i64 = 0
     while i < files.len() {
         let f = files.get(i)
         let srcLen = mulk_io_load_source(f.asStr())
         if srcLen > 0 {
             let _nt = lexAllStage2(srcLen, false)
-            let _fm = formatModuleStage2(srcLen, tmpOut.asStr())
+            let fmLen = formatModuleStage2(srcLen, tmpOut.asStr())
+            if fmLen < 0 {
+                syntaxErrors = syntaxErrors + 1
+                var sm = Text.new()
+                let _s1 = sm.add("error[E0200]: refusing to format `")
+                let _s2 = sm.add(f.asStr())
+                let _s3 = sm.add("` due to lexical or syntax errors (file left unchanged)")
+                let _ep = mulk_io_eprintln(sm.asStr())
+                sm.free()
+                i = i + 1
+                continue
+            }
             var orig = readSourceUnbounded(f.asStr())
             var fmtSrc = readSourceUnbounded(tmpOut.asStr())
             if fmtSrc.len() > 0 {
@@ -2038,7 +2080,7 @@ func cliCmdFmtTargets(read targets: List<TextBuf>, checkOnly: bool, toStdout: bo
     }
     let _del = deleteFile(tmpOut.asStr())
     tmpOut.free()
-    if checkOnly && unformatted > 0 {
+    if syntaxErrors > 0 || (checkOnly && unformatted > 0) {
         return 1
     }
     return 0
@@ -2843,6 +2885,73 @@ func cliCmdAudit(targetArg: str, diagJson: bool) -> i64
         let _t1 = trustedDeclassJson.add(sfHash0)
         let _t2 = trustedDeclassJson.add("\"}")
     }
+    var cbomAlgs: Set<str> = Set.new()
+    var cbomAlgsJson = Text.new()
+    var niC: i64 = 0
+    while niC < st.snKind.len() {
+        if st.snKind.get(niC) == 72 {
+            let calC = st.snA.get(niC)
+            var nmSidC: i64 = -1
+            if calC >= 0 {
+                if st.snKind.get(calC) == 60 {
+                    nmSidC = st.snA.get(calC)
+                } else {
+                    if st.snKind.get(calC) == 68 {
+                        nmSidC = st.snB.get(calC)
+                    }
+                }
+            }
+            if nmSidC >= 0 {
+                var ctb = Text.new()
+                let _1 = appendSidSema(st, nmSidC, edit ctb)
+                let cs = ctb.asStr()
+                var algNm = ""
+                if strEq(cs, "sha256") || strEq(cs, "sha256Hex") {
+                    algNm = "SHA-256"
+                } else {
+                    if strEq(cs, "hmacSha256") || strEq(cs, "hmacSha256Hex") || strEq(cs, "jwtSignHs256") || strEq(cs, "jwtVerifyHs256") {
+                        algNm = "HMAC-SHA256"
+                    } else {
+                        if strEq(cs, "encrypt") || strEq(cs, "decrypt") || strEq(cs, "aeadSeal") || strEq(cs, "aeadOpen") || strEq(cs, "sealTelemetry") || strEq(cs, "seal") || strEq(cs, "chachaSealStr") || strEq(cs, "chachaOpenVerifyStr") {
+                            algNm = "ChaCha20-Poly1305"
+                        } else {
+                            if strEq(cs, "x25519PublicHex") || strEq(cs, "x25519SharedHex") {
+                                algNm = "X25519"
+                            } else {
+                                if strEq(cs, "sha3Digest256Hex") || strEq(cs, "fips202SelfTest") {
+                                    algNm = "SHA3-256"
+                                } else {
+                                    if strEq(cs, "mlkem768KeyGen") || strEq(cs, "mlkem768Encaps") || strEq(cs, "mlkem768Decaps") || strEq(cs, "mlkem768DeriveShared") || strEq(cs, "mlkem768SelfTest") {
+                                        algNm = "ML-KEM-768"
+                                    } else {
+                                        if strEq(cs, "mldsa65KeyGen") || strEq(cs, "mldsa65Sign") || strEq(cs, "mldsa65Verify") || strEq(cs, "mldsa65SignDigest") || strEq(cs, "mldsa65SignVerify") || strEq(cs, "mldsa65SelfTest") {
+                                            algNm = "ML-DSA-65"
+                                        } else {
+                                            if strEq(cs, "ed25519") || strEq(cs, "ed25519Sign") || strEq(cs, "ed25519Verify") {
+                                                algNm = "Ed25519"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if strLen(algNm) > 0 && !cbomAlgs.has(algNm) {
+                    let _ac = cbomAlgs.add(algNm)
+                    if cbomAlgsJson.len() > 0 {
+                        let _cm = cbomAlgsJson.add(",")
+                    }
+                    let _q1 = cbomAlgsJson.add("\"")
+                    let _q2 = cbomAlgsJson.add(algNm)
+                    let _q3 = cbomAlgsJson.add("\"")
+                }
+                ctb.free()
+            }
+        }
+        niC = niC + 1
+    }
+    let _fca = cbomAlgs.free()
     if diagJson {
         var jb = Text.new()
         let _j1 = jb.add("{\"tool\":\"mulk\",\"command\":\"audit\",\"ok\":")
@@ -2865,7 +2974,9 @@ func cliCmdAudit(targetArg: str, diagJson: bool) -> i64
         let _j13 = jb.add(ffiCallsJson.asStr())
         let _j14 = jb.add("],\"trusted_declassifiers\":[")
         let _j15 = jb.add(trustedDeclassJson.asStr())
-        let _j16 = jb.add("],\"multi_bom\":{\"cbom\":{\"algorithms\":[]}},\"vex\":{\"status\":\"vex_clean\"}}")
+        let _j16 = jb.add("],\"multi_bom\":{\"cbom\":{\"algorithms\":[")
+        let _j17 = jb.add(cbomAlgsJson.asStr())
+        let _j18 = jb.add("]}},\"vex\":{\"status\":\"vex_clean\"}}")
         send jb.asStr() to console
         jb.free()
     } else {
@@ -2899,7 +3010,7 @@ func cliCmdAudit(targetArg: str, diagJson: bool) -> i64
 }
 
 /// Verifies or regenerates `Mulk.lock` from `Mulk.toml` (`mulk approve`).
-func cliCmdApprove(checkOnly: bool, diagJson: bool) -> i64
+func cliCmdApprove(checkOnly: bool, forceWrite: bool, diagJson: bool) -> i64
     memory: heap
     allow: [console, fs, ffi]
 {
@@ -2927,7 +3038,7 @@ func cliCmdApprove(checkOnly: bool, diagJson: bool) -> i64
         msg.free()
         return rc
     }
-    if !checkOnly && fileExists("Mulk.lock") {
+    if !checkOnly && !forceWrite && fileExists("Mulk.lock") {
         var exMsg = Text.new()
         let exRc = verifyManifestAndLockCli("Mulk.toml", "Mulk.lock", true, edit exMsg)
         if exRc != 0 {
@@ -3239,7 +3350,7 @@ func cliCmdDoctor() -> i64
     memory: heap
     allow: [console, env, fs]
 {
-    send "Mulk Pure-Mulk Toolchain Doctor (0.1.0-alpha.5 Stage-2.6)" to console
+    send "Mulk Pure-Mulk Toolchain Doctor (0.1.0-alpha.6 Stage-2.6)" to console
     var plat = Text.new()
     let _p1 = plat.add("[ok] Host OS/Arch : ")
     let _p2 = plat.add(osPlatform())
@@ -4145,7 +4256,7 @@ func runCliStage2() -> i64
     }
     let sub = osArg(1)
     if strEq(sub, "version") || strEq(sub, "--version") || strEq(sub, "-V") {
-        send "mulk 0.1.0-alpha.5 (stage-2 pure-mulk)" to console
+        send "mulk 0.1.0-alpha.6 (stage-2 pure-mulk)" to console
         return 0
     }
     if strEq(sub, "web") {
@@ -4191,12 +4302,13 @@ func runCliStage2() -> i64
         return cliCmdBindgen()
     }
     if strEq(sub, "help") || strEq(sub, "--help") || strEq(sub, "-h") {
-        send "usage: mulkc <check|build|run|test|fmt|lint|doc|audit|approve|init|clean|doctor|version|ci|keygen|verify|bundle|docker|web|bench|profile|kernel|serve|flash|monitor|selfhost> [options] [path]" to console
+        send "Mulk Unified CLI (`mulk 0.1.0-alpha.6`, stage-2 pure-mulk)\n\nUSAGE:\n    mulk <COMMAND> [OPTIONS]\n\nCOMMANDS:\n    init, new, add, check, fmt, build, run, test, bench, profile,\n    debug (dap), sim, db, web, ota, otel, selfhost, bindgen, audit,\n    doc, md, preview, lint, ci, mcp, quant, kernel, serve, docker,\n    probe, flash, monitor, play, clean, uninstall, doctor, approve,\n    verify, bundle, keygen, version" to console
         return 0
     }
     var diagJson = false
     var asJson = false
     var checkOnly = false
+    var forceMode = false
     var testMode = false
     var writeFixes = false
     var strictMode = false
@@ -4232,7 +4344,16 @@ func runCliStage2() -> i64
     var editionArg = Text.new()
     var posArg = Text.new()
     var posArgs: List<TextBuf> = List.new()
+    var passArgs: List<TextBuf> = List.new()
+    var seenDashDash = false
     always {
+        var xpi: i64 = 0
+        while xpi < passArgs.len() {
+            var xp = passArgs.get(xpi)
+            let _fxp = xp.free()
+            xpi = xpi + 1
+        }
+        let _fxpa = passArgs.free()
         var pi: i64 = 0
         while pi < posArgs.len() {
             var p = posArgs.get(pi)
@@ -4257,10 +4378,32 @@ func runCliStage2() -> i64
     always {
         unknownFlag.free()
     }
+    var wantSubHelp = false
     var i: i64 = 2
     while i < argc {
         let a = osArg(i)
+        if seenDashDash {
+            var paDash = Text.new()
+            let _pad = paDash.add(a)
+            let _lad = passArgs.add(paDash)
+            i = i + 1
+            continue
+        }
+        if strEq(a, "--") {
+            seenDashDash = true
+            i = i + 1
+            continue
+        }
+        if strEq(a, "--help") || strEq(a, "-h") {
+            wantSubHelp = true
+            i = i + 1
+            continue
+        }
         var consumed = false
+        if strEq(a, "--force") {
+            forceMode = true
+            consumed = true
+        }
         if strEq(a, "--diag=json") {
             diagJson = true
             consumed = true
@@ -4455,6 +4598,27 @@ func runCliStage2() -> i64
         i = i + 1
     }
     valTmp.free()
+    if wantSubHelp {
+        var hm = Text.new()
+        let _h1 = hm.add("USAGE: mulk ")
+        let _h2 = hm.add(sub)
+        if strEq(sub, "run") {
+            let _h3 = hm.add(" <file.mlk> [--release] [--debug|-g] [-- <app-args...>]")
+        } else {
+            if strEq(sub, "build") {
+                let _h3 = hm.add(" <file.mlk> [-o out] [--release] [--debug|-g] [--profile=freestanding] [--target=<triple>] [--emit-c|--emit-llvm|--emit-mlir|--emit-ptx|--emit-spirv|--emit-wasm|--emit-native-obj|--emit-standalone-elf]")
+            } else {
+                if strEq(sub, "approve") {
+                    let _h3 = hm.add(" [--lock | --force | --check] [--diag=json]")
+                } else {
+                    let _h3 = hm.add(" [options] [path]")
+                }
+            }
+        }
+        send hm.asStr() to console
+        hm.free()
+        return 0
+    }
     if unknownFlag.len() > 0 {
         var ufm = Text.new()
         let _1 = ufm.add("error: unknown flag `")
@@ -4478,7 +4642,7 @@ func runCliStage2() -> i64
         return cliCmdInitEx(sub, posArg.asStr(), editionArg.asStr(), diagJson, strEq(sub, "new"))
     }
     if strEq(sub, "approve") {
-        return cliCmdApprove(checkOnly, diagJson)
+        return cliCmdApprove(checkOnly, strictLock || forceMode, diagJson)
     }
     if strEq(sub, "check") {
         return cliCmdCheckEx(posArg.asStr(), depArg.asStr(), dumpTokens, dumpAst, diagJson, strictLock)
@@ -4508,7 +4672,7 @@ func runCliStage2() -> i64
         return cliCmdProfile(posArg.asStr(), diagJson)
     }
     if strEq(sub, "run") {
-        return cliCmdRun(posArg.asStr(), releaseMode)
+        return cliCmdRun(posArg.asStr(), releaseMode, passArgs)
     }
     if strEq(sub, "test") {
         return cliCmdTest(posArg.asStr(), diagJson)

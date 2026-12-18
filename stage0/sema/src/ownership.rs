@@ -71,7 +71,19 @@ fn is_sync_type_name(name: &str) -> bool {
 fn is_mutating_container_method(member: &str) -> bool {
     matches!(
         member,
-        "add" | "set" | "pop" | "remove" | "clear" | "free" | "addLine" | "addInt" | "addByte" | "addStr"
+        "add"
+            | "set"
+            | "pop"
+            | "remove"
+            | "clear"
+            | "free"
+            | "addLine"
+            | "addInt"
+            | "addBool"
+            | "addF64"
+            | "addJsonStr"
+            | "addByte"
+            | "addStr"
     )
 }
 
@@ -236,7 +248,7 @@ impl<'a> OwnershipChecker<'a> {
         let mut scoped = vars.clone();
         self.cleanup_frames.push(Vec::new());
         let mut saw_return = false;
-        for stmt in &block.stmts {
+        for (i, stmt) in block.stmts.iter().enumerate() {
             if let Stmt::Cleanup { kind, body, .. } = stmt {
                 if let Some(frame) = self.cleanup_frames.last_mut() {
                     frame.push((*kind, body.clone()));
@@ -245,7 +257,16 @@ impl<'a> OwnershipChecker<'a> {
                 if matches!(stmt, Stmt::Return { .. }) {
                     saw_return = true;
                 }
-                self.visit_stmt(stmt, &mut scoped);
+                let exits_via_return = !self.loop_outer_vars.is_empty()
+                    && !block.stmts[i..].iter().any(stmt_has_loop_jump)
+                    && block.stmts[i..].iter().any(stmt_always_returns);
+                if exits_via_return {
+                    let saved = std::mem::take(&mut self.loop_outer_vars);
+                    self.visit_stmt(stmt, &mut scoped);
+                    self.loop_outer_vars = saved;
+                } else {
+                    self.visit_stmt(stmt, &mut scoped);
+                }
             }
         }
         let cleanups = self.cleanup_frames.pop().unwrap_or_default();
@@ -385,6 +406,7 @@ impl<'a> OwnershipChecker<'a> {
                         }
                     }
                 }
+                let saved_loop_outer = std::mem::take(&mut self.loop_outer_vars);
                 let frames = self.cleanup_frames.clone();
                 let mut ret_scoped = vars.clone();
                 for frame in frames.iter().rev() {
@@ -394,6 +416,7 @@ impl<'a> OwnershipChecker<'a> {
                         }
                     }
                 }
+                self.loop_outer_vars = saved_loop_outer;
             }
             Stmt::For {
                 var,
@@ -457,14 +480,13 @@ impl<'a> OwnershipChecker<'a> {
                 if let Some(eb) = else_block {
                     self.visit_block(eb, &mut else_vars);
                 }
-                // Merge moves conservatively if moved in either branch
-                for (name, st) in vars.iter_mut() {
-                    if let Some(m) = then_vars.get(name).and_then(|s| s.moved_at) {
-                        st.moved_at = Some(m);
-                    } else if let Some(m) = else_vars.get(name).and_then(|s| s.moved_at) {
-                        st.moved_at = Some(m);
-                    }
-                }
+                let then_div = block_always_diverges(then_block);
+                let else_div = else_block.as_ref().is_some_and(block_always_diverges);
+                merge_branch_var_states(
+                    vars,
+                    (!then_div).then_some(&then_vars),
+                    (!else_div).then_some(&else_vars),
+                );
             }
             Stmt::IfLet {
                 name,
@@ -481,13 +503,13 @@ impl<'a> OwnershipChecker<'a> {
                 if let Some(eb) = else_block {
                     self.visit_block(eb, &mut else_vars);
                 }
-                for (vname, st) in vars.iter_mut() {
-                    if let Some(m) = then_vars.get(vname).and_then(|s| s.moved_at) {
-                        st.moved_at = Some(m);
-                    } else if let Some(m) = else_vars.get(vname).and_then(|s| s.moved_at) {
-                        st.moved_at = Some(m);
-                    }
-                }
+                let then_div = block_always_diverges(then_block);
+                let else_div = else_block.as_ref().is_some_and(block_always_diverges);
+                merge_branch_var_states(
+                    vars,
+                    (!then_div).then_some(&then_vars),
+                    (!else_div).then_some(&else_vars),
+                );
             }
             Stmt::Structured {
                 kind,
@@ -854,6 +876,29 @@ impl<'a> OwnershipChecker<'a> {
                 self.visit_expr(primary, vars);
                 self.visit_expr(fallback, vars);
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.visit_expr(cond, vars);
+                let mut tv = vars.clone();
+                self.visit_expr(then_expr, &mut tv);
+                let mut ev = vars.clone();
+                self.visit_expr(else_expr, &mut ev);
+                for (vname, st) in vars.iter_mut() {
+                    if let Some(m) = tv.get(vname).and_then(|s| s.moved_at) {
+                        st.moved_at = Some(m);
+                    } else if let Some(m) = ev.get(vname).and_then(|s| s.moved_at) {
+                        st.moved_at = Some(m);
+                    }
+                    if tv.get(vname).is_some_and(|s| s.freed)
+                        || ev.get(vname).is_some_and(|s| s.freed)
+                    {
+                        st.freed = true;
+                    }
+                }
+            }
             ExprKind::Match { subject, arms } => {
                 self.visit_expr(subject, vars);
                 for arm in arms {
@@ -940,6 +985,11 @@ fn collect_stmt_rw_ch(
                 ExprKind::Binary { left, right, .. } | ExprKind::Index { target: left, index: right } | ExprKind::Latest { expr: left, fallback: right } | ExprKind::Coalesce { opt: left, fallback: right } | ExprKind::OrFail { expr: left, err: right } => {
                     walk_expr_ch(left, outer, ch_vars, locals, ch_sends);
                     walk_expr_ch(right, outer, ch_vars, locals, ch_sends);
+                }
+                ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                    walk_expr_ch(cond, outer, ch_vars, locals, ch_sends);
+                    walk_expr_ch(then_expr, outer, ch_vars, locals, ch_sends);
+                    walk_expr_ch(else_expr, outer, ch_vars, locals, ch_sends);
                 }
                 ExprKind::Match { subject, arms } => {
                     walk_expr_ch(subject, outer, ch_vars, locals, ch_sends);
@@ -1066,6 +1116,15 @@ fn collect_expr_rw(
         | ExprKind::OrFail { expr: left, err: right } => {
             collect_expr_rw(left, outer, sync_vars, locals, reads, writes);
             collect_expr_rw(right, outer, sync_vars, locals, reads, writes);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_rw(cond, outer, sync_vars, locals, reads, writes);
+            collect_expr_rw(then_expr, outer, sync_vars, locals, reads, writes);
+            collect_expr_rw(else_expr, outer, sync_vars, locals, reads, writes);
         }
         ExprKind::Call { callee, args } => {
             if let ExprKind::Member { target, member } = &callee.kind {
@@ -1218,5 +1277,102 @@ fn collect_stmt_rw(
         }
         Stmt::Expr { expr, .. } => collect_expr_rw(expr, outer, sync_vars, locals, reads, writes),
         Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+    }
+}
+
+/// Returns true when every control-flow path through `stmt` exits via `return`.
+fn stmt_always_returns(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::If {
+            then_block,
+            else_block: Some(eb),
+            ..
+        }
+        | Stmt::IfLet {
+            then_block,
+            else_block: Some(eb),
+            ..
+        } => block_always_returns(then_block) && block_always_returns(eb),
+        Stmt::Block(b) => block_always_returns(b),
+        _ => false,
+    }
+}
+
+/// Returns true when every control-flow path through `block` exits via `return`.
+fn block_always_returns(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_always_returns)
+}
+
+/// Returns true when `stmt` contains a `break` or `continue` targeting its enclosing loop.
+fn stmt_has_loop_jump(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Break { .. } | Stmt::Continue { .. } => true,
+        Stmt::If {
+            then_block,
+            else_block,
+            ..
+        }
+        | Stmt::IfLet {
+            then_block,
+            else_block,
+            ..
+        } => {
+            then_block.stmts.iter().any(stmt_has_loop_jump)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|eb| eb.stmts.iter().any(stmt_has_loop_jump))
+        }
+        Stmt::Block(b) => b.stmts.iter().any(stmt_has_loop_jump),
+        _ => false,
+    }
+}
+
+/// Returns true when every path through `stmt` exits the enclosing block (`return`, `break`, or `continue`).
+fn stmt_always_diverges(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => true,
+        Stmt::If {
+            then_block,
+            else_block: Some(eb),
+            ..
+        }
+        | Stmt::IfLet {
+            then_block,
+            else_block: Some(eb),
+            ..
+        } => block_always_diverges(then_block) && block_always_diverges(eb),
+        Stmt::Block(b) => block_always_diverges(b),
+        _ => false,
+    }
+}
+
+/// Returns true when every path through `block` exits the block without falling through.
+fn block_always_diverges(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_always_diverges)
+}
+
+/// Merges move/free/dangling state only from fallthrough branches of an `if`/`if let`.
+fn merge_branch_var_states(
+    vars: &mut HashMap<String, VarState>,
+    then_vars: Option<&HashMap<String, VarState>>,
+    else_vars: Option<&HashMap<String, VarState>>,
+) {
+    for (name, st) in vars.iter_mut() {
+        for branch in [then_vars, else_vars].into_iter().flatten() {
+            if let Some(bs) = branch.get(name) {
+                if st.moved_at.is_none() {
+                    if let Some(m) = bs.moved_at {
+                        st.moved_at = Some(m);
+                    }
+                }
+                if bs.freed {
+                    st.freed = true;
+                }
+                if st.dangling.is_none() && bs.dangling.is_some() {
+                    st.dangling = bs.dangling.clone();
+                }
+            }
+        }
     }
 }

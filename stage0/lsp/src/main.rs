@@ -427,7 +427,8 @@ fn resolve_lsp_imports_rec(
             continue;
         }
         if let Ok(src) = fs::read_to_string(&key) {
-            let sf = SourceFile::new(0, &key, src);
+            let imp_file_id = visited.len() as u32;
+            let sf = SourceFile::new(imp_file_id, &key, src);
             let lex = tokenize(&sf);
             let mut parsed = parse_tokens(&lex.tokens);
             parsed.module.source_file = Some(key.clone());
@@ -479,7 +480,7 @@ pub fn build_doc_state(uri: &str, text: &str) -> DocState {
     let mut diags = Vec::new();
     diags.extend(lex.diagnostics);
     diags.extend(parsed.diagnostics);
-    diags.extend(sema.diagnostics);
+    diags.extend(sema.diagnostics.into_iter().filter(|d| d.span.file_id == 0));
     DocState {
         uri: uri.to_string(),
         text: text.to_string(),
@@ -746,12 +747,14 @@ mod tests {
         let doc = build_doc_state(&test_uri, &src);
         assert!(!doc.imported.is_empty(), "expected imported std modules in DocState");
         assert!(doc.diags.iter().all(|d| d.severity != Severity::Error), "diags={:?}", doc.diags);
-        let comp = handle_completion(&doc, 8, 4);
+        let comp_line = src.lines().position(|l| l.starts_with("test ")).unwrap().saturating_sub(1);
+        let comp = handle_completion(&doc, comp_line, 4);
         assert!(comp.contains("clamp"), "expected cross-module std.math.clamp completion in {comp}");
-        // Position of `abs` on 0-based line 12
-        let hover = handle_hover(&doc, 12, 14);
+        let abs_line = src.lines().position(|l| l.contains("abs(-12.5)")).unwrap();
+        let abs_col = src.lines().nth(abs_line).unwrap().find("abs(").unwrap() + 1;
+        let hover = handle_hover(&doc, abs_line, abs_col);
         assert!(hover.contains("abs"), "expected cross-module hover for abs: {hover}");
-        let def = handle_definition(&doc, 12, 14);
+        let def = handle_definition(&doc, abs_line, abs_col);
         assert!(def.contains("std/math/math.mlk"), "expected cross-module goto-definition to std/math/math.mlk: {def}");
     }
 
@@ -1361,5 +1364,199 @@ task main
 
         let pub_diag = format_publish_diagnostics_enriched(&adv_doc);
         assert!(pub_diag.contains("originally declared here"), "related={pub_diag}");
+    }
+
+    #[test]
+    fn lsp_route_memory_default_and_cross_file_diags_isolated() {
+        let dir = std::env::temp_dir().join(format!("mulk_lsp_e1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dep_path = dir.join("dep.mlk");
+        let main_path = dir.join("main.mlk");
+        // Put a net capability violation inside dep.mlk so sema sees a foreign-file error.
+        std::fs::write(
+            &dep_path,
+            "module dep\nimport hal.{net}\nfunc helper() -> i64 allow: [] {\n    let _ = net\n    return 1\n}\n",
+        )
+        .unwrap();
+        let main_src = "\
+module main
+import dep.{helper}
+import hal.{console}
+route GET \"/v1/health\" expose: [.http] allow: [console] {
+    let bs = Bytes.new()
+    var i: i64 = 0
+    while i < 2 {
+        i = i + 1
+    }
+    bs.free()
+    send \"ok\" to console
+}
+";
+        std::fs::write(&main_path, main_src).unwrap();
+        let main_uri = format!("file://{}", main_path.display());
+        let doc = build_doc_state(&main_uri, main_src);
+
+        let inspect = handle_inspect_file(&doc);
+        assert!(
+            inspect.contains("\"kind\":\"route\"") && !inspect.contains("\"memory\":\"noHeap\""),
+            "route inspect must not claim noHeap: {inspect}"
+        );
+        assert!(
+            doc.diags.iter().all(|d| d.span.file_id == 0),
+            "foreign diagnostics leaked into open document state: {:?}",
+            doc.diags
+        );
+        let pub_diag = format_publish_diagnostics_enriched(&doc);
+        assert!(
+            pub_diag.contains("\"diagnostics\":[]"),
+            "expected clean open doc without foreign E0401/E0501 bleed: {pub_diag}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_batch2_scoped_dot_rename_type_def_and_predictions() {
+        let dir = std::env::temp_dir().join(format!("mulk_lsp_batch2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("demo"));
+        std::fs::write(
+            dir.join("Mulk.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        )
+        .unwrap();
+        let types_path = dir.join("demo").join("models.mlk");
+        let types_src = "\
+module demo.models
+public record SensorReading {
+    temp: i64
+}
+";
+        std::fs::write(&types_path, types_src).unwrap();
+
+        let main_path = dir.join("main.mlk");
+        let main_src = "\
+module demo.main
+import std.net.http
+import demo.models.{SensorReading}
+
+func readSensor() -> SensorReading throws(str)
+    allow: []
+{
+    return SensorReading { temp: 42 }
+}
+
+func compute() -> i64
+    allow: []
+{
+    let reading = readSensor() // café
+    let tmp = 7
+    ret
+}
+
+task main
+    allow: [net]
+{
+    let res = http.
+    let unk = zzUnknown.
+    let emptyLine = 0
+    
+}
+";
+        std::fs::write(&main_path, main_src).unwrap();
+        let main_uri = format!("file://{}", main_path.display());
+        let doc = build_doc_state(&main_uri, main_src);
+
+        // 1. Scoped dot completion on imported module qualifier `http.` without dumping user globals
+        let http_line = main_src.lines().position(|l| l.contains("http.")).unwrap();
+        let http_col = main_src.lines().nth(http_line).unwrap().find("http.").unwrap() + 5;
+        let http_comp = handle_completion(&doc, http_line, http_col);
+        assert!(http_comp.contains("httpGet"), "expected std.net.http completion: {http_comp}");
+        assert!(
+            !http_comp.contains("\"label\":\"readSensor\""),
+            "http. must not dump unrelated file globals: {http_comp}"
+        );
+
+        let unk_line = main_src.lines().position(|l| l.contains("zzUnknown.")).unwrap();
+        let unk_col = main_src.lines().nth(unk_line).unwrap().find("zzUnknown.").unwrap() + 10;
+        let unk_comp = handle_completion(&doc, unk_line, unk_col);
+        assert!(
+            !unk_comp.contains("\"label\":\"readSensor\""),
+            "unknown dot receiver must not dump globals: {unk_comp}"
+        );
+
+        // 2. prepareRename works cleanly with UTF-8 comments on the same line
+        let ren_line = main_src.lines().position(|l| l.contains("// café")).unwrap();
+        let ren_col = main_src.lines().nth(ren_line).unwrap().find("reading").unwrap() + 2;
+        let prep_ren = handle_prepare_rename(&doc, ren_line, ren_col);
+        assert!(
+            prep_ren.contains("\"placeholder\":\"reading\""),
+            "prepareRename failed on line with UTF-8 comment: {prep_ren}"
+        );
+
+        // 3. typeDefinition unwraps Result<SensorReading, str> across imported modules
+        let td = handle_type_definition(&doc, ren_line, ren_col);
+        assert!(
+            td.contains("models.mlk"),
+            "typeDefinition should jump to SensorReading in models.mlk: {td}"
+        );
+
+        // 4. Inline predictions on partial `ret` and empty line inside task
+        let ret_line = main_src.lines().position(|l| l.trim() == "ret").unwrap();
+        let pred_ret = handle_inline_prediction(&doc, ret_line, 7);
+        assert!(
+            pred_ret.contains("\"insertText\":\"urn \""),
+            "expected suffix `urn ` prediction for partial `ret`: {pred_ret}"
+        );
+        let empty_task_line = main_src.lines().position(|l| l.contains("let emptyLine = 0")).unwrap() + 1;
+        let pred_empty = handle_inline_prediction(&doc, empty_task_line, 4);
+        assert!(
+            pred_empty.contains("items"),
+            "expected valid prediction payload on empty line: {pred_empty}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_v074_clean_syntax_tojson_textbuf_and_if_expr() {
+        let src = "\
+module demo.syntax_v074
+import hal.{console}
+
+record Verdict {
+    symbol: str
+    approved: bool
+    score: f64
+}
+
+func formatVerdict(sym: str, ok: bool) -> i64
+    memory: heap
+    allow: [console]
+{
+    let chosen = if strLen(sym) > 0 { sym } else { \"BTCUSD\" }
+    let v = Verdict { symbol: chosen, approved: ok, score: 98.5 }
+    let j = toJson(v)
+    send j to console
+    var tb = Text.new()
+    tb.
+    return 0
+}
+";
+        let doc = build_doc_state("file:///tmp/syntax_v074.mlk", src);
+        let diags = format_publish_diagnostics_enriched(&doc);
+        let dot_line = src.lines().position(|l| l.trim() == "tb.").unwrap();
+        let dot_col = src.lines().nth(dot_line).unwrap().find("tb.").unwrap() + 3;
+        let comp = handle_completion(&doc, dot_line, dot_col);
+        assert!(comp.contains("\"addBool\""), "missing TextBuf.addBool: {comp}");
+        assert!(comp.contains("\"addF64\""), "missing TextBuf.addF64: {comp}");
+        assert!(comp.contains("\"addJsonStr\""), "missing TextBuf.addJsonStr: {comp}");
+        assert!(comp.contains("\"addLine\""), "missing TextBuf.addLine: {comp}");
+        assert!(comp.contains("\"toStrOwned\""), "missing TextBuf.toStrOwned: {comp}");
+
+        let hints = handle_inlay_hints(&doc);
+        assert!(hints.contains(": Text"), "expected IfExpr Text inlay hint: {hints}");
+        assert!(diags.contains("syntax_v074.mlk"), "unexpected diag payload: {diags}");
     }
 }
