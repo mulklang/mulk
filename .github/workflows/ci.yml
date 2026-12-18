@@ -246,7 +246,7 @@ jobs:
           } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ci-logs"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ci-build-${{ matrix.os }}
           path: ${{ runner.temp }}
