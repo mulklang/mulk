@@ -10038,13 +10038,22 @@ const wasi = new WASI({ version: 'preview1', args: ['mulk'], env: {} });
     assert!(ci_gr.status.success(), "stage2 ci examples/guarantee_rover failed: {}", String::from_utf8_lossy(&ci_gr.stdout));
     assert!(String::from_utf8_lossy(&ci_gr.stdout).contains("\"passed\":10,\"failed\":0"));
 
+    let tests_count = fs::read_dir(root.join("tests"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("mlk"))
+        .count();
     let tst = Command::new(mulk_bin())
         .current_dir(&root)
         .args(["--compiler=stage2", "test", "tests", "--diag=json"])
         .output()
         .unwrap();
-    assert!(tst.status.success(), "stage2 test tests failed: {}", String::from_utf8_lossy(&tst.stdout));
-    assert!(String::from_utf8_lossy(&tst.stdout).contains("\"passed\":9,\"failed\":0"));
+    let tst_out = String::from_utf8_lossy(&tst.stdout);
+    assert!(tst.status.success(), "stage2 test tests failed: {tst_out}");
+    assert!(
+        tst_out.contains(&format!("\"passed\":{tests_count},\"failed\":0")),
+        "expected \"passed\":{tests_count},\"failed\":0 in: {tst_out}"
+    );
 }
 
 #[test]
