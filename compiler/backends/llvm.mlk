@@ -1063,7 +1063,7 @@ func ssaLlvmEligibleStage2(read s: SsaCfgModule) -> bool
     memory: heap
     allow: []
 {
-    if s.fnName.len() == 0 {
+    if s.fnName.len() == 0 || s.unsupCount > 0 {
         return false
     }
     var fnNames: Set<str> = Set.new()
@@ -1090,7 +1090,7 @@ func ssaLlvmEligibleStage2(read s: SsaCfgModule) -> bool
         if ik == 9 {
             calTb.clear()
             let _a = appendSsaStr(s, s.inC.get(ci), edit calTb)
-            if calTb.len() > 0 && !strEq(calTb.asStr(), "console") {
+            if !strEq(calTb.asStr(), "console") {
                 ok = false
             }
         }
@@ -1201,10 +1201,10 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                     fcmp = "fcmp olt"
                 }
                 if opA == 9 {
-                    fcmp = "fcmp ogt"
+                    fcmp = "fcmp ole"
                 }
                 if opA == 10 {
-                    fcmp = "fcmp ole"
+                    fcmp = "fcmp ogt"
                 }
                 if opA == 11 {
                     fcmp = "fcmp oge"
@@ -1310,17 +1310,64 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
             let _zc = out.addInt(trL)
             let _zd = out.add(":\n  call void @exit(i32 1)\n  unreachable\ndz_ok_")
             let _ze = out.addInt(okL)
-            let _zf = out.add(":\n  %s")
-            let _zg = out.addInt(dst)
+            let _zf = out.add(":\n")
             if opA == 4 {
-                let _o = out.add(" = sdiv i64 %s")
+                let cMin = tmpCnt
+                let cM1 = tmpCnt + 1
+                let cBoth = tmpCnt + 2
+                let dOk = tmpCnt + 3
+                tmpCnt = tmpCnt + 4
+                let _d1 = out.add("  %t")
+                let _d2 = out.addInt(cMin)
+                let _d3 = out.add(" = icmp eq i64 %s")
+                let _d4 = out.addInt(lhs)
+                let _d5 = out.add(", -9223372036854775808\n  %t")
+                let _d6 = out.addInt(cM1)
+                let _d7 = out.add(" = icmp eq i64 %s")
+                let _d8 = out.addInt(opC)
+                let _d9 = out.add(", -1\n  %t")
+                let _da = out.addInt(cBoth)
+                let _db = out.add(" = and i1 %t")
+                let _dc = out.addInt(cMin)
+                let _dd = out.add(", %t")
+                let _de = out.addInt(cM1)
+                let _df = out.add("\n  br i1 %t")
+                let _dg = out.addInt(cBoth)
+                let _dh = out.add(", label %dz_trap_")
+                let _di = out.addInt(trL)
+                let _dj = out.add(", label %div_ok_")
+                let _dk = out.addInt(dOk)
+                let _dl = out.add("\ndiv_ok_")
+                let _dm = out.addInt(dOk)
+                let _dn = out.add(":\n  %s")
+                let _do = out.addInt(dst)
+                let _dp = out.add(" = sdiv i64 %s")
+                let _dq = out.addInt(lhs)
+                let _dr = out.add(", %s")
+                let _ds = out.addInt(opC)
+                let _dt = out.addByte(10)
             } else {
-                let _o = out.add(" = srem i64 %s")
+                let cM1 = tmpCnt
+                let safeD = tmpCnt + 1
+                tmpCnt = tmpCnt + 2
+                let _s1 = out.add("  %t")
+                let _s2 = out.addInt(cM1)
+                let _s3 = out.add(" = icmp eq i64 %s")
+                let _s4 = out.addInt(opC)
+                let _s5 = out.add(", -1\n  %t")
+                let _s6 = out.addInt(safeD)
+                let _s7 = out.add(" = select i1 %t")
+                let _s8 = out.addInt(cM1)
+                let _s9 = out.add(", i64 1, i64 %s")
+                let _sa = out.addInt(opC)
+                let _sb = out.add("\n  %s")
+                let _sc = out.addInt(dst)
+                let _sd = out.add(" = srem i64 %s")
+                let _se = out.addInt(lhs)
+                let _sf = out.add(", %t")
+                let _sg = out.addInt(safeD)
+                let _sh = out.addByte(10)
             }
-            let _zh = out.addInt(lhs)
-            let _zi = out.add(", %s")
-            let _zj = out.addInt(opC)
-            let _zk = out.addByte(10)
             return 0
         }
         if opA >= 6 && opA <= 11 {
@@ -1332,10 +1379,10 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 cc = "slt"
             }
             if opA == 9 {
-                cc = "sgt"
+                cc = "sle"
             }
             if opA == 10 {
-                cc = "sle"
+                cc = "sgt"
             }
             if opA == 11 {
                 cc = "sge"
@@ -1400,11 +1447,52 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
             let _8 = out.addInt(cmpR)
             let _9 = out.addLine(" to i64")
         } else {
-            let _1 = out.add("  %s")
-            let _2 = out.addInt(dst)
-            let _3 = out.add(" = sub i64 0, %s")
-            let _4 = out.addInt(opB)
-            let _5 = out.addByte(10)
+            var uTy = Text.new()
+            let _aut = appendSsaStr(s, opC, edit uTy)
+            let isFNeg = strEq(uTy.asStr(), "f64")
+            uTy.free()
+            if isFNeg {
+                let fSrc = tmpCnt
+                let fRes = tmpCnt + 1
+                tmpCnt = tmpCnt + 2
+                let _1 = out.add("  %t")
+                let _2 = out.addInt(fSrc)
+                let _3 = out.add(" = bitcast i64 %s")
+                let _4 = out.addInt(opB)
+                let _5 = out.add(" to double\n  %t")
+                let _6 = out.addInt(fRes)
+                let _7 = out.add(" = fneg double %t")
+                let _8 = out.addInt(fSrc)
+                let _9 = out.add("\n  %s")
+                let _a = out.addInt(dst)
+                let _b = out.add(" = bitcast double %t")
+                let _c = out.addInt(fRes)
+                let _d = out.addLine(" to i64")
+            } else {
+                let cMin = tmpCnt
+                let uTr = tmpCnt + 1
+                let uOk = tmpCnt + 2
+                tmpCnt = tmpCnt + 3
+                let _1 = out.add("  %t")
+                let _2 = out.addInt(cMin)
+                let _3 = out.add(" = icmp eq i64 %s")
+                let _4 = out.addInt(opB)
+                let _5 = out.add(", -9223372036854775808\n  br i1 %t")
+                let _6 = out.addInt(cMin)
+                let _7 = out.add(", label %uneg_trap_")
+                let _8 = out.addInt(uTr)
+                let _9 = out.add(", label %uneg_ok_")
+                let _a = out.addInt(uOk)
+                let _b = out.add("\nuneg_trap_")
+                let _c = out.addInt(uTr)
+                let _d = out.add(":\n  call void @exit(i32 1)\n  unreachable\nuneg_ok_")
+                let _e = out.addInt(uOk)
+                let _f = out.add(":\n  %s")
+                let _g = out.addInt(dst)
+                let _h = out.add(" = sub i64 0, %s")
+                let _i = out.addInt(opB)
+                let _j = out.addByte(10)
+            }
         }
         return 0
     }
@@ -1477,1180 +1565,25 @@ func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, ed
                 let _c = out.addInt(selR)
                 let _d = out.addLine(")")
             } else {
-                let _1 = out.add("  %t")
-                let _2 = out.addInt(pc)
-                let _3 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_i64, i64 %s")
-                let _4 = out.addInt(opA)
-                let _5 = out.addLine(")")
-            }
-        }
-        tyTb.free()
-        return 0
-    }
-    if ik == 11 || ik == 20 || ik == 21 || ik == 28 {
-        var sz: i64 = 16
-        if ik == 11 {
-            var cnt: i64 = 0
-            var ac = opB
-            while ac >= 0 {
-                cnt = cnt + 1
-                ac = s.argNext.get(ac)
-            }
-            sz = cnt * 8
-            if sz < 8 {
-                sz = 8
-            }
-        }
-        if ik == 28 {
-            sz = 8
-        }
-        let pr = tmpCnt
-        tmpCnt = tmpCnt + 1
-        let _m1 = out.add("  %t")
-        let _m2 = out.addInt(pr)
-        let _m3 = out.add(" = call ptr @malloc(i64 ")
-        let _m4 = out.addInt(sz)
-        let _m5 = out.addLine(")")
-        if ik == 11 {
-            var fi: i64 = 0
-            var ac = opB
-            while ac >= 0 {
-                let gp = tmpCnt
-                tmpCnt = tmpCnt + 1
-                let _g1 = out.add("  %t")
-                let _g2 = out.addInt(gp)
-                let _g3 = out.add(" = getelementptr i64, ptr %t")
-                let _g4 = out.addInt(pr)
-                let _g5 = out.add(", i64 ")
-                let _g6 = out.addInt(fi)
-                let _g7 = out.add("\n  store i64 %s")
-                let _g8 = out.addInt(s.argReg.get(ac))
-                let _g9 = out.add(", ptr %t")
-                let _ga = out.addInt(gp)
-                let _gb = out.addByte(10)
-                fi = fi + 1
-                ac = s.argNext.get(ac)
-            }
-        }
-        if ik == 20 || ik == 21 {
-            let _t1 = out.add("  store i64 ")
-            if ik == 21 {
-                let _v = out.add("1")
-            } else {
-                let _v = out.add("0")
-            }
-            let _t2 = out.add(", ptr %t")
-            let _t3 = out.addInt(pr)
-            let _t4 = out.addByte(10)
-            if ik == 21 {
-                let gp = tmpCnt
-                tmpCnt = tmpCnt + 1
-                let _v1 = out.add("  %t")
-                let _v2 = out.addInt(gp)
-                let _v3 = out.add(" = getelementptr i64, ptr %t")
-                let _v4 = out.addInt(pr)
-                let _v5 = out.add(", i64 1\n  store i64 %s")
-                let _v6 = out.addInt(opA)
-                let _v7 = out.add(", ptr %t")
-                let _v8 = out.addInt(gp)
-                let _v9 = out.addByte(10)
-            }
-        }
-        if ik == 28 {
-            let _a1 = out.add("  store atomic i64 %s")
-            let _a2 = out.addInt(opA)
-            let _a3 = out.add(", ptr %t")
-            let _a4 = out.addInt(pr)
-            let _a5 = out.addLine(" seq_cst, align 8")
-        }
-        let _d1 = out.add("  %s")
-        let _d2 = out.addInt(dst)
-        let _d3 = out.add(" = ptrtoint ptr %t")
-        let _d4 = out.addInt(pr)
-        let _d5 = out.addLine(" to i64")
-        return 0
-    }
-    if ik == 12 || ik == 22 {
-        var off: i64 = 0
-        if ik == 12 {
-            off = opB
-        }
-        let pr = tmpCnt
-        let gp = tmpCnt + 1
-        tmpCnt = tmpCnt + 2
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %t")
-        let _6 = out.addInt(gp)
-        let _7 = out.add(" = getelementptr i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.add(", i64 ")
-        let _a = out.addInt(off)
-        let _b = out.add("\n  %s")
-        let _c = out.addInt(dst)
-        let _d = out.add(" = load i64, ptr %t")
-        let _e = out.addInt(gp)
-        let _f = out.addByte(10)
-        return 0
-    }
-    if ik == 13 {
-        let pr = tmpCnt
-        let gp = tmpCnt + 1
-        tmpCnt = tmpCnt + 2
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %t")
-        let _6 = out.addInt(gp)
-        let _7 = out.add(" = getelementptr i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.add(", i64 ")
-        let _a = out.addInt(opB)
-        let _b = out.add("\n  store i64 %s")
-        let _c = out.addInt(opC)
-        let _d = out.add(", ptr %t")
-        let _e = out.addInt(gp)
-        let _f = out.addByte(10)
-        if dst >= 0 {
-            let _s1 = out.add("  %s")
-            let _s2 = out.addInt(dst)
-            let _s3 = out.add(" = add i64 0, %s")
-            let _s4 = out.addInt(opA)
-            let _s5 = out.addByte(10)
-        }
-        return 0
-    }
-    if ik == 23 {
-        let pr = tmpCnt
-        let tagR = tmpCnt + 1
-        let zR = tmpCnt + 2
-        let gp = tmpCnt + 3
-        let okL = tmpCnt + 4
-        let trL = tmpCnt + 5
-        tmpCnt = tmpCnt + 6
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %t")
-        let _6 = out.addInt(tagR)
-        let _7 = out.add(" = load i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.add("\n  %t")
-        let _a = out.addInt(zR)
-        let _b = out.add(" = icmp eq i64 %t")
-        let _c = out.addInt(tagR)
-        let _d = out.add(", 0\n  br i1 %t")
-        let _e = out.addInt(zR)
-        let _f = out.add(", label %opt_trap_")
-        let _g = out.addInt(trL)
-        let _h = out.add(", label %opt_ok_")
-        let _i = out.addInt(okL)
-        let _j = out.add("\nopt_trap_")
-        let _k = out.addInt(trL)
-        let _l = out.add(":\n  call void @exit(i32 1)\n  unreachable\nopt_ok_")
-        let _m = out.addInt(okL)
-        let _n = out.add(":\n  %t")
-        let _o = out.addInt(gp)
-        let _p = out.add(" = getelementptr i64, ptr %t")
-        let _q = out.addInt(pr)
-        let _r = out.add(", i64 1\n  %s")
-        let _s = out.addInt(dst)
-        let _t = out.add(" = load i64, ptr %t")
-        let _u = out.addInt(gp)
-        let _v = out.addByte(10)
-        return 0
-    }
-    if ik == 29 {
-        let pr = tmpCnt
-        tmpCnt = tmpCnt + 1
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %s")
-        let _6 = out.addInt(dst)
-        let _7 = out.add(" = load atomic i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.addLine(" seq_cst, align 8")
-        return 0
-    }
-    if ik == 30 {
-        let pr = tmpCnt
-        tmpCnt = tmpCnt + 1
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  store atomic i64 %s")
-        let _6 = out.addInt(opB)
-        let _7 = out.add(", ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.addLine(" seq_cst, align 8")
-        return 0
-    }
-    if ik == 31 {
-        let pr = tmpCnt
-        let oldR = tmpCnt + 1
-        tmpCnt = tmpCnt + 2
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %t")
-        let _6 = out.addInt(oldR)
-        let _7 = out.add(" = atomicrmw add ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.add(", i64 %s")
-        let _a = out.addInt(opB)
-        let _b = out.add(" seq_cst, align 8\n")
-        if opC != 0 {
-            let pairR = tmpCnt
-            let ovR = tmpCnt + 1
-            let trL = tmpCnt + 2
-            let okL = tmpCnt + 3
-            tmpCnt = tmpCnt + 4
-            let _o1 = out.add("  %t")
-            let _o2 = out.addInt(pairR)
-            let _o3 = out.add(" = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %t")
-            let _o4 = out.addInt(oldR)
-            let _o5 = out.add(", i64 %s")
-            let _o6 = out.addInt(opB)
-            let _o7 = out.add(")\n  %t")
-            let _o8 = out.addInt(ovR)
-            let _o9 = out.add(" = extractvalue { i64, i1 } %t")
-            let _oa = out.addInt(pairR)
-            let _ob = out.add(", 1\n  br i1 %t")
-            let _oc = out.addInt(ovR)
-            let _od = out.add(", label %aadd_trap_")
-            let _oe = out.addInt(trL)
-            let _of = out.add(", label %aadd_ok_")
-            let _og = out.addInt(okL)
-            let _oh = out.add("\naadd_trap_")
-            let _oi = out.addInt(trL)
-            let _oj = out.add(":\n  call void @exit(i32 1)\n  unreachable\naadd_ok_")
-            let _ok = out.addInt(okL)
-            let _ol = out.add(":\n  %s")
-            let _om = out.addInt(dst)
-            let _on = out.add(" = extractvalue { i64, i1 } %t")
-            let _oo = out.addInt(pairR)
-            let _op = out.addLine(", 0")
-        } else {
-            let _u1 = out.add("  %s")
-            let _u2 = out.addInt(dst)
-            let _u3 = out.add(" = add i64 %t")
-            let _u4 = out.addInt(oldR)
-            let _u5 = out.add(", %s")
-            let _u6 = out.addInt(opB)
-            let _u7 = out.addByte(10)
-        }
-        return 0
-    }
-    if ik == 14 || ik == 15 || ik == 24 {
-        var cnt: i64 = 0
-        var ac = opA
-        while ik == 14 && ac >= 0 {
-            cnt = cnt + 1
-            ac = s.argNext.get(ac)
-        }
-        let hdrR = tmpCnt
-        let datR = tmpCnt + 1
-        let gp1 = tmpCnt + 2
-        let diR = tmpCnt + 3
-        let gp2 = tmpCnt + 4
-        tmpCnt = tmpCnt + 5
-        var capBytes = (cnt + 16) * 8
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(hdrR)
-        let _3 = out.add(" = call ptr @malloc(i64 24)\n  %t")
-        let _4 = out.addInt(datR)
-        let _5 = out.add(" = call ptr @malloc(i64 ")
-        let _6 = out.addInt(capBytes)
-        let _7 = out.add(")\n  store i64 ")
-        let _8 = out.addInt(cnt)
-        let _9 = out.add(", ptr %t")
-        let _a = out.addInt(hdrR)
-        let _b = out.add("\n  %t")
-        let _c = out.addInt(gp1)
-        let _d = out.add(" = getelementptr i64, ptr %t")
-        let _e = out.addInt(hdrR)
-        let _f = out.add(", i64 1\n  %t")
-        let _g = out.addInt(diR)
-        let _h = out.add(" = ptrtoint ptr %t")
-        let _i = out.addInt(datR)
-        let _j = out.add(" to i64\n  store i64 %t")
-        let _k = out.addInt(diR)
-        let _l = out.add(", ptr %t")
-        let _m = out.addInt(gp1)
-        let _n = out.add("\n  %t")
-        let _o = out.addInt(gp2)
-        let _p = out.add(" = getelementptr i64, ptr %t")
-        let _q = out.addInt(hdrR)
-        let _r = out.add(", i64 2\n  store i64 ")
-        let _s = out.addInt(cnt + 16)
-        let _t = out.add(", ptr %t")
-        let _u = out.addInt(gp2)
-        let _v = out.addByte(10)
-        if ik == 14 {
-            var ei: i64 = 0
-            ac = opA
-            while ac >= 0 {
-                let egp = tmpCnt
-                tmpCnt = tmpCnt + 1
-                let _e1 = out.add("  %t")
-                let _e2 = out.addInt(egp)
-                let _e3 = out.add(" = getelementptr i64, ptr %t")
-                let _e4 = out.addInt(datR)
-                let _e5 = out.add(", i64 ")
-                let _e6 = out.addInt(ei)
-                let _e7 = out.add("\n  store i64 %s")
-                let _e8 = out.addInt(s.argReg.get(ac))
-                let _e9 = out.add(", ptr %t")
-                let _ea = out.addInt(egp)
-                let _eb = out.addByte(10)
-                ei = ei + 1
-                ac = s.argNext.get(ac)
-            }
-        }
-        let _r1 = out.add("  %s")
-        let _r2 = out.addInt(dst)
-        let _r3 = out.add(" = ptrtoint ptr %t")
-        let _r4 = out.addInt(hdrR)
-        let _r5 = out.addLine(" to i64")
-        return 0
-    }
-    if ik == 16 || ik == 26 {
-        let pr = tmpCnt
-        tmpCnt = tmpCnt + 1
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %s")
-        let _6 = out.addInt(dst)
-        let _7 = out.add(" = load i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.addByte(10)
-        return 0
-    }
-    if ik == 17 || ik == 27 {
-        let pr = tmpCnt
-        let lenR = tmpCnt + 1
-        let okR = tmpCnt + 2
-        let dpGp = tmpCnt + 3
-        let dpI = tmpCnt + 4
-        let dp = tmpCnt + 5
-        let ep = tmpCnt + 6
-        let trL = tmpCnt + 7
-        let okL = tmpCnt + 8
-        tmpCnt = tmpCnt + 9
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %t")
-        let _6 = out.addInt(lenR)
-        let _7 = out.add(" = load i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.add("\n  %t")
-        let _a = out.addInt(okR)
-        let _b = out.add(" = icmp ult i64 %s")
-        let _c = out.addInt(opB)
-        let _d = out.add(", %t")
-        let _e = out.addInt(lenR)
-        let _f = out.add("\n  br i1 %t")
-        let _g = out.addInt(okR)
-        let _h = out.add(", label %arr_ok_")
-        let _i = out.addInt(okL)
-        let _j = out.add(", label %arr_tr_")
-        let _k = out.addInt(trL)
-        let _l = out.add("\narr_tr_")
-        let _m = out.addInt(trL)
-        let _n = out.add(":\n  call void @exit(i32 1)\n  unreachable\narr_ok_")
-        let _o = out.addInt(okL)
-        let _p = out.add(":\n  %t")
-        let _q = out.addInt(dpGp)
-        let _r = out.add(" = getelementptr i64, ptr %t")
-        let _s = out.addInt(pr)
-        let _t = out.add(", i64 1\n  %t")
-        let _u = out.addInt(dpI)
-        let _v = out.add(" = load i64, ptr %t")
-        let _w = out.addInt(dpGp)
-        let _x = out.add("\n  %t")
-        let _y = out.addInt(dp)
-        let _z = out.add(" = inttoptr i64 %t")
-        let _0 = out.addInt(dpI)
-        let _1b = out.add(" to ptr\n  %t")
-        let _2b = out.addInt(ep)
-        let _3b = out.add(" = getelementptr i64, ptr %t")
-        let _4b = out.addInt(dp)
-        let _5b = out.add(", i64 %s")
-        let _6b = out.addInt(opB)
-        let _7b = out.add("\n  %s")
-        let _8b = out.addInt(dst)
-        let _9b = out.add(" = load i64, ptr %t")
-        let _ab = out.addInt(ep)
-        let _bb = out.addByte(10)
-        return 0
-    }
-    if ik == 18 || ik == 32 {
-        let pr = tmpCnt
-        let lenR = tmpCnt + 1
-        let okR = tmpCnt + 2
-        let dpGp = tmpCnt + 3
-        let dpI = tmpCnt + 4
-        let dp = tmpCnt + 5
-        let ep = tmpCnt + 6
-        let trL = tmpCnt + 7
-        let okL = tmpCnt + 8
-        tmpCnt = tmpCnt + 9
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %t")
-        let _6 = out.addInt(lenR)
-        let _7 = out.add(" = load i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.add("\n  %t")
-        let _a = out.addInt(okR)
-        let _b = out.add(" = icmp ult i64 %s")
-        let _c = out.addInt(opB)
-        let _d = out.add(", %t")
-        let _e = out.addInt(lenR)
-        let _f = out.add("\n  br i1 %t")
-        let _g = out.addInt(okR)
-        let _h = out.add(", label %as_ok_")
-        let _i = out.addInt(okL)
-        let _j = out.add(", label %as_tr_")
-        let _k = out.addInt(trL)
-        let _l = out.add("\nas_tr_")
-        let _m = out.addInt(trL)
-        let _n = out.add(":\n  call void @exit(i32 1)\n  unreachable\nas_ok_")
-        let _o = out.addInt(okL)
-        let _p = out.add(":\n  %t")
-        let _q = out.addInt(dpGp)
-        let _r = out.add(" = getelementptr i64, ptr %t")
-        let _s = out.addInt(pr)
-        let _t = out.add(", i64 1\n  %t")
-        let _u = out.addInt(dpI)
-        let _v = out.add(" = load i64, ptr %t")
-        let _w = out.addInt(dpGp)
-        let _x = out.add("\n  %t")
-        let _y = out.addInt(dp)
-        let _z = out.add(" = inttoptr i64 %t")
-        let _0 = out.addInt(dpI)
-        let _1b = out.add(" to ptr\n  %t")
-        let _2b = out.addInt(ep)
-        let _3b = out.add(" = getelementptr i64, ptr %t")
-        let _4b = out.addInt(dp)
-        let _5b = out.add(", i64 %s")
-        let _6b = out.addInt(opB)
-        let _7b = out.add("\n  store i64 %s")
-        let _8b = out.addInt(opC)
-        let _9b = out.add(", ptr %t")
-        let _ab = out.addInt(ep)
-        let _bb = out.addByte(10)
-        return 0
-    }
-    if ik == 19 || ik == 25 {
-        if ik == 25 {
-            let bOk = tmpCnt
-            let bTr = tmpCnt + 1
-            let bGo = tmpCnt + 2
-            tmpCnt = tmpCnt + 3
-            let _b1 = out.add("  %t")
-            let _b2 = out.addInt(bOk)
-            let _b3 = out.add(" = icmp ule i64 %s")
-            let _b4 = out.addInt(opB)
-            let _b5 = out.add(", 255\n  br i1 %t")
-            let _b6 = out.addInt(bOk)
-            let _b7 = out.add(", label %bp_ok_")
-            let _b8 = out.addInt(bGo)
-            let _b9 = out.add(", label %bp_tr_")
-            let _ba = out.addInt(bTr)
-            let _bb = out.add("\nbp_tr_")
-            let _bc = out.addInt(bTr)
-            let _bd = out.add(":\n  call void @exit(i32 1)\n  unreachable\nbp_ok_")
-            let _be = out.addInt(bGo)
-            let _bf = out.addLine(":")
-        }
-        let pr = tmpCnt
-        let lenR = tmpCnt + 1
-        let dpGp = tmpCnt + 2
-        let dpI = tmpCnt + 3
-        let dp = tmpCnt + 4
-        let ep = tmpCnt + 5
-        let nLen = tmpCnt + 6
-        tmpCnt = tmpCnt + 7
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(pr)
-        let _3 = out.add(" = inttoptr i64 %s")
-        let _4 = out.addInt(opA)
-        let _5 = out.add(" to ptr\n  %t")
-        let _6 = out.addInt(lenR)
-        let _7 = out.add(" = load i64, ptr %t")
-        let _8 = out.addInt(pr)
-        let _9 = out.add("\n  %t")
-        let _a = out.addInt(dpGp)
-        let _b = out.add(" = getelementptr i64, ptr %t")
-        let _c = out.addInt(pr)
-        let _d = out.add(", i64 1\n  %t")
-        let _e = out.addInt(dpI)
-        let _f = out.add(" = load i64, ptr %t")
-        let _g = out.addInt(dpGp)
-        let _h = out.add("\n  %t")
-        let _i = out.addInt(dp)
-        let _j = out.add(" = inttoptr i64 %t")
-        let _k = out.addInt(dpI)
-        let _l = out.add(" to ptr\n  %t")
-        let _m = out.addInt(ep)
-        let _n = out.add(" = getelementptr i64, ptr %t")
-        let _o = out.addInt(dp)
-        let _p = out.add(", i64 %t")
-        let _q = out.addInt(lenR)
-        let _r = out.add("\n  store i64 %s")
-        let _s = out.addInt(opB)
-        let _t = out.add(", ptr %t")
-        let _u = out.addInt(ep)
-        let _v = out.add("\n  %t")
-        let _w = out.addInt(nLen)
-        let _x = out.add(" = add i64 %t")
-        let _y = out.addInt(lenR)
-        let _z = out.add(", 1\n  store i64 %t")
-        let _0 = out.addInt(nLen)
-        let _1b = out.add(", ptr %t")
-        let _2b = out.addInt(pr)
-        let _3b = out.addByte(10)
-        return 0
-    }
-    return 0
-}
-
-/// Emits LLVM IR (`.ll`) directly from verified `SsaCfgModule` `s`; returns `0` on success.
-func emitSsaLlvmStage2(read s: SsaCfgModule, modName: str, targetAlias: str, edit outLl: TextBuf) -> i64
-    memory: heap
-    allow: []
-{
-    let triple = resolveLlvmTripleStage2(targetAlias)
-    let _h1 = outLl.add("; MulkIR-SSA v0.3 lowered\n; module ")
-    let _h2 = outLl.add(modName)
-    let _h3 = outLl.add("\ntarget triple = \"")
-    let _h4 = outLl.add(triple)
-    let _h5 = outLl.addLine("\"\n")
-    let _d1 = outLl.addLine("declare i32 @printf(ptr, ...)")
-    let _d2 = outLl.addLine("declare ptr @malloc(i64)")
-    let _d3 = outLl.addLine("declare void @exit(i32)")
-    let _d4 = outLl.addLine("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)")
-    let _d5 = outLl.addLine("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)")
-    let _d6 = outLl.addLine("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n")
-    let _d7 = outLl.addLine("@.mulk_fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"")
-    let _d8 = outLl.addLine("@.mulk_fmt_str = private unnamed_addr constant [14 x i8] c\"[console] %s\\0A\\00\"")
-    let _d9 = outLl.addLine("@.mulk_s_true = private unnamed_addr constant [16 x i8] c\"[console] true\\0A\\00\"")
-    let _da = outLl.addLine("@.mulk_s_false = private unnamed_addr constant [17 x i8] c\"[console] false\\0A\\00\"")
-    var strMap: Map<i64, str> = Map.new()
-    var litTb = Text.new()
-    var gSym = Text.new()
-    var ii: i64 = 0
-    while ii < s.inKind.len() {
-        if s.inKind.get(ii) == 3 {
-            let sid = s.inA.get(ii)
-            if !strMap.has(sid) {
-                litTb.clear()
-                gSym.clear()
-                let _al = appendSsaStr(s, sid, edit litTb)
-                let _gs1 = gSym.add("@.ssa_s_")
-                let _gs2 = gSym.addInt(sid)
-                let _sm = strMap.set(sid, gSym.asStr())
-                let lbs = Bytes.new()
-                lbs.addStr(litTb.asStr())
-                let _g1 = outLl.add(gSym.asStr())
-                let _g2 = outLl.add(" = private unnamed_addr constant [")
-                let _g3 = outLl.addInt(lbs.len() + 1)
-                let _g4 = outLl.add(" x i8] c\"")
-                let _g5 = appendLlEscapedBytes(litTb.asStr(), edit outLl)
-                let _g6 = outLl.addLine("\\00\"")
-                lbs.free()
-            }
-        }
-        ii = ii + 1
-    }
-    gSym.free()
-    litTb.free()
-    let _nl = outLl.addByte(10)
-    var mainTask = Text.new()
-    var fnNm = Text.new()
-    var retTb = Text.new()
-    var tmpCnt: i64 = 0
-    var fi: i64 = 0
-    while fi < s.fnName.len() {
-        fnNm.clear()
-        retTb.clear()
-        let _af = appendSsaStr(s, s.fnName.get(fi), edit fnNm)
-        let _ar = appendSsaStr(s, s.fnRetTy.get(fi), edit retTb)
-        let isTask = s.fnIsTask.get(fi) != 0
-        let hasRet = !isTask && !strEq(retTb.asStr(), "void")
-        if isTask && (mainTask.len() == 0 || strEq(fnNm.asStr(), "main")) {
-            mainTask.clear()
-            let _mt = mainTask.add("mulk_task_")
-            let _mt2 = mainTask.add(fnNm.asStr())
-        }
-        let _df1 = outLl.add("define ")
-        if isTask {
-            let _df2 = outLl.add("internal void @mulk_task_")
-        } else {
-            if hasRet {
-                let _df2 = outLl.add("i64 @")
-            } else {
-                let _df2 = outLl.add("void @")
-            }
-        }
-        let _df3 = outLl.add(fnNm.asStr())
-        let _df4 = outLl.add("(")
-        let pc = s.fnParamCnt.get(fi)
-        var pi: i64 = 0
-        while pi < pc {
-            if pi > 0 {
-                let _cm = outLl.add(", ")
-            }
-            let _p1 = outLl.add("i64 %arg_")
-            let _p2 = outLl.addInt(pi)
-            pi = pi + 1
-        }
-        let _df5 = outLl.addLine(") {\nentry:")
-        let lc = s.fnLocalCnt.get(fi)
-        var li: i64 = 0
-        while li < lc {
-            let _a1 = outLl.add("  %slot_")
-            let _a2 = outLl.addInt(li)
-            let _a3 = outLl.addLine(" = alloca i64")
-            li = li + 1
-        }
-        var psi: i64 = 0
-        while psi < pc {
-            let _s1 = outLl.add("  store i64 %arg_")
-            let _s2 = outLl.addInt(psi)
-            let _s3 = outLl.add(", ptr %slot_")
-            let _s4 = outLl.addInt(psi)
-            let _s5 = outLl.addByte(10)
-            psi = psi + 1
-        }
-        let bbStart = s.fnBbStart.get(fi)
-        let bbCnt = s.fnBbCnt.get(fi)
-        if bbCnt > 0 {
-            let _be = outLl.addLine("  br label %bb0")
-        }
-        var bi: i64 = 0
-        while bi < bbCnt {
-            let gbb = bbStart + bi
-            let _lb1 = outLl.add("bb")
-            let _lb2 = outLl.addInt(bi)
-            let _lb3 = outLl.addLine(":")
-            var ins = s.bbInHead.get(gbb)
-            while ins >= 0 {
-                let _ei = emitSsaLlvmInstrStage2(s, ins, edit tmpCnt, edit strMap, edit outLl)
-                ins = s.inNext.get(ins)
-            }
-            let tk = s.bbTermKind.get(gbb)
-            let ta = s.bbTermA.get(gbb)
-            let tb = s.bbTermB.get(gbb)
-            let tc = s.bbTermC.get(gbb)
-            if tk == 1 {
-                let _t1 = outLl.add("  br label %bb")
-                let _t2 = outLl.addInt(ta)
-                let _t3 = outLl.addByte(10)
-            } else {
-                if tk == 2 {
-                    let cr = tmpCnt
+                if strEq(tStr, "f64") {
+                    let fTmp = tmpCnt
                     tmpCnt = tmpCnt + 1
-                    let _t1 = outLl.add("  %t")
-                    let _t2 = outLl.addInt(cr)
-                    let _t3 = outLl.add(" = icmp ne i64 %s")
-                    let _t4 = outLl.addInt(ta)
-                    let _t5 = outLl.add(", 0\n  br i1 %t")
-                    let _t6 = outLl.addInt(cr)
-                    let _t7 = outLl.add(", label %bb")
-                    let _t8 = outLl.addInt(tb)
-                    let _t9 = outLl.add(", label %bb")
-                    let _ta = outLl.addInt(tc)
-                    let _tb = outLl.addByte(10)
+                    let _1 = out.add("  %t")
+                    let _2 = out.addInt(fTmp)
+                    let _3 = out.add(" = bitcast i64 %s")
+                    let _4 = out.addInt(opA)
+                    let _5 = out.add(" to double\n  %t")
+                    let _6 = out.addInt(pc)
+                    let _7 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_f64, double %t")
+                    let _8 = out.addInt(fTmp)
+                    let _9 = out.addLine(")")
                 } else {
-                    if tk == 3 {
-                        let _t1 = outLl.add("  switch i64 %s")
-                        let _t2 = outLl.addInt(ta)
-                        let _t3 = outLl.add(", label %bb")
-                        let _t4 = outLl.addInt(tb)
-                        let _t5 = outLl.add(" [")
-                        var sc = tc
-                        while sc >= 0 {
-                            let _s1 = outLl.add(" i64 ")
-                            let _s2 = outLl.addInt(s.swVal.get(sc))
-                            let _s3 = outLl.add(", label %bb")
-                            let _s4 = outLl.addInt(s.swBb.get(sc))
-                            sc = s.swNext.get(sc)
-                        }
-                        let _t6 = outLl.addLine(" ]")
-                    } else {
-                        if tk == 4 && hasRet && ta >= 0 {
-                            let _r1 = outLl.add("  ret i64 %s")
-                            let _r2 = outLl.addInt(ta)
-                            let _r3 = outLl.addByte(10)
-                        } else {
-                            if hasRet {
-                                let _r1 = outLl.addLine("  ret i64 0")
-                            } else {
-                                let _r1 = outLl.addLine("  ret void")
-                            }
-                        }
-                    }
+                    let _1 = out.add("  %t")
+                    let _2 = out.addInt(pc)
+                    let _3 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_i64, i64 %s")
+                    let _4 = out.addInt(opA)
+                    let _5 = out.addLine(")")
                 }
-            }
-            bi = bi + 1
-        }
-        let _cl = outLl.addLine("}\n")
-        fi = fi + 1
-    }
-    let _mn1 = outLl.addLine("define i32 @main() {\nentry:")
-    if mainTask.len() > 0 {
-        let _mc1 = outLl.add("  call void @")
-        let _mc2 = outLl.add(mainTask.asStr())
-        let _mc3 = outLl.addLine("()")
-    }
-    let _mn2 = outLl.addLine("  ret i32 0\n}")
-    retTb.free()
-    fnNm.free()
-    mainTask.free()
-    let _f2 = strMap.free()
-    return 0
-}
-
-/// Returns `true` when `SsaCfgModule` `s` is eligible for direct SSA LLVM lowering.
-func ssaLlvmEligibleStage2(read s: SsaCfgModule) -> bool
-    memory: heap
-    allow: []
-{
-    if s.fnName.len() == 0 {
-        return false
-    }
-    var fnNames: Set<str> = Set.new()
-    var fNm = Text.new()
-    var fi: i64 = 0
-    while fi < s.fnName.len() {
-        fNm.clear()
-        let _a = appendSsaStr(s, s.fnName.get(fi), edit fNm)
-        let _s = fnNames.add(fNm.asStr())
-        fi = fi + 1
-    }
-    var ok = true
-    var ci: i64 = 0
-    var calTb = Text.new()
-    while ci < s.inKind.len() && ok {
-        let ik = s.inKind.get(ci)
-        if ik == 8 {
-            calTb.clear()
-            let _a = appendSsaStr(s, s.inA.get(ci), edit calTb)
-            if !fnNames.has(calTb.asStr()) {
-                ok = false
-            }
-        }
-        if ik == 9 {
-            calTb.clear()
-            let _a = appendSsaStr(s, s.inC.get(ci), edit calTb)
-            if calTb.len() > 0 && !strEq(calTb.asStr(), "console") {
-                ok = false
-            }
-        }
-        ci = ci + 1
-    }
-    calTb.free()
-    fNm.free()
-    let _ff = fnNames.free()
-    return ok
-}
-
-/// Emits one `SsaCfgModule` instruction `ins` as LLVM IR inside `out` (`tmpCnt` increments monotonically).
-func emitSsaLlvmInstrStage2(read s: SsaCfgModule, ins: i64, edit tmpCnt: i64, edit strMap: Map<i64, str>, edit out: TextBuf) -> i64
-    memory: heap
-    allow: []
-{
-    let ik = s.inKind.get(ins)
-    let dst = s.inDst.get(ins)
-    let opA = s.inA.get(ins)
-    let opB = s.inB.get(ins)
-    let opC = s.inC.get(ins)
-    if ik == 1 || ik == 2 {
-        let _1 = out.add("  %s")
-        let _2 = out.addInt(dst)
-        let _3 = out.add(" = add i64 0, ")
-        if ik == 2 {
-            if opA != 0 {
-                let _v = out.add("1\n")
-            } else {
-                let _v = out.add("0\n")
-            }
-        } else {
-            let _v = appendSsaStr(s, opA, edit out)
-            let _n = out.addByte(10)
-        }
-        return 0
-    }
-    if ik == 10 {
-        let _1 = out.add("  %ft_")
-        let _2 = out.addInt(tmpCnt)
-        tmpCnt = tmpCnt + 1
-        let _3 = out.add(" = fadd double 0.0, ")
-        let _4 = appendSsaStr(s, opA, edit out)
-        let _5 = out.add("\n  %s")
-        let _6 = out.addInt(dst)
-        let _7 = out.add(" = bitcast double %ft_")
-        let _8 = out.addInt(tmpCnt - 1)
-        let _9 = out.addLine(" to i64")
-        return 0
-    }
-    if ik == 3 {
-        let gNm = strMap.getOr(opA, "@.mulk_fmt_str")
-        let _1 = out.add("  %sp_")
-        let _2 = out.addInt(tmpCnt)
-        tmpCnt = tmpCnt + 1
-        let _3 = out.add(" = getelementptr i8, ptr ")
-        let _4 = out.add(gNm)
-        let _5 = out.add(", i64 0\n  %s")
-        let _6 = out.addInt(dst)
-        let _7 = out.add(" = ptrtoint ptr %sp_")
-        let _8 = out.addInt(tmpCnt - 1)
-        let _9 = out.addLine(" to i64")
-        return 0
-    }
-    if ik == 4 {
-        let _1 = out.add("  %s")
-        let _2 = out.addInt(dst)
-        let _3 = out.add(" = load i64, ptr %slot_")
-        let _4 = out.addInt(opA)
-        let _5 = out.addByte(10)
-        return 0
-    }
-    if ik == 5 {
-        let _1 = out.add("  store i64 %s")
-        let _2 = out.addInt(opA)
-        let _3 = out.add(", ptr %slot_")
-        let _4 = out.addInt(dst)
-        let _5 = out.addByte(10)
-        return 0
-    }
-    if ik == 6 {
-        let tySid = opB / 65536
-        let lhs = opB % 65536
-        var tyTb = Text.new()
-        let _at = appendSsaStr(s, tySid, edit tyTb)
-        let isF = strEq(tyTb.asStr(), "f64")
-        tyTb.free()
-        if isF {
-            let fl = tmpCnt
-            let fr = tmpCnt + 1
-            let fres = tmpCnt + 2
-            tmpCnt = tmpCnt + 3
-            let _1 = out.add("  %t")
-            let _2 = out.addInt(fl)
-            let _3 = out.add(" = bitcast i64 %s")
-            let _4 = out.addInt(lhs)
-            let _5 = out.add(" to double\n  %t")
-            let _6 = out.addInt(fr)
-            let _7 = out.add(" = bitcast i64 %s")
-            let _8 = out.addInt(opC)
-            let _9 = out.add(" to double\n")
-            if opA >= 6 {
-                var fcmp = "fcmp oeq"
-                if opA == 7 {
-                    fcmp = "fcmp une"
-                }
-                if opA == 8 {
-                    fcmp = "fcmp olt"
-                }
-                if opA == 9 {
-                    fcmp = "fcmp ogt"
-                }
-                if opA == 10 {
-                    fcmp = "fcmp ole"
-                }
-                if opA == 11 {
-                    fcmp = "fcmp oge"
-                }
-                let _c1 = out.add("  %t")
-                let _c2 = out.addInt(fres)
-                let _c3 = out.add(" = ")
-                let _c4 = out.add(fcmp)
-                let _c5 = out.add(" double %t")
-                let _c6 = out.addInt(fl)
-                let _c7 = out.add(", %t")
-                let _c8 = out.addInt(fr)
-                let _c9 = out.add("\n  %s")
-                let _ca = out.addInt(dst)
-                let _cb = out.add(" = zext i1 %t")
-                let _cc = out.addInt(fres)
-                let _cd = out.addLine(" to i64")
-            } else {
-                var fop = "fadd"
-                if opA == 2 {
-                    fop = "fsub"
-                }
-                if opA == 3 {
-                    fop = "fmul"
-                }
-                if opA == 4 {
-                    fop = "fdiv"
-                }
-                let _c1 = out.add("  %t")
-                let _c2 = out.addInt(fres)
-                let _c3 = out.add(" = ")
-                let _c4 = out.add(fop)
-                let _c5 = out.add(" double %t")
-                let _c6 = out.addInt(fl)
-                let _c7 = out.add(", %t")
-                let _c8 = out.addInt(fr)
-                let _c9 = out.add("\n  %s")
-                let _ca = out.addInt(dst)
-                let _cb = out.add(" = bitcast double %t")
-                let _cc = out.addInt(fres)
-                let _cd = out.addLine(" to i64")
-            }
-            return 0
-        }
-        if opA == 1 || opA == 2 || opA == 3 {
-            var ovFn = "@llvm.sadd.with.overflow.i64"
-            if opA == 2 {
-                ovFn = "@llvm.ssub.with.overflow.i64"
-            }
-            if opA == 3 {
-                ovFn = "@llvm.smul.with.overflow.i64"
-            }
-            let pairR = tmpCnt
-            let ovR = tmpCnt + 1
-            let okL = tmpCnt + 2
-            let trL = tmpCnt + 3
-            tmpCnt = tmpCnt + 4
-            let _o1 = out.add("  %t")
-            let _o2 = out.addInt(pairR)
-            let _o3 = out.add(" = call { i64, i1 } ")
-            let _o4 = out.add(ovFn)
-            let _o5 = out.add("(i64 %s")
-            let _o6 = out.addInt(lhs)
-            let _o7 = out.add(", i64 %s")
-            let _o8 = out.addInt(opC)
-            let _o9 = out.add(")\n  %t")
-            let _oa = out.addInt(ovR)
-            let _ob = out.add(" = extractvalue { i64, i1 } %t")
-            let _oc = out.addInt(pairR)
-            let _od = out.add(", 1\n  br i1 %t")
-            let _oe = out.addInt(ovR)
-            let _of = out.add(", label %ovf_trap_")
-            let _og = out.addInt(trL)
-            let _oh = out.add(", label %ovf_ok_")
-            let _oi = out.addInt(okL)
-            let _oj = out.add("\novf_trap_")
-            let _ok = out.addInt(trL)
-            let _ol = out.add(":\n  call void @exit(i32 1)\n  unreachable\novf_ok_")
-            let _om = out.addInt(okL)
-            let _on = out.add(":\n  %s")
-            let _oo = out.addInt(dst)
-            let _op = out.add(" = extractvalue { i64, i1 } %t")
-            let _oq = out.addInt(pairR)
-            let _or = out.addLine(", 0")
-            return 0
-        }
-        if opA == 4 || opA == 5 {
-            let zR = tmpCnt
-            let okL = tmpCnt + 1
-            let trL = tmpCnt + 2
-            tmpCnt = tmpCnt + 3
-            let _z1 = out.add("  %t")
-            let _z2 = out.addInt(zR)
-            let _z3 = out.add(" = icmp eq i64 %s")
-            let _z4 = out.addInt(opC)
-            let _z5 = out.add(", 0\n  br i1 %t")
-            let _z6 = out.addInt(zR)
-            let _z7 = out.add(", label %dz_trap_")
-            let _z8 = out.addInt(trL)
-            let _z9 = out.add(", label %dz_ok_")
-            let _za = out.addInt(okL)
-            let _zb = out.add("\ndz_trap_")
-            let _zc = out.addInt(trL)
-            let _zd = out.add(":\n  call void @exit(i32 1)\n  unreachable\ndz_ok_")
-            let _ze = out.addInt(okL)
-            let _zf = out.add(":\n  %s")
-            let _zg = out.addInt(dst)
-            if opA == 4 {
-                let _o = out.add(" = sdiv i64 %s")
-            } else {
-                let _o = out.add(" = srem i64 %s")
-            }
-            let _zh = out.addInt(lhs)
-            let _zi = out.add(", %s")
-            let _zj = out.addInt(opC)
-            let _zk = out.addByte(10)
-            return 0
-        }
-        if opA >= 6 && opA <= 11 {
-            var cc = "eq"
-            if opA == 7 {
-                cc = "ne"
-            }
-            if opA == 8 {
-                cc = "slt"
-            }
-            if opA == 9 {
-                cc = "sgt"
-            }
-            if opA == 10 {
-                cc = "sle"
-            }
-            if opA == 11 {
-                cc = "sge"
-            }
-            let cmpR = tmpCnt
-            tmpCnt = tmpCnt + 1
-            let _1 = out.add("  %t")
-            let _2 = out.addInt(cmpR)
-            let _3 = out.add(" = icmp ")
-            let _4 = out.add(cc)
-            let _5 = out.add(" i64 %s")
-            let _6 = out.addInt(lhs)
-            let _7 = out.add(", %s")
-            let _8 = out.addInt(opC)
-            let _9 = out.add("\n  %s")
-            let _a = out.addInt(dst)
-            let _b = out.add(" = zext i1 %t")
-            let _c = out.addInt(cmpR)
-            let _d = out.addLine(" to i64")
-            return 0
-        }
-        let lb = tmpCnt
-        let rb = tmpCnt + 1
-        let cr = tmpCnt + 2
-        tmpCnt = tmpCnt + 3
-        let _1 = out.add("  %t")
-        let _2 = out.addInt(lb)
-        let _3 = out.add(" = icmp ne i64 %s")
-        let _4 = out.addInt(lhs)
-        let _5 = out.add(", 0\n  %t")
-        let _6 = out.addInt(rb)
-        let _7 = out.add(" = icmp ne i64 %s")
-        let _8 = out.addInt(opC)
-        let _9 = out.add(", 0\n  %t")
-        let _a = out.addInt(cr)
-        if opA == 12 {
-            let _o = out.add(" = and i1 %t")
-        } else {
-            let _o = out.add(" = or i1 %t")
-        }
-        let _b = out.addInt(lb)
-        let _c = out.add(", %t")
-        let _d = out.addInt(rb)
-        let _e = out.add("\n  %s")
-        let _f = out.addInt(dst)
-        let _g = out.add(" = zext i1 %t")
-        let _h = out.addInt(cr)
-        let _i = out.addLine(" to i64")
-        return 0
-    }
-    if ik == 7 {
-        if opA == 2 {
-            let cmpR = tmpCnt
-            tmpCnt = tmpCnt + 1
-            let _1 = out.add("  %t")
-            let _2 = out.addInt(cmpR)
-            let _3 = out.add(" = icmp eq i64 %s")
-            let _4 = out.addInt(opB)
-            let _5 = out.add(", 0\n  %s")
-            let _6 = out.addInt(dst)
-            let _7 = out.add(" = zext i1 %t")
-            let _8 = out.addInt(cmpR)
-            let _9 = out.addLine(" to i64")
-        } else {
-            let _1 = out.add("  %s")
-            let _2 = out.addInt(dst)
-            let _3 = out.add(" = sub i64 0, %s")
-            let _4 = out.addInt(opB)
-            let _5 = out.addByte(10)
-        }
-        return 0
-    }
-    if ik == 8 {
-        var rtb = Text.new()
-        let _ar = appendSsaStr(s, opC, edit rtb)
-        let isVoid = strEq(rtb.asStr(), "void")
-        rtb.free()
-        if dst >= 0 && !isVoid {
-            let _d1 = out.add("  %s")
-            let _d2 = out.addInt(dst)
-            let _d3 = out.add(" = call i64 @")
-        } else {
-            if !isVoid {
-                let _d1 = out.add("  call i64 @")
-            } else {
-                let _d1 = out.add("  call void @")
-            }
-        }
-        let _fn = appendSsaStr(s, opA, edit out)
-        let _lp = out.add("(")
-        var ac = opB
-        var firstA = true
-        while ac >= 0 {
-            if !firstA {
-                let _cm = out.add(", ")
-            }
-            let _a1 = out.add("i64 %s")
-            let _a2 = out.addInt(s.argReg.get(ac))
-            firstA = false
-            ac = s.argNext.get(ac)
-        }
-        let _rp = out.addLine(")")
-        return 0
-    }
-    if ik == 9 {
-        var tyTb = Text.new()
-        let _at = appendSsaStr(s, opB, edit tyTb)
-        let tStr = tyTb.asStr()
-        let pc = tmpCnt
-        tmpCnt = tmpCnt + 1
-        if strEq(tStr, "str") {
-            let pr = tmpCnt
-            tmpCnt = tmpCnt + 1
-            let _1 = out.add("  %t")
-            let _2 = out.addInt(pr)
-            let _3 = out.add(" = inttoptr i64 %s")
-            let _4 = out.addInt(opA)
-            let _5 = out.add(" to ptr\n  %t")
-            let _6 = out.addInt(pc)
-            let _7 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_str, ptr %t")
-            let _8 = out.addInt(pr)
-            let _9 = out.addLine(")")
-        } else {
-            if strEq(tStr, "bool") {
-                let brR = tmpCnt
-                let selR = tmpCnt + 1
-                tmpCnt = tmpCnt + 2
-                let _1 = out.add("  %t")
-                let _2 = out.addInt(brR)
-                let _3 = out.add(" = icmp ne i64 %s")
-                let _4 = out.addInt(opA)
-                let _5 = out.add(", 0\n  %t")
-                let _6 = out.addInt(selR)
-                let _7 = out.add(" = select i1 %t")
-                let _8 = out.addInt(brR)
-                let _9 = out.add(", ptr @.mulk_s_true, ptr @.mulk_s_false\n  %t")
-                let _a = out.addInt(pc)
-                let _b = out.add(" = call i32 (ptr, ...) @printf(ptr %t")
-                let _c = out.addInt(selR)
-                let _d = out.addLine(")")
-            } else {
-                let _1 = out.add("  %t")
-                let _2 = out.addInt(pc)
-                let _3 = out.add(" = call i32 (ptr, ...) @printf(ptr @.mulk_fmt_i64, i64 %s")
-                let _4 = out.addInt(opA)
-                let _5 = out.addLine(")")
             }
         }
         tyTb.free()
@@ -3217,7 +2150,8 @@ func emitSsaLlvmStage2(read s: SsaCfgModule, modName: str, targetAlias: str, edi
     let _d5 = outLl.addLine("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)")
     let _d6 = outLl.addLine("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n")
     let _d7 = outLl.addLine("@.mulk_fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"")
-    let _d8 = outLl.addLine("@.mulk_fmt_str = private unnamed_addr constant [14 x i8] c\"[console] %s\\0A\\00\"")
+    let _d7f = outLl.addLine("@.mulk_fmt_f64 = private unnamed_addr constant [16 x i8] c\"[console] %.3f\\0A\\00\"")
+    let _d8 = outLl.addLine("@.mulk_fmt_str = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\"")
     let _d9 = outLl.addLine("@.mulk_s_true = private unnamed_addr constant [16 x i8] c\"[console] true\\0A\\00\"")
     let _da = outLl.addLine("@.mulk_s_false = private unnamed_addr constant [17 x i8] c\"[console] false\\0A\\00\"")
     var strMap: Map<i64, str> = Map.new()
@@ -3421,7 +2355,7 @@ func emitProgramLlvmStage2(read st: SemaCtx, read modOrder: List<i64>, modName: 
     let _h7 = hdr.addLine("declare i32 @puts(ptr)\ndeclare i32 @printf(ptr, ...)\ndeclare void @abort() noreturn\n")
     let _g1 = g.globals.addLine("@.fmt_i64 = private unnamed_addr constant [16 x i8] c\"[console] %lld\\0A\\00\"")
     let _g2 = g.globals.addLine("@.fmt_f64 = private unnamed_addr constant [16 x i8] c\"[console] %.3f\\0A\\00\"")
-    let _g3 = g.globals.addLine("@.fmt_str = private unnamed_addr constant [14 x i8] c\"[console] %s\\0A\\00\"")
+    let _g3 = g.globals.addLine("@.fmt_str = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\"")
     let _g4 = g.globals.addLine("@.str_true = private unnamed_addr constant [15 x i8] c\"[console] true\\00\"")
     let _g5 = g.globals.addLine("@.str_false = private unnamed_addr constant [16 x i8] c\"[console] false\\00\"")
     // Collect function signatures

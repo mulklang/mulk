@@ -9,7 +9,7 @@ import compiler.sema_flow.{checkSecretTaintSema, checkOwnershipSema}
 import compiler.sema_types.{checkTypesContractsSema, checkUnitsAndTensorsSema}
 import compiler.sema_rt_db.{checkRealtimeSema, checkDbSema}
 import compiler.mulkir.{MulkIrModule, newMulkIrModule, freeMulkIrModule, buildDfsModOrderIr, lowerToMulkIrStage2, verifyMulkIrStage2, formatMulkIrStage2}
-import compiler.codegen.{codegenStemStage2, emitC23Stage2, emitLlvmStage2, emitWatStage2, emitWasmAndWatStage2, emitMlirFileStage2, emitPtxFileStage2, emitSpirvFileStage2, emitKernelStage2, emitStandaloneElfFileStage2, emitBaremetalElf32FileStage2, emitFlashBundleStage2}
+import compiler.codegen.{codegenStemStage2, emitC23Stage2, emitC23WithOptionsStage2, emitLlvmStage2, emitWatStage2, emitWasmAndWatStage2, emitMlirFileStage2, emitPtxFileStage2, emitSpirvFileStage2, emitKernelStage2, emitStandaloneElfFileStage2, emitBaremetalElf32FileStage2, emitFlashBundleStage2}
 import compiler.backends.native.{isBaremetalTargetNative}
 import compiler.cli_extra.{emitReleaseSidecarsCli, cliCmdKeygen, cliCmdVerify, extractFileStemCli, stripOuterQuotesCli, stripPrefixIntoCli, runFullSemaPassesOnCtxCli, cliCmdWeb, cliCmdDocker, appendJsonEscCli, formatDiagsHumanCli, formatDiagsJsonCli, checkDepPolicyCli}
 import compiler.cli_doc.{runDocCommandStage2}
@@ -1316,17 +1316,68 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
         }
     }
     if emitLlvm {
+        var llPar = pathParentDir(outPath.asStr())
+        if llPar.len() > 0 && !strEq(llPar.asStr(), ".") {
+            let _mkp = fsMkdirAll(llPar.asStr())
+        }
+        llPar.free()
         let llPath = Text.new()
+        always {
+            llPath.free()
+        }
         let _l1 = llPath.add(outPath.asStr())
         let _l2 = llPath.add(".ll")
         let err = emitLlvmStage2(entry.asStr(), targetTriple, llPath.asStr())
-        llPath.free()
         if err != 0 {
             return 1
         }
-        if !emitNativeObj && !emitWasm && !emitWat && !emitC && strLen(targetTriple) > 0 {
-            if !diagJson {
-                send "built LLVM IR artifact (Stage-2.6)" to console
+        if !emitNativeObj && !emitWasm && !emitWat && !emitC {
+            if strLen(targetTriple) > 0 {
+                if !diagJson {
+                    send "built LLVM IR artifact (Stage-2.6)" to console
+                }
+                return 0
+            }
+            var lcmd = Text.new()
+            if strLen(linkerArg) > 0 {
+                let _lc1 = lcmd.add(linkerArg)
+            } else {
+                let _lc1 = lcmd.add("clang")
+            }
+            let _lc2 = lcmd.add(" -Wno-override-module -x ir")
+            if optLevel >= 0 {
+                let _lo1 = lcmd.add(" -O")
+                let _lo2 = lcmd.addInt(optLevel)
+            } else {
+                if releaseMode {
+                    let _lo = lcmd.add(" -O2")
+                } else {
+                    let _lo = lcmd.add(" -O0 -g")
+                }
+            }
+            let _lc3 = lcmd.add(" \"")
+            let _lc4 = lcmd.add(llPath.asStr())
+            let _lc5 = lcmd.add("\" -o \"")
+            let _lc6 = lcmd.add(outPath.asStr())
+            let _lc7 = lcmd.add("\" -lm")
+            let llRc = osExecStatus(lcmd.asStr())
+            lcmd.free()
+            if llRc != 0 {
+                let _ep = mulk_io_eprintln("error[E0900]: LLVM IR compilation failed (`clang -x ir`)")
+                return 1
+            }
+            if !diagJson && strLen(envString("MULK_BUILD_QUIET", "")) == 0 {
+                var bm = Text.new()
+                let _bm1 = bm.add("built `")
+                let _bm2 = bm.add(outPath.asStr())
+                let _bm3 = bm.add("` (+ ")
+                let _bm4 = bm.add(llPath.asStr())
+                let _bm5 = bm.add(")")
+                send bm.asStr() to console
+                bm.free()
+            }
+            if diagJson {
+                send "{\"tool\":\"mulk\",\"command\":\"build\",\"ok\":true,\"emit\":\"llvm\"}" to console
             }
             return 0
         }
@@ -1408,10 +1459,23 @@ func cliCmdBuildFull(targetArg: str, outPathArg: str, releaseMode: bool, debugIn
         }
         return 1
     }
-    let cErrs = emitC23Stage2(entry.asStr(), cPath.asStr())
+    let cErrs = emitC23WithOptionsStage2(entry.asStr(), cPath.asStr(), freestanding)
     if cErrs != 0 {
         let _ep = mulk_io_eprintln("error[E0900]: Stage-2.6 C23 emission failed")
         return 1
+    }
+    if !emitC {
+        var cStemKeep = Text.new()
+        let _sk = extractFileStemCli(entry.asStr(), edit cStemKeep)
+        var stableC = Text.new()
+        let _sc1 = stableC.add(".mulk-cache/")
+        let _sc2 = stableC.add(cStemKeep.asStr())
+        let _sc3 = stableC.add(".c")
+        var rawKeep = readSourceUnbounded(cPath.asStr())
+        let _wk = writeFileStr(stableC.asStr(), rawKeep.asStr())
+        rawKeep.free()
+        cStemKeep.free()
+        stableC.free()
     }
     if emitC && !emitNativeObj {
         if diagJson {

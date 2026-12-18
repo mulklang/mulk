@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     let compiler_explicit = cli_compiler.is_some();
     let compiler_mode = cli_compiler
         .or_else(|| env::var("MULK_COMPILER").ok())
-        .unwrap_or_else(|| "stage0".to_string());
+        .unwrap_or_else(|| "stage2".to_string());
     match compiler_mode.as_str() {
         "stage0" | "" => {}
         "stage2" => {
@@ -214,7 +214,7 @@ CHECK / BUILD / FMT OPTIONS:
     --emit-native-obj           Emit direct ARM64/x86_64/RISC-V Mach-O/ELF `.o` without clang
     --emit-standalone-elf       Emit zero-linker static ET_EXEC ELF64 Linux binary (`.elf`)
     --target=<triple>           Target triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `thumbv8m`, `riscv64`, `wasm32-wasip3`)
-    --compiler=<stage0|stage2>  Select compiler driver (`stage0` default; `stage2` pure-Mulk self-hosted CLI; env `MULK_COMPILER`)
+    --compiler=<stage0|stage2>  Select compiler driver (`stage2` default pure-Mulk self-hosted CLI; `stage0` bootstrap driver; env `MULK_COMPILER`)
     --profile=<name>            Build profile (`freestanding` omits libc/OS headers and routes HAL via board hooks)
     --linker=<tool>             Cross-compiler driver or linker (`aarch64-linux-gnu-gcc`, `zig`, `ld.lld`, etc.; env `MULK_LINKER`)
     --sysroot=<dir>             Target sysroot directory for cross-linking (env `MULK_SYSROOT`)

@@ -21,12 +21,17 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           HEAD_REF: ${{ github.head_ref }}
+          ACTOR: ${{ github.actor }}
         run: |
           if [ "$HEAD_REF" = "master" ] || [ "$HEAD_REF" = "main" ]; then
             echo "PR source branch must not be '$HEAD_REF'." >&2
             exit 1
           fi
           branch_re='^(feat|fix|docs|test|refactor|perf|ci|build|chore|rfc|release)/[a-z0-9._-]+(/[a-z0-9._-]+)?$'
+          if [ "$ACTOR" = "dependabot[bot]" ] && printf '%s' "$HEAD_REF" | grep -Eq '^dependabot/[a-zA-Z0-9._/-]+$'; then
+            echo "Branch OK (dependabot[bot]): $HEAD_REF"
+            exit 0
+          fi
           if ! printf '%s' "$HEAD_REF" | grep -Eq "$branch_re"; then
             echo "Branch '$HEAD_REF' violates naming rules (CONTRIBUTING.md)." >&2
             echo "Allowed prefixes: feat/ fix/ docs/ test/ refactor/ perf/ ci/ build/ chore/ rfc/ release/" >&2

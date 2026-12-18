@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 # scripts/pre-push-check.sh
 # Fast local verification gate to catch compiler, formatting, docstring, snippet,
-# and broken-link drift before pushing commits.
+# and broken-link drift before pushing commits. Pass `--full` to run the complete
+# CI matrix (dod_v01, architect_probes, selfhost, guarantee_rover, labs) locally.
 set -euo pipefail
+
+FULL=0
+for arg in "$@"; do
+  case "$arg" in
+    --full) FULL=1 ;;
+    *)
+      echo "usage: $0 [--full]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
@@ -10,11 +22,13 @@ cd "$ROOT" || exit 1
 echo "==> 1/6 Rust Clippy (-D warnings)"
 cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
 
-echo "==> 2/6 Ensure release mulk binary is up to date"
+echo "==> 2/7 Ensure release mulk binary is up to date & run fast unit/stdlib tests"
 cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
 MULK_BIN="$ROOT/stage0/target/release/mulk"
+cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
+"$MULK_BIN" test tests
 
-echo "==> 3/6 Lockfile policy & canonical Mulk formatting"
+echo "==> 3/7 Lockfile policy & canonical Mulk formatting"
 "$MULK_BIN" approve --check
 while IFS= read -r mlk_file; do
   "$MULK_BIN" fmt --check "$mlk_file" >/dev/null || {
@@ -24,7 +38,7 @@ while IFS= read -r mlk_file; do
   }
 done < <(find std compiler examples tests -name '*.mlk' | sort)
 
-echo "==> 4/6 Module checks & stdlib/compiler docstring coverage"
+echo "==> 4/7 Module checks & stdlib/compiler docstring coverage"
 "$MULK_BIN" lint --strict examples std tests compiler >/dev/null
 "$MULK_BIN" doc --check std compiler
 "$MULK_BIN" doc --test std compiler
@@ -38,10 +52,10 @@ if ! cmp -s "$STD_REF_TMP" docs/std-reference.md; then
 fi
 rm -f "$STD_REF_TMP"
 
-echo "==> 5/6 Docs-as-code snippet verification"
+echo "==> 5/7 Docs-as-code snippet verification"
 bash course/check_snippets.sh "$MULK_BIN" README.md docs.md SKILLS.md docs/enterprise.md
 
-echo "==> 6/6 Markdown relative link verification"
+echo "==> 6/7 Markdown relative link verification"
 python3 - <<'PY'
 import glob, os, re, subprocess
 
@@ -98,3 +112,13 @@ print(f"links: {len(files)} markdown files checked, 0 broken")
 PY
 
 echo "pre-push-check: PASS"
+
+if [ "$FULL" -eq 1 ]; then
+  echo "==> 7/7 Full CI parity checks (--full)"
+  cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test dod_v01 -- --test-threads=4
+  cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test architect_probes -- --test-threads=4
+  "$MULK_BIN" selfhost --diag=json
+  "$ROOT/examples/guarantee_rover/verify.sh"
+  "$ROOT/course/labs/grade.sh" --selfcheck
+  echo "pre-push-check (--full): PASS"
+fi
