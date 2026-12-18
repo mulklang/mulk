@@ -27,10 +27,10 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          # The full 3-OS suite runs on every push to master and on manual runs.
+          # The full 3-OS suite runs nightly on master and on manual runs.
           # Releases reuse that result instead of rerunning it on three runners.
           ok="$(gh run list -R "$REPO" --workflow ci.yml --commit "$SHA" --status success --limit 20 \
-                --json event --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")] | length')"
+                --json event --jq '[.[] | select(.event == "schedule" or .event == "workflow_dispatch")] | length')"
           if [ "${ok:-0}" -lt 1 ]; then
             echo "No successful full Deep CI run for $SHA." >&2
             echo "Run 'Mulk Deep CI' on this commit (Actions -> Mulk Deep CI -> Run workflow), then re-run this release." >&2

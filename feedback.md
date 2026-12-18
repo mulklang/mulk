@@ -445,6 +445,8 @@ The fix is on branch `ci/fix-pipeline-cost-and-reliability`; see `CHANGELOG.md` 
 
 The first push-triggered benchmark run also showed that 8 C baselines (`04`, `05`, `06`, `08`, `09`, `10/bench.c`, `11`, `12`) did not compile on Linux: they call `clock_gettime` under `-std=c17` without `_POSIX_C_SOURCE`. Each now defines it on Linux only, as `10/bench_rt.c` already did. All 12 C sources build with clang 18 on Ubuntu 24.04 and on macOS.
 
+Merging PR #15 still started two full Deep CI runs: the PR's own run kept going, and the push to `master` started a second one on the same code. Deep CI and Git Policy now run only on PRs, a PR's run is cancelled when it is merged or closed, and a nightly full 3-OS run (skipped when `master` is unchanged) replaces the push run. `master` has merge commits although `master-protection.json` asks for linear history, so the ruleset applied on GitHub differs from the file; an admin should check that "require branches to be up to date" is on.
+
 ### Architect verification of the M3 branch — 2026-12-17
 Tested branch `feat/m3-stage2-parity-and-selfhost-gate` at `954f019` (pushed, 8 commits ahead of `master` at `347ad97`, working tree clean) in clean `git archive` copies. No code was changed; only documentation was edited.
 

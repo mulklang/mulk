@@ -5,13 +5,13 @@
 #
 # Inputs (environment):
 #   EVENT     GitHub event name (pull_request, push, workflow_dispatch, ...)
-#   BASE_SHA  base commit (PR base, or the commit before a push)
+#   BASE_SHA  base commit (PR base; empty on nightly and manual runs)
 #   HEAD_SHA  head commit
 #
 # Matrix:
 #   docs-only change          -> Linux x86_64 "docs" job (still reports the required check)
 #   pull request with code    -> Linux x86_64 "full" + macOS "quick"
-#   push / manual run         -> "full" on Linux x86_64, Linux arm64 and macOS
+#   nightly / manual run      -> "full" on Linux x86_64, Linux arm64 and macOS
 set -euo pipefail
 
 EVENT="${EVENT:-workflow_dispatch}"
@@ -63,7 +63,7 @@ else
   done <<< "$changed"
 fi
 
-# Pushes to master and manual runs always exercise the container image.
+# Nightly and manual runs always exercise the container image.
 if [ "$EVENT" != "pull_request" ] && [ "$code" = true ]; then
   docker=true
 fi
