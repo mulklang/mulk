@@ -161,11 +161,12 @@ GitHub Actions runs a different amount of work depending on what changed, so mos
 | :--- | :--- | :--- |
 | Only `.md`, `docs/`, `book/` or `course/` files | `static-analysis` and a docs job: formatting, docstrings, snippets, links and the labs self-check | About 5 min |
 | Code, in a pull request | Full `scripts/ci-deep.sh` on Linux x86_64, plus a quick suite on macOS | About 25 min |
-| Merge to `master`, or a manual run | Full `scripts/ci-deep.sh` on Linux x86_64, Linux arm64 and macOS, plus the Docker job | About 60–80 min |
-| Release tag `v*` | Builds and packages only. It needs a green full run on the tagged commit first | About 15 min |
+| Merge to `master` | Nothing extra: the PR already tested the same code, provided the ruleset's "require branches to be up to date" is on. The nightly run catches anything that slips through. Merging or closing a PR cancels its unfinished run | 0 min |
+| Nightly on `master` (skipped if `master` has not changed), or a manual run | Full `scripts/ci-deep.sh` on Linux x86_64, Linux arm64 and macOS, plus the Docker job | About 60–80 min |
+| Release tag `v*` | Builds and packages only. It needs a green nightly or manual full run on the tagged commit first (Actions, Mulk Deep CI, Run workflow) | About 15 min |
 
 * **Required to merge:** `static-analysis`, `verify (ubuntu-24.04)`, the PR title check and the branch-and-commit policy.
-* **A newer push to the same pull request cancels the older run.** Every job has a time limit, so a hung test stops after 60 minutes at most.
+* **A newer push to the same pull request cancels the older run,** and so does merging or closing it. Every job has a time limit, so a hung test stops after 60 minutes at most.
 * **When a test job fails,** its logs are attached to the run as `ci-logs-*` for 7 days.
 * **Real-time jitter limits** (`pr75`) are strict (25 µs) on real machines. On shared CI runners, where the VM gives no timing guarantee, the test only catches a broken loop. Set `MULK_RT_STRICT=1` to keep the strict limit on a dedicated runner.
 * **Benchmarks do not run on push.** Start them by hand (Actions, Cross-OS Benchmarks). Numbers from shared CI runners are for trends only; README numbers come from an idle machine.

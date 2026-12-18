@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Every job has a time limit,** and a newer push to a pull request cancels the older run. Rust builds and the stage-2 compiler are cached. Failing test jobs upload their logs.
 - **Benchmarks no longer run on push.** Scheduled and manual runs pass `--allow-loaded` and are labelled trend-only. Publishing now works from `master` as well as `main`.
 - **Releases reuse CI:** a tag needs a green full Deep CI run on its commit, then only builds, smoke-tests and packages.
+- **No duplicate runs after a merge:** Deep CI and Git Policy no longer run on push to `master`, because the PR already ran them. Merging or closing a PR cancels its unfinished run. A nightly full run on all three runners replaces the push run, and it is skipped when `master` has not changed. Releases accept a nightly or manual full run on the tagged commit.
 - **`verify (ubuntu-24.04)` is now a required check** in `.github/rulesets/master-protection.json`. An admin must apply the ruleset on GitHub.
 
 ---

@@ -2,14 +2,19 @@ name: Mulk Deep CI
 
 # Cost and reliability rules (see docs.md section 1.2d, "Continuous integration"):
 # - Pull requests: full suite on Linux x86_64, quick suite on macOS.
-# - Pushes to master: full suite on Linux x86_64, Linux arm64 and macOS.
+# - No run on push to master: master only accepts up-to-date PRs that passed CI,
+#   so a push run would test the same code again.
+# - Nightly: full suite on Linux x86_64, Linux arm64 and macOS, skipped when
+#   master has not changed since the last successful nightly or manual run.
 # - Docs-only changes: a short docs job that still reports the required checks.
-# - A newer push to the same PR cancels the older run. Every job has a time limit.
+# - A newer push to the same PR, or closing/merging the PR, cancels its run.
+#   Every job has a time limit.
 
 on:
-  push:
-    branches: [main, master]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -26,16 +31,40 @@ env:
 jobs:
   changes:
     name: changes
+    # A "closed" event only exists to cancel the PR's running jobs (same concurrency group).
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       code: ${{ steps.diff.outputs.code }}
       docker: ${{ steps.diff.outputs.docker }}
       matrix: ${{ steps.diff.outputs.matrix }}
+      skip: ${{ steps.nightly.outputs.skip }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Skip the nightly run if master is unchanged
+        id: nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          skip=false
+          if [ "$EVENT" = "schedule" ]; then
+            last="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$GITHUB_REF_NAME" \
+                     --status success --limit 20 --json headSha,event \
+                     --jq '[.[] | select(.event == "schedule" or .event == "workflow_dispatch")][0].headSha // ""')"
+            if [ "$last" = "$GITHUB_SHA" ]; then
+              skip=true
+              echo "Nightly skipped: $GITHUB_SHA already passed a full run."
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
       - name: Classify changed files and pick the test matrix
         id: diff
@@ -46,6 +75,8 @@ jobs:
         run: bash scripts/ci-changes.sh
 
   static-analysis:
+    needs: changes
+    if: needs.changes.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -85,6 +116,7 @@ jobs:
     # Keep this name stable: "verify (ubuntu-24.04)" is a required check.
     name: verify (${{ matrix.os }})
     needs: [changes, static-analysis]
+    if: needs.changes.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -185,7 +217,7 @@ jobs:
 
   docker:
     needs: [changes, static-analysis]
-    if: needs.changes.outputs.docker == 'true'
+    if: needs.changes.outputs.skip != 'true' && needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
