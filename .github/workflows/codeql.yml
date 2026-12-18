@@ -4,8 +4,10 @@ name: CodeQL
 on:
   push:
     branches: [master]
+    paths-ignore: ["**/*.md", "docs/**", "book/**", "course/**"]
   pull_request:
     branches: [master]
+    paths-ignore: ["**/*.md", "docs/**", "book/**", "course/**"]
   schedule:
     - cron: "17 3 * * 1"
 
@@ -13,10 +15,15 @@ permissions:
   contents: read
   security-events: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

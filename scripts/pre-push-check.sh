@@ -3,14 +3,17 @@
 # Fast local verification gate to catch compiler, formatting, docstring, snippet,
 # and broken-link drift before pushing commits. Pass `--full` to run the complete
 # CI matrix (dod_v01, architect_probes, selfhost, guarantee_rover, labs) locally.
+# `--skip-cargo` skips clippy and the cargo test suites (CI runs them elsewhere).
 set -euo pipefail
 
 FULL=0
+SKIP_CARGO=0
 for arg in "$@"; do
   case "$arg" in
     --full) FULL=1 ;;
+    --skip-cargo) SKIP_CARGO=1 ;;
     *)
-      echo "usage: $0 [--full]" >&2
+      echo "usage: $0 [--full] [--skip-cargo]" >&2
       exit 2
       ;;
   esac
@@ -19,14 +22,23 @@ done
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 
-echo "==> 1/6 Rust Clippy (-D warnings)"
-cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
-
-echo "==> 2/7 Ensure release mulk binary is up to date & run fast unit/stdlib tests"
-cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
 MULK_BIN="$ROOT/stage0/target/release/mulk"
-cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
-"$MULK_BIN" test tests
+if [ "$SKIP_CARGO" -eq 1 ]; then
+  # CI mode: clippy and the test suites already ran in other steps.
+  if [ ! -x "$MULK_BIN" ]; then
+    echo "--skip-cargo needs a built $MULK_BIN" >&2
+    exit 1
+  fi
+  echo "==> 1-2/7 Skipped clippy and cargo tests (--skip-cargo)"
+else
+  echo "==> 1/7 Rust Clippy (-D warnings)"
+  cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
+
+  echo "==> 2/7 Ensure release mulk binary is up to date & run fast unit/stdlib tests"
+  cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
+  cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
+  "$MULK_BIN" test tests
+fi
 
 echo "==> 3/7 Lockfile policy & canonical Mulk formatting"
 "$MULK_BIN" approve --check

@@ -431,6 +431,16 @@ Round 3 highlights that **hold**: `wrappingAdd`/`saturatingAdd` exact ✅; `i32`
 
 ## Review Log
 
+### CI pipeline audit — 2026-12-18
+Looked at the last 100 GitHub Actions runs (2026-12-10 to 2026-12-18). Deep CI passed 2 of about 21 runs and used about 660 runner-minutes. Causes found:
+- `verify` was not a required check, so failing code merged and later runs stayed red.
+- The benchmark load guard (`run_all.py`, added 2026-12-16) refuses to run on shared runners. Every benchmark run since then failed, and the workflow ran on every push to `master`.
+- No job had a time limit; one Linux job ran for 6 hours.
+- macOS failed in the test step on 4 runs that Linux passed. The likely cause is timing-sensitive tests running in parallel on a 3-core runner.
+- Each `verify` job ran the test suites twice and compiled three times. The same commit was tested on the PR and again on `master`, superseded runs were not cancelled, docs-only changes ran the full matrix, and nothing was cached.
+
+The fix is on branch `ci/fix-pipeline-cost-and-reliability`; see `CHANGELOG.md` "Unreleased" and `docs.md` section 1.2d. Job logs need a signed-in GitHub account, so I could not name the failing macOS tests. The new failure-log artifacts will show them.
+
 ### Architect verification of the M3 branch — 2026-12-17
 Tested branch `feat/m3-stage2-parity-and-selfhost-gate` at `954f019` (pushed, 8 commits ahead of `master` at `347ad97`, working tree clean) in clean `git archive` copies. No code was changed; only documentation was edited.
 

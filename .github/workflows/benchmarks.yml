@@ -15,16 +15,18 @@ on:
         description: "Also publish combined bundle to the benchmarks-latest release (true/false)"
         required: false
         default: "false"
-  push:
-    branches: [main, master]
-    paths:
-      - "compiler/**"
-      - "std/**"
-      - "stage0/**"
-      - "benchmarks/lang-suite/**"
-      - ".github/workflows/benchmarks.yml"
+  # No push trigger: shared CI runners are too noisy for publishable numbers,
+  # and running three benchmark jobs on every merge cost minutes for no signal.
+  # Publishable numbers come from an idle machine (see README.md, "Benchmarks").
   schedule:
     - cron: "0 3 * * 1"
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   bench:
@@ -43,6 +45,7 @@ jobs:
             slug: macos-arm64
             label: macOS Apple Silicon
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -73,7 +76,9 @@ jobs:
           BENCH_RUNS: ${{ inputs.runs }}
           BENCH_ONLY: ${{ inputs.only }}
         run: |
-          args=("--runs" "${BENCH_RUNS:-20}")
+          # CI runners are shared and always above the idle-host load limit,
+          # so these results are for trend-watching only, not for README.md.
+          args=("--runs" "${BENCH_RUNS:-5}" "--allow-loaded")  # 5 on the weekly schedule; manual runs default to 20
           if [[ -n "${BENCH_ONLY:-}" ]]; then
             args+=("--only" "$BENCH_ONLY")
           fi
@@ -81,6 +86,8 @@ jobs:
           if [[ -f benchmarks/lang-suite/RESULTS.md ]]; then
             {
               echo "# Mulk Cross-Language Benchmarks — ${{ matrix.label }}"
+              echo ""
+              echo "> Shared CI runner (load guard bypassed): trend data only, not publishable."
               echo ""
               cat benchmarks/lang-suite/RESULTS.md
             } >> "$GITHUB_STEP_SUMMARY"
@@ -100,6 +107,7 @@ jobs:
     needs: bench
     if: always() && (needs.bench.result == 'success')
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -139,7 +147,7 @@ jobs:
           path: benchmarks/published/
 
       - name: Update benchmarks-latest release assets (when enabled)
-        if: github.ref == 'refs/heads/main' && (inputs.publish_release == 'true' || vars.MULK_PUBLISH_BENCH_TAG == 'true')
+        if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && (inputs.publish_release == 'true' || vars.MULK_PUBLISH_BENCH_TAG == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

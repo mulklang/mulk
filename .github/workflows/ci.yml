@@ -1,13 +1,53 @@
 name: Mulk Deep CI
 
+# Cost and reliability rules (see docs.md section 1.2d, "Continuous integration"):
+# - Pull requests: full suite on Linux x86_64, quick suite on macOS.
+# - Pushes to master: full suite on Linux x86_64, Linux arm64 and macOS.
+# - Docs-only changes: a short docs job that still reports the required checks.
+# - A newer push to the same PR cancels the older run. Every job has a time limit.
+
 on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      docker: ${{ steps.diff.outputs.docker }}
+      matrix: ${{ steps.diff.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files and pick the test matrix
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/ci-changes.sh
+
   static-analysis:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -15,6 +55,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stage0 -> target
+          shared-key: clippy
 
       - name: Shell script syntax & ShellCheck audit
         run: |
@@ -36,22 +82,47 @@ jobs:
           done
 
   verify:
-    needs: static-analysis
+    # Keep this name stable: "verify (ubuntu-24.04)" is a required check.
+    name: verify (${{ matrix.os }})
+    needs: [changes, static-analysis]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+        include: ${{ fromJSON(needs.changes.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.mode == 'docs' && 20 || 60 }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Set job environment
+        run: |
+          {
+            echo "MULK_STAGE2_CACHE=$RUNNER_TEMP/mulk-stage2-cache"
+            echo "LOG_DIR=$RUNNER_TEMP/ci-logs"
+            # macOS runners have 3 cores; parallel timing-sensitive tests were flaky there.
+            if [ "$RUNNER_OS" = "macOS" ]; then echo "RUST_TEST_THREADS=1"; fi
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ci-logs"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stage0 -> target
+          shared-key: verify-${{ matrix.mode }}
+
+      - name: Cache Stage-2 compiler
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mulk-stage2-cache
+          key: stage2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('compiler/**', 'stage0/**/*.rs', 'stage0/**/Cargo.toml', 'std/**/*.h') }}
+
       - name: Ensure sanitizer runtime libs (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.mode == 'full'
         run: |
           if ! echo 'int main(void){return 0;}' | clang -x c -fsanitize=address,undefined - -lm -lpthread -o /tmp/san_probe 2>/dev/null; then
             ver="$(clang -dumpversion | cut -d. -f1)"
@@ -61,35 +132,62 @@ jobs:
           rm -f /tmp/san_probe
 
       - name: Install SPIR-V tools & SQLite headers (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.mode != 'docs'
         run: sudo apt-get update && sudo apt-get install -y spirv-tools libsqlite3-dev
 
-      - name: Build Stage-0 CLI & default Pure-Mulk Stage-2 compiler
+      - name: Build release Mulk CLI
         run: |
           cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
-          ./stage0/target/release/mulk build --release compiler/main.mlk -o .mulk-cache/mulkc_stage2
 
-      - name: Run full release test suites (unit, dod_v01, architect_probes, labs, rover, pre-push)
+      - name: Docs checks (formatting, docstrings, snippets, links, labs)
+        if: matrix.mode == 'docs'
         run: |
-          cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
-          cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test dod_v01 -- --test-threads=4
-          cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test architect_probes -- --test-threads=4
-          ./stage0/target/release/mulk test tests
-          ./stage0/target/release/mulk selfhost --diag=json
-          ./examples/guarantee_rover/verify.sh
-          ./course/labs/grade.sh --selfcheck
-          ./scripts/pre-push-check.sh
+          set -o pipefail
+          bash scripts/pre-push-check.sh --skip-cargo 2>&1 | tee "$LOG_DIR/docs.log"
+          bash course/labs/grade.sh --selfcheck 2>&1 | tee -a "$LOG_DIR/docs.log"
 
-      - name: Run full 9-phase Mulk Deep CI pipeline
+      - name: Quick suite (unit, dod_v01, architect_probes, std tests)
+        if: matrix.mode == 'quick'
+        run: |
+          set -o pipefail
+          {
+            cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
+            cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test dod_v01
+            cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test architect_probes
+            ./stage0/target/release/mulk test tests
+          } 2>&1 | tee "$LOG_DIR/quick.log"
+
+      - name: Full 9-phase Deep CI (runs every test suite once)
+        if: matrix.mode == 'full'
         env:
           MULK_REQUIRE_SPIRV_VAL: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
-          chmod +x scripts/ci-deep.sh
-          ./scripts/ci-deep.sh --ci
+          set -o pipefail
+          bash scripts/ci-deep.sh --ci 2>&1 | tee "$LOG_DIR/ci-deep.log"
+
+      - name: Labs, formatting, std reference and links
+        if: matrix.mode == 'full'
+        run: |
+          set -o pipefail
+          {
+            bash course/labs/grade.sh --selfcheck
+            bash scripts/pre-push-check.sh --skip-cargo
+          } 2>&1 | tee "$LOG_DIR/pre-push.log"
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-${{ matrix.os }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/ci-logs
+          retention-days: 7
+          if-no-files-found: ignore
 
   docker:
-    needs: static-analysis
+    needs: [changes, static-analysis]
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -120,6 +218,7 @@ jobs:
             mulk clean
           "
           docker run --rm -v "/tmp/mulk-docker-out:/app:ro" --entrypoint /app/first_loop_linux mulk-runtime:ci
+
 
   # Windows job disabled for now; re-enable by uncommenting the block below.
   # Open items before re-enabling: pr12/pr46 SQLite access violation (see feedback.md, "Windows CI fixes").
