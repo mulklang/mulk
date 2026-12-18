@@ -3018,6 +3018,14 @@ pub fn dispatch_stage2(args: &[String]) -> ExitCode {
     if env::var_os("MULK_HOME").is_none() {
         cmd.env("MULK_HOME", &repo_root);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        eprintln!("error: failed running stage2 compiler `{}`: {}", s2_bin.display(), err);
+        ExitCode::FAILURE
+    }
+    #[cfg(not(unix))]
     match cmd.status() {
         Ok(st) if st.success() => ExitCode::SUCCESS,
         Ok(st) => ExitCode::from(st.code().unwrap_or(1).clamp(1, 255) as u8),

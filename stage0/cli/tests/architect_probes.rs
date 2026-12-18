@@ -10676,7 +10676,7 @@ fn pr94_p28_stage2_trap_exit_escapes_and_brace_var_lint() {
         .unwrap();
     let mut rdr = BufReader::new(srv_child.stdout.take().unwrap());
     let mut ready = String::new();
-    for _ in 0..8 {
+    for _ in 0..64 {
         let mut ln = String::new();
         if rdr.read_line(&mut ln).unwrap_or(0) == 0 {
             break;
@@ -10686,22 +10686,33 @@ fn pr94_p28_stage2_trap_exit_escapes_and_brace_var_lint() {
             break;
         }
     }
-    if let Some(p) = ready
+    let p = ready
         .split_whitespace()
         .find_map(|t| t.strip_prefix("port="))
         .and_then(|s| s.parse::<u16>().ok())
-    {
-        let _ = srv_child.kill();
-        let _ = srv_child.wait();
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(
-            TcpStream::connect(("127.0.0.1", p)).is_err(),
-            "P2-8(2): server remained listening on port {p} after killing mulk serve"
-        );
-    } else {
-        let _ = srv_child.kill();
-        let _ = srv_child.wait();
+        .unwrap_or_else(|| {
+            let _ = srv_child.kill();
+            let _ = srv_child.wait();
+            panic!("P2-8(2): mulk serve did not emit MULK_SERVE_READY (got `{ready}`)");
+        });
+    assert!(
+        TcpStream::connect(("127.0.0.1", p)).is_ok(),
+        "P2-8(2): expected server to listen on {p} before kill"
+    );
+    let _ = srv_child.kill();
+    let _ = srv_child.wait();
+    let mut stopped = false;
+    for _ in 0..20 {
+        if TcpStream::connect(("127.0.0.1", p)).is_err() {
+            stopped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(
+        stopped,
+        "P2-8(2): server remained listening on port {p} after killing mulk serve"
+    );
 
     // 2. P2-8(5): OOB trap exits with code 1 under BOTH stage0 and --compiler=stage2
     let oob_src = tmp.0.join("oob.mlk");
