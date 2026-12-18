@@ -2695,11 +2695,34 @@ task t allow: [dbReadOnly, fs] {
     let dap_s = String::from_utf8_lossy(&dap_out.stdout);
     assert!(dap_s.contains("\"reason\":\"breakpoint\""), "dap={dap_s}");
 
-    // 6. Verify VS Code / Open VSX extension layout & Marketplace readiness (v0.6.0)
+    // 6. Verify VS Code / Open VSX extension layout, version/changelog sync & logo integrity
     let vscode_dir = root.join("editors/vscode-mulk");
     let pkg_json = fs::read_to_string(vscode_dir.join("package.json")).unwrap();
     assert!(pkg_json.contains("\"name\": \"mulk-lang\""), "missing mulk-lang name");
-    assert!(pkg_json.contains("\"version\": \"0.6.0\""), "expected v0.6.0 package.json");
+    let ext_ver = pkg_json
+        .lines()
+        .find_map(|ln| {
+            let trimmed = ln.trim();
+            trimmed
+                .strip_prefix("\"version\":")
+                .map(|rest| rest.trim().trim_matches(|c| c == '"' || c == ',').to_string())
+        })
+        .expect("missing version field in editors/vscode-mulk/package.json");
+    let semver_parts: Vec<&str> = ext_ver.split('.').collect();
+    assert!(
+        semver_parts.len() == 3 && semver_parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        "expected SemVer X.Y.Z in editors/vscode-mulk/package.json, got `{ext_ver}`"
+    );
+    let changelogs_md = fs::read_to_string(vscode_dir.join("changelogs.md")).unwrap();
+    assert!(
+        changelogs_md.contains(&format!("## [{ext_ver}]")),
+        "editors/vscode-mulk/changelogs.md missing section `## [{ext_ver}]`"
+    );
+    let ext_readme = fs::read_to_string(vscode_dir.join("README.md")).unwrap();
+    assert!(
+        ext_readme.contains(&format!("v{ext_ver}")),
+        "editors/vscode-mulk/README.md missing `v{ext_ver}`"
+    );
     assert!(vscode_dir.join(".vscodeignore").is_file(), "missing .vscodeignore");
     assert!(vscode_dir.join("extension.js").is_file(), "missing extension.js");
     assert!(
@@ -2707,11 +2730,21 @@ task t allow: [dbReadOnly, fs] {
         "missing TextMate grammar"
     );
     assert!(
+        vscode_dir.join("syntaxes/markdown-mulk.injection.json").is_file(),
+        "missing Markdown Mulk injection grammar"
+    );
+    assert!(
         vscode_dir.join("snippets/mulk.code-snippets").is_file(),
         "missing code snippets"
     );
+    let act_svg = fs::read_to_string(vscode_dir.join("mulk-activity.svg")).unwrap();
+    assert!(
+        act_svg.contains("fill=") && !act_svg.contains("fill=\"none\"") && !act_svg.contains("stroke=\"currentColor\""),
+        "mulk-activity.svg must use solid fill paths for VS Code CSS mask-image"
+    );
     let icon_bytes = fs::read(vscode_dir.join("icon.png")).unwrap();
     assert!(icon_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "extension icon invalid PNG header");
+    assert!(icon_bytes.len() > 26 && icon_bytes[25] == 6, "extension icon.png must be RGBA PNG");
 }
 
 #[test]

@@ -19,6 +19,10 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MULK="${1:-$ROOT/stage0/target/release/mulk}"
+case "$MULK" in
+  /*) ;;
+  *) MULK="$(cd "$(dirname "$MULK")" || exit 2; pwd)/$(basename "$MULK")" ;;
+esac
 EX="$ROOT/examples/guarantee_rover"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mulk_guarantee_rover.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
