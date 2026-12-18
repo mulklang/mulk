@@ -1,3 +1,8 @@
+#if defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L /* clock_gettime, nanosleep under -std=c17 on glibc */
+#endif
+#endif
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>

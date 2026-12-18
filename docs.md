@@ -167,6 +167,7 @@ GitHub Actions runs a different amount of work depending on what changed, so mos
 * **Required to merge:** `static-analysis`, `verify (ubuntu-24.04)`, the PR title check and the branch-and-commit policy.
 * **A newer push to the same pull request cancels the older run.** Every job has a time limit, so a hung test stops after 60 minutes at most.
 * **When a test job fails,** its logs are attached to the run as `ci-logs-*` for 7 days.
+* **Real-time jitter limits** (`pr75`) are strict (25 µs) on real machines. On shared CI runners, where the VM gives no timing guarantee, the test only catches a broken loop. Set `MULK_RT_STRICT=1` to keep the strict limit on a dedicated runner.
 * **Benchmarks do not run on push.** Start them by hand (Actions, Cross-OS Benchmarks). Numbers from shared CI runners are for trends only; README numbers come from an idle machine.
 * **Before pushing,** run `bash scripts/pre-push-check.sh` (the Git hook does this). Before a compiler or runtime PR, also run `bash scripts/ci-deep.sh --ci`.
 

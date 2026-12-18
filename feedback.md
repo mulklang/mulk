@@ -441,6 +441,10 @@ Looked at the last 100 GitHub Actions runs (2026-12-10 to 2026-12-18). Deep CI p
 
 The fix is on branch `ci/fix-pipeline-cost-and-reliability`; see `CHANGELOG.md` "Unreleased" and `docs.md` section 1.2d. Job logs need a signed-in GitHub account, so I could not name the failing macOS tests. The new failure-log artifacts will show them.
 
+**Follow-up, same day:** the first run of the new pipeline named the macOS failure: `pr75` measured p95 jitter of 129 µs against a 25 µs limit, even with tests running one at a time. `2b51712` had relaxed only the p99 limit in CI. The test now keeps 25 µs on real machines, uses 1 ms (p95) and 5 ms (p99) on shared CI, and honours `MULK_RT_STRICT=1`. It still checks that the time-constraint scheduler code is generated.
+
+The first push-triggered benchmark run also showed that 8 C baselines (`04`, `05`, `06`, `08`, `09`, `10/bench.c`, `11`, `12`) did not compile on Linux: they call `clock_gettime` under `-std=c17` without `_POSIX_C_SOURCE`. Each now defines it on Linux only, as `10/bench_rt.c` already did. All 12 C sources build with clang 18 on Ubuntu 24.04 and on macOS.
+
 ### Architect verification of the M3 branch — 2026-12-17
 Tested branch `feat/m3-stage2-parity-and-selfhost-gate` at `954f019` (pushed, 8 commits ahead of `master` at `347ad97`, working tree clean) in clean `git archive` copies. No code was changed; only documentation was edited.
 
