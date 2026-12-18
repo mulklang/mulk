@@ -422,6 +422,41 @@ func pushPrintI64BodyWasm(edit codeSec: Bytes) -> i64
     return 0
 }
 
+/// Emits Wasm bytes for `$wasi_print_u64(val: u64)` (prints `[console] N\n`).
+func pushPrintU64BodyWasm(edit codeSec: Bytes) -> i64
+    memory: heap
+    allow: []
+{
+    var b = Bytes.new()
+    let _lc = b.addByte(2)
+    let _g1a = b.addByte(4)
+    let _g1b = b.addByte(127)
+    let _g2a = b.addByte(1)
+    let _g2b = b.addByte(126)
+    let _p1 = b.addByte(65)
+    let _p2 = pushSlebI64Wasm(16383, edit b)
+    let _p3 = b.addByte(34)
+    let _p4 = b.addByte(1)
+    let _p5 = b.addByte(65)
+    let _p6 = b.addByte(10)
+    let _p7 = b.addByte(58)
+    let _p8 = b.addByte(0)
+    let _p9 = b.addByte(0)
+    let _n1 = b.addByte(32)
+    let _n2 = b.addByte(0)
+    let _n3 = b.addByte(33)
+    let _n4 = b.addByte(5)
+    let _pt = pushPrintIntTailWasm(edit b)
+    let _len = pushUlebWasm(b.len(), edit codeSec)
+    var i: i64 = 0
+    while i < b.len() {
+        let _x = codeSec.addByte(b.get(i))
+        i = i + 1
+    }
+    b.free()
+    return 0
+}
+
 /// Emits Wasm bytes for `$wasi_print_bool(val: i64)` (prints `[console] true\n` or `[console] false\n`).
 func pushPrintBoolBodyWasm(edit codeSec: Bytes) -> i64
     memory: heap
@@ -729,9 +764,9 @@ func emitWasmBinInstrStage2(read s: SsaCfgModule, ins: i64, regBase: i64, slotBa
             let ch = bs.get(i)
             if ch >= 48 && ch <= 57 {
                 if isNeg {
-                    v = v * 10 - (ch - 48)
+                    v = wrappingAdd(wrappingMul(v, 10), -(ch - 48))
                 } else {
-                    v = v * 10 + (ch - 48)
+                    v = wrappingAdd(wrappingMul(v, 10), ch - 48)
                 }
             }
             i = i + 1
@@ -796,6 +831,7 @@ func emitWasmBinInstrStage2(read s: SsaCfgModule, ins: i64, regBase: i64, slotBa
         var tyTb = Text.new()
         let _at = appendSsaStr(s, tySid, edit tyTb)
         let isF = strEq(tyTb.asStr(), "f64")
+        let isU = strEq(tyTb.asStr(), "u64")
         tyTb.free()
         let _g1 = b.addByte(32)
         let _g2 = pushUlebWasm(regBase + lhs, edit b)
@@ -856,9 +892,17 @@ func emitWasmBinInstrStage2(read s: SsaCfgModule, ins: i64, regBase: i64, slotBa
             let _z6 = b.addByte(0)
             let _z7 = b.addByte(11)
             if opA == 4 {
-                let _dv = b.addByte(127)
+                if isU {
+                    let _dv = b.addByte(128)
+                } else {
+                    let _dv = b.addByte(127)
+                }
             } else {
-                let _rm = b.addByte(129)
+                if isU {
+                    let _rm = b.addByte(130)
+                } else {
+                    let _rm = b.addByte(129)
+                }
             }
             let _st = b.addByte(33)
             let _su = pushUlebWasm(regBase + dst, edit b)
@@ -1010,16 +1054,32 @@ func emitWasmBinInstrStage2(read s: SsaCfgModule, ins: i64, regBase: i64, slotBa
             iop = 82
         }
         if opA == 8 {
-            iop = 83
+            if isU {
+                iop = 84
+            } else {
+                iop = 83
+            }
         }
         if opA == 9 {
-            iop = 87
+            if isU {
+                iop = 88
+            } else {
+                iop = 87
+            }
         }
         if opA == 10 {
-            iop = 85
+            if isU {
+                iop = 86
+            } else {
+                iop = 85
+            }
         }
         if opA == 11 {
-            iop = 89
+            if isU {
+                iop = 90
+            } else {
+                iop = 89
+            }
         }
         if opA == 12 {
             iop = 131
@@ -1122,8 +1182,13 @@ func emitWasmBinInstrStage2(read s: SsaCfgModule, ins: i64, regBase: i64, slotBa
                     let _c1 = b.addByte(16)
                     let _c2 = b.addByte(5)
                 } else {
-                    let _c1 = b.addByte(16)
-                    let _c2 = b.addByte(2)
+                    if strEq(tStr, "u64") {
+                        let _c1 = b.addByte(16)
+                        let _c2 = b.addByte(6)
+                    } else {
+                        let _c1 = b.addByte(16)
+                        let _c2 = b.addByte(2)
+                    }
                 }
             }
         }
@@ -1583,6 +1648,19 @@ func emitWasmBinInstrStage2(read s: SsaCfgModule, ins: i64, regBase: i64, slotBa
         let _u4 = pushUlebWasm(regBase + dst, edit b)
         return 0
     }
+    if ik == 33 {
+        let _1 = b.addByte(32)
+        let _2 = pushUlebWasm(regBase + opA, edit b)
+        if opB != 0 {
+            let _3 = b.addByte(186)
+        } else {
+            let _3 = b.addByte(185)
+        }
+        let _4 = b.addByte(189)
+        let _5 = b.addByte(33)
+        let _6 = pushUlebWasm(regBase + dst, edit b)
+        return 0
+    }
     return 0
 }
 
@@ -1811,7 +1889,7 @@ func emitSsaWatAndWasmStage2(read s: SsaCfgModule, modName: str, edit outWat: Te
     while fi < s.fnName.len() {
         fnNm.clear()
         let _af = appendSsaStr(s, s.fnName.get(fi), edit fnNm)
-        let wIdx = 6 + fi
+        let wIdx = 7 + fi
         let _ms = fnIdxMap.set(fnNm.asStr(), wIdx)
         if strEq(fnNm.asStr(), "main") {
             mainFnIdx = wIdx
@@ -1922,14 +2000,15 @@ func emitSsaWatAndWasmStage2(read s: SsaCfgModule, modName: str, edit outWat: Te
     let _it = impSec.addByte(0)
     let _ws2 = pushWasmSection(2, impSec, edit outWasm)
     impSec.free()
-    // Section 3: Function declarations (1:alloc, 2:print_i64, 3:print_bool, 4:print_str, 5:print_f64, 6..:users, 6+N:_start)
+    // Section 3: Function declarations (1:alloc, 2:print_i64, 3:print_bool, 4:print_str, 5:print_f64, 6:print_u64, 7..:users, 7+N:_start)
     var fnSec = Bytes.new()
-    let _fc = pushUlebWasm(6 + userFnCnt, edit fnSec)
+    let _fc = pushUlebWasm(7 + userFnCnt, edit fnSec)
     let _f1 = fnSec.addByte(1)
     let _f2 = fnSec.addByte(2)
     let _f3 = fnSec.addByte(2)
     let _f4 = fnSec.addByte(2)
     let _f5 = fnSec.addByte(2)
+    let _f6 = fnSec.addByte(2)
     fi = 0
     while fi < userFnCnt {
         let _fu = pushUlebWasm(4 + fi, edit fnSec)
@@ -1968,7 +2047,7 @@ func emitSsaWatAndWasmStage2(read s: SsaCfgModule, modName: str, edit outWat: Te
     let _em3 = expSec.addByte(0)
     let _es1 = pushWasmName("_start", edit expSec)
     let _es2 = expSec.addByte(0)
-    let _es3 = pushUlebWasm(6 + userFnCnt, edit expSec)
+    let _es3 = pushUlebWasm(7 + userFnCnt, edit expSec)
     var eNm = Text.new()
     fi = 0
     while fi < userFnCnt {
@@ -1976,7 +2055,7 @@ func emitSsaWatAndWasmStage2(read s: SsaCfgModule, modName: str, edit outWat: Te
         let _ae = appendSsaStr(s, s.fnName.get(fi), edit eNm)
         let _en1 = pushWasmName(eNm.asStr(), edit expSec)
         let _en2 = expSec.addByte(0)
-        let _en3 = pushUlebWasm(6 + fi, edit expSec)
+        let _en3 = pushUlebWasm(7 + fi, edit expSec)
         fi = fi + 1
     }
     eNm.free()
@@ -1984,12 +2063,13 @@ func emitSsaWatAndWasmStage2(read s: SsaCfgModule, modName: str, edit outWat: Te
     expSec.free()
     // Section 10: Code
     var codeSec = Bytes.new()
-    let _cc = pushUlebWasm(6 + userFnCnt, edit codeSec)
+    let _cc = pushUlebWasm(7 + userFnCnt, edit codeSec)
     let _bAlloc = pushAllocFuncBodyWasm(edit codeSec)
     let _bPi = pushPrintI64BodyWasm(edit codeSec)
     let _bPb = pushPrintBoolBodyWasm(edit codeSec)
     let _bPs = pushPrintStrBodyWasm(edit codeSec)
     let _bPf = pushPrintF64BodyWasm(edit codeSec)
+    let _bPu = pushPrintU64BodyWasm(edit codeSec)
     fi = 0
     while fi < userFnCnt {
         let _bu = compileSsaFuncToWasmAndWatStage2(s, fi, fnIdxMap, strPackedMap, edit codeSec, edit outWat)
@@ -2002,8 +2082,8 @@ func emitSsaWatAndWasmStage2(read s: SsaCfgModule, modName: str, edit outWat: Te
         let _sc = sb.addByte(16)
         let _si = pushUlebWasm(mainFnIdx, edit sb)
         var rtb = Text.new()
-        let _ar = appendSsaStr(s, s.fnRetTy.get(mainFnIdx - 6), edit rtb)
-        if s.fnIsTask.get(mainFnIdx - 6) == 0 && !strEq(rtb.asStr(), "void") {
+        let _ar = appendSsaStr(s, s.fnRetTy.get(mainFnIdx - 7), edit rtb)
+        if s.fnIsTask.get(mainFnIdx - 7) == 0 && !strEq(rtb.asStr(), "void") {
             let _sd = sb.addByte(26)
         }
         rtb.free()

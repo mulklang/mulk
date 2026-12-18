@@ -129,6 +129,9 @@ cp "$PKG_ROOT/bin/mulk" "$INSTALL_DIR/bin/mulk"
 cp "$PKG_ROOT/bin/mulk-lsp" "$INSTALL_DIR/bin/mulk-lsp"
 chmod 755 "$INSTALL_DIR/bin/mulk" "$INSTALL_DIR/bin/mulk-lsp"
 cp -R "$PKG_ROOT/share/mulk/std" "$INSTALL_DIR/share/mulk/std"
+if [ -d "$PKG_ROOT/share/mulk/compiler" ]; then
+  cp -R "$PKG_ROOT/share/mulk/compiler" "$INSTALL_DIR/share/mulk/compiler"
+fi
 
 if [ "$FROM_SOURCE" -eq 1 ] && [ -d "${REPO_ROOT:-}/editors/vscode-mulk" ]; then
   mkdir -p "$INSTALL_DIR/share/mulk/editors"
@@ -205,6 +208,9 @@ echo "Mulk installed successfully to: $INSTALL_DIR"
 echo "  mulk     -> $INSTALL_DIR/bin/mulk"
 echo "  mulk-lsp -> $INSTALL_DIR/bin/mulk-lsp"
 echo "  std      -> $INSTALL_DIR/share/mulk/std"
+if [ -d "$INSTALL_DIR/share/mulk/compiler" ]; then
+  echo "  compiler -> $INSTALL_DIR/share/mulk/compiler"
+fi
 echo ""
 if [ "$MODIFY_PATH" = "1" ]; then
   echo "Skipped modifying shell profile (--no-modify-path). Run to enable in your shell:"

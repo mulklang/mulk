@@ -98,6 +98,8 @@ record CGenCtx {
     vtUndoOldVals: List<TextBuf>
     /// Undo log previous presence flags (`1` if key existed, `0` otherwise).
     vtUndoHad: List<i64>
+    /// True when targeting freestanding bare-metal C (`--profile=freestanding` / `mulk flash`).
+    freestanding: bool
 }
 
 /// Allocates and initializes an empty `CGenCtx` targeting `sourcePath`.
@@ -136,7 +138,7 @@ func newCGenCtx(sourcePath: str) -> CGenCtx
     let l5: List<TextBuf> = List.new()
     let l6: List<TextBuf> = List.new()
     let l7: List<i64> = List.new()
-    return CGenCtx { out: Text.new(), preRecBuf: Text.new(), fnTyBuf: Text.new(), fnThunksBuf: Text.new(), threadThunksBuf: Text.new(), emittedDefs: s1, recordSet: s2, recNodes: m1, enumNodes: m2, genericEnumNodes: m3, payloadEnums: s3, enumNames: s4, varTypes: m4, varUnits: m5, funcRetTypes: m6, funcRetUnits: m7, cFnNames: m8, funcThrows: m9, funcParamEdit: m10, funcParamNames: m11, implMethodIdx: m12, activeTparams: s5, tparamSubst: m13, activeEditVars: s6, cleanupKinds: l1, cleanupBlocks: l2, frameStarts: l3, loopFrameDepths: l4, tmpCounter: 0, needsParallelPool: false, curThrowsStruct: Text.new(), curThrowsValC: Text.new(), curReturnC: Text.new(), curExpectedC: Text.new(), lastEmittedLine: 0, emitLines: false, sourcePath: sp, monoKeys: s7, tensorShapes: s8, sealedVars: s9, vtUndoKeys: l5, vtUndoOldVals: l6, vtUndoHad: l7 }
+    return CGenCtx { out: Text.new(), preRecBuf: Text.new(), fnTyBuf: Text.new(), fnThunksBuf: Text.new(), threadThunksBuf: Text.new(), emittedDefs: s1, recordSet: s2, recNodes: m1, enumNodes: m2, genericEnumNodes: m3, payloadEnums: s3, enumNames: s4, varTypes: m4, varUnits: m5, funcRetTypes: m6, funcRetUnits: m7, cFnNames: m8, funcThrows: m9, funcParamEdit: m10, funcParamNames: m11, implMethodIdx: m12, activeTparams: s5, tparamSubst: m13, activeEditVars: s6, cleanupKinds: l1, cleanupBlocks: l2, frameStarts: l3, loopFrameDepths: l4, tmpCounter: 0, needsParallelPool: false, curThrowsStruct: Text.new(), curThrowsValC: Text.new(), curReturnC: Text.new(), curExpectedC: Text.new(), lastEmittedLine: 0, emitLines: false, sourcePath: sp, monoKeys: s7, tensorShapes: s8, sealedVars: s9, vtUndoKeys: l5, vtUndoOldVals: l6, vtUndoHad: l7, freestanding: false }
 }
 
 /// Releases all heap buffers held inside `g`.
@@ -1108,6 +1110,9 @@ func emitRecordSchemaFuncsC(read st: SemaCtx, edit g: CGenCtx, recName: str, nd:
     memory: heap
     allow: []
 {
+    if g.freestanding {
+        return 0
+    }
     var allowUnknown = ((st.snB.get(nd) / 2) % 2) != 0
     let recAux = st.snD.get(nd)
     var hasEnsure = false

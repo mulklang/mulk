@@ -1160,6 +1160,8 @@ Environment and filesystem inspection require explicit `allow: [env]` / `allow: 
   > Sets process environment variable `key = value` (`0` on success, `allow: [env]`).
 - **`func osExecStatus(command: str) -> i64`** — `allow: [env, fs]`
   > Executes shell `command` synchronously and returns exit code (`allow: [env, fs]`).
+- **`func osExecReplace(exePath: str) -> i64`** — `allow: [env, fs]`
+  > Replaces the current process with `exePath` on Unix (`exec`) or runs synchronously on Windows (`allow: [env, fs]`).
 - **`func osExit(code: i64) -> i64`** — `allow: [env]`
   > Terminates the process immediately with exit status `code`.
 
@@ -1553,4 +1555,8 @@ The compiler also provides built-in dimensional (`Meters`, `Radians`, `NewtonMet
   > Reads an HTTP request header `name` (case-insensitive) inside an active `mulk.web` route handler.
 - **`func webSetRespStatus(status: i64) -> i64`** — `allow: []`
   > Sets the per-request HTTP response status code (`100..599`) for the current `mulk.web` handler thread.
+- **`func webIsUnsafeUrlTarget(targetUrl: str) -> bool`** — `allow: []`
+  > Checks whether URL `targetUrl` resolves to loopback, private RFC 1918/ULA, cloud IMDS, or a restricted scheme (`true` unsafe).
+- **`func webContainsNormalized(text: str, needle: str) -> bool`** — `allow: []`
+  > Case-insensitively scans `text` after collapsing ASCII whitespace, decoding `%XX`, and flattening `/*...*/` SQL comments.
 

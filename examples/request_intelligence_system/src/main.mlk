@@ -16,7 +16,7 @@ import std.crypto.pq.{fips202SelfTest, mlkem768SelfTest}
 import mulk.db.{dbClose}
 import std.db.vector.{vecClose}
 import mulk.web.{webAlpnSelect, webArenaReset, webCorsAllowOrigin, webDurableStep, webRegisterRoute, webReqBody, webReqHeader, webScittReceipt, webSetRespStatus, webSsePollSince, webSsePublish, webSseStreamClose, webSseStreamOpen, webTestRequest, webWsChannelOpen, webWsClose, webWsRecvText, webWsSendText}
-import std.core.str.{strCat, strContains, strEq, strLen}
+import std.core.str.{strCat, strContains, strEq, strLen, strStartsWith}
 import hal.{console, env, fs, net, npu0}
 
 /// Shared fail-closed HTTP handler executed on live `POST /v1/ris/inspect` and `POST /v1/ris/ai/guard` requests.
@@ -38,14 +38,15 @@ func handleLiveInspectHttp(routeName: str, requireAiTool: bool)
     }
     let headerOrigin = webReqHeader("Origin")
     let authHdr = webReqHeader("Authorization")
-    let jwtSecret = envString("JWT_SECRET", "mulk-ris-hs256-zero-trust-signing-key-2026")
-    var authValid: i64 = 1
-    if strContains(authHdr, "Bearer invalid") || strContains(authHdr, "forged") {
-        authValid = 0
-    } else {
-        if strLen(authHdr) > 0 && strContains(authHdr, ".") {
-            authValid = declassify(verifyBearerToken(authHdr, jwtSecret), "RIS bearer verification on live route")
-        }
+    let jwtSecret = envString("JWT_SECRET", "")
+    if strLen(jwtSecret) < 16 {
+        let _s = webSetRespStatus(503)
+        send "{\"verdict\":\"BLOCK_QUARANTINE\",\"vector\":\"AUTH_REPLAY\",\"riskScoreBps\":1000,\"reason\":\"RIS misconfigured: JWT_SECRET environment variable must be set (>= 16 chars)\"}" to console
+        return
+    }
+    var authValid: i64 = 0
+    if strStartsWith(authHdr, "Bearer ") && strContains(authHdr, ".") {
+        authValid = declassify(verifyBearerToken(authHdr, jwtSecret), "RIS bearer verification on live route")
     }
     let rep = inspectEnvelopeJson(col, strCat("POST ", strCat(routeName, " HTTP/1.1\r\nHost: localhost\r\n\r\n")), 8, 512, headerOrigin, body, authValid, 700, 350)
     let _vc = vecClose(col)
@@ -80,6 +81,20 @@ func handleLiveInspectHttp(routeName: str, requireAiTool: bool)
     let j9 = strCat(j8, receipt)
     let j10 = strCat(j9, "\"}")
     send j10 to console
+}
+
+/// Startup guard executed automatically by `mulk serve`: refuses to bind HTTP listeners without `JWT_SECRET` (`>= 16` chars).
+task init
+    memory: noHeap
+    allow: [env, console]
+{
+    if strLen(envString("MULK_HTTP_PORT", "")) > 0 {
+        let jwtEnv = envString("JWT_SECRET", "")
+        if strLen(jwtEnv) < 16 {
+            send "error: RIS refuses to start without JWT_SECRET environment variable (>= 16 chars)" to console
+            assert(false)
+        }
+    }
 }
 
 /// Interactive RIS status and deployment landing page (`GET /`).
@@ -169,9 +184,13 @@ task main
     let _ec13 = envCfg.add("STEPUP_THRESHOLD_BPS=")
     let _ec14 = envCfg.addLine(envString("STEPUP_THRESHOLD_BPS", "350"))
     let _ec15 = envCfg.add("JWT_SECRET=")
-    let _ec16 = envCfg.addLine(envString("JWT_SECRET", "mulk-ris-hs256-zero-trust-signing-key-2026"))
+    let rawJwt = envString("JWT_SECRET", "")
+    assert(strLen(rawJwt) >= 16)
+    let _ec16 = envCfg.addLine(rawJwt)
     let _ec17 = envCfg.add("BLIND_KEY=")
-    let _ec18 = envCfg.addLine(envString("BLIND_KEY", "mulk-ris-muid-blind-key-2026"))
+    let rawBlind = envString("BLIND_KEY", "")
+    assert(strLen(rawBlind) >= 16)
+    let _ec18 = envCfg.addLine(rawBlind)
     assert(check(RisEnvConfig, env: envCfg.asStr()))
     let cfg = parse(RisEnvConfig, env: envCfg.asStr())
     let dbPath = envString("SQLITE_PATH", ":memory:")

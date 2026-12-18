@@ -29,6 +29,7 @@ class Mulk < Formula
     bin.install "bin/mulk"
     bin.install "bin/mulk-lsp"
     (share/"mulk/std").install Dir["share/mulk/std/*"]
+    (share/"mulk/compiler").install Dir["share/mulk/compiler/*"] if Dir.exist?("share/mulk/compiler")
   end
 
   test do

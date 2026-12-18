@@ -294,6 +294,35 @@ fn lint_module(
             }
             _ => {}
         }
+        match item {
+            Item::Task(t) => {
+                let mut scope: HashSet<String> =
+                    t.params.iter().map(|p| p.name.clone()).collect();
+                lint_brace_vars_in_block(&t.body, &mut scope, path, &mut issues);
+            }
+            Item::Func(f) => {
+                let mut scope: HashSet<String> =
+                    f.params.iter().map(|p| p.name.clone()).collect();
+                lint_brace_vars_in_block(&f.body, &mut scope, path, &mut issues);
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    let mut scope: HashSet<String> =
+                        m.params.iter().map(|p| p.name.clone()).collect();
+                    scope.insert("self".to_string());
+                    lint_brace_vars_in_block(&m.body, &mut scope, path, &mut issues);
+                }
+            }
+            Item::Route(r) => {
+                let mut scope = HashSet::new();
+                lint_brace_vars_in_block(&r.body, &mut scope, path, &mut issues);
+            }
+            Item::Test(t) => {
+                let mut scope = HashSet::new();
+                lint_brace_vars_in_block(&t.body, &mut scope, path, &mut issues);
+            }
+            _ => {}
+        }
     }
 
     let formatted = format_module(src, module);
@@ -315,6 +344,222 @@ fn lint_module(
     }
 
     (issues, applied_write)
+}
+
+fn find_brace_vars_in_str(s: &str, scope: &HashSet<String>) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i > 0 && bytes[i - 1] == b'$' {
+                i += 1;
+                continue;
+            }
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                let end = i + 1 + rel_end;
+                let inner = &s[i + 1..end];
+                let mut chars = inner.chars();
+                let valid_ident = chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if valid_ident && scope.contains(inner) && !found.iter().any(|x| x == inner) {
+                    found.push(inner.to_string());
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn lint_brace_vars_in_expr(
+    expr: &Expr,
+    scope: &HashSet<String>,
+    path: &str,
+    issues: &mut Vec<LintIssue>,
+) {
+    match &expr.kind {
+        ExprKind::String(s) => {
+            for var in find_brace_vars_in_str(s, scope) {
+                issues.push(LintIssue {
+                    file: path.to_string(),
+                    code: "L0105",
+                    severity: "warning",
+                    message: format!(
+                        "string literal contains `{{{var}}}` matching variable `{var}` in scope (Mulk has no string interpolation; use `Text` or `strCat`)"
+                    ),
+                    fixable: false,
+                });
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Ownership { expr: inner, .. }
+        | ExprKind::Secret(inner)
+        | ExprKind::Paren(inner) => lint_brace_vars_in_expr(inner, scope, path, issues),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Latest {
+            expr: left,
+            fallback: right,
+        }
+        | ExprKind::Coalesce {
+            opt: left,
+            fallback: right,
+        }
+        | ExprKind::OrFail {
+            expr: left,
+            err: right,
+        }
+        | ExprKind::Index {
+            target: left,
+            index: right,
+        } => {
+            lint_brace_vars_in_expr(left, scope, path, issues);
+            lint_brace_vars_in_expr(right, scope, path, issues);
+        }
+        ExprKind::Member { target, .. } | ExprKind::OptionalChain { target, .. } => {
+            lint_brace_vars_in_expr(target, scope, path, issues);
+        }
+        ExprKind::Call { callee, args } => {
+            lint_brace_vars_in_expr(callee, scope, path, issues);
+            let is_route_reg = matches!(&callee.kind, ExprKind::Ident(n) if n == "webRegisterRoute");
+            for (idx, a) in args.iter().enumerate() {
+                if is_route_reg && idx == 1 {
+                    continue;
+                }
+                lint_brace_vars_in_expr(&a.value, scope, path, issues);
+            }
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                lint_brace_vars_in_expr(it, scope, path, issues);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                lint_brace_vars_in_expr(v, scope, path, issues);
+            }
+        }
+        ExprKind::Match { subject, arms } => {
+            lint_brace_vars_in_expr(subject, scope, path, issues);
+            for a in arms {
+                let mut arm_scope = scope.clone();
+                for b in &a.bindings {
+                    if b != "_" {
+                        arm_scope.insert(b.clone());
+                    }
+                }
+                lint_brace_vars_in_expr(&a.body, &arm_scope, path, issues);
+            }
+        }
+        ExprKind::Closure { params, body, .. } => {
+            let mut inner = scope.clone();
+            for p in params {
+                inner.insert(p.clone());
+            }
+            lint_brace_vars_in_block(body, &mut inner, path, issues);
+        }
+        ExprKind::Block(body) => {
+            let mut inner = scope.clone();
+            lint_brace_vars_in_block(body, &mut inner, path, issues);
+        }
+        _ => {}
+    }
+}
+
+fn lint_brace_vars_in_block(
+    block: &Block,
+    scope: &mut HashSet<String>,
+    path: &str,
+    issues: &mut Vec<LintIssue>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                lint_brace_vars_in_expr(value, scope, path, issues);
+                scope.insert(name.clone());
+            }
+            Stmt::Assign { target, value, .. }
+            | Stmt::Send { target, value, .. } => {
+                lint_brace_vars_in_expr(target, scope, path, issues);
+                lint_brace_vars_in_expr(value, scope, path, issues);
+            }
+            Stmt::Return { value: Some(v), .. } | Stmt::Expr { expr: v, .. } => {
+                lint_brace_vars_in_expr(v, scope, path, issues);
+            }
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::For {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                lint_brace_vars_in_expr(start, scope, path, issues);
+                lint_brace_vars_in_expr(end, scope, path, issues);
+                let mut inner = scope.clone();
+                inner.insert(var.clone());
+                lint_brace_vars_in_block(body, &mut inner, path, issues);
+            }
+            Stmt::ForEach { var, iter, body, .. } => {
+                lint_brace_vars_in_expr(iter, scope, path, issues);
+                let mut inner = scope.clone();
+                inner.insert(var.clone());
+                lint_brace_vars_in_block(body, &mut inner, path, issues);
+            }
+            Stmt::While { cond, body, .. } => {
+                lint_brace_vars_in_expr(cond, scope, path, issues);
+                let mut inner = scope.clone();
+                lint_brace_vars_in_block(body, &mut inner, path, issues);
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                lint_brace_vars_in_expr(cond, scope, path, issues);
+                let mut then_s = scope.clone();
+                lint_brace_vars_in_block(then_block, &mut then_s, path, issues);
+                if let Some(eb) = else_block {
+                    let mut else_s = scope.clone();
+                    lint_brace_vars_in_block(eb, &mut else_s, path, issues);
+                }
+            }
+            Stmt::IfLet {
+                name,
+                expr,
+                then_block,
+                else_block,
+                ..
+            } => {
+                lint_brace_vars_in_expr(expr, scope, path, issues);
+                let mut then_s = scope.clone();
+                then_s.insert(name.clone());
+                lint_brace_vars_in_block(then_block, &mut then_s, path, issues);
+                if let Some(eb) = else_block {
+                    let mut else_s = scope.clone();
+                    lint_brace_vars_in_block(eb, &mut else_s, path, issues);
+                }
+            }
+            Stmt::Structured {
+                deadline, body, ..
+            } => {
+                if let Some(d) = deadline {
+                    lint_brace_vars_in_expr(d, scope, path, issues);
+                }
+                let mut inner = scope.clone();
+                lint_brace_vars_in_block(body, &mut inner, path, issues);
+            }
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
+                let mut inner = scope.clone();
+                lint_brace_vars_in_block(b, &mut inner, path, issues);
+            }
+        }
+    }
 }
 
 fn gather_targets(targets: &[String]) -> Vec<PathBuf> {

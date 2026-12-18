@@ -917,6 +917,273 @@ MULK_WEB_UNUSED static inline void mulk_web_set_resp_status(int64_t code) {
     }
 }
 
+MULK_WEB_UNUSED static inline int mulk_web_ascii_eq_ci(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return 0;
+        ++a; ++b;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+MULK_WEB_UNUSED static inline int mulk_web_ends_with_ci(const char* s, const char* suffix) {
+    if (!s || !suffix) return 0;
+    size_t sl = strlen(s), xl = strlen(suffix);
+    if (sl < xl) return 0;
+    return mulk_web_ascii_eq_ci(s + (sl - xl), suffix);
+}
+
+MULK_WEB_UNUSED static inline bool mulk_web_is_unsafe_ipv4_host_order(uint32_t ip) {
+    uint8_t b0 = (uint8_t)((ip >> 24) & 0xFFu);
+    uint8_t b1 = (uint8_t)((ip >> 16) & 0xFFu);
+    uint8_t b2 = (uint8_t)((ip >> 8) & 0xFFu);
+    if (b0 == 0u) return true;                                  /* 0.0.0.0/8 */
+    if (b0 == 10u) return true;                                 /* 10.0.0.0/8 */
+    if (b0 == 100u && (b1 >= 64u && b1 <= 127u)) return true;   /* 100.64.0.0/10 CGNAT */
+    if (b0 == 127u) return true;                                /* 127.0.0.0/8 loopback */
+    if (b0 == 169u && b1 == 254u) return true;                  /* 169.254.0.0/16 IMDS/link-local */
+    if (b0 == 172u && (b1 >= 16u && b1 <= 31u)) return true;    /* 172.16.0.0/12 */
+    if (b0 == 192u && b1 == 0u && b2 == 0u) return true;        /* 192.0.0.0/24 */
+    if (b0 == 192u && b1 == 168u) return true;                  /* 192.168.0.0/16 */
+    if (b0 == 198u && (b1 == 18u || b1 == 19u)) return true;    /* 198.18.0.0/15 */
+    if (b0 >= 224u) return true;                                /* multicast / reserved / broadcast */
+    return false;
+}
+
+MULK_WEB_UNUSED static inline bool mulk_web_parse_general_ipv4(const char* s, uint32_t* out_ip) {
+    if (!s || !s[0]) return false;
+    unsigned long parts[4] = {0, 0, 0, 0};
+    int count = 0;
+    const char* p = s;
+    while (*p) {
+        if (count >= 4) return false;
+        if (*p < '0' || *p > '9') return false;
+        char* endp = NULL;
+        errno = 0;
+        unsigned long v = strtoul(p, &endp, 0); /* base 0: dec, 0-octal, 0x-hex */
+        if (errno != 0 || endp == p) return false;
+        parts[count++] = v;
+        p = endp;
+        if (*p == '.') {
+            ++p;
+            if (!*p) return false;
+        } else if (*p != '\0') {
+            return false;
+        }
+    }
+    uint32_t ip = 0;
+    if (count == 1) {
+        if (parts[0] > 0xFFFFFFFFul) return false;
+        ip = (uint32_t)parts[0];
+    } else if (count == 2) {
+        if (parts[0] > 0xFFul || parts[1] > 0xFFFFFFul) return false;
+        ip = ((uint32_t)parts[0] << 24) | (uint32_t)parts[1];
+    } else if (count == 3) {
+        if (parts[0] > 0xFFul || parts[1] > 0xFFul || parts[2] > 0xFFFFul) return false;
+        ip = ((uint32_t)parts[0] << 24) | ((uint32_t)parts[1] << 16) | (uint32_t)parts[2];
+    } else if (count == 4) {
+        for (int i = 0; i < 4; ++i) {
+            if (parts[i] > 0xFFul) return false;
+        }
+        ip = ((uint32_t)parts[0] << 24) | ((uint32_t)parts[1] << 16) |
+             ((uint32_t)parts[2] << 8) | (uint32_t)parts[3];
+    } else {
+        return false;
+    }
+    *out_ip = ip;
+    return true;
+}
+
+MULK_WEB_UNUSED static inline bool mulk_web_is_unsafe_ipv6(const struct in6_addr* a6) {
+    const uint8_t* b = a6->s6_addr;
+    bool all_zero = true;
+    for (int i = 0; i < 15; ++i) {
+        if (b[i] != 0u) { all_zero = false; break; }
+    }
+    if (all_zero && (b[15] == 0u || b[15] == 1u)) return true; /* :: and ::1 */
+    if ((b[0] & 0xFEu) == 0xFCu) return true;                  /* fc00::/7 ULA (includes fd00:ec2::254) */
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true; /* fe80::/10 link-local */
+    if (b[0] == 0xFFu) return true;                            /* ff00::/8 multicast */
+    /* IPv4-mapped ::ffff:a.b.c.d */
+    bool v4_mapped = true;
+    for (int i = 0; i < 10; ++i) {
+        if (b[i] != 0u) { v4_mapped = false; break; }
+    }
+    if (v4_mapped && ((b[10] == 0xFFu && b[11] == 0xFFu) || (b[10] == 0x00u && b[11] == 0x00u))) {
+        uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                      ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+        return mulk_web_is_unsafe_ipv4_host_order(v4);
+    }
+    return false;
+}
+
+MULK_WEB_UNUSED static inline bool mulk_web_is_unsafe_ssrf_url(const char* raw_url) {
+    if (!raw_url || !raw_url[0]) return false;
+    while (*raw_url == ' ' || *raw_url == '\t') ++raw_url;
+    if (!*raw_url) return false;
+    const char* sep = strstr(raw_url, "://");
+    if (!sep || sep == raw_url) return true;
+    size_t slen = (size_t)(sep - raw_url);
+    char scheme[16];
+    if (slen >= sizeof(scheme)) return true;
+    for (size_t i = 0; i < slen; ++i) {
+        char c = raw_url[i];
+        scheme[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    scheme[slen] = '\0';
+    if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) return true;
+
+    const char* auth_start = sep + 3;
+    const char* auth_end = auth_start;
+    while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
+        if ((unsigned char)*auth_end < 0x20u) return true;
+        ++auth_end;
+    }
+    const char* at = (const char*)memchr(auth_start, '@', (size_t)(auth_end - auth_start));
+    const char* host_start = at ? (at + 1) : auth_start;
+    size_t hraw_len = (size_t)(auth_end - host_start);
+    if (hraw_len == 0u || hraw_len >= 512u) return true;
+
+    char host[512];
+    if (host_start[0] == '[') {
+        const char* rb = (const char*)memchr(host_start + 1, ']', hraw_len - 1u);
+        if (!rb) return true;
+        size_t inner = (size_t)(rb - (host_start + 1));
+        if (inner == 0u || inner >= sizeof(host)) return true;
+        memcpy(host, host_start + 1, inner);
+        host[inner] = '\0';
+        char* pct = strchr(host, '%');
+        if (pct) *pct = '\0';
+    } else {
+        char tmp_auth[512];
+        memcpy(tmp_auth, host_start, hraw_len);
+        tmp_auth[hraw_len] = '\0';
+        char* colon = strchr(tmp_auth, ':');
+        if (colon) *colon = '\0';
+        /* Percent-decode host bytes safely */
+        size_t w = 0u;
+        for (size_t i = 0; tmp_auth[i] && w + 1u < sizeof(host); ++i) {
+            if (tmp_auth[i] == '%' && tmp_auth[i + 1] && tmp_auth[i + 2]) {
+                int h1 = mulk_web_hex_val(tmp_auth[i + 1]);
+                int h2 = mulk_web_hex_val(tmp_auth[i + 2]);
+                if (h1 >= 0 && h2 >= 0) {
+                    char dc = (char)((h1 << 4) | h2);
+                    if ((unsigned char)dc < 0x20u) return true;
+                    host[w++] = dc;
+                    i += 2u;
+                    continue;
+                }
+            }
+            host[w++] = tmp_auth[i];
+        }
+        host[w] = '\0';
+    }
+    size_t hlen = strlen(host);
+    while (hlen > 0u && host[hlen - 1u] == '.') host[--hlen] = '\0';
+    if (hlen == 0u) return true;
+
+    if (mulk_web_ascii_eq_ci(host, "localhost") ||
+        mulk_web_ends_with_ci(host, ".localhost") ||
+        mulk_web_ends_with_ci(host, ".local") ||
+        mulk_web_ends_with_ci(host, ".internal") ||
+        mulk_web_ascii_eq_ci(host, "metadata.google.internal") ||
+        mulk_web_ascii_eq_ci(host, "metadata.goog")) {
+        return true;
+    }
+
+    uint32_t v4 = 0u;
+    if (mulk_web_parse_general_ipv4(host, &v4)) {
+        return mulk_web_is_unsafe_ipv4_host_order(v4);
+    }
+
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, host, &a6) == 1) {
+        return mulk_web_is_unsafe_ipv6(&a6);
+    }
+
+    /* Resolve hostname and fail closed if any resolved address is private, loopback, or link-local */
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) == 0 && res != NULL) {
+        bool unsafe = false;
+        for (const struct addrinfo* it = res; it != NULL; it = it->ai_next) {
+            if (it->ai_family == AF_INET && it->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+                const struct sockaddr_in* sin = (const struct sockaddr_in*)it->ai_addr;
+                uint32_t ip = ntohl(sin->sin_addr.s_addr);
+                if (mulk_web_is_unsafe_ipv4_host_order(ip)) { unsafe = true; break; }
+            } else if (it->ai_family == AF_INET6 && it->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+                const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)it->ai_addr;
+                if (mulk_web_is_unsafe_ipv6(&sin6->sin6_addr)) { unsafe = true; break; }
+            }
+        }
+        freeaddrinfo(res);
+        if (unsafe) return true;
+    }
+    return false;
+}
+
+MULK_WEB_UNUSED static inline bool mulk_web_contains_normalized_ci(
+    const char* haystack,
+    const char* needle
+) {
+    if (!haystack || !needle || !needle[0]) return false;
+    char norm[8192];
+    size_t w = 0u;
+    bool prev_ws = false;
+    for (size_t i = 0u; haystack[i] && w + 1u < sizeof(norm); ++i) {
+        char c = haystack[i];
+        if (c == '/' && haystack[i + 1u] == '*') {
+            size_t j = i + 2u;
+            while (haystack[j] && !(haystack[j] == '*' && haystack[j + 1u] == '/')) ++j;
+            if (haystack[j]) {
+                i = j + 1u;
+                if (!prev_ws && w > 0u) { norm[w++] = ' '; prev_ws = true; }
+                continue;
+            }
+        }
+        if (c == '%' && haystack[i + 1u] && haystack[i + 2u]) {
+            int h1 = mulk_web_hex_val(haystack[i + 1u]);
+            int h2 = mulk_web_hex_val(haystack[i + 2u]);
+            if (h1 >= 0 && h2 >= 0) {
+                char dc = (char)((h1 << 4) | h2);
+                if (dc == '%' && haystack[i + 3u] == '2' && haystack[i + 4u] == 'e') {
+                    /* preserve double-encoded detection */
+                } else {
+                    c = dc;
+                    i += 2u;
+                }
+            }
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+            if (!prev_ws) {
+                norm[w++] = ' ';
+                prev_ws = true;
+            }
+            continue;
+        }
+        prev_ws = false;
+        norm[w++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    norm[w] = '\0';
+
+    size_t nl = strlen(needle);
+    if (nl > w) return false;
+    for (size_t i = 0u; i + nl <= w; ++i) {
+        bool match = true;
+        for (size_t j = 0u; j < nl; ++j) {
+            char nc = (needle[j] >= 'A' && needle[j] <= 'Z') ? (char)(needle[j] + 32) : needle[j];
+            if (norm[i + j] != nc) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
 MULK_WEB_UNUSED static inline const char* mulk_web_req_query_param(const char* key) {
     char* out = mulk_ws_next_slot();
     if (!key || !key[0] || !mulk_req_query_buf[0]) return out;

@@ -7228,18 +7228,64 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
     if strEq(targTy.asStr(), "Channel") {
         var chS = Text.new()
         let _ce = emitCExpr(st, g, targNd, edit chS)
-        let _1 = g.out.add("if (!mulk_channel_send(&")
-        let _2 = g.out.add(chS.asStr())
-        let _3 = g.out.add(", (int64_t)(")
-        let _4 = g.out.add(valS.asStr())
-        let _5 = g.out.add("))) { fprintf(stderr, \"panic: channel full or closed at line ")
-        let _6 = g.out.addInt(st.snLine.get(valNd))
-        let _7 = g.out.addLine("\\n\"); abort(); }")
+        if g.freestanding {
+            let _1 = g.out.add("if (!mulk_channel_send(&")
+            let _2 = g.out.add(chS.asStr())
+            let _3 = g.out.add(", (int64_t)(")
+            let _4 = g.out.add(valS.asStr())
+            let _5 = g.out.add("))) { mulk_panic_line(\"panic: channel full or closed\", ")
+            let _6 = g.out.addInt(st.snLine.get(valNd))
+            let _7 = g.out.addLine("); }")
+        } else {
+            let _1 = g.out.add("if (!mulk_channel_send(&")
+            let _2 = g.out.add(chS.asStr())
+            let _3 = g.out.add(", (int64_t)(")
+            let _4 = g.out.add(valS.asStr())
+            let _5 = g.out.add("))) { fprintf(stderr, \"panic: channel full or closed at line ")
+            let _6 = g.out.addInt(st.snLine.get(valNd))
+            let _7 = g.out.addLine("\\n\"); abort(); }")
+        }
         chS.free()
         return 0
     }
     let vts = valTy.asStr()
     let tgs = targNm.asStr()
+    if g.freestanding {
+        if strEq(tgs, "canBus") {
+            let _1 = g.out.add("mulk_send_canbus_f64((double)(")
+            let _2 = g.out.add(valS.asStr())
+            let _3 = g.out.addLine("));")
+            return 0
+        }
+        if strEq(tgs, "console") {
+            if strEq(vts, "str") {
+                let _1 = g.out.add("mulk_send_console_str(")
+                let _2 = g.out.add(valS.asStr())
+                let _3 = g.out.addLine(");")
+                return 0
+            }
+            if strEq(vts, "bool") {
+                let _1 = g.out.add("mulk_board_puts((")
+                let _2 = g.out.add(valS.asStr())
+                let _3 = g.out.addLine(") ? \"[console] true\\n\" : \"[console] false\\n\");")
+                return 0
+            }
+            if strEq(vts, "f32") || strEq(vts, "f64") {
+                let _1 = g.out.add("do { mulk_board_puts(\"[console] \"); mulk_board_put_i64((int64_t)(((double)(")
+                let _2 = g.out.add(valS.asStr())
+                let _3 = g.out.addLine(")) * 1000.0)); mulk_board_puts(\"e-3\\n\"); } while (0);")
+                return 0
+            }
+            let _1 = g.out.add("do { mulk_board_puts(\"[console] \"); mulk_board_put_i64((int64_t)(")
+            let _2 = g.out.add(valS.asStr())
+            let _3 = g.out.addLine(")); mulk_board_putc('\\n'); } while (0);")
+            return 0
+        }
+        let _1 = g.out.add("do { (void)(")
+        let _2 = g.out.add(valS.asStr())
+        let _3 = g.out.addLine("); mulk_board_puts(\"[hal] tx\\n\"); } while (0);")
+        return 0
+    }
     if strEq(tgs, "canBus") {
         let _1 = g.out.add("mulk_send_canbus_f64((double)(")
         let _2 = g.out.add(valS.asStr())
@@ -7391,9 +7437,9 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             return 0
         }
         if strEq(vts, "bool") {
-            let _1 = g.out.add("printf(\"[console] %s\\n\", (")
+            let _1 = g.out.add("mulk_send_console_bool((")
             let _2 = g.out.add(valS.asStr())
-            let _3 = g.out.addLine(") ? \"true\" : \"false\");")
+            let _3 = g.out.addLine(") ? 1 : 0);")
             return 0
         }
         if strStartsWith(vts, "Sealed<") {
@@ -7403,7 +7449,7 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             let _2 = g.out.add(tmp.asStr())
             let _3 = g.out.add(" = (")
             let _4 = g.out.add(valS.asStr())
-            let _5 = g.out.add("); printf(\"[console] sealed=%s\\n\", ")
+            let _5 = g.out.add("); mulk_send_console_sealed(")
             let _6 = g.out.add(tmp.asStr())
             let _7 = g.out.addLine(".hex); } while (0);")
             tmp.free()
@@ -7414,26 +7460,26 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             let hasU = inferTempUnitExprC(st, g, valNd, edit uTb)
             let us = uTb.asStr()
             if hasU && (strEq(us, "degC") || strEq(us, "TempC")) {
-                let _1 = g.out.add("printf(\"[console] %.3f °C\\n\", (double)(")
+                let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                 let _2 = g.out.add(valS.asStr())
-                let _3 = g.out.addLine(") - 273.15);")
+                let _3 = g.out.addLine("), \"°C\", -273.15, 1.0, 0.0);")
             } else {
                 if hasU && (strEq(us, "degF") || strEq(us, "TempF")) {
-                    let _1 = g.out.add("printf(\"[console] %.3f °F\\n\", ((double)(")
+                    let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                     let _2 = g.out.add(valS.asStr())
-                    let _3 = g.out.addLine(") - 273.15) * 9.0 / 5.0 + 32.0);")
+                    let _3 = g.out.addLine("), \"°F\", -273.15, 9.0 / 5.0, 32.0);")
                 } else {
                     if hasU && (strEq(us, "DeltaC") || strEq(us, "DeltaCelsius")) {
-                        let _1 = g.out.add("printf(\"[console] %.3f Δ°C\\n\", (double)(")
+                        let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                         let _2 = g.out.add(valS.asStr())
-                        let _3 = g.out.addLine("));")
+                        let _3 = g.out.addLine("), \"Δ°C\", 0.0, 1.0, 0.0);")
                     } else {
                         if hasU && (strEq(us, "K") || strEq(us, "Kelvin")) {
-                            let _1 = g.out.add("printf(\"[console] %.3f K\\n\", (double)(")
+                            let _1 = g.out.add("mulk_send_console_temp_f64((double)(")
                             let _2 = g.out.add(valS.asStr())
-                            let _3 = g.out.addLine("));")
+                            let _3 = g.out.addLine("), \"K\", 0.0, 1.0, 0.0);")
                         } else {
-                            let _1 = g.out.add("printf(\"[console] %.3f\\n\", (double)(")
+                            let _1 = g.out.add("mulk_send_console_f64((double)(")
                             let _2 = g.out.add(valS.asStr())
                             let _3 = g.out.addLine("));")
                         }
@@ -7444,12 +7490,12 @@ func emitSendStmtC(read st: SemaCtx, edit g: CGenCtx, valNd: i64, targNd: i64, l
             return 0
         }
         if strEq(vts, "u8") || strEq(vts, "u16") || strEq(vts, "u32") || strEq(vts, "u64") {
-            let _1 = g.out.add("printf(\"[console] %llu\\n\", (unsigned long long)(")
+            let _1 = g.out.add("mulk_send_console_u64((unsigned long long)(")
             let _2 = g.out.add(valS.asStr())
             let _3 = g.out.addLine("));")
             return 0
         }
-        let _1 = g.out.add("printf(\"[console] %lld\\n\", (long long)(")
+        let _1 = g.out.add("mulk_send_console_i64((long long)(")
         let _2 = g.out.add(valS.asStr())
         let _3 = g.out.addLine("));")
         return 0
@@ -9229,6 +9275,7 @@ func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>,
     allow: []
 {
     var g = newCGenCtx(sourcePath)
+    g.freestanding = freestanding
     always {
         let _fg = freeCGenCtx(edit g)
     }
@@ -10100,7 +10147,26 @@ func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>,
         fiR = fiR + 1
     }
     if routeCntM > 0 && !freestanding {
-        let _sr = g.out.addLine("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {\n        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n    }")
+        var hasInitTask = false
+        var tiInit: i64 = 0
+        while tiInit < taskIdxList.len() {
+            let fIdxI = taskIdxList.get(tiInit)
+            let metaI = st.fnMetaNd.get(fIdxI)
+            if metaI < 0 || st.snA.get(metaI) < 0 {
+                var inm = Text.new()
+                let _ia = appendSidSema(st, st.fnNameSid.get(fIdxI), edit inm)
+                if strEq(inm.asStr(), "init") {
+                    hasInitTask = true
+                }
+                inm.free()
+            }
+            tiInit = tiInit + 1
+        }
+        let _sr1 = g.out.addLine("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {")
+        if hasInitTask {
+            let _si = g.out.addLine("        mulk_task_init();")
+        }
+        let _sr2 = g.out.addLine("        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n    }")
     }
     if testIdxList.len() > 0 && taskIdxList.len() == 0 && !freestanding {
         var ti: i64 = 0

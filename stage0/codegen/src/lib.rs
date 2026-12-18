@@ -2316,6 +2316,9 @@ impl CGen {
             self.out.push_str("    const char* __mulk_srv_port = getenv(\"MULK_HTTP_PORT\");\n");
             self.out.push_str("    const char* __mulk_srv_probe = getenv(\"MULK_SERVE_PROBE\");\n");
             self.out.push_str("    if (__mulk_srv_port && __mulk_srv_port[0] && (!__mulk_srv_probe || strcmp(__mulk_srv_probe, \"1\") != 0)) {\n");
+            if tasks.iter().any(|(nm, _, _, zero_arg)| nm == "init" && *zero_arg) {
+                self.out.push_str("        mulk_task_init();\n");
+            }
             self.out.push_str("        const char* __mulk_max_c = getenv(\"MULK_HTTP_MAX_CONNS\");\n");
             self.out.push_str("        int64_t __max_conns = (__mulk_max_c && __mulk_max_c[0]) ? atoll(__mulk_max_c) : 0;\n");
             self.out.push_str("        return mulk_web_serve_live(atoll(__mulk_srv_port), __max_conns) >= 0 ? 0 : 1;\n");
@@ -3564,23 +3567,59 @@ MULK_UNUSED static int mulk_os_argc = 0;
 MULK_UNUSED static char** mulk_os_argv = NULL;
 #endif
 
+MULK_UNUSED static inline void mulk_route_capture_append(const char* s) {
+    if (!s) return;
+    size_t cur = strlen(mulk_route_capture_buf);
+    if (cur > 0u && cur + 2u < sizeof(mulk_route_capture_buf)) {
+        mulk_route_capture_buf[cur++] = '\n';
+        mulk_route_capture_buf[cur] = '\0';
+    }
+    size_t slen = strlen(s);
+    size_t rem = sizeof(mulk_route_capture_buf) - cur;
+    if (rem > 1u) {
+        size_t cpy = (slen < rem) ? slen : (rem - 1u);
+        if (cpy > 0u) memcpy(mulk_route_capture_buf + cur, s, cpy);
+        mulk_route_capture_buf[cur + cpy] = '\0';
+    }
+}
+
 MULK_UNUSED static inline void mulk_send_console_str(const char* s) {
     if (mulk_route_capture_on && s) {
-        size_t cur = strlen(mulk_route_capture_buf);
-        if (cur > 0u && cur + 2u < sizeof(mulk_route_capture_buf)) {
-            mulk_route_capture_buf[cur++] = '\n';
-            mulk_route_capture_buf[cur] = '\0';
-        }
-        size_t slen = strlen(s);
-        size_t rem = sizeof(mulk_route_capture_buf) - cur;
-        if (rem > 1u) {
-            size_t cpy = (slen < rem) ? slen : (rem - 1u);
-            if (cpy > 0u) memcpy(mulk_route_capture_buf + cur, s, cpy);
-            mulk_route_capture_buf[cur + cpy] = '\0';
-        }
+        mulk_route_capture_append(s);
         return;
     }
     printf("%s\n", s ? s : "");
+}
+
+MULK_UNUSED static inline void mulk_send_console_bool(int v) {
+    if (mulk_route_capture_on) { mulk_route_capture_append(v ? "true" : "false"); return; }
+    printf("[console] %s\n", v ? "true" : "false");
+}
+
+MULK_UNUSED static inline void mulk_send_console_i64(long long v) {
+    if (mulk_route_capture_on) { char b[32]; snprintf(b, sizeof(b), "%lld", v); mulk_route_capture_append(b); return; }
+    printf("[console] %lld\n", v);
+}
+
+MULK_UNUSED static inline void mulk_send_console_u64(unsigned long long v) {
+    if (mulk_route_capture_on) { char b[32]; snprintf(b, sizeof(b), "%llu", v); mulk_route_capture_append(b); return; }
+    printf("[console] %llu\n", v);
+}
+
+MULK_UNUSED static inline void mulk_send_console_f64(double v) {
+    if (mulk_route_capture_on) { char b[64]; snprintf(b, sizeof(b), "%.3f", v); mulk_route_capture_append(b); return; }
+    printf("[console] %.3f\n", v);
+}
+
+MULK_UNUSED static inline void mulk_send_console_temp_f64(double v, const char* unit, double offset, double scale, double bias) {
+    double disp = (v + offset) * scale + bias;
+    if (mulk_route_capture_on) { char b[96]; snprintf(b, sizeof(b), "%.3f %s", disp, unit); mulk_route_capture_append(b); return; }
+    printf("[console] %.3f %s\n", disp, unit);
+}
+
+MULK_UNUSED static inline void mulk_send_console_sealed(const char* hex) {
+    if (mulk_route_capture_on && hex) { char b[128]; snprintf(b, sizeof(b), "sealed=%s", hex); mulk_route_capture_append(b); return; }
+    printf("[console] sealed=%s\n", hex ? hex : "");
 }
 
 MULK_UNUSED static inline void mulk_send_canbus_f64(double v) {
@@ -4856,43 +4895,43 @@ MULK_UNUSED static const int64_t env = 0;
                         .out
                         .push_str(&format!("mulk_send_console_str({});\n", val_s)),
                     ("console", CType::Bool) => self.out.push_str(&format!(
-                        "printf(\"[console] %s\\n\", ({}) ? \"true\" : \"false\");\n",
+                        "mulk_send_console_bool(({}) ? 1 : 0);\n",
                         val_s
                     )),
                     ("console", CType::Sealed(_)) => {
                         let tmp = self.next_tmp("sealed");
                         self.out.push_str(&format!(
-                            "do {{ MulkSealed {} = ({}); printf(\"[console] sealed=%s\\n\", {}.hex); }} while (0);\n",
+                            "do {{ MulkSealed {} = ({}); mulk_send_console_sealed({}.hex); }} while (0);\n",
                             tmp, val_s, tmp
                         ));
                     }
                     ("console", CType::F32 | CType::F64) => match self.infer_temp_display_unit(value) {
                         Some("degC" | "TempC") => self.out.push_str(&format!(
-                            "printf(\"[console] %.3f °C\\n\", (double)({}) - 273.15);\n",
+                            "mulk_send_console_temp_f64((double)({}), \"°C\", -273.15, 1.0, 0.0);\n",
                             val_s
                         )),
                         Some("degF" | "TempF") => self.out.push_str(&format!(
-                            "printf(\"[console] %.3f °F\\n\", ((double)({}) - 273.15) * 9.0 / 5.0 + 32.0);\n",
+                            "mulk_send_console_temp_f64((double)({}), \"°F\", -273.15, 9.0 / 5.0, 32.0);\n",
                             val_s
                         )),
                         Some("DeltaC" | "DeltaCelsius") => self.out.push_str(&format!(
-                            "printf(\"[console] %.3f Δ°C\\n\", (double)({}));\n",
+                            "mulk_send_console_temp_f64((double)({}), \"Δ°C\", 0.0, 1.0, 0.0);\n",
                             val_s
                         )),
                         Some("K" | "Kelvin") => self.out.push_str(&format!(
-                            "printf(\"[console] %.3f K\\n\", (double)({}));\n",
+                            "mulk_send_console_temp_f64((double)({}), \"K\", 0.0, 1.0, 0.0);\n",
                             val_s
                         )),
                         _ => self
                             .out
-                            .push_str(&format!("printf(\"[console] %.3f\\n\", (double)({}));\n", val_s)),
+                            .push_str(&format!("mulk_send_console_f64((double)({}));\n", val_s)),
                     },
                     ("console", CType::U8 | CType::U16 | CType::U32 | CType::U64) => self
                         .out
-                        .push_str(&format!("printf(\"[console] %llu\\n\", (unsigned long long)({}));\n", val_s)),
+                        .push_str(&format!("mulk_send_console_u64((unsigned long long)({}));\n", val_s)),
                     ("console", _) => self
                         .out
-                        .push_str(&format!("printf(\"[console] %lld\\n\", (long long)({}));\n", val_s)),
+                        .push_str(&format!("mulk_send_console_i64((long long)({}));\n", val_s)),
                     (_, CType::Sealed(_)) => {
                         let tmp = self.next_tmp("sealed");
                         let label = if prov == "public" { "sealed" } else { prov.as_str() };

@@ -497,3 +497,19 @@ func webSetRespStatus(status: i64) -> i64
     mulk_web_set_resp_status(status)
     return status
 }
+
+/// Checks whether URL `targetUrl` resolves to loopback, private RFC 1918/ULA, cloud IMDS, or a restricted scheme (`true` unsafe).
+func webIsUnsafeUrlTarget(targetUrl: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_is_unsafe_ssrf_url(targetUrl)
+}
+
+/// Case-insensitively scans `text` after collapsing ASCII whitespace, decoding `%XX`, and flattening `/*...*/` SQL comments.
+func webContainsNormalized(text: str, needle: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_contains_normalized_ci(text, needle)
+}

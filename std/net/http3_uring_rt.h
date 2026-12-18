@@ -100,6 +100,10 @@ MULK_NET_UNUSED static inline int64_t mulk_auth_verify_bearer_hs256(
     const char* token, const char* secret_key
 ) {
     if (!token || !secret_key) return 0;
+    if (strncmp(token, "Bearer ", 7) == 0 || strncmp(token, "bearer ", 7) == 0) {
+        token += 7;
+        while (*token == ' ') ++token;
+    }
     size_t klen = strlen(secret_key);
     if (klen == 0) return 0;
 

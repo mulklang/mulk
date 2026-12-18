@@ -92,13 +92,15 @@ Everything landed since tag `v0.1.0-alpha-4`:
   - GPU hardware CI (`ptxas`, CUDA) once GPU runners exist.
   - Publish `mulk-lang` `v0.6.0`, check tagged release artifacts, and complete hardware-in-the-loop runs.
 
-### Known issues
+### Resolved 2026-12-17 Audit Items (`feat/m3-stage2-parity-and-selfhost-gate`)
 
-Tracked in [`feedback.md`](feedback.md) (`P0-29`, `P0-30`, `P0-31`, `P1-47`, `P1-48`, and `P2-8(1)–(4)` closed in post-cut verification; default compiler restored to `stage0`):
+Tracked in [`feedback.md`](feedback.md). All `P0`/`P1`/`P2` audit items checked on `2026-12-17` are now resolved and verified across both compilers:
 
-- **`P0-28`:** fixed on default `stage0`; opt-in `--compiler=stage2` still emits wrong wasm and LLVM output silently.
-- **`P1-49`:** publishable 20-run benchmark rerun pending an idle host (load-average guard added in `benchmarks/lang-suite/run_all.py`).
-- **`P2-8(5)–(7)`:** Stage-2 OOB trap exit code (`255` vs `1`), Stage-2 unknown string escapes, and `"{name}"` lint warning remain open.
+- **`P0-28` (`stage2` non-C parity):** Fixed int→float coercion (`IntToF64`/`UIntToF64`) and unsigned `u64` up to `UINT64_MAX` in Stage-2 LLVM & Wasm (`pr69`, `pr89`, `pr95`).
+- **`P1-47` (`stage2` firmware HAL):** Routed Stage-2 freestanding `send` calls through `mulk_board_put_i64`/`mulk_send_canbus_f64` without `<stdio.h>`/`printf` (`pr64`, `pr85`).
+- **`P1-50` (RIS hardening):** Added RFC 8259 `\uXXXX` JSON escape decoding, octal/IPv6-mapped SSRF IP detection, evasion-normalized SQLi/prompt matching, `401` on missing `Authorization`, and fail-closed `JWT_SECRET` startup check (`pr93`).
+- **`P2-8` (`stage2` CLI parity):** Added Unix `osExecReplace` in `cliCmdServe`, exit `1` on runtime trap, `E0102`/`E0103` escape errors, and `L0105` `"{var}"` interpolation lint in both compilers (`pr94`).
+- **`P2-9` (Installers, LLVM panics, route scalar replies):** Bundled `share/mulk/compiler/` in `scripts/install.sh`, `packaging/homebrew/mulk.rb`, and `scripts/build-deb.sh`; added stderr panic diagnostics to Stage-2 LLVM traps; enabled scalar/bool `send` capture in `mulk serve` route replies on both compilers (`pr96`).
 
 ---
 

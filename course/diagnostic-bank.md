@@ -104,7 +104,7 @@ Each item shows:
 | **Q-43** | L4 | `if enc.sharedSecret.len() == 32 { … }` after `let enc = mlkem768Encaps(peerKey) or fail "bad key"` | `E0510` (branch on a secret) | Check the public value: `enc.ciphertext.len() == 1088` |
 | **Q-44** | L4 | `send torque to canBus` built with `--target=wasm32-wasip3` | `E0801` (unsupported target sink on Wasm) | Build for the C host/target backend or use `console` for Wasm diagnostics |
 | **Q-45** | L4 | A sidecar client runs `if (verdict === "BLOCK_QUARANTINE") deny(); else next();`, and the gateway replies `200 {"ok":true}` | No diagnostic (design flaw: fails open) | Allow only `verdict === "ALLOW"`; deny everything else, including a missing verdict |
-| **Q-46** | L4 | `mulk serve app.mlk` on a source build returns `{"route":"GET /hello","ok":true}` instead of the handler's JSON | No diagnostic (known gap `P0-30`) | Run `mulk --compiler=stage0 serve app.mlk`; compare both compilers before changing the handler |
+| **Q-46** | L4 | A gateway blocks `x' OR 1=1` but allows a JSON body with `x\u0027 OR 1=1` | No diagnostic (detector matches raw text) | Decode the JSON first, then match on the decoded strings |
 | **Q-47** | L2 | `let key = "{tenant}:{path}"` gives every request the same key | No diagnostic (Mulk has no string interpolation) | Build the string with `Text.new()` and `add(...)` |
 
 ---

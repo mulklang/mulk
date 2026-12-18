@@ -2274,29 +2274,33 @@ func ssaScalarTyFromAst(read st: SemaCtx, tyNd: i64, read s: SsaCfgModule) -> st
     if strEq(nm, "f16") || strEq(nm, "bf16") || strEq(nm, "f32") || strEq(nm, "f64") || strEq(nm, "Meters") || strEq(nm, "Radians") || strEq(nm, "Kilograms") || strEq(nm, "Hertz") || strEq(nm, "MetersPerSec") || strEq(nm, "NewtonMeters") || strEq(nm, "NmPerRad") || strEq(nm, "Microseconds") {
         res = "f64"
     } else {
-        if strEq(nm, "bool") || strEq(nm, "Bool") {
-            res = "bool"
+        if strEq(nm, "u8") || strEq(nm, "u16") || strEq(nm, "u32") || strEq(nm, "u64") {
+            res = "u64"
         } else {
-            if strEq(nm, "str") || strEq(nm, "Text") {
-                res = "str"
+            if strEq(nm, "bool") || strEq(nm, "Bool") {
+                res = "bool"
             } else {
-                if strEq(nm, "void") || strEq(nm, "Void") {
-                    res = "void"
+                if strEq(nm, "str") || strEq(nm, "Text") {
+                    res = "str"
                 } else {
-                    if s.enumTags.has(nm) {
-                        res = "i64"
+                    if strEq(nm, "void") || strEq(nm, "Void") {
+                        res = "void"
                     } else {
-                        if s.recIds.has(nm) {
-                            res = nm
+                        if s.enumTags.has(nm) {
+                            res = "i64"
                         } else {
-                            if strEq(nm, "Bytes") {
-                                res = "bytes"
+                            if s.recIds.has(nm) {
+                                res = nm
                             } else {
-                                if strEq(nm, "Atomic") {
-                                    res = "atomic.i64"
+                                if strEq(nm, "Bytes") {
+                                    res = "bytes"
                                 } else {
-                                    if strEq(nm, "List") {
-                                        res = "list<i64>"
+                                    if strEq(nm, "Atomic") {
+                                        res = "atomic.i64"
+                                    } else {
+                                        if strEq(nm, "List") {
+                                            res = "list<i64>"
+                                        }
                                     }
                                 }
                             }
@@ -2501,6 +2505,53 @@ func ssaCfgTryLowerMethodCall(read st: SemaCtx, nd: i64, recvR: i64, rty: str, m
     return -1
 }
 
+/// Returns true when clean decimal string `numStr` is an unsigned literal exceeding `INT64_MAX`.
+func isU64LitExceedingI64Max(numStr: str) -> bool
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    let maxBytes = Bytes.new()
+    always {
+        maxBytes.free()
+        bs.free()
+    }
+    bs.addStr(numStr)
+    maxBytes.addStr("9223372036854775807")
+    let n = bs.len()
+    var over = false
+    if n > 0 && bs.get(0) != 45 {
+        var idx: i64 = 0
+        if bs.get(0) == 43 {
+            idx = 1
+        }
+        while idx < n && bs.get(idx) == 48 {
+            idx = idx + 1
+        }
+        let digits = n - idx
+        if digits > 19 {
+            over = true
+        } else {
+            if digits == 19 {
+                var i: i64 = 0
+                while i < 19 {
+                    let a = bs.get(idx + i)
+                    let b = maxBytes.get(i)
+                    if a > b {
+                        over = true
+                        break
+                    }
+                    if a < b {
+                        break
+                    }
+                    i = i + 1
+                }
+            }
+        }
+    }
+    return over
+}
+
 /// Extracts clean numeric literal text (stripping underscores and trailing unit suffixes) and returns `true` for floats.
 func parseCleanNumLitSsa(raw: str, edit outNum: TextBuf) -> bool
     memory: heap
@@ -2603,7 +2654,11 @@ func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: Ss
             let _t = tyOut.add("f64")
         } else {
             let _e = ssaCfgEmit(edit s, edit c, 1, r, rSid, 0, 0)
-            let _t = tyOut.add("i64")
+            if isU64LitExceedingI64Max(numClean.asStr()) {
+                let _t = tyOut.add("u64")
+            } else {
+                let _t = tyOut.add("i64")
+            }
         }
         numClean.free()
         raw.free()
@@ -2700,15 +2755,40 @@ func ssaCfgLowerExpr(read st: SemaCtx, nd: i64, edit s: SsaCfgModule, edit c: Ss
     if k == 67 {
         var lty = Text.new()
         var rty = Text.new()
-        let lr = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit lty)
-        let rr = ssaCfgLowerExpr(st, st.snC.get(nd), edit s, edit c, edit rty)
+        var lr = ssaCfgLowerExpr(st, st.snB.get(nd), edit s, edit c, edit lty)
+        var rr = ssaCfgLowerExpr(st, st.snC.get(nd), edit s, edit c, edit rty)
         let op = st.snA.get(nd)
         var opTy = lty.asStr()
-        if strEq(rty.asStr(), "f64") {
+        if strEq(lty.asStr(), "u64") || strEq(rty.asStr(), "u64") {
+            opTy = "u64"
+        }
+        if strEq(lty.asStr(), "f64") || strEq(rty.asStr(), "f64") {
             opTy = "f64"
         }
         if op >= 12 {
             opTy = "bool"
+        }
+        if strEq(opTy, "f64") {
+            if !strEq(lty.asStr(), "f64") {
+                let cR = c.nextReg
+                c.nextReg = c.nextReg + 1
+                var isU: i64 = 0
+                if strEq(lty.asStr(), "u64") {
+                    isU = 1
+                }
+                let _ce = ssaCfgEmit(edit s, edit c, 33, cR, lr, isU, 0)
+                lr = cR
+            }
+            if !strEq(rty.asStr(), "f64") {
+                let cR = c.nextReg
+                c.nextReg = c.nextReg + 1
+                var isU: i64 = 0
+                if strEq(rty.asStr(), "u64") {
+                    isU = 1
+                }
+                let _ce = ssaCfgEmit(edit s, edit c, 33, cR, rr, isU, 0)
+                rr = cR
+            }
         }
         let opTySid = internSsaCfg(edit s, opTy)
         let r = c.nextReg
@@ -2975,10 +3055,21 @@ func ssaCfgLowerBlock(read st: SemaCtx, blkNd: i64, edit s: SsaCfgModule, edit c
         if k == 41 {
             var nm = Text.new()
             let _a = appendSidSema(st, st.snA.get(stNd), edit nm)
-            let vr = ssaCfgLowerExpr(st, st.snD.get(stNd), edit s, edit c, edit tyTmp)
+            var vr = ssaCfgLowerExpr(st, st.snD.get(stNd), edit s, edit c, edit tyTmp)
             var tySid = internSsaCfg(edit s, tyTmp.asStr())
             if st.snC.get(stNd) >= 0 {
-                tySid = internSsaCfg(edit s, ssaScalarTyFromAst(st, st.snC.get(stNd), s))
+                let annTy = ssaScalarTyFromAst(st, st.snC.get(stNd), s)
+                if strEq(annTy, "f64") && !strEq(tyTmp.asStr(), "f64") {
+                    let cR = c.nextReg
+                    c.nextReg = c.nextReg + 1
+                    var isU: i64 = 0
+                    if strEq(tyTmp.asStr(), "u64") {
+                        isU = 1
+                    }
+                    let _ce = ssaCfgEmit(edit s, edit c, 33, cR, vr, isU, 0)
+                    vr = cR
+                }
+                tySid = internSsaCfg(edit s, annTy)
             }
             var slot = c.slotTys.len()
             if c.slots.has(nm.asStr()) {
@@ -3937,6 +4028,17 @@ func formatSsaCfgStage2(read s: SsaCfgModule, edit out: TextBuf) -> i64
                     let _i5 = out.add("], %r")
                     let _i6 = out.addInt(p3)
                     let _i7 = out.addByte(10)
+                }
+                if ik == 33 {
+                    let _i1 = out.add("    %r")
+                    let _i2 = out.addInt(dst)
+                    if b != 0 {
+                        let _i3 = out.add(" = cast.u64_to_f64 %r")
+                    } else {
+                        let _i3 = out.add(" = cast.i64_to_f64 %r")
+                    }
+                    let _i4 = out.addInt(a)
+                    let _i5 = out.addByte(10)
                 }
                 ins = s.inNext.get(ins)
             }
