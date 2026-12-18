@@ -3,6 +3,7 @@
 module tests.stdlib_test
 
 import std.math
+import std.core
 import std.core.str
 import std.time.clock
 import hal.{clock}
@@ -40,4 +41,13 @@ test "std.time.clock monotonic timing"
     let u0 = unixMs()
     assert(t0 > 0)
     assert(u0 > 0)
+}
+
+test "std.core scalar i64 <-> f64 conversions"
+    allow: []
+{
+    assertEq(i64ToF64(42), 42.0)
+    assertEq(i64ToF64(-15), -15.0)
+    assertEq(f64ToI64(3.9), 3)
+    assertEq(f64ToI64(-7.9), -7)
 }

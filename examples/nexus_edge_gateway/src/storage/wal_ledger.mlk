@@ -63,9 +63,9 @@ func persistTelemetryBatchWal(dbPath: str, orgTenant: str, batchCount: i64) -> i
     var i: i64 = 0
     while i < batchCount {
         keyBuf.clear()
-        let _k1 = keyBuf.add("evt_kv_")
-        let _k2 = keyBuf.addInt(i)
-        let _ins = sqliteInsert(kvDb, "telemetry_kv", keyBuf.asStr(), "nominal", i)
+        keyBuf.add("evt_kv_")
+        keyBuf.addInt(i)
+        sqliteInsert(kvDb, "telemetry_kv", keyBuf.asStr(), "nominal", i)
         i = i + 1
     }
     let _cm = sqliteExec(kvDb, "COMMIT;")

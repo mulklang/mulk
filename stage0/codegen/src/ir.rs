@@ -752,6 +752,15 @@ fn collect_expr_calls_ir(expr: &Expr, out: &mut Vec<IrOp>) {
             collect_expr_calls_ir(a, out);
             collect_expr_calls_ir(b, out);
         }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_calls_ir(cond, out);
+            collect_expr_calls_ir(then_expr, out);
+            collect_expr_calls_ir(else_expr, out);
+        }
         _ => {}
     }
 }

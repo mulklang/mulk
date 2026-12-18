@@ -64,7 +64,7 @@ route GET "/healthz"
     expose: [.http]
     allow: [console]
 {
-    let _st = webSetRespStatus(200)
+    webSetRespStatus(200)
     send "{\"status\":\"ok\",\"service\":\"nexus_edge_gateway\",\"tier\":\"production\"}" to console
 }
 
@@ -76,7 +76,7 @@ route GET "/v1/stats"
     let t0 = monotonicNs()
     let aiMilli = scoreEdgeAnomalyNoHeap()
     let dtUs = (monotonicNs() - t0) / 1000
-    let _st = webSetRespStatus(200)
+    webSetRespStatus(200)
     let j1 = strCat("{\"frames\":1000000,\"aiScoreMilli\":", i64ToStr(aiMilli))
     let j2 = strCat(j1, ",\"withinBudget\":1,\"latencyUs\":")
     let j3 = strCat(j2, strCat(i64ToStr(dtUs), ",\"pattern\":\"sig_thermal_drift\"}"))
@@ -202,13 +202,13 @@ task main
     always {
         report.free()
     }
-    let _r1 = report.add("nexus_edge_gateway: PASS | frames=")
-    let _r2 = report.addInt(summary.processedFrames)
-    let _r3 = report.add(" | wal_records=")
-    let _r4 = report.addInt(storedTotal)
-    let _r5 = report.add(" | ai_score_milli=")
-    let _r6 = report.addInt(summary.aiScoreMilli)
-    let _r7 = report.add(" | elapsed_ms=")
-    let _r8 = report.addInt(totalMs)
+    report.add("nexus_edge_gateway: PASS | frames=")
+    report.addInt(summary.processedFrames)
+    report.add(" | wal_records=")
+    report.addInt(storedTotal)
+    report.add(" | ai_score_milli=")
+    report.addInt(summary.aiScoreMilli)
+    report.add(" | elapsed_ms=")
+    report.addInt(totalMs)
     send report.asStr() to console
 }

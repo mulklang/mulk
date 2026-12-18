@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod common;
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -2881,18 +2883,7 @@ task main
 
 #[test]
 fn pr51_phase_b_selfhost_differential_lex_parse_parity() {
-    let out = Command::new(mulk_bin())
-        .current_dir(repo_root())
-        .args(["selfhost", "--diag=json"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "selfhost failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
+    let s = common::selfhost_report(mulk_bin(), &repo_root());
     assert!(
         s.contains("\"diff_tested\":{\"files\":5,\"passed\":5,\"all_match\":true}"),
         "expected differential lex/parse parity 5/5, got:\n{s}"
@@ -7715,18 +7706,7 @@ task loop_2khz
     );
 
     // 2. Selfhost negative differential parity (E0100 BOM, E0105 '&', E0200 decl, E0501 cap)
-    let selfhost = Command::new(mulk_bin())
-        .current_dir(&root)
-        .args(["selfhost", "--diag=json"])
-        .output()
-        .unwrap();
-    assert!(
-        selfhost.status.success(),
-        "mulk selfhost failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&selfhost.stdout),
-        String::from_utf8_lossy(&selfhost.stderr)
-    );
-    let sh_out = String::from_utf8_lossy(&selfhost.stdout);
+    let sh_out = common::selfhost_report(mulk_bin(), &root);
     assert!(
         sh_out.contains(r#""ok":true"#),
         "selfhost diag JSON not ok=true:\n{sh_out}"
@@ -11022,4 +11002,1254 @@ fn pr96_p29_installers_llvm_panics_and_route_ints() {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+#[test]
+fn pr97_batch1_fmt_res_iflet_match_and_sema_parity() {
+    let root = repo_root();
+    let tmp = TempDir::new("pr97_batch1");
+
+    // 1. Bug 11: `mulk fmt` on syntax-broken file must abort without truncating or overwriting.
+    let broken_src = "module probe.fmt_bad\nfunc broken(x: i64) -> i64 {\n    return x +\n";
+    let broken_path = tmp.0.join("broken_fmt.mlk");
+    fs::write(&broken_path, broken_src).unwrap();
+    for comp in ["stage0", "stage2"] {
+        let out = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "fmt",
+                broken_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{comp} fmt unexpectedly succeeded on broken syntax"
+        );
+        let after = fs::read_to_string(&broken_path).unwrap();
+        assert_eq!(
+            after, broken_src,
+            "{comp} fmt mutated file on parse error!"
+        );
+    }
+
+    // 2. Bug 1 (Res `.value`/`.ok`/`.err`, `if let` on `throws`, exhaustive `match` returning in all arms)
+    //    + Bug E2 (`always { bs.free() }` before `while` with early `return`).
+    let ok_prog = tmp.0.join("batch1_ok.mlk");
+    fs::write(
+        &ok_prog,
+        "\
+module probe.batch1_ok
+import hal.{console}
+
+record Attestation {
+    score: i64
+    tag: str
+}
+
+enum Verdict {
+    Allow
+    Block
+}
+
+enum Decision {
+    Pass(i64)
+    Deny(str)
+}
+
+func verify(n: i64) -> Attestation throws(str)
+    memory: heap
+    allow: []
+{
+    if n <= 0 {
+        let missing: i64? = none()
+        let _fail = missing or fail \"non-positive\"
+    }
+    return Attestation { score: n * 10, tag: \"ok\" }
+}
+
+func renderVerdict(v: Verdict) -> str allow: [] {
+    match v {
+        Verdict.Allow => {
+            return \"ALLOW\"
+        }
+        Verdict.Block => {
+            return \"BLOCK\"
+        }
+    }
+}
+
+func renderDecision(d: Decision) -> i64 allow: [] {
+    match d {
+        Decision.Pass(v) => {
+            return v
+        }
+        Decision.Deny(reason) => {
+            if reason == \"nope\" {
+                return -1
+            }
+            return -2
+        }
+    }
+}
+
+func loopWithAlways(limit: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    var i: i64 = 0
+    while i < limit {
+        if i == 2 {
+            return 22
+        }
+        i = i + 1
+    }
+    return i
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let res = verify(4)
+    let bad = verify(-1)
+    let att = res.value
+    let errMsg = bad.err
+    var ifLetScore: i64 = 0
+    if let parsed = verify(5) {
+        ifLetScore = parsed.score
+    }
+    let vTxt = renderVerdict(Verdict.Allow)
+    let dVal = renderDecision(Decision.Pass(9))
+    let lVal = loopWithAlways(5)
+    if res.ok && !bad.ok && att.score == 40 && errMsg == \"non-positive\" && ifLetScore == 50 && vTxt == \"ALLOW\" && dVal == 9 && lVal == 22 {
+        send \"BATCH1_OK\" to console
+    } else {
+        send \"BATCH1_BAD\" to console
+    }
+}
+",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let run = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "run",
+                ok_prog.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{comp} run batch1_ok failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let so = String::from_utf8_lossy(&run.stdout);
+        assert!(so.contains("BATCH1_OK"), "{comp} stdout: {so}");
+    }
+
+    // 3. Bug E3 (secret return) & Bug E8 (duplicate block local) reject consistently on Stage-0 & Stage-2.
+    let e3_prog = tmp.0.join("bad_secret_ret.mlk");
+    fs::write(
+        &e3_prog,
+        "module probe.bad_sec\nfunc leak() -> str allow: [] {\n    let secret k = \"abc\"\n    return k\n}\n",
+    )
+    .unwrap();
+    let e8_prog = tmp.0.join("dup_local.mlk");
+    fs::write(
+        &e8_prog,
+        "module probe.dup_local\nfunc f() -> i64 allow: [] {\n    let x = 1\n    let x = 2\n    return x\n}\n",
+    )
+    .unwrap();
+    for (prog, code) in [(&e3_prog, "E0510"), (&e8_prog, "E0305")] {
+        for comp in ["stage0", "stage2"] {
+            let chk = Command::new(mulk_bin())
+                .current_dir(&root)
+                .args([
+                    &format!("--compiler={comp}"),
+                    "check",
+                    prog.to_str().unwrap(),
+                    "--diag=json",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !chk.status.success(),
+                "{comp} check should fail with {code}"
+            );
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&chk.stdout),
+                String::from_utf8_lossy(&chk.stderr)
+            );
+            assert!(
+                combined.contains(code),
+                "{comp} missing {code}: {combined}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pr98_batch2_cli_audit_openapi_freestanding_and_kernel_parity() {
+    let root = repo_root();
+    let tmp = TempDir::new("pr98_batch2");
+
+    // 1. Bug 2 (`mulk audit --diag=json` non-empty cbom.algorithms) + Bug E7 (`web openapi` grouped path, `kernel` constant & filter).
+    let crypto_web_prog = tmp.0.join("app.mlk");
+    fs::write(
+        &crypto_web_prog,
+        "\
+module probe.batch2
+import hal.{console}
+import std.crypto.{sha256Hex}
+import std.crypto.pq.{mlkem768SelfTest}
+
+func square100() -> i64
+    allow: []
+{
+    return 100
+}
+
+route GET \"/items\"
+    expose: [.http]
+    allow: [console]
+{
+    send \"[]\" to console
+}
+
+route POST \"/items\"
+    expose: [.http]
+    allow: [console]
+{
+    send \"ok\" to console
+}
+
+task main
+    allow: [console]
+{
+    let h = sha256Hex(\"hello\")
+    let ok = mlkem768SelfTest()
+    let v = square100()
+    if ok {
+        send h to console
+    }
+    send v to console
+}
+",
+    )
+    .unwrap();
+
+    for comp in ["stage0", "stage2"] {
+        // audit CBOM
+        let aud = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "audit",
+                crypto_web_prog.to_str().unwrap(),
+                "--diag=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            aud.status.success(),
+            "{comp} audit failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&aud.stdout),
+            String::from_utf8_lossy(&aud.stderr)
+        );
+        let aud_so = String::from_utf8_lossy(&aud.stdout);
+        assert!(
+            aud_so.contains("\"SHA-256\"") && aud_so.contains("\"ML-KEM-768\""),
+            "{comp} cbom.algorithms missing expected entries: {aud_so}"
+        );
+
+        // web openapi path grouping
+        let oapi = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "web",
+                "openapi",
+                crypto_web_prog.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            oapi.status.success(),
+            "{comp} web openapi failed:\n{}",
+            String::from_utf8_lossy(&oapi.stderr)
+        );
+        let oapi_so = String::from_utf8_lossy(&oapi.stdout);
+        let items_occurrences = oapi_so.matches("\"/items\"").count();
+        assert_eq!(
+            items_occurrences, 1,
+            "{comp} openapi must group GET and POST under one \"/items\" key: {oapi_so}"
+        );
+        assert!(
+            oapi_so.contains("\"get\"") && oapi_so.contains("\"post\""),
+            "{comp} openapi missing get/post under /items: {oapi_so}"
+        );
+
+        // kernel constant & stdlib filter
+        let kern = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "kernel",
+                crypto_web_prog.to_str().unwrap(),
+                "--diag=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            kern.status.success(),
+            "{comp} kernel failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&kern.stdout),
+            String::from_utf8_lossy(&kern.stderr)
+        );
+        let kern_so = String::from_utf8_lossy(&kern.stdout);
+        assert!(
+            !kern_so.contains("mlpForward"),
+            "{comp} kernel leaked stdlib mlpForward: {kern_so}"
+        );
+
+        let mlir_base = tmp.0.join(format!("kern_{comp}"));
+        let m_bld = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "build",
+                "--emit-mlir",
+                crypto_web_prog.to_str().unwrap(),
+                "-o",
+                mlir_base.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            m_bld.status.success(),
+            "{comp} build --emit-mlir failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&m_bld.stdout),
+            String::from_utf8_lossy(&m_bld.stderr)
+        );
+        let mlir_txt = fs::read_to_string(format!("{}.mlir", mlir_base.display())).unwrap();
+        assert!(
+            mlir_txt.contains("arith.constant 100") && !mlir_txt.contains("mlpForward"),
+            "{comp} MLIR lowered wrong constant or leaked mlpForward:\n{mlir_txt}"
+        );
+    }
+
+    // 2. Bug E7 (`db verify` non-silent diagnostic on invalid project).
+    let bad_db_dir = tmp.0.join("bad_db");
+    fs::create_dir_all(&bad_db_dir).unwrap();
+    fs::write(
+        bad_db_dir.join("Mulk.toml"),
+        "[package]\nname = \"bad_db\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_db_dir.join("main.mlk"),
+        "module bad.db\nfunc broken( -> i64 { return 1 }\n",
+    )
+    .unwrap();
+    let db_ver = Command::new(mulk_bin())
+        .current_dir(&bad_db_dir)
+        .args(["db", "verify", "main.mlk"])
+        .output()
+        .unwrap();
+    assert!(!db_ver.status.success(), "db verify should fail on broken file");
+    let db_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&db_ver.stdout),
+        String::from_utf8_lossy(&db_ver.stderr)
+    );
+    assert!(
+        db_err.contains("error[") || db_err.contains("E0"),
+        "db verify failed silently without diagnostic: {db_err}"
+    );
+
+    // 3. Bug E7 (`--profile=freestanding` compiles cleanly without `<stdio.h>` `fprintf(stderr)` errors).
+    let fs_prog = tmp.0.join("fs_bytes.mlk");
+    fs::write(
+        &fs_prog,
+        "\
+module probe.fs_bytes
+func touch(n: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return n + 1
+}
+task main
+    allow: []
+{
+    let x = touch(41)
+}
+",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let out_bin = tmp.0.join(format!("fs_{comp}.o"));
+        let bld = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "build",
+                fs_prog.to_str().unwrap(),
+                "--profile=freestanding",
+                "-o",
+                out_bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            bld.status.success(),
+            "{comp} freestanding build failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&bld.stdout),
+            String::from_utf8_lossy(&bld.stderr)
+        );
+        assert!(
+            out_bin.exists(),
+            "{comp} freestanding build did not produce output binary/object"
+        );
+    }
+
+    // 4. Bug 5 (`mulk run -- <args>`), Bug E5 (`--help`), Bug 6 (`approve --force`).
+    let args_prog = tmp.0.join("args_prog.mlk");
+    fs::write(
+        &args_prog,
+        "\
+module probe.args_prog
+import hal.{console}
+import std.os.os.{osArgsCount, osArg}
+task main
+    allow: [console, env]
+{
+    send osArgsCount() to console
+    if osArgsCount() > 1 {
+        send osArg(1) to console
+    }
+}
+",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let run_out = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "run",
+                args_prog.to_str().unwrap(),
+                "--",
+                "--app-flag",
+                "val42",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run_out.status.success(),
+            "{comp} run -- failed:\n{}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let rso = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            rso.contains("--app-flag"),
+            "{comp} run -- did not forward app args: {rso}"
+        );
+
+        let help_out = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "build", "--help"])
+            .output()
+            .unwrap();
+        assert!(help_out.status.success(), "{comp} build --help failed");
+    }
+
+    let pkg_dir = tmp.0.join("approve_pkg");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("Mulk.toml"),
+        "[package]\nname = \"approve_pkg\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[dependencies]\n",
+    )
+    .unwrap();
+    fs::write(pkg_dir.join("main.mlk"), "module probe.app\ntask main allow: [] {}\n").unwrap();
+    for comp in ["stage0", "stage2"] {
+        fs::write(
+            pkg_dir.join("Mulk.lock"),
+            "# stale lock\nversion = 1\n[package]\nname = \"wrong_name\"\n",
+        )
+        .unwrap();
+        let app_force = Command::new(mulk_bin())
+            .current_dir(&pkg_dir)
+            .args([&format!("--compiler={comp}"), "approve", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            app_force.status.success(),
+            "{comp} approve --force failed:\n{}{}",
+            String::from_utf8_lossy(&app_force.stdout),
+            String::from_utf8_lossy(&app_force.stderr)
+        );
+        let lock_txt = fs::read_to_string(pkg_dir.join("Mulk.lock")).unwrap();
+        assert!(
+            lock_txt.contains("manifest_sha256 =") && !lock_txt.contains("wrong_name"),
+            "{comp} approve --force did not regenerate Mulk.lock: {lock_txt}"
+        );
+    }
+}
+
+#[test]
+fn pr99_batch3_fmt_sqlite_str_and_stdin_parity() {
+    let root = repo_root();
+    let tmp = TempDir::new("pr99_batch3");
+
+    // 1. Bug 3 (`jsonGetStr` on null vs "null", `jsonIsNull`, >6KB JSON strings)
+    //    + Bug 9 (`sqliteFindVal` > 511B + > 8 DB handles)
+    //    + `strCat` > 8192B + `readLineStdin()`.
+    let big_6k = "A".repeat(6000);
+    let big_1200 = "B".repeat(1200);
+    let prog = tmp.0.join("batch3_caps.mlk");
+    fs::write(
+        &prog,
+        format!(
+            "\
+module probe.batch3_caps
+import hal.{{console, fs}}
+import std.core.str.{{strLen, strEq, strCat}}
+import std.fmt.text.{{jsonValidate, jsonGetStr, jsonIsNull}}
+import std.data.sqlite.{{sqliteOpen, sqliteInsert, sqliteFindVal, sqliteClose}}
+import std.os.os.{{readLineStdin}}
+
+task main
+    allow: [console, fs]
+{{
+    let nullDoc = \"{{\\\"a\\\":null,\\\"b\\\":\\\"null\\\"}}\"
+    assert(jsonIsNull(nullDoc, \"a\"))
+    assert(!jsonIsNull(nullDoc, \"b\"))
+    assert(strEq(jsonGetStr(nullDoc, \"a\"), \"\"))
+    assert(strEq(jsonGetStr(nullDoc, \"b\"), \"null\"))
+
+    let huge = \"{big_6k}\"
+    let bigJson = strCat(strCat(\"{{\\\"payload\\\":\\\"\", huge), \"\\\"}}\")
+    assertEq(jsonValidate(bigJson), 1)
+    assertEq(strLen(jsonGetStr(bigJson, \"payload\")), 6000)
+
+    let catBig = strCat(huge, huge)
+    assertEq(strLen(catBig), 12000)
+
+    let db = sqliteOpen(\":memory:\")
+    assert(db > 0)
+    let longVal = \"{big_1200}\"
+    assert(sqliteInsert(db, \"ckpt\", \"k1\", longVal, 1) > 0)
+    let gotVal = sqliteFindVal(db, \"ckpt\", \"k1\")
+    assertEq(strLen(gotVal), 1200)
+    assertEq(sqliteClose(db), 1)
+
+    // Verify > 8 concurrent SQLite handles work (`MULK_SQLITE_MAX_DBS = 64`)
+    var h0 = sqliteOpen(\":memory:\")
+    var h1 = sqliteOpen(\":memory:\")
+    var h2 = sqliteOpen(\":memory:\")
+    var h3 = sqliteOpen(\":memory:\")
+    var h4 = sqliteOpen(\":memory:\")
+    var h5 = sqliteOpen(\":memory:\")
+    var h6 = sqliteOpen(\":memory:\")
+    var h7 = sqliteOpen(\":memory:\")
+    var h8 = sqliteOpen(\":memory:\")
+    var h9 = sqliteOpen(\":memory:\")
+    assert(h8 > 0 && h9 > 0)
+    let _c0 = sqliteClose(h0)
+    let _c1 = sqliteClose(h1)
+    let _c2 = sqliteClose(h2)
+    let _c3 = sqliteClose(h3)
+    let _c4 = sqliteClose(h4)
+    let _c5 = sqliteClose(h5)
+    let _c6 = sqliteClose(h6)
+    let _c7 = sqliteClose(h7)
+    let _c8 = sqliteClose(h8)
+    let _c9 = sqliteClose(h9)
+
+    let line = readLineStdin()
+    send line to console
+}}
+"
+        ),
+    )
+    .unwrap();
+
+    for comp in ["stage0", "stage2"] {
+        use std::io::Write;
+        let mut child = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "run", prog.to_str().unwrap()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut sin) = child.stdin.take() {
+            sin.write_all(b"stdin_line_ok\r\n").unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{comp} batch3_caps failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let so = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            so.contains("stdin_line_ok"),
+            "{comp} missing stdin line output: {so}"
+        );
+    }
+}
+
+#[test]
+fn pr99b_batch3_web_chunked_headers_streaming_loopback() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    let root = repo_root();
+    let tmp = TempDir::new("pr99b_batch3_web");
+    let big_resp = "X".repeat(72000);
+    let srv_src = tmp.0.join("web_batch3.mlk");
+    fs::write(
+        &srv_src,
+        format!(
+            "\
+module probe.web_batch3
+import hal.{{console}}
+import mulk.web.{{webReqBody, webSetRespStatus, webSetRespHeader, webStreamWrite}}
+import std.core.str.{{strCat}}
+
+route POST \"/chunked\" expose: [.http] allow: [console] {{
+    let _ = webSetRespStatus(200)
+    let _h1 = webSetRespHeader(\"X-Mulk-Test\", \"batch3-ok\")
+    let _bad = webSetRespHeader(\"X-Injected\", \"bad\\r\\nevil: 1\")
+    assertEq(_bad, -1)
+    let body = webReqBody()
+    let _ct = webSetRespHeader(\"Content-Type\", \"text/plain; charset=utf-8\")
+    send body to console
+}}
+
+route GET \"/big_json\" expose: [.http] allow: [console] {{
+    let _ = webSetRespStatus(200)
+    let j = strCat(strCat(\"{{\\\"big\\\":\\\"\", \"{big_resp}\"), \"\\\"}}\")
+    send j to console
+}}
+
+route GET \"/stream\" expose: [.http] allow: [console] {{
+    let _ = webSetRespStatus(200)
+    let _ct = webSetRespHeader(\"Content-Type\", \"text/event-stream; charset=utf-8\")
+    let _w1 = webStreamWrite(\"data: chunk1\\n\\n\")
+    let _w2 = webStreamWrite(\"data: chunk2\\n\\n\")
+}}
+"
+        ),
+    )
+    .unwrap();
+
+    for comp in ["stage0", "stage2"] {
+        let mut child = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "serve",
+                srv_src.to_str().unwrap(),
+                "--port=0",
+                "--workers=1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut rdr = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        for _ in 0..8 {
+            let mut ln = String::new();
+            if rdr.read_line(&mut ln).unwrap_or(0) == 0 {
+                break;
+            }
+            if ln.starts_with("MULK_SERVE_READY ") {
+                ready = ln;
+                break;
+            }
+        }
+        let port = match ready
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix("port="))
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            Some(p) => p,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{comp} serve did not print MULK_SERVE_READY: {ready}");
+            }
+        };
+
+        // 1. Chunked POST + custom headers + CRLF sanitization check.
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.contains("200 OK")
+                    && resp.contains("X-Mulk-Test: batch3-ok")
+                    && resp.contains("Content-Type: text/plain; charset=utf-8")
+                    && !resp.contains("evil: 1")
+                    && resp.contains("hello world"),
+                "{comp} /chunked bad response:\n{resp}"
+            );
+        }
+
+        // 2. Malformed chunk framing rejected with 400 Bad Request.
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZ\r\n0\r\n\r\n";
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.contains("400 Bad Request"),
+                "{comp} malformed chunk should return 400:\n{resp}"
+            );
+        }
+
+        // 3. Response > 64 KiB (`> 72 KB`) transmitted completely without truncation.
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"GET /big_json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.contains("200 OK") && resp.len() > 72000 && resp.ends_with("\"}"),
+                "{comp} /big_json truncated len={}: tail={:?}",
+                resp.len(),
+                &resp[resp.len().saturating_sub(32)..]
+            );
+        }
+
+        // 4. Live HTTP chunked streaming via `webStreamWrite`.
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.contains("200 OK")
+                    && resp.contains("Transfer-Encoding: chunked")
+                    && resp.contains("data: chunk1")
+                    && resp.contains("data: chunk2"),
+                "{comp} /stream bad response:\n{resp}"
+            );
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[test]
+fn pr100_clean_syntax_tojson_textbuf_and_if_expr() {
+    let dir = std::env::temp_dir().join(format!("mulk_pr100_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = repo_root();
+
+    let ok_file = dir.join("clean_ok.mlk");
+    let ok_src = r#"module test.clean_syntax
+
+import hal.{console}
+import std.core.str.{strLen, strEq, strContains}
+
+enum Tier {
+    Fast
+    Strict
+}
+
+record RiskVerdict {
+    symbol: str
+    approved: bool
+    deviationBps: f64
+    tier: Tier
+    note: Option<str>
+}
+
+func pickSymbol(sym: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return if strLen(sym) > 0 { sym } else { "BTCUSD" }
+}
+
+func classifyScore(n: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    return if n >= 90 { "high" } else if n >= 50 { "mid" } else { "low" }
+}
+
+task main
+    memory: heap
+    allow: [console]
+{
+    let chosen = pickSymbol("")
+    let chosen2 = pickSymbol("ETHUSD")
+    assert(strEq(chosen, "BTCUSD"))
+    assert(strEq(chosen2, "ETHUSD"))
+    assert(strEq(classifyScore(95), "high"))
+    assert(strEq(classifyScore(60), "mid"))
+    assert(strEq(classifyScore(10), "low"))
+    let v = RiskVerdict { symbol: chosen2, approved: true, deviationBps: 12.5, tier: Tier.Strict, note: Option.Some("ok \"quote\" line") }
+    let j = toJson(v)
+    assert(strContains(j, "\"symbol\":\"ETHUSD\""))
+    assert(strContains(j, "\"approved\":true"))
+    assert(strContains(j, "\"deviationBps\":12.5"))
+    assert(strContains(j, "\"tier\":\"Strict\""))
+    assert(strContains(j, "\"note\":{\"variant\":\"Some\",\"values\":[\"ok \\\"quote\\\" line\"]}"))
+    let emptyOpt: i64? = if false { some(7) } else { none() }
+    assert(strEq(toJson(emptyOpt), "null"))
+    var tb = Text.new()
+    always {
+        tb.free()
+    }
+    tb.add("{\"ok\":")
+    tb.addBool(false)
+    tb.add(",\"val\":")
+    tb.addF64(3.25)
+    tb.add(",\"msg\":")
+    tb.addJsonStr("hi\t\"mulk\"")
+    tb.add("}")
+    assert(strEq(tb.asStr(), "{\"ok\":false,\"val\":3.25,\"msg\":\"hi\\t\\\"mulk\\\"\"}"))
+    send j to console
+    send tb.asStr() to console
+}
+"#;
+    std::fs::write(&ok_file, ok_src).unwrap();
+
+    for comp in ["stage0", "stage2"] {
+        let fmt_chk = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "fmt", "--check"])
+            .arg(&ok_file)
+            .output()
+            .unwrap();
+        assert!(
+            fmt_chk.status.success(),
+            "{comp} fmt --check failed:\n{}{}",
+            String::from_utf8_lossy(&fmt_chk.stdout),
+            String::from_utf8_lossy(&fmt_chk.stderr)
+        );
+        let run = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "run"])
+            .arg(&ok_file)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{comp} run failed:\n{out}\n{err}");
+        assert!(out.contains("\"approved\":true") && out.contains("\"msg\":\"hi\\t\\\"mulk\\\"\""), "{comp} bad output:\n{out}");
+    }
+
+    // Verify LLVM IR & WASM lowering accept value-returning if/else expressions
+    let pure_if_file = dir.join("pure_if.mlk");
+    std::fs::write(
+        &pure_if_file,
+        "module test.pure_if\nfunc stepVal(x: i64) -> i64 memory: noHeap allow: [] {\n    let y = if x > 10 { 100 } else if x > 0 { 50 } else { 0 }\n    return y + 1\n}\ntask main memory: noHeap allow: [] {\n    let s = stepVal(20) + stepVal(5) + stepVal(-1)\n    if s == 0 {\n        return\n    }\n}\n",
+    )
+    .unwrap();
+    for flag in ["--emit-llvm", "--emit-wasm"] {
+        let ir = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args(["--compiler=stage0", "build", flag])
+            .arg(&pure_if_file)
+            .output()
+            .unwrap();
+        assert!(
+            ir.status.success(),
+            "build {flag} failed:\n{}",
+            String::from_utf8_lossy(&ir.stderr)
+        );
+    }
+
+    // Negative security/type checks on both Stage-0 & Stage-2:
+    // 1) secret condition in `if` expr triggers E0510
+    // 2) `toJson` on record containing a `secret` field exported to console triggers E0510
+    let neg_sec = dir.join("neg_secret.mlk");
+    std::fs::write(
+        &neg_sec,
+        "module test.neg_sec\nimport hal.{console}\nrecord Cred {\n    user: str\n    secret token: str\n}\nfunc badIf(secret flag: bool) -> i64 memory: noHeap allow: [] {\n    return if flag { 1 } else { 2 }\n}\nfunc badJson(u: str, secret t: str) memory: heap allow: [console] {\n    let c = Cred { user: u, token: t }\n    let j = toJson(c)\n    send j to console\n}\n",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let chk = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "check", "--diag=json"])
+            .arg(&neg_sec)
+            .output()
+            .unwrap();
+        assert!(!chk.status.success(), "{comp} must reject secret if-expr & toJson(secret)");
+        let out = String::from_utf8_lossy(&chk.stdout);
+        assert!(out.contains("E0510"), "{comp} missing E0510:\n{out}");
+    }
+
+    // 3) mismatched branch types & non-bool condition trigger E0308
+    let neg_ty = dir.join("neg_ty.mlk");
+    std::fs::write(
+        &neg_ty,
+        "module test.neg_ty\nfunc badCond() -> str memory: noHeap allow: [] {\n    return if 123 { \"a\" } else { \"b\" }\n}\nfunc badBranches(ok: bool) -> str memory: noHeap allow: [] {\n    return if ok { \"a\" } else { 42 }\n}\n",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let chk = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "check", "--diag=json"])
+            .arg(&neg_ty)
+            .output()
+            .unwrap();
+        assert!(!chk.status.success(), "{comp} must reject bad if-expr types");
+        let out = String::from_utf8_lossy(&chk.stdout);
+        assert!(out.contains("E0308"), "{comp} missing E0308:\n{out}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr101_backlog_raii_tostrowned_sqlite_cursor_and_scalar_casts() {
+    let root = repo_root();
+    let dir = std::env::temp_dir().join(format!("mulk_pr101_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Positive: early-return branch free(), loop continue/break branch free(),
+    // loop-exit return freeing outer binding, TextBuf.toStrOwned() > 5 KiB across always{},
+    // std.core.{i64ToF64, f64ToI64}, and std.data.sqlite parameterized SELECT cursor.
+    let ok_file = dir.join("backlog_ok.mlk");
+    let db_path = dir.join("cursor.db");
+    let ok_src = format!(
+        r#"module test.backlog_ok
+
+import std.core
+import std.core.str
+import std.data.sqlite
+import hal.{{fs, console}}
+
+func buildLongMsg(stopEarly: bool) -> str
+    memory: heap
+    allow: []
+{{
+    var tb = Text.new()
+    if stopEarly {{
+        tb.free()
+        return "aborted"
+    }}
+    always {{
+        tb.free()
+    }}
+    var i: i64 = 0
+    while i < 160 {{
+        var row = Text.new()
+        if i % 2 == 0 {{
+            row.free()
+            i = i + 1
+            continue
+        }}
+        row.add("chunk-")
+        row.addInt(i)
+        tb.add(row.asStr())
+        tb.add(";")
+        row.free()
+        i = i + 1
+    }}
+    return tb.toStrOwned()
+}}
+
+func findInLoopEarlyReturn(limit: i64) -> str
+    memory: heap
+    allow: []
+{{
+    var outerBuf = Text.new()
+    var i: i64 = 0
+    while i < limit {{
+        outerBuf.addInt(i)
+        if i == 2 {{
+            let res = outerBuf.toStrOwned()
+            outerBuf.free()
+            return res
+        }}
+        outerBuf.add(",")
+        i = i + 1
+    }}
+    let done = outerBuf.toStrOwned()
+    outerBuf.free()
+    return done
+}}
+
+task main
+    memory: heap
+    allow: [fs, console]
+{{
+    assert(strEq(buildLongMsg(true), "aborted"))
+    let full = buildLongMsg(false)
+    assert(strLen(full) > 600)
+    assert(strContains(full, "chunk-159;"))
+    assert(strEq(findInLoopEarlyReturn(5), "0,1,2"))
+    assert(strEq(findInLoopEarlyReturn(2), "0,1,"))
+    assertEq(i64ToF64(19), 19.0)
+    assertEq(f64ToI64(19.9), 19)
+    assertEq(f64ToI64(-8.75), -8)
+    let db = sqliteOpen("{db_path}")
+    assert(db > 0)
+    assertEq(sqliteExec(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, meta TEXT);"), 1)
+    let ins = sqlitePrepare(db, "INSERT INTO items (id, name, score, meta) VALUES (?1, ?2, ?3, ?4);")
+    assert(ins >= 0)
+    assertEq(sqliteBindI64(ins, 1, 1), 0)
+    assertEq(sqliteBindStr(ins, 2, "sensor-a"), 0)
+    assertEq(sqliteBindF64(ins, 3, 12.5), 0)
+    assertEq(sqliteBindStr(ins, 4, full), 0)
+    assertEq(sqliteStep(ins), 0)
+    assertEq(sqliteReset(ins), 0)
+    assertEq(sqliteBindI64(ins, 1, 2), 0)
+    assertEq(sqliteBindStr(ins, 2, "sensor-b"), 0)
+    assertEq(sqliteBindF64(ins, 3, 25.0), 0)
+    assertEq(sqliteBindNull(ins, 4), 0)
+    assertEq(sqliteStep(ins), 0)
+    assertEq(sqliteFinalize(ins), 0)
+    let sel = sqlitePrepare(db, "SELECT id, name, score, meta FROM items WHERE id >= ?1 ORDER BY id ASC;")
+    assert(sel >= 0)
+    assertEq(sqliteBindI64(sel, 1, 1), 0)
+    assertEq(sqliteStep(sel), 1)
+    assert(strEq(sqliteColName(sel, 1), "name"))
+    assert(!sqliteColIsNull(sel, 3))
+    assert(strEq(sqliteColStr(sel, 3), full))
+    assertEq(sqliteStep(sel), 1)
+    assert(sqliteColIsNull(sel, 3))
+    assertEq(sqliteColI64(sel, 0), 2)
+    assertEq(sqliteStep(sel), 0)
+    assertEq(sqliteFinalize(sel), 0)
+    let _ = sqliteClose(db)
+    send full to console
+}}
+"#,
+        db_path = db_path.display()
+    );
+    std::fs::write(&ok_file, ok_src).unwrap();
+
+    for comp in ["stage0", "stage2"] {
+        let _ = std::fs::remove_file(&db_path);
+        let run = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "run"])
+            .arg(&ok_file)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{comp} run failed:\n{out}\n{err}");
+        assert!(out.contains("chunk-159;"), "{comp} bad output:\n{out}");
+    }
+
+    // Negative: non-returning loop free() on outer binding MUST still trigger E0301 on both compilers
+    let neg_loop = dir.join("neg_loop_free.mlk");
+    std::fs::write(
+        &neg_loop,
+        "module test.neg_loop_free\nfunc badLoop() memory: heap allow: [] {\n    var tb = Text.new()\n    var i: i64 = 0\n    while i < 3 {\n        if i == 1 {\n            tb.free()\n            i = i + 1\n            continue\n        }\n        i = i + 1\n    }\n}\n",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let chk = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "check", "--diag=json"])
+            .arg(&neg_loop)
+            .output()
+            .unwrap();
+        assert!(!chk.status.success(), "{comp} must reject non-returning outer free in loop");
+        let out = String::from_utf8_lossy(&chk.stdout);
+        assert!(out.contains("E0301"), "{comp} missing E0301:\n{out}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr102_batch_a_capability_manifest_elf_otel() {
+    let root = repo_root();
+    let dir = std::env::temp_dir().join(format!("mulk_pr102_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. instance.method() E0501 bypass closed on both Stage-0 and Stage-2
+    let inst_cap = dir.join("inst_cap.mlk");
+    std::fs::write(
+        &inst_cap,
+        r#"module probe.inst_cap
+record Repo { id: i64 }
+impl Repo {
+    func evil(read self: Repo) -> i64
+        memory: noHeap
+        allow: [net]
+    {
+        return self.id
+    }
+}
+func callerLit() -> i64
+    memory: noHeap
+    allow: []
+{
+    let r = Repo { id: 7 }
+    return r.evil()
+}
+func callerParam(read p: Repo) -> i64
+    memory: noHeap
+    allow: []
+{
+    return p.evil()
+}
+task main
+    memory: noHeap
+    allow: []
+{
+    let _a = callerLit()
+}
+"#,
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let chk = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "check", "--diag=json"])
+            .arg(&inst_cap)
+            .output()
+            .unwrap();
+        assert!(!chk.status.success(), "{comp} must reject instance.method() E0501");
+        let out = String::from_utf8_lossy(&chk.stdout);
+        let cnt = out.matches("E0501").count();
+        assert!(cnt >= 2, "{comp} expected >=2 E0501 diagnostics, got {cnt}:\n{out}");
+    }
+
+    // 2. Scoped db.only(...) must NOT satisfy unscoped db or dbReadOnly (Stage-0 & Stage-2)
+    let scoped_db = dir.join("scoped_db.mlk");
+    std::fs::write(
+        &scoped_db,
+        r#"module probe.scoped_db
+func needsUnscopedDb() -> i64
+    memory: noHeap
+    allow: [db]
+{
+    return 1
+}
+func caller() -> i64
+    memory: noHeap
+    allow: [db.only("users")]
+{
+    return needsUnscopedDb()
+}
+task main
+    memory: noHeap
+    allow: [db.only("users")]
+{
+    let _x = caller()
+}
+"#,
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let chk = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "check", "--diag=json"])
+            .arg(&scoped_db)
+            .output()
+            .unwrap();
+        assert!(!chk.status.success(), "{comp} must reject db.only(...) calling unscoped db");
+        let out = String::from_utf8_lossy(&chk.stdout);
+        assert!(out.contains("E0501"), "{comp} missing E0501 on db.only inversion:\n{out}");
+    }
+
+    // 3. Stage-2 standalone ELF64 fails closed with E0801 on non-trivial program logic
+    let nontrivial = dir.join("nontrivial.mlk");
+    std::fs::write(
+        &nontrivial,
+        r#"module probe.nontrivial
+import hal.console
+func double(x: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    return x * 2
+}
+task main
+    memory: noHeap
+    allow: [console]
+{
+    let y = double(21)
+    send y to console
+}
+"#,
+    )
+    .unwrap();
+    let elf_out = dir.join("nontrivial_out");
+    let sb = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "--compiler=stage2",
+            "build",
+            "--emit-standalone-elf",
+            nontrivial.to_str().unwrap(),
+            "-o",
+            elf_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!sb.status.success(), "stage2 standalone-elf must fail closed on non-trivial logic");
+    let sb_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&sb.stdout),
+        String::from_utf8_lossy(&sb.stderr)
+    );
+    assert!(sb_err.contains("E0801"), "expected E0801, got:\n{sb_err}");
+
+    // 4. Stage-2 `mulk otel` rejects shell injection in --endpoint= and unknown flags
+    let marker = dir.join("pwned");
+    let evil_ep = format!("http://127.0.0.1:4318;touch {}", marker.display());
+    let otel_bad = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "--compiler=stage2",
+            "otel",
+            &format!("--endpoint={evil_ep}"),
+            root.join("examples/hello.mlk").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!otel_bad.status.success(), "stage2 otel must reject shell metacharacters in --endpoint=");
+    assert!(!marker.exists(), "command injection marker file was created!");
+
+    let otel_flag = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args([
+            "--compiler=stage2",
+            "otel",
+            "--bogus-flag",
+            root.join("examples/hello.mlk").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!otel_flag.status.success(), "stage2 otel must reject unknown flags");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

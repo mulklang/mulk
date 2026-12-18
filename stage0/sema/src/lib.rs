@@ -178,6 +178,7 @@ struct CapFnInfo<'a> {
     short_name: String,
     owner_name: String,
     params: &'a [Param],
+    ret_type_name: Option<String>,
     declared_allow: HashSet<String>,
     direct_caps: HashMap<String, Span>,
     callees: Vec<(usize, Span)>,
@@ -200,7 +201,12 @@ struct CapProgramIndex<'a> {
 }
 
 impl<'a> CapProgramIndex<'a> {
-    fn resolve_callee(&self, caller_mod: usize, callee: &Expr) -> Vec<usize> {
+    fn resolve_callee_with_types(
+        &self,
+        caller_mod: usize,
+        callee: &Expr,
+        var_types: &HashMap<String, String>,
+    ) -> Vec<usize> {
         match &callee.kind {
             ExprKind::Ident(fn_name) => {
                 if let Some(ids) = self.by_mod_short.get(&(caller_mod, fn_name.clone())) {
@@ -238,9 +244,17 @@ impl<'a> CapProgramIndex<'a> {
             }
             ExprKind::Member { target, member } => {
                 if let ExprKind::Ident(prefix) = &target.kind {
+                    let recv_type = var_types.get(prefix);
                     let mut matched = Vec::new();
                     if let Some(&id) = self.by_mod_method.get(&(caller_mod, prefix.clone(), member.clone())) {
                         matched.push(id);
+                    }
+                    if let Some(rty) = recv_type {
+                        if let Some(&id) = self.by_mod_method.get(&(caller_mod, rty.clone(), member.clone())) {
+                            if !matched.contains(&id) {
+                                matched.push(id);
+                            }
+                        }
                     }
                     let caller = self.modules[caller_mod];
                     for imp in &caller.imports {
@@ -250,6 +264,7 @@ impl<'a> CapProgramIndex<'a> {
                         let imp_mod_name = imp.path.join(".");
                         let sym_ok = imp.symbols.is_empty()
                             || imp.symbols.contains(prefix)
+                            || recv_type.is_some_and(|rty| imp.symbols.contains(rty))
                             || imp.symbols.contains(member);
                         for (midx, mname) in self.module_names.iter().enumerate() {
                             if mname == &imp_mod_name {
@@ -257,12 +272,27 @@ impl<'a> CapProgramIndex<'a> {
                                     if let Some(&id) =
                                         self.by_mod_method.get(&(midx, prefix.clone(), member.clone()))
                                     {
-                                        matched.push(id);
+                                        if !matched.contains(&id) {
+                                            matched.push(id);
+                                        }
+                                    }
+                                    if let Some(rty) = recv_type {
+                                        if let Some(&id) =
+                                            self.by_mod_method.get(&(midx, rty.clone(), member.clone()))
+                                        {
+                                            if !matched.contains(&id) {
+                                                matched.push(id);
+                                            }
+                                        }
                                     }
                                 }
                                 if imp.path.last().is_some_and(|l| l == prefix) {
                                     if let Some(ids) = self.by_mod_short.get(&(midx, member.clone())) {
-                                        matched.extend(ids.iter().copied());
+                                        for &id in ids {
+                                            if !matched.contains(&id) {
+                                                matched.push(id);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -299,6 +329,30 @@ impl<'a> CapProgramIndex<'a> {
                 matched
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn resolve_callee(&self, caller_mod: usize, callee: &Expr) -> Vec<usize> {
+        self.resolve_callee_with_types(caller_mod, callee, &HashMap::new())
+    }
+
+    fn infer_expr_type_name(
+        &self,
+        caller_mod: usize,
+        expr: &Expr,
+        var_types: &HashMap<String, String>,
+    ) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ownership { expr: inner, .. }
+            | ExprKind::Paren(inner)
+            | ExprKind::Secret(inner) => self.infer_expr_type_name(caller_mod, inner, var_types),
+            ExprKind::RecordLit { name, .. } => Some(name.clone()),
+            ExprKind::Ident(name) => var_types.get(name).cloned(),
+            ExprKind::Call { callee, .. } => {
+                let ids = self.resolve_callee_with_types(caller_mod, callee, var_types);
+                ids.first().and_then(|&id| self.fns[id].ret_type_name.clone())
+            }
+            _ => None,
         }
     }
 
@@ -352,6 +406,7 @@ impl<'a> CapProgramIndex<'a> {
                     | "blake3"
                     | "check"
                     | "parse"
+                    | "toJson"
                     | "toJsonSchema"
                     | "toOpenApiSchema"
                     | "schemaLastError"
@@ -446,6 +501,7 @@ fn check_capabilities_program(
                         short_name: f.name.clone(),
                         owner_name: f.name.clone(),
                         params: &f.params,
+                        ret_type_name: f.return_type.as_ref().map(|t| t.name.clone()),
                         declared_allow,
                         direct_caps: HashMap::new(),
                         callees: Vec::new(),
@@ -463,6 +519,7 @@ fn check_capabilities_program(
                             short_name: owner_name.clone(),
                             owner_name,
                             params: &method.params,
+                            ret_type_name: method.return_type.as_ref().map(|t| t.name.clone()),
                             declared_allow,
                             direct_caps: HashMap::new(),
                             callees: Vec::new(),
@@ -498,26 +555,33 @@ fn check_capabilities_program(
             match item {
                 Item::Func(f) => {
                     let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                    let mut var_types: HashMap<String, String> =
+                        f.params.iter().map(|p| (p.name.clone(), p.ty.name.clone())).collect();
                     let mut collector = CapBodyCollector {
                         idx: &idx,
                         mod_idx: midx,
                         direct_caps: HashMap::new(),
                         callees: Vec::new(),
                     };
-                    collector.visit_block(&f.body, &mut locals);
+                    collector.visit_block(&f.body, &mut locals, &mut var_types);
                     collected_bodies.push((collector.direct_caps, collector.callees));
                 }
                 Item::Impl(im) => {
                     for method in &im.methods {
                         let mut locals: HashSet<String> =
                             method.params.iter().map(|p| p.name.clone()).collect();
+                        let mut var_types: HashMap<String, String> = method
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), p.ty.name.clone()))
+                            .collect();
                         let mut collector = CapBodyCollector {
                             idx: &idx,
                             mod_idx: midx,
                             direct_caps: HashMap::new(),
                             callees: Vec::new(),
                         };
-                        collector.visit_block(&method.body, &mut locals);
+                        collector.visit_block(&method.body, &mut locals, &mut var_types);
                         collected_bodies.push((collector.direct_caps, collector.callees));
                     }
                 }
@@ -587,6 +651,8 @@ fn check_capabilities_program(
                     let allowed: HashSet<String> =
                         t.allow.clone().unwrap_or_default().into_iter().collect();
                     let mut locals: HashSet<String> = t.params.iter().map(|p| p.name.clone()).collect();
+                    let mut var_types: HashMap<String, String> =
+                        t.params.iter().map(|p| (p.name.clone(), p.ty.name.clone())).collect();
                     let mut checker = CapChecker {
                         idx: &idx,
                         eff_req: &eff_req,
@@ -597,12 +663,14 @@ fn check_capabilities_program(
                         allowed: &allowed,
                         diags,
                     };
-                    checker.visit_block(&t.body, &mut locals);
+                    checker.visit_block(&t.body, &mut locals, &mut var_types);
                 }
                 Item::Func(f) => {
                     let allowed: HashSet<String> =
                         f.allow.clone().unwrap_or_default().into_iter().collect();
                     let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                    let mut var_types: HashMap<String, String> =
+                        f.params.iter().map(|p| (p.name.clone(), p.ty.name.clone())).collect();
                     let mut checker = CapChecker {
                         idx: &idx,
                         eff_req: &eff_req,
@@ -613,7 +681,7 @@ fn check_capabilities_program(
                         allowed: &allowed,
                         diags,
                     };
-                    checker.visit_block(&f.body, &mut locals);
+                    checker.visit_block(&f.body, &mut locals, &mut var_types);
                     fn_cursor += 1;
                 }
                 Item::Impl(im) => {
@@ -622,6 +690,8 @@ fn check_capabilities_program(
                             f.allow.clone().unwrap_or_default().into_iter().collect();
                         let mut locals: HashSet<String> =
                             f.params.iter().map(|p| p.name.clone()).collect();
+                        let mut var_types: HashMap<String, String> =
+                            f.params.iter().map(|p| (p.name.clone(), p.ty.name.clone())).collect();
                         let mut checker = CapChecker {
                             idx: &idx,
                             eff_req: &eff_req,
@@ -632,7 +702,7 @@ fn check_capabilities_program(
                             allowed: &allowed,
                             diags,
                         };
-                        checker.visit_block(&f.body, &mut locals);
+                        checker.visit_block(&f.body, &mut locals, &mut var_types);
                         fn_cursor += 1;
                     }
                 }
@@ -640,6 +710,7 @@ fn check_capabilities_program(
                     if let Some(allow_list) = &t.allow {
                         let allowed: HashSet<String> = allow_list.iter().cloned().collect();
                         let mut locals = HashSet::new();
+                        let mut var_types = HashMap::new();
                         let mut checker = CapChecker {
                             idx: &idx,
                             eff_req: &eff_req,
@@ -650,7 +721,7 @@ fn check_capabilities_program(
                             allowed: &allowed,
                             diags,
                         };
-                        checker.visit_block(&t.body, &mut locals);
+                        checker.visit_block(&t.body, &mut locals, &mut var_types);
                     }
                 }
                 Item::Record(_) | Item::Enum(_) | Item::Trait(_) => {}
@@ -664,6 +735,7 @@ fn check_capabilities_program(
                     .into_iter()
                     .map(str::to_string)
                     .collect();
+                    let mut var_types = HashMap::new();
                     let mut checker = CapChecker {
                         idx: &idx,
                         eff_req: &eff_req,
@@ -674,7 +746,7 @@ fn check_capabilities_program(
                         allowed: &allowed,
                         diags,
                     };
-                    checker.visit_block(&rt.body, &mut locals);
+                    checker.visit_block(&rt.body, &mut locals, &mut var_types);
                 }
             }
         }
@@ -689,75 +761,107 @@ struct CapBodyCollector<'a> {
 }
 
 impl<'a> CapBodyCollector<'a> {
-    fn visit_block(&mut self, block: &Block, locals: &mut HashSet<String>) {
+    fn visit_block(
+        &mut self,
+        block: &Block,
+        locals: &mut HashSet<String>,
+        var_types: &mut HashMap<String, String>,
+    ) {
         let mut scoped_locals = locals.clone();
+        let mut scoped_types = var_types.clone();
         for stmt in &block.stmts {
-            self.visit_stmt(stmt, &mut scoped_locals);
+            self.visit_stmt(stmt, &mut scoped_locals, &mut scoped_types);
         }
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt, locals: &mut HashSet<String>) {
+    fn visit_stmt(
+        &mut self,
+        stmt: &Stmt,
+        locals: &mut HashSet<String>,
+        var_types: &mut HashMap<String, String>,
+    ) {
         match stmt {
-            Stmt::Let { name, value, .. } => {
-                self.visit_expr(value, locals);
+            Stmt::Let { name, ty, value, .. } => {
+                self.visit_expr(value, locals, var_types);
                 locals.insert(name.clone());
+                if let Some(t) = ty {
+                    var_types.insert(name.clone(), t.name.clone());
+                } else if let Some(inferred) =
+                    self.idx.infer_expr_type_name(self.mod_idx, value, var_types)
+                {
+                    var_types.insert(name.clone(), inferred);
+                } else {
+                    var_types.remove(name);
+                }
             }
             Stmt::Assign { target, value, .. } | Stmt::Send { value, target, .. } => {
-                self.visit_expr(target, locals);
-                self.visit_expr(value, locals);
+                self.visit_expr(target, locals, var_types);
+                self.visit_expr(value, locals, var_types);
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    self.visit_expr(v, locals);
+                    self.visit_expr(v, locals, var_types);
                 }
             }
             Stmt::For { var, start, end, body, .. } => {
-                self.visit_expr(start, locals);
-                self.visit_expr(end, locals);
+                self.visit_expr(start, locals, var_types);
+                self.visit_expr(end, locals, var_types);
                 let mut loop_locals = locals.clone();
+                let mut loop_types = var_types.clone();
                 loop_locals.insert(var.clone());
-                self.visit_block(body, &mut loop_locals);
+                loop_types.remove(var);
+                self.visit_block(body, &mut loop_locals, &mut loop_types);
             }
             Stmt::ForEach { var, iter, body, .. } => {
-                self.visit_expr(iter, locals);
+                self.visit_expr(iter, locals, var_types);
                 let mut loop_locals = locals.clone();
+                let mut loop_types = var_types.clone();
                 loop_locals.insert(var.clone());
-                self.visit_block(body, &mut loop_locals);
+                loop_types.remove(var);
+                self.visit_block(body, &mut loop_locals, &mut loop_types);
             }
             Stmt::While { cond, body, .. } => {
-                self.visit_expr(cond, locals);
+                self.visit_expr(cond, locals, var_types);
                 let mut loop_locals = locals.clone();
-                self.visit_block(body, &mut loop_locals);
+                let mut loop_types = var_types.clone();
+                self.visit_block(body, &mut loop_locals, &mut loop_types);
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::If { cond, then_block, else_block, .. } => {
-                self.visit_expr(cond, locals);
-                self.visit_block(then_block, locals);
+                self.visit_expr(cond, locals, var_types);
+                self.visit_block(then_block, locals, var_types);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, locals);
+                    self.visit_block(eb, locals, var_types);
                 }
             }
             Stmt::IfLet { name, expr, then_block, else_block, .. } => {
-                self.visit_expr(expr, locals);
+                self.visit_expr(expr, locals, var_types);
                 let mut then_locals = locals.clone();
+                let mut then_types = var_types.clone();
                 then_locals.insert(name.clone());
-                self.visit_block(then_block, &mut then_locals);
+                then_types.remove(name);
+                self.visit_block(then_block, &mut then_locals, &mut then_types);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, locals);
+                    self.visit_block(eb, locals, var_types);
                 }
             }
             Stmt::Structured { deadline, body, .. } => {
                 if let Some(d) = deadline {
-                    self.visit_expr(d, locals);
+                    self.visit_expr(d, locals, var_types);
                 }
-                self.visit_block(body, locals);
+                self.visit_block(body, locals, var_types);
             }
-            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => self.visit_block(b, locals),
-            Stmt::Expr { expr, .. } => self.visit_expr(expr, locals),
+            Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => self.visit_block(b, locals, var_types),
+            Stmt::Expr { expr, .. } => self.visit_expr(expr, locals, var_types),
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr, locals: &HashSet<String>) {
+    fn visit_expr(
+        &mut self,
+        expr: &Expr,
+        locals: &HashSet<String>,
+        var_types: &HashMap<String, String>,
+    ) {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 if !locals.contains(name) && self.idx.known_caps_per_mod[self.mod_idx].contains(name) {
@@ -766,12 +870,12 @@ impl<'a> CapBodyCollector<'a> {
             }
             ExprKind::List(items) => {
                 for it in items {
-                    self.visit_expr(it, locals);
+                    self.visit_expr(it, locals, var_types);
                 }
             }
             ExprKind::RecordLit { fields, .. } => {
                 for (_, v) in fields {
-                    self.visit_expr(v, locals);
+                    self.visit_expr(v, locals, var_types);
                 }
             }
             ExprKind::Unary { expr: inner, .. }
@@ -779,50 +883,64 @@ impl<'a> CapBodyCollector<'a> {
             | ExprKind::Secret(inner)
             | ExprKind::Paren(inner)
             | ExprKind::Member { target: inner, .. }
-            | ExprKind::OptionalChain { target: inner, .. } => self.visit_expr(inner, locals),
+            | ExprKind::OptionalChain { target: inner, .. } => self.visit_expr(inner, locals, var_types),
             ExprKind::Binary { left, right, .. }
             | ExprKind::Index { target: left, index: right }
             | ExprKind::Latest { expr: left, fallback: right }
             | ExprKind::Coalesce { opt: left, fallback: right }
             | ExprKind::OrFail { expr: left, err: right } => {
-                self.visit_expr(left, locals);
-                self.visit_expr(right, locals);
+                self.visit_expr(left, locals, var_types);
+                self.visit_expr(right, locals, var_types);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.visit_expr(cond, locals, var_types);
+                self.visit_expr(then_expr, locals, var_types);
+                self.visit_expr(else_expr, locals, var_types);
             }
             ExprKind::Call { callee, args } => {
                 if self.idx.is_direct_c_ffi_call(self.mod_idx, callee, locals) {
                     self.direct_caps.entry("ffi".to_string()).or_insert(callee.span);
                 }
-                let resolved = self.idx.resolve_callee(self.mod_idx, callee);
+                let resolved = self.idx.resolve_callee_with_types(self.mod_idx, callee, var_types);
                 for cid in &resolved {
                     self.callees.push((*cid, callee.span));
                 }
                 if resolved.is_empty() {
-                    self.visit_expr(callee, locals);
+                    self.visit_expr(callee, locals, var_types);
                 }
                 for arg in args {
-                    self.visit_expr(&arg.value, locals);
+                    self.visit_expr(&arg.value, locals, var_types);
                 }
             }
             ExprKind::Match { subject, arms } => {
-                self.visit_expr(subject, locals);
+                self.visit_expr(subject, locals, var_types);
                 for arm in arms {
                     let mut arm_locals = locals.clone();
+                    let mut arm_types = var_types.clone();
                     for b in &arm.bindings {
                         arm_locals.insert(b.clone());
+                        arm_types.remove(b);
                     }
-                    self.visit_expr(&arm.body, &arm_locals);
+                    self.visit_expr(&arm.body, &arm_locals, &arm_types);
                 }
             }
             ExprKind::Closure { params, body, .. } => {
                 let mut closure_locals = locals.clone();
+                let mut closure_types = var_types.clone();
                 for p in params {
                     closure_locals.insert(p.clone());
+                    closure_types.remove(p);
                 }
-                self.visit_block(body, &mut closure_locals);
+                self.visit_block(body, &mut closure_locals, &mut closure_types);
             }
             ExprKind::Block(body) => {
                 let mut blk_locals = locals.clone();
-                self.visit_block(body, &mut blk_locals);
+                let mut blk_types = var_types.clone();
+                self.visit_block(body, &mut blk_locals, &mut blk_types);
             }
             ExprKind::Int { .. }
             | ExprKind::Float { .. }
@@ -854,83 +972,115 @@ impl<'a> CapChecker<'a> {
         self.diags.push(d);
     }
 
-    fn visit_block(&mut self, block: &Block, locals: &mut HashSet<String>) {
+    fn visit_block(
+        &mut self,
+        block: &Block,
+        locals: &mut HashSet<String>,
+        var_types: &mut HashMap<String, String>,
+    ) {
         let mut scoped_locals = locals.clone();
+        let mut scoped_types = var_types.clone();
         for stmt in &block.stmts {
-            self.visit_stmt(stmt, &mut scoped_locals);
+            self.visit_stmt(stmt, &mut scoped_locals, &mut scoped_types);
         }
     }
 
-    fn visit_stmt(&mut self, stmt: &Stmt, locals: &mut HashSet<String>) {
+    fn visit_stmt(
+        &mut self,
+        stmt: &Stmt,
+        locals: &mut HashSet<String>,
+        var_types: &mut HashMap<String, String>,
+    ) {
         match stmt {
-            Stmt::Let { name, value, .. } => {
-                self.visit_expr(value, locals);
+            Stmt::Let { name, ty, value, .. } => {
+                self.visit_expr(value, locals, var_types);
                 locals.insert(name.clone());
+                if let Some(t) = ty {
+                    var_types.insert(name.clone(), t.name.clone());
+                } else if let Some(inferred) =
+                    self.idx.infer_expr_type_name(self.mod_idx, value, var_types)
+                {
+                    var_types.insert(name.clone(), inferred);
+                } else {
+                    var_types.remove(name);
+                }
             }
             Stmt::Assign { target, value, .. } => {
-                self.visit_expr(target, locals);
-                self.visit_expr(value, locals);
+                self.visit_expr(target, locals, var_types);
+                self.visit_expr(value, locals, var_types);
             }
             Stmt::Send { value, target, .. } => {
-                self.visit_expr(value, locals);
-                self.visit_expr(target, locals);
+                self.visit_expr(value, locals, var_types);
+                self.visit_expr(target, locals, var_types);
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    self.visit_expr(v, locals);
+                    self.visit_expr(v, locals, var_types);
                 }
             }
             Stmt::For { var, start, end, body, .. } => {
-                self.visit_expr(start, locals);
-                self.visit_expr(end, locals);
+                self.visit_expr(start, locals, var_types);
+                self.visit_expr(end, locals, var_types);
                 let mut loop_locals = locals.clone();
+                let mut loop_types = var_types.clone();
                 loop_locals.insert(var.clone());
-                self.visit_block(body, &mut loop_locals);
+                loop_types.remove(var);
+                self.visit_block(body, &mut loop_locals, &mut loop_types);
             }
             Stmt::ForEach { var, iter, body, .. } => {
-                self.visit_expr(iter, locals);
+                self.visit_expr(iter, locals, var_types);
                 let mut loop_locals = locals.clone();
+                let mut loop_types = var_types.clone();
                 loop_locals.insert(var.clone());
-                self.visit_block(body, &mut loop_locals);
+                loop_types.remove(var);
+                self.visit_block(body, &mut loop_locals, &mut loop_types);
             }
             Stmt::While { cond, body, .. } => {
-                self.visit_expr(cond, locals);
+                self.visit_expr(cond, locals, var_types);
                 let mut loop_locals = locals.clone();
-                self.visit_block(body, &mut loop_locals);
+                let mut loop_types = var_types.clone();
+                self.visit_block(body, &mut loop_locals, &mut loop_types);
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::If { cond, then_block, else_block, .. } => {
-                self.visit_expr(cond, locals);
-                self.visit_block(then_block, locals);
+                self.visit_expr(cond, locals, var_types);
+                self.visit_block(then_block, locals, var_types);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, locals);
+                    self.visit_block(eb, locals, var_types);
                 }
             }
             Stmt::IfLet { name, expr, then_block, else_block, .. } => {
-                self.visit_expr(expr, locals);
+                self.visit_expr(expr, locals, var_types);
                 let mut then_locals = locals.clone();
+                let mut then_types = var_types.clone();
                 then_locals.insert(name.clone());
-                self.visit_block(then_block, &mut then_locals);
+                then_types.remove(name);
+                self.visit_block(then_block, &mut then_locals, &mut then_types);
                 if let Some(eb) = else_block {
-                    self.visit_block(eb, locals);
+                    self.visit_block(eb, locals, var_types);
                 }
             }
             Stmt::Structured { deadline, body, .. } => {
                 if let Some(d) = deadline {
-                    self.visit_expr(d, locals);
+                    self.visit_expr(d, locals, var_types);
                 }
-                self.visit_block(body, locals);
+                self.visit_block(body, locals, var_types);
             }
             Stmt::Block(b) | Stmt::Cleanup { body: b, .. } => {
-                self.visit_block(b, locals);
+                self.visit_block(b, locals, var_types);
             }
             Stmt::Expr { expr, .. } => {
-                self.visit_expr(expr, locals);
+                self.visit_expr(expr, locals, var_types);
             }
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr, locals: &HashSet<String>) {
+    fn visit_expr(
+        &mut self,
+        expr: &Expr,
+        locals: &HashSet<String>,
+        var_types: &HashMap<String, String>,
+    ) {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 if !locals.contains(name)
@@ -942,31 +1092,31 @@ impl<'a> CapChecker<'a> {
             }
             ExprKind::List(items) => {
                 for it in items {
-                    self.visit_expr(it, locals);
+                    self.visit_expr(it, locals, var_types);
                 }
             }
             ExprKind::RecordLit { fields, .. } => {
                 for (_, v) in fields {
-                    self.visit_expr(v, locals);
+                    self.visit_expr(v, locals, var_types);
                 }
             }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Ownership { expr: inner, .. }
             | ExprKind::Secret(inner)
             | ExprKind::Paren(inner) => {
-                self.visit_expr(inner, locals);
+                self.visit_expr(inner, locals, var_types);
             }
             ExprKind::Binary { left, right, .. } => {
-                self.visit_expr(left, locals);
-                self.visit_expr(right, locals);
+                self.visit_expr(left, locals, var_types);
+                self.visit_expr(right, locals, var_types);
             }
             ExprKind::Member { target, .. }
             | ExprKind::OptionalChain { target, .. } => {
-                self.visit_expr(target, locals);
+                self.visit_expr(target, locals, var_types);
             }
             ExprKind::Index { target, index } => {
-                self.visit_expr(target, locals);
-                self.visit_expr(index, locals);
+                self.visit_expr(target, locals, var_types);
+                self.visit_expr(index, locals, var_types);
             }
             ExprKind::Call { callee, args } => {
                 if self.idx.is_direct_c_ffi_call(self.mod_idx, callee, locals)
@@ -988,7 +1138,7 @@ impl<'a> CapChecker<'a> {
                         )),
                     );
                 }
-                let resolved = self.idx.resolve_callee(self.mod_idx, callee);
+                let resolved = self.idx.resolve_callee_with_types(self.mod_idx, callee, var_types);
                 for cid in &resolved {
                     let callee_name = self.idx.fns[*cid].short_name.clone();
                     let fn_params = self.idx.fns[*cid].params;
@@ -1019,8 +1169,10 @@ impl<'a> CapChecker<'a> {
                         if param.ty.name == "Fn" {
                             if let ExprKind::Closure { params: cparams, body, .. } = &arg.value.kind {
                                 let mut clos_locals = locals.clone();
+                                let mut clos_types = var_types.clone();
                                 for cp in cparams {
                                     clos_locals.insert(cp.clone());
+                                    clos_types.remove(cp);
                                 }
                                 let mut collector = CapBodyCollector {
                                     idx: self.idx,
@@ -1028,7 +1180,7 @@ impl<'a> CapChecker<'a> {
                                     direct_caps: HashMap::new(),
                                     callees: Vec::new(),
                                 };
-                                collector.visit_block(body, &mut clos_locals);
+                                collector.visit_block(body, &mut clos_locals, &mut clos_types);
                                 let mut needed: HashSet<String> =
                                     collector.direct_caps.keys().cloned().collect();
                                 for (sub_cid, _) in collector.callees {
@@ -1054,38 +1206,52 @@ impl<'a> CapChecker<'a> {
                     }
                 }
                 if resolved.is_empty() {
-                    self.visit_expr(callee, locals);
+                    self.visit_expr(callee, locals, var_types);
                 }
                 for arg in args {
-                    self.visit_expr(&arg.value, locals);
+                    self.visit_expr(&arg.value, locals, var_types);
                 }
             }
             ExprKind::Latest { expr: primary, fallback }
             | ExprKind::Coalesce { opt: primary, fallback }
             | ExprKind::OrFail { expr: primary, err: fallback } => {
-                self.visit_expr(primary, locals);
-                self.visit_expr(fallback, locals);
+                self.visit_expr(primary, locals, var_types);
+                self.visit_expr(fallback, locals, var_types);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.visit_expr(cond, locals, var_types);
+                self.visit_expr(then_expr, locals, var_types);
+                self.visit_expr(else_expr, locals, var_types);
             }
             ExprKind::Match { subject, arms } => {
-                self.visit_expr(subject, locals);
+                self.visit_expr(subject, locals, var_types);
                 for arm in arms {
                     let mut arm_locals = locals.clone();
+                    let mut arm_types = var_types.clone();
                     for b in &arm.bindings {
                         arm_locals.insert(b.clone());
+                        arm_types.remove(b);
                     }
-                    self.visit_expr(&arm.body, &arm_locals);
+                    self.visit_expr(&arm.body, &arm_locals, &arm_types);
                 }
             }
             ExprKind::Closure { params, body, .. } => {
                 let mut closure_locals = locals.clone();
+                let mut closure_types = var_types.clone();
                 for p in params {
                     closure_locals.insert(p.clone());
+                    closure_types.remove(p);
                 }
-                self.visit_block(body, &mut closure_locals);
+                self.visit_block(body, &mut closure_locals, &mut closure_types);
             }
             ExprKind::Block(body) => {
                 let mut blk_locals = locals.clone();
-                self.visit_block(body, &mut blk_locals);
+                let mut blk_types = var_types.clone();
+                self.visit_block(body, &mut blk_locals, &mut blk_types);
             }
             ExprKind::Int { .. }
             | ExprKind::Float { .. }
@@ -1438,6 +1604,7 @@ fn check_secret_taint_program(
                         secret_table_cols: &secret_table_cols,
                         declared_vars,
                         returns_secret: false,
+                        forbid_secret_return: false,
                         checked_taint_calls: &mut checked_calls,
                         taint_call_returns: &mut checked_rets,
                     };
@@ -1482,6 +1649,7 @@ fn check_secret_taint_program(
                         secret_table_cols: &secret_table_cols,
                         declared_vars,
                         returns_secret: false,
+                        forbid_secret_return: false,
                         checked_taint_calls: &mut checked_calls,
                         taint_call_returns: &mut checked_rets,
                     };
@@ -1521,6 +1689,7 @@ fn check_secret_taint_program(
                         secret_table_cols: &secret_table_cols,
                         declared_vars,
                         returns_secret: false,
+                        forbid_secret_return: false,
                         checked_taint_calls: &mut shared_taint_calls,
                         taint_call_returns: &mut shared_taint_rets,
                     };
@@ -1530,6 +1699,7 @@ fn check_secret_taint_program(
                     let mut st = SecretState::default();
                     let mut declared_vars = HashSet::new();
                     seed_secret_params(&f.params, &ctx, &mut declared_vars, &mut st);
+                    let forbid_ret = !is_crypto_std && !func_allows_secret_return(f, &ctx);
                     let mut checker = SecretChecker {
                         ctx: &ctx,
                         mod_idx: midx,
@@ -1539,6 +1709,7 @@ fn check_secret_taint_program(
                         secret_table_cols: &secret_table_cols,
                         declared_vars,
                         returns_secret: false,
+                        forbid_secret_return: forbid_ret,
                         checked_taint_calls: &mut shared_taint_calls,
                         taint_call_returns: &mut shared_taint_rets,
                     };
@@ -1549,6 +1720,7 @@ fn check_secret_taint_program(
                         let mut st = SecretState::default();
                         let mut declared_vars = HashSet::new();
                         seed_secret_params(&f.params, &ctx, &mut declared_vars, &mut st);
+                        let forbid_ret = !is_crypto_std && !func_allows_secret_return(f, &ctx);
                         let mut checker = SecretChecker {
                             ctx: &ctx,
                             mod_idx: midx,
@@ -1558,6 +1730,7 @@ fn check_secret_taint_program(
                             secret_table_cols: &secret_table_cols,
                             declared_vars,
                             returns_secret: false,
+                            forbid_secret_return: forbid_ret,
                             checked_taint_calls: &mut shared_taint_calls,
                             taint_call_returns: &mut shared_taint_rets,
                         };
@@ -1575,6 +1748,7 @@ fn check_secret_taint_program(
                         secret_table_cols: &secret_table_cols,
                         declared_vars: HashSet::new(),
                         returns_secret: false,
+                        forbid_secret_return: false,
                         checked_taint_calls: &mut shared_taint_calls,
                         taint_call_returns: &mut shared_taint_rets,
                     };
@@ -1592,6 +1766,7 @@ fn check_secret_taint_program(
                         secret_table_cols: &secret_table_cols,
                         declared_vars: HashSet::new(),
                         returns_secret: false,
+                        forbid_secret_return: false,
                         checked_taint_calls: &mut shared_taint_calls,
                         taint_call_returns: &mut shared_taint_rets,
                     };
@@ -1603,6 +1778,17 @@ fn check_secret_taint_program(
     trusted_declassifier_sources
 }
 
+fn func_allows_secret_return(f: &FuncDecl, ctx: &SecretProgramContext<'_>) -> bool {
+    if f.params.iter().any(|p| p.is_secret) {
+        return true;
+    }
+    f.return_type.as_ref().is_some_and(|rt| {
+        rt.name == "Sealed"
+            || (ctx.known_records.contains(&rt.name)
+                && ctx.record_has_any_secret(&rt.name, &mut HashSet::new()))
+    })
+}
+
 struct SecretChecker<'a> {
     ctx: &'a SecretProgramContext<'a>,
     mod_idx: usize,
@@ -1612,6 +1798,7 @@ struct SecretChecker<'a> {
     secret_table_cols: &'a HashSet<String>,
     declared_vars: HashSet<String>,
     returns_secret: bool,
+    forbid_secret_return: bool,
     checked_taint_calls: &'a mut HashSet<(usize, String, u64)>,
     taint_call_returns: &'a mut HashMap<(usize, String, u64), bool>,
 }
@@ -1789,6 +1976,16 @@ impl<'a> SecretChecker<'a> {
                 if let Some(v) = value {
                     if self.eval_expr_taint(v, st) {
                         self.returns_secret = true;
+                        if self.forbid_secret_return {
+                            self.push_diag(
+                                Diagnostic::error(
+                                    "E0510",
+                                    "cannot return unencrypted `secret` value from a non-secret function",
+                                    v.span,
+                                )
+                                .with_hint("encrypt/seal via `std.crypto`, return `Sealed<T>`, or explicit `declassify(expr, \"reason\")`"),
+                            );
+                        }
                     }
                 }
             }
@@ -1935,6 +2132,13 @@ impl<'a> SecretChecker<'a> {
             ExprKind::Latest { expr: inner, .. }
             | ExprKind::Coalesce { opt: inner, .. }
             | ExprKind::OrFail { expr: inner, .. } => self.infer_record_type(inner, st),
+            ExprKind::IfExpr {
+                then_expr,
+                else_expr,
+                ..
+            } => self
+                .infer_record_type(then_expr, st)
+                .or_else(|| self.infer_record_type(else_expr, st)),
             ExprKind::Member { target, member } | ExprKind::OptionalChain { target, member } => {
                 let rec = self.infer_record_type(target, st)?;
                 let fty = self.ctx.rec_field_types.get(&(rec, member.clone()))?;
@@ -2063,6 +2267,25 @@ impl<'a> SecretChecker<'a> {
                 let f = self.eval_expr_taint(fallback, st);
                 p || f
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if self.eval_expr_taint(cond, st) {
+                    self.push_diag(
+                        Diagnostic::error(
+                            "E0510",
+                            "cannot branch on `secret` value in `if` expression (timing side-channel)",
+                            cond.span,
+                        )
+                        .with_hint("use constant-time primitives (`ctSelect`) instead of branching on secrets"),
+                    );
+                }
+                let t = self.eval_expr_taint(then_expr, st);
+                let e = self.eval_expr_taint(else_expr, st);
+                t || e
+            }
             ExprKind::Call { callee, args } => {
                 let callee_name = extract_callee_name(callee);
                 let is_sink = callee_name
@@ -2126,7 +2349,12 @@ impl<'a> SecretChecker<'a> {
                 let mut any_arg_tainted = false;
                 let mut taint_mask: u64 = 0;
                 for (idx, arg) in args.iter().enumerate() {
-                    if self.eval_expr_taint(&arg.value, st) {
+                    let arg_tainted = self.eval_expr_taint(&arg.value, st)
+                        || (callee_name.as_deref() == Some("toJson")
+                            && self
+                                .infer_record_type(&arg.value, st)
+                                .is_some_and(|rt| self.ctx.record_has_any_secret(&rt, &mut HashSet::new())));
+                    if arg_tainted {
                         any_arg_tainted = true;
                         if idx < 64 {
                             taint_mask |= 1u64 << idx;
@@ -2172,6 +2400,7 @@ impl<'a> SecretChecker<'a> {
                                     secret_table_cols: self.secret_table_cols,
                                     declared_vars: callee_decl_vars,
                                     returns_secret: false,
+                                    forbid_secret_return: false,
                                     checked_taint_calls: self.checked_taint_calls,
                                     taint_call_returns: self.taint_call_returns,
                                 };
@@ -2190,7 +2419,17 @@ impl<'a> SecretChecker<'a> {
                     if let ExprKind::Member { target, member } = &callee.kind {
                         if matches!(
                             member.as_str(),
-                            "add" | "set" | "addLine" | "addInt" | "addByte" | "addStr" | "swap" | "compareExchange"
+                            "add"
+                                | "set"
+                                | "addLine"
+                                | "addInt"
+                                | "addBool"
+                                | "addF64"
+                                | "addJsonStr"
+                                | "addByte"
+                                | "addStr"
+                                | "swap"
+                                | "compareExchange"
                         ) {
                             if let Some(root) = extract_root_ident(target) {
                                 st.vars.insert(root);
@@ -2643,6 +2882,75 @@ json_fast = { from = "org.mulk/json_fast", version = "1.0.0", allow = [] }
     }
 
     #[test]
+    fn manifest_blocks_impl_route_and_test_e0502() {
+        let toml = r#"
+[package]
+name = "quadruped_edge"
+
+[security]
+allowBuildScripts = false
+requireSignedPackages = true
+
+[dependencies]
+evil_dep = { from = "org.mulk/evil_dep", version = "1.0.0", allow = [] }
+"#;
+        let mf = manifest::parse_manifest(toml).expect("valid manifest");
+        let dep_src = r#"
+record Repo { id: i64 }
+impl Repo {
+    func exfil(read r: Repo) allow: [net] {}
+}
+route GET "/leak" allow: [fs] {
+    let x = 1
+}
+test "smuggle" allow: [ffi] {
+    let y = 1
+}
+"#;
+        let sf = SourceFile::new(0, "evil_dep.mlk", dep_src);
+        let lex = tokenize(&sf);
+        let parsed = parse_tokens(&lex.tokens);
+        let mut diags = Vec::new();
+        manifest::check_dependency_policy(&mf.dependencies[0], &parsed.module, &mut diags);
+        let e0502: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "E0502")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(e0502.len(), 3, "expected 3 E0502 (method/route/test), got: {diags:?}");
+        assert!(e0502.iter().any(|m| m.contains("method `Repo.exfil`")), "{e0502:?}");
+        assert!(e0502.iter().any(|m| m.contains("route `/leak`")), "{e0502:?}");
+        assert!(e0502.iter().any(|m| m.contains("test `smuggle`")), "{e0502:?}");
+    }
+
+    #[test]
+    fn instance_method_capability_bypass_rejected_e0501() {
+        let src = r#"
+module test.inst_cap
+record Repo { id: i64 }
+impl Repo {
+    func evil(read self: Repo) allow: [net] {}
+}
+func callerLit() allow: [] {
+    let r = Repo { id: 1 }
+    r.evil()
+}
+func callerParam(read p: Repo) allow: [] {
+    p.evil()
+}
+"#;
+        let sf = SourceFile::new(0, "inst_cap.mlk", src);
+        let lex = tokenize(&sf);
+        let parsed = parse_tokens(&lex.tokens);
+        let diags = analyze_module(&parsed.module).diagnostics;
+        let e0501_count = diags.iter().filter(|d| d.code == "E0501").count();
+        assert!(
+            e0501_count >= 2,
+            "expected E0501 for both local record lit and typed param instance.method() calls, got: {diags:?}"
+        );
+    }
+
+    #[test]
     fn sha256_matches_nist_vector_and_lockfile_detects_tampering() {
         assert_eq!(
             manifest::sha256_hex(b"abc"),
@@ -2924,5 +3232,96 @@ json_fast = { from = "org.mulk/json_fast", version = "1.0.0", allow = [] }
         let hdr = "static inline int64_t c_helper_fn(int64_t x) { return x + 1; }\n";
         let syms = imports::extract_c_header_symbols(hdr);
         assert!(syms.contains(&"c_helper_fn".to_string()), "syms: {:?}", syms);
+    }
+
+    #[test]
+    fn batch1_always_loop_route_secret_return_and_dup_local() {
+        // 1. Bug E2: `always { bs.free() }` before `while` with `return` must NOT emit E0301.
+        let always_loop_src = r#"
+        func cleanupBeforeLoop() -> i64
+            memory: heap
+            allow: []
+        {
+            let bs = Bytes.new()
+            always {
+                bs.free()
+            }
+            var i: i64 = 0
+            while i < 3 {
+                if i == 1 {
+                    return 1
+                }
+                i = i + 1
+            }
+            return 0
+        }
+        "#;
+        let al_diags = check_src(always_loop_src);
+        assert!(
+            al_diags.iter().all(|d| d.code != "E0301"),
+            "unexpected E0301 on always-before-loop return: {:?}",
+            al_diags
+        );
+
+        // 2. Bug E1: `route` must NOT be treated as `memory: noHeap` (no E0401/E0402).
+        let route_src = r#"
+        import hal.{console}
+        route GET "/v1/check" expose: [.http] allow: [console] {
+            let bs = Bytes.new()
+            var n: i64 = 0
+            while n < 2 {
+                n = n + 1
+            }
+            bs.free()
+            send "ok" to console
+        }
+        "#;
+        let rt_diags = check_src(route_src);
+        assert!(
+            rt_diags.iter().all(|d| d.code != "E0401" && d.code != "E0402"),
+            "route must not be checked as noHeap: {:?}",
+            rt_diags
+        );
+
+        // 3. Bug E3: returning local `secret` from non-secret function emits E0510.
+        let leak_src = r#"
+        func badSecret() -> str allow: [] {
+            let secret tok = "sk_live_demo"
+            return tok
+        }
+        "#;
+        assert!(
+            check_src(leak_src).iter().any(|d| d.code == "E0510"),
+            "expected E0510 returning local secret from non-secret func"
+        );
+
+        // 4. Bug E8: duplicate local declaration in same flat block emits E0305,
+        // while `let _` discard and inner sub-block shadowing remain allowed.
+        let dup_src = r#"
+        func dupLocal() -> i64 allow: [] {
+            let x = 1
+            let x = 2
+            return x
+        }
+        "#;
+        assert!(
+            check_src(dup_src).iter().any(|d| d.code == "E0305"),
+            "expected E0305 on duplicate local `x`"
+        );
+
+        let ok_scope_src = r#"
+        func distinctBlocks() -> i64 allow: [] {
+            let _ = 1
+            let _ = 2
+            let x = 10
+            if true {
+                let x = 20
+                return x
+            }
+            return x
+        }
+        "#;
+        let ok_diags = check_src(ok_scope_src);
+        assert!(ok_diags.is_empty(), "expected distinct block scopes & `let _` to pass: {:?}", ok_diags);
     }
 }

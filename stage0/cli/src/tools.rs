@@ -51,6 +51,15 @@ fn collect_used_symbols_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             collect_used_symbols_in_expr(left, out);
             collect_used_symbols_in_expr(right, out);
         }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_used_symbols_in_expr(cond, out);
+            collect_used_symbols_in_expr(then_expr, out);
+            collect_used_symbols_in_expr(else_expr, out);
+        }
         ExprKind::Member { target, member }
         | ExprKind::OptionalChain { target, member } => {
             out.insert(member.clone());
@@ -419,6 +428,15 @@ fn lint_brace_vars_in_expr(
         } => {
             lint_brace_vars_in_expr(left, scope, path, issues);
             lint_brace_vars_in_expr(right, scope, path, issues);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            lint_brace_vars_in_expr(cond, scope, path, issues);
+            lint_brace_vars_in_expr(then_expr, scope, path, issues);
+            lint_brace_vars_in_expr(else_expr, scope, path, issues);
         }
         ExprKind::Member { target, .. } | ExprKind::OptionalChain { target, .. } => {
             lint_brace_vars_in_expr(target, scope, path, issues);

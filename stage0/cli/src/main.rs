@@ -16,7 +16,7 @@ use mulk_ast::{
 };
 use mulk_codegen::{
     emit_c23_program_with_options, emit_capability_audit, emit_cyclonedx_sbom,
-    emit_mlir, emit_multi_bom_audit, emit_native_object, emit_ptx, emit_spirv,
+    emit_mlir, emit_multi_bom_audit, emit_multi_bom_audit_program, emit_native_object, emit_ptx, emit_spirv,
     format_mulk_ir, is_baremetal_target, lower_to_mulk_ir, resolve_target_triple,
     try_emit_llvm_ir, try_emit_standalone_elf64, try_emit_wasm_wasip3, try_emit_wat_wasip3,
     validate_wasm_module, verify_mulk_ir,
@@ -689,8 +689,12 @@ fn cmd_approve(args: &[String]) -> ExitCode {
     let mut check_lock = false;
     for arg in args {
         match arg.as_str() {
-            "--lock" => write_lock = true,
+            "--lock" | "--force" => write_lock = true,
             "--check" => check_lock = true,
+            "--help" | "-h" => {
+                println!("USAGE:\n    mulk approve [--lock | --force | --check]\n\nVerifies `Mulk.toml` security policy and `Mulk.lock` (use `--lock` or `--force` to regenerate `Mulk.lock`).");
+                return ExitCode::SUCCESS;
+            }
             other => {
                 eprintln!("error: unknown flag `{}` for `mulk approve`", other);
                 return ExitCode::FAILURE;
@@ -2276,6 +2280,10 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             "--emit-wasm" => emit_wasm_flag = true,
             "--emit-native-obj" => emit_native_obj_flag = true,
             "--emit-standalone-elf" => emit_standalone_elf_flag = true,
+            "--help" | "-h" => {
+                print_help();
+                return ExitCode::SUCCESS;
+            }
             arg if arg.starts_with("--profile=") => {
                 let p = &arg["--profile=".len()..];
                 if p == "freestanding" {
@@ -2644,8 +2652,19 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut release = false;
     let mut no_cache = false;
     let mut file_path: Option<String> = None;
+    let mut app_args: Vec<String> = Vec::new();
+    let mut seen_dash_dash = false;
     for a in args {
+        if seen_dash_dash {
+            app_args.push(a.clone());
+            continue;
+        }
         match a.as_str() {
+            "--" => seen_dash_dash = true,
+            "--help" | "-h" => {
+                println!("USAGE:\n    mulk run <file.mlk> [--release] [--debug|-g] [--no-cache] [-- <app-args...>]");
+                return ExitCode::SUCCESS;
+            }
             "--debug" | "-g" => debug_info = true,
             "--release" => release = true,
             "--no-cache" => no_cache = true,
@@ -2653,7 +2672,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 eprintln!("error: unknown flag `{}` for `mulk run`", flag);
                 return ExitCode::FAILURE;
             }
-            p => file_path = Some(p.to_string()),
+            p => {
+                if file_path.is_none() {
+                    file_path = Some(p.to_string());
+                } else {
+                    app_args.push(p.to_string());
+                }
+            }
         }
     }
     let Some(path) = file_path.as_deref() else {
@@ -2689,7 +2714,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         Ok(b) => b,
         Err(code) => return code,
     };
-    let run_res = match Command::new(&bin).status() {
+    let run_res = match Command::new(&bin).args(&app_args).status() {
         Ok(st) if st.success() => ExitCode::SUCCESS,
         Ok(st) => {
             eprintln!("program `{}` exited with {}", bin.display(), st);
@@ -3151,9 +3176,10 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                 ffi_calls_json = f_json;
                 trusted_declassifiers_json = td_json;
                 audit_json = emit_capability_audit(&module);
-                multi_bom_json = emit_multi_bom_audit(
+                multi_bom_json = emit_multi_bom_audit_program(
                     Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("mulk_app"),
                     &module,
+                    &imported,
                     resolve_target_triple(None),
                 );
             }
@@ -3280,6 +3306,15 @@ fn collect_audit_from_block(
             ExprKind::Latest { expr, fallback } => {
                 walk_expr(expr, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
                 walk_expr(fallback, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                walk_expr(cond, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(then_expr, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
+                walk_expr(else_expr, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);
             }
             ExprKind::Coalesce { opt, fallback } => {
                 walk_expr(opt, file_path, caller, c_wcets, c_syms, declassify_out, ffi_out);

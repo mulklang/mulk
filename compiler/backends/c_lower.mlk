@@ -880,6 +880,45 @@ func inferExprCTypeExtra(read st: SemaCtx, read g: CGenCtx, nd: i64, read extra:
         always {
             fTy.free()
         }
+        if strStartsWith(bs, "Res:") {
+            var fnNm = Text.new()
+            always {
+                fnNm.free()
+            }
+            let bbs = Bytes.new()
+            bbs.addStr(bs)
+            var bi: i64 = 4
+            while bi < bbs.len() {
+                let _ca = fnNm.addByte(bbs.get(bi))
+                bi = bi + 1
+            }
+            bbs.free()
+            if strEq(mem.asStr(), "ok") {
+                let _1 = fTy.add("bool")
+            } else {
+                if strEq(mem.asStr(), "value") || strEq(mem.asStr(), "err") {
+                    let info = g.funcThrows.getOr(fnNm.asStr(), "|i64|str")
+                    let ibs = Bytes.new()
+                    ibs.addStr(info)
+                    var bar1: i64 = 0
+                    while bar1 < ibs.len() && ibs.get(bar1) != 124 {
+                        bar1 = bar1 + 1
+                    }
+                    var j = bar1 + 1
+                    if strEq(mem.asStr(), "err") {
+                        while j < ibs.len() && ibs.get(j) != 124 {
+                            j = j + 1
+                        }
+                        j = j + 1
+                    }
+                    while j < ibs.len() && ibs.get(j) != 124 {
+                        let _ca = fTy.addByte(ibs.get(j))
+                        j = j + 1
+                    }
+                    ibs.free()
+                }
+            }
+        }
         let recNd = g.recNodes.getOr(recName.asStr(), -1)
         if recNd >= 0 {
             var fl = st.snC.get(recNd)
@@ -952,6 +991,28 @@ func inferExprCTypeExtra(read st: SemaCtx, read g: CGenCtx, nd: i64, read extra:
         }
         let _1 = out.add("i64")
         return 0
+    }
+    if k == 82 {
+        var tt = Text.new()
+        var et = Text.new()
+        always {
+            tt.free()
+            et.free()
+        }
+        let _ti = inferExprCTypeExtra(st, g, st.snB.get(nd), extra, edit tt)
+        let _ei = inferExprCTypeExtra(st, g, st.snC.get(nd), extra, edit et)
+        let tts = tt.asStr()
+        let ets = et.asStr()
+        if strEq(tts, "OptI64") && (strEq(ets, "OptStr") || strEq(ets, "OptF64") || strStartsWith(ets, "OptNamed:") || strStartsWith(ets, "OptOwn<")) {
+            return out.add(ets)
+        }
+        if (strEq(tts, "f64") && strEq(ets, "i64")) || (strEq(tts, "i64") && strEq(ets, "f64")) {
+            return out.add("f64")
+        }
+        if strLen(tts) > 0 {
+            return out.add(tts)
+        }
+        return out.add(ets)
     }
     if k == 76 {
         // Coalesce `opt ?? fb` -> inner type of opt
@@ -1337,7 +1398,7 @@ func inferExprCTypeExtra(read st: SemaCtx, read g: CGenCtx, nd: i64, read extra:
                 return 0
             }
             if strEq(ts, "TextBuf") {
-                if strEq(mem, "asStr") {
+                if strEq(mem, "asStr") || strEq(mem, "toStrOwned") {
                     let _1 = out.add("str")
                 } else {
                     let _1 = out.add("i64")
@@ -1523,7 +1584,7 @@ func inferExprCTypeExtra(read st: SemaCtx, read g: CGenCtx, nd: i64, read extra:
             let _1 = out.add("bool")
             return 0
         }
-        if strEq(fnNm, "toJsonSchema") || strEq(fnNm, "toOpenApiSchema") || strEq(fnNm, "schemaLastError") || strEq(fnNm, "schemaAgentHint") || strEq(fnNm, "muidNew") || strEq(fnNm, "muidNewTyped") || strEq(fnNm, "muidNewFor") || strEq(fnNm, "muidNewUuidV7") || strEq(fnNm, "muidFrom") || strEq(fnNm, "muidMask") || strEq(fnNm, "muidUnmask") || strEq(fnNm, "sealedHex") || strEq(fnNm, "hmacSha256Hex") {
+        if strEq(fnNm, "toJson") || strEq(fnNm, "toJsonSchema") || strEq(fnNm, "toOpenApiSchema") || strEq(fnNm, "schemaLastError") || strEq(fnNm, "schemaAgentHint") || strEq(fnNm, "muidNew") || strEq(fnNm, "muidNewTyped") || strEq(fnNm, "muidNewFor") || strEq(fnNm, "muidNewUuidV7") || strEq(fnNm, "muidFrom") || strEq(fnNm, "muidMask") || strEq(fnNm, "muidUnmask") || strEq(fnNm, "sealedHex") || strEq(fnNm, "hmacSha256Hex") {
             let _1 = out.add("str")
             return 0
         }
@@ -2258,6 +2319,11 @@ func collectFreeVarsC(read st: SemaCtx, nd: i64, edit bound: Set<str>, edit outF
             arm = st.snNext.get(arm)
         }
         return 0
+    }
+    if k == 82 {
+        let _1 = collectFreeVarsC(st, st.snA.get(nd), edit bound, edit outFree)
+        let _2 = collectFreeVarsC(st, st.snB.get(nd), edit bound, edit outFree)
+        return collectFreeVarsC(st, st.snC.get(nd), edit bound, edit outFree)
     }
     if k == 79 {
         var cp = st.snB.get(nd)
@@ -3058,6 +3124,9 @@ func emitCExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf) ->
     if k == 77 {
         return emitCMatchExpr(st, g, nd, edit out)
     }
+    if k == 82 {
+        return emitCIfExpr(st, g, nd, edit out)
+    }
     let _1 = out.add("0")
     return 0
 }
@@ -3491,23 +3560,39 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
                                     cSuffix = "_add_int"
                                     castI64 = true
                                 } else {
-                                    if strEq(mem, "addByte") {
-                                        cSuffix = "_add_byte"
-                                        castI64 = true
+                                    if strEq(mem, "addBool") {
+                                        cSuffix = "_add_bool"
                                     } else {
-                                        if strEq(mem, "byteAt") {
-                                            cSuffix = "_byte_at"
-                                            castI64 = true
-                                            passLine = true
+                                        if strEq(mem, "addF64") {
+                                            cSuffix = "_add_f64"
                                         } else {
-                                            if strEq(mem, "asStr") {
-                                                cSuffix = "_as_str"
+                                            if strEq(mem, "addJsonStr") {
+                                                cSuffix = "_add_json_str"
                                             } else {
-                                                if strEq(mem, "clear") {
-                                                    cSuffix = "_clear"
+                                                if strEq(mem, "addByte") {
+                                                    cSuffix = "_add_byte"
+                                                    castI64 = true
                                                 } else {
-                                                    if strEq(mem, "free") {
-                                                        cSuffix = "_free"
+                                                    if strEq(mem, "byteAt") {
+                                                        cSuffix = "_byte_at"
+                                                        castI64 = true
+                                                        passLine = true
+                                                    } else {
+                                                        if strEq(mem, "asStr") {
+                                                            cSuffix = "_as_str"
+                                                        } else {
+                                                            if strEq(mem, "toStrOwned") {
+                                                                cSuffix = "_to_str_owned"
+                                                            } else {
+                                                                if strEq(mem, "clear") {
+                                                                    cSuffix = "_clear"
+                                                                } else {
+                                                                    if strEq(mem, "free") {
+                                                                        cSuffix = "_free"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4109,6 +4194,170 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
             let _1 = out.add("mulk_schema_agent_hint()")
             return 0
         }
+        if strEq(fnNm, "toJson") && argHead >= 0 && !g.funcRetTypes.has("toJson") && !g.cFnNames.has("toJson") {
+            let va = st.snB.get(argHead)
+            var argCty = Text.new()
+            var argExpr = Text.new()
+            always {
+                argCty.free()
+                argExpr.free()
+            }
+            let _ic = inferExprCType(st, g, va, edit argCty)
+            let _ae = emitCExpr(st, g, va, edit argExpr)
+            let act = argCty.asStr()
+            if strEq(act, "i8") || strEq(act, "i16") || strEq(act, "i32") || strEq(act, "i64") {
+                let _1 = out.add("mulk_tojson_i64((int64_t)(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add("))")
+                return 0
+            }
+            if strEq(act, "u8") || strEq(act, "u16") || strEq(act, "u32") || strEq(act, "u64") {
+                let _1 = out.add("mulk_tojson_u64((uint64_t)(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add("))")
+                return 0
+            }
+            if strEq(act, "f32") || strEq(act, "f64") {
+                let _1 = out.add("mulk_tojson_f64((double)(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add("))")
+                return 0
+            }
+            if strEq(act, "bool") {
+                let _1 = out.add("mulk_tojson_bool((bool)(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add("))")
+                return 0
+            }
+            if strEq(act, "str") {
+                let _1 = out.add("mulk_tojson_str(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add(")")
+                return 0
+            }
+            if strEq(act, "TextBuf") {
+                let _1 = out.add("mulk_tojson_str(mulk_textbuf_as_str(&(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add(")))")
+                return 0
+            }
+            if strEq(act, "OptI64") {
+                let _1 = out.add("mulk_tojson_opt_i64(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add(")")
+                return 0
+            }
+            if strEq(act, "OptF64") {
+                let _1 = out.add("mulk_tojson_opt_f64(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add(")")
+                return 0
+            }
+            if strEq(act, "OptStr") {
+                let _1 = out.add("mulk_tojson_opt_str(")
+                let _2 = out.add(argExpr.asStr())
+                let _3 = out.add(")")
+                return 0
+            }
+            if strStartsWith(act, "Named:") {
+                let bs = Bytes.new()
+                bs.addStr(act)
+                var nm = Text.new()
+                always {
+                    nm.free()
+                }
+                var i: i64 = 6
+                while i < bs.len() {
+                    let _b = nm.addByte(bs.get(i))
+                    i = i + 1
+                }
+                bs.free()
+                if g.recordSet.has(nm.asStr()) {
+                    let _1 = out.add("mulk_tojson_rec_")
+                    let _2 = out.add(nm.asStr())
+                    let _3 = out.add("(")
+                    let _4 = out.add(argExpr.asStr())
+                    let _5 = out.add(")")
+                    return 0
+                }
+                if g.enumNames.has(nm.asStr()) {
+                    let _1 = out.add("mulk_tojson_enum_")
+                    let _2 = out.add(nm.asStr())
+                    let _3 = out.add("(")
+                    let _4 = out.add(argExpr.asStr())
+                    let _5 = out.add(")")
+                    return 0
+                }
+            }
+            if strStartsWith(act, "OptNamed:") {
+                let bs = Bytes.new()
+                bs.addStr(act)
+                var nm = Text.new()
+                always {
+                    nm.free()
+                }
+                var i: i64 = 9
+                while i < bs.len() {
+                    let _b = nm.addByte(bs.get(i))
+                    i = i + 1
+                }
+                bs.free()
+                if g.recordSet.has(nm.asStr()) {
+                    let _1 = out.add("mulk_tojson_opt_")
+                    let _2 = out.add(nm.asStr())
+                    let _3 = out.add("(")
+                    let _4 = out.add(argExpr.asStr())
+                    let _5 = out.add(")")
+                    return 0
+                }
+            }
+            if strStartsWith(act, "Own<") {
+                var inner = Text.new()
+                always {
+                    inner.free()
+                }
+                let _ei = extractBracketInnerC(act, 4, edit inner)
+                if strStartsWith(inner.asStr(), "Named:") {
+                    let bs = Bytes.new()
+                    bs.addStr(inner.asStr())
+                    var nm = Text.new()
+                    always {
+                        nm.free()
+                    }
+                    var i: i64 = 6
+                    while i < bs.len() {
+                        let _b = nm.addByte(bs.get(i))
+                        i = i + 1
+                    }
+                    bs.free()
+                    if g.recordSet.has(nm.asStr()) {
+                        let _1 = out.add("mulk_tojson_own_")
+                        let _2 = out.add(nm.asStr())
+                        let _3 = out.add("(")
+                        let _4 = out.add(argExpr.asStr())
+                        let _5 = out.add(")")
+                        return 0
+                    }
+                }
+                let _1 = out.add("\"null\"")
+                return 0
+            }
+            if strStartsWith(act, "List<") {
+                var mTb = Text.new()
+                let _mm = appendCTypeMangle(act, edit mTb)
+                let _1 = out.add("mulk_tojson_")
+                let _2 = out.add(mTb.asStr())
+                let _3 = out.add("(")
+                let _4 = out.add(argExpr.asStr())
+                let _5 = out.add(")")
+                mTb.free()
+                return 0
+            }
+            let _1 = out.add("mulk_tojson_i64((int64_t)(")
+            let _2 = out.add(argExpr.asStr())
+            let _3 = out.add("))")
+            return 0
+        }
         if strEq(fnNm, "toJsonSchema") && argHead >= 0 {
             let va = st.snB.get(argHead)
             if va >= 0 && st.snKind.get(va) == 60 {
@@ -4292,6 +4541,108 @@ func emitCCallExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf
     ebs.free()
     calleeName.free()
     origName.free()
+    return 0
+}
+
+/// Emits value-returning `if cond { thenExpr } else { elseExpr }` (`snKind == 82`) as C ternary `((cond) ? (then) : (else))` into `out`.
+func emitCIfExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let condNd = st.snA.get(nd)
+    let thenNd = st.snB.get(nd)
+    let elseNd = st.snC.get(nd)
+    var tt = Text.new()
+    var et = Text.new()
+    always {
+        tt.free()
+        et.free()
+    }
+    let _ti = inferExprCType(st, g, thenNd, edit tt)
+    let _ei = inferExprCType(st, g, elseNd, edit et)
+    let _1 = out.add("((")
+    let _c = emitCExpr(st, g, condNd, edit out)
+    let _2 = out.add(") ? (")
+    if isNoneCallNodeC(st, thenNd) {
+        let ets = et.asStr()
+        if strEq(ets, "OptF64") {
+            let _n = out.add("mulk_none_f64()")
+        } else {
+            if strEq(ets, "OptStr") {
+                let _n = out.add("mulk_none_str()")
+            } else {
+                if strStartsWith(ets, "OptNamed:") {
+                    var rnm = Text.new()
+                    let bs = Bytes.new()
+                    bs.addStr(ets)
+                    var bi: i64 = 9
+                    while bi < bs.len() {
+                        let _a = rnm.addByte(bs.get(bi))
+                        bi = bi + 1
+                    }
+                    bs.free()
+                    let _n1 = out.add("((MulkOpt_")
+                    let _n2 = out.add(rnm.asStr())
+                    let _n3 = out.add("){ .has_value = false })")
+                    rnm.free()
+                } else {
+                    if strStartsWith(ets, "OptOwn<") {
+                        var inner = Text.new()
+                        let _ex = extractBracketInnerC(ets, 7, edit inner)
+                        let _n1 = out.add("((MulkOptOwn_")
+                        let _n2 = appendCTypeMangle(inner.asStr(), edit out)
+                        let _n3 = out.add("){ .has_value = false, .value = NULL })")
+                        inner.free()
+                    } else {
+                        let _t = emitCExpr(st, g, thenNd, edit out)
+                    }
+                }
+            }
+        }
+    } else {
+        let _t = emitCExpr(st, g, thenNd, edit out)
+    }
+    let _3 = out.add(") : (")
+    if isNoneCallNodeC(st, elseNd) {
+        let tts = tt.asStr()
+        if strEq(tts, "OptF64") {
+            let _n = out.add("mulk_none_f64()")
+        } else {
+            if strEq(tts, "OptStr") {
+                let _n = out.add("mulk_none_str()")
+            } else {
+                if strStartsWith(tts, "OptNamed:") {
+                    var rnm = Text.new()
+                    let bs = Bytes.new()
+                    bs.addStr(tts)
+                    var bi: i64 = 9
+                    while bi < bs.len() {
+                        let _a = rnm.addByte(bs.get(bi))
+                        bi = bi + 1
+                    }
+                    bs.free()
+                    let _n1 = out.add("((MulkOpt_")
+                    let _n2 = out.add(rnm.asStr())
+                    let _n3 = out.add("){ .has_value = false })")
+                    rnm.free()
+                } else {
+                    if strStartsWith(tts, "OptOwn<") {
+                        var inner = Text.new()
+                        let _ex = extractBracketInnerC(tts, 7, edit inner)
+                        let _n1 = out.add("((MulkOptOwn_")
+                        let _n2 = appendCTypeMangle(inner.asStr(), edit out)
+                        let _n3 = out.add("){ .has_value = false, .value = NULL })")
+                        inner.free()
+                    } else {
+                        let _e = emitCExpr(st, g, elseNd, edit out)
+                    }
+                }
+            }
+        }
+    } else {
+        let _e = emitCExpr(st, g, elseNd, edit out)
+    }
+    let _4 = out.add("))")
     return 0
 }
 
@@ -6923,6 +7274,78 @@ func emitClosurePrepC(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64, ed
     return 0
 }
 
+/// Returns true if every variant of enum `enumDeclNd` is covered by non-wildcard arms in `armHead`.
+func isExhaustiveEnumMatchC(read st: SemaCtx, enumDeclNd: i64, armHead: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if enumDeclNd < 0 || armHead < 0 {
+        return false
+    }
+    var aChk = armHead
+    var nArms: i64 = 0
+    while aChk >= 0 {
+        var ptb = Text.new()
+        let _pa = appendSidSema(st, st.snA.get(aChk), edit ptb)
+        let hasWild = strEq(ptb.asStr(), "_")
+        ptb.free()
+        if hasWild {
+            return false
+        }
+        nArms = nArms + 1
+        aChk = st.snNext.get(aChk)
+    }
+    if nArms == 0 {
+        return false
+    }
+    var nVars: i64 = 0
+    var vr = st.snC.get(enumDeclNd)
+    while vr >= 0 {
+        nVars = nVars + 1
+        var vtb = Text.new()
+        let _va = appendSidSema(st, st.snA.get(vr), edit vtb)
+        var covered = false
+        var a = armHead
+        while a >= 0 {
+            var ptb = Text.new()
+            let _pa = appendSidSema(st, st.snA.get(a), edit ptb)
+            let ps = ptb.asStr()
+            let pbs = Bytes.new()
+            pbs.addStr(ps)
+            var dotAt: i64 = -1
+            var pi: i64 = 0
+            while pi < pbs.len() {
+                if pbs.get(pi) == 46 {
+                    dotAt = pi
+                }
+                pi = pi + 1
+            }
+            var vnm = Text.new()
+            pi = dotAt + 1
+            while pi < pbs.len() {
+                let _av = vnm.addByte(pbs.get(pi))
+                pi = pi + 1
+            }
+            pbs.free()
+            ptb.free()
+            if strEq(vnm.asStr(), vtb.asStr()) {
+                covered = true
+            }
+            vnm.free()
+            if covered {
+                break
+            }
+            a = st.snNext.get(a)
+        }
+        vtb.free()
+        if !covered {
+            return false
+        }
+        vr = st.snNext.get(vr)
+    }
+    return nVars > 0
+}
+
 /// Emits indented `match` statement (`snKind == 77` inside statement position) into `g.out`.
 func emitCMatchStmt(read st: SemaCtx, edit g: CGenCtx, subjNd: i64, armHead: i64, level: i64) -> i64
     memory: heap
@@ -6986,6 +7409,11 @@ func emitCMatchStmt(read st: SemaCtx, edit g: CGenCtx, subjNd: i64, armHead: i64
             genBaseNd = g.genericEnumNodes.getOr(genBaseName.asStr(), -1)
         }
     }
+    var eSrcExh = enDeclNd
+    if eSrcExh < 0 {
+        eSrcExh = genBaseNd
+    }
+    let isExhMatch = isExhaustiveEnumMatchC(st, eSrcExh, armHead)
     var arm = armHead
     var firstIf = true
     while arm >= 0 {
@@ -7044,30 +7472,47 @@ func emitCMatchStmt(read st: SemaCtx, edit g: CGenCtx, subjNd: i64, armHead: i64
                 pi = pi + 1
             }
             pbs.free()
-            if !firstIf {
-                let _el = g.out.add("else ")
-            }
-            firstIf = false
-            if isPayload {
-                let _i1 = g.out.add("if (")
-                let _i2 = g.out.add(subjTmp.asStr())
-                let _i3 = g.out.add(".tag == ")
-                let _i4 = g.out.add(en)
-                let _i5 = g.out.add("_Tag_")
-                let _i6 = g.out.add(vnm.asStr())
-                let _i7 = g.out.addLine(") {")
-            } else {
-                let _i1 = g.out.add("if (")
-                let _i2 = g.out.add(subjTmp.asStr())
-                let _i3 = g.out.add(" == ")
-                if enName.len() > 0 {
-                    let _i4 = g.out.add(en)
-                    let _i5 = g.out.add("_")
-                    let _i6 = g.out.add(vnm.asStr())
+            if isExhMatch && st.snNext.get(arm) < 0 {
+                if firstIf {
+                    let _v1 = g.out.add("(void)")
+                    let _v2 = g.out.add(subjTmp.asStr())
+                    let _v3 = g.out.addLine(";")
+                    sp = 0
+                    while sp < level {
+                        let _s = g.out.add("    ")
+                        sp = sp + 1
+                    }
+                    let _o = g.out.addLine("{")
                 } else {
-                    let _i4 = g.out.add(vnm.asStr())
+                    let _o = g.out.addLine("else {")
                 }
-                let _i7 = g.out.addLine(") {")
+                firstIf = false
+            } else {
+                if !firstIf {
+                    let _el = g.out.add("else ")
+                }
+                firstIf = false
+                if isPayload {
+                    let _i1 = g.out.add("if (")
+                    let _i2 = g.out.add(subjTmp.asStr())
+                    let _i3 = g.out.add(".tag == ")
+                    let _i4 = g.out.add(en)
+                    let _i5 = g.out.add("_Tag_")
+                    let _i6 = g.out.add(vnm.asStr())
+                    let _i7 = g.out.addLine(") {")
+                } else {
+                    let _i1 = g.out.add("if (")
+                    let _i2 = g.out.add(subjTmp.asStr())
+                    let _i3 = g.out.add(" == ")
+                    if enName.len() > 0 {
+                        let _i4 = g.out.add(en)
+                        let _i5 = g.out.add("_")
+                        let _i6 = g.out.add(vnm.asStr())
+                    } else {
+                        let _i4 = g.out.add(vnm.asStr())
+                    }
+                    let _i7 = g.out.addLine(") {")
+                }
             }
             let vtMark = g.vtUndoKeys.len()
             if isPayload && st.snB.get(arm) >= 0 {
@@ -8501,6 +8946,7 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
         let _oc = appendCTypeAsC(optTy.asStr(), edit optC)
         var inTy = Text.new()
         var inC = Text.new()
+        var isResOpt = false
         let ots = optTy.asStr()
         if strEq(ots, "OptF64") {
             let _1 = inTy.add("f64")
@@ -8524,7 +8970,34 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
                         let _2 = unwrapSingleArgCType(ots, 7, edit inTy)
                         let _3 = inTy.add(">")
                     } else {
-                        let _1 = inTy.add("i64")
+                        if strStartsWith(ots, "Res:") {
+                            isResOpt = true
+                            var fnNm = Text.new()
+                            let obs = Bytes.new()
+                            obs.addStr(ots)
+                            var oi: i64 = 4
+                            while oi < obs.len() {
+                                let _a = fnNm.addByte(obs.get(oi))
+                                oi = oi + 1
+                            }
+                            obs.free()
+                            let info = g.funcThrows.getOr(fnNm.asStr(), "|i64")
+                            fnNm.free()
+                            let ibs = Bytes.new()
+                            ibs.addStr(info)
+                            var bar: i64 = 0
+                            while bar < ibs.len() && ibs.get(bar) != 124 {
+                                bar = bar + 1
+                            }
+                            var j = bar + 1
+                            while j < ibs.len() && ibs.get(j) != 124 {
+                                let _a = inTy.addByte(ibs.get(j))
+                                j = j + 1
+                            }
+                            ibs.free()
+                        } else {
+                            let _1 = inTy.add("i64")
+                        }
                     }
                 }
             }
@@ -8548,7 +9021,11 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
         }
         let _i1 = g.out.add("if (")
         let _i2 = g.out.add(optTmp.asStr())
-        let _i3 = g.out.addLine(".has_value) {")
+        if isResOpt {
+            let _i3 = g.out.addLine(".ok) {")
+        } else {
+            let _i3 = g.out.addLine(".has_value) {")
+        }
         sp = 0
         while sp <= level {
             let _s = g.out.add("    ")
@@ -9252,6 +9729,11 @@ func collectMonoExprCallsC(read st: SemaCtx, edit g: CGenCtx, nd: i64, read genF
         }
         return 0
     }
+    if k == 82 {
+        let _c = collectMonoExprCallsC(st, edit g, st.snA.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        let _t = collectMonoExprCallsC(st, edit g, st.snB.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+        return collectMonoExprCallsC(st, edit g, st.snC.get(nd), genFuncIdx, edit monoSpecFns, edit monoSpecNames, edit monoSpecTpSids, edit monoSpecSubstTys)
+    }
     return 0
 }
 
@@ -9455,6 +9937,13 @@ func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>,
                         let _f3 = g.out.add(" ")
                         let _f4 = g.out.add(rnm)
                         let _f5 = g.out.addLine(";")
+                        if !g.freestanding {
+                            let _j1 = g.out.add("MULK_UNUSED static inline void mulk_tojson_append_")
+                            let _j2 = g.out.add(rnm)
+                            let _j3 = g.out.add("(MulkJsonRetBuf* jb, const struct ")
+                            let _j4 = g.out.add(rnm)
+                            let _j5 = g.out.addLine("* _r);")
+                        }
                     }
                     ntb.free()
                 }

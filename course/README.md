@@ -1,6 +1,6 @@
 # Mulk Professional Engineer: Curriculum (Edition 2027)
 
-> **Status:** curriculum v0.1 (2026-12-07), aligned to toolchain `mulk 0.1.0-alpha-4`.
+> **Status:** curriculum v0.1 (2026-12-07), aligned to toolchain `mulk 0.1.0-alpha.6`.
 > **Owner:** Mulk Docs & Course (see [feedback.md](../feedback.md)).
 > **Audience:** human engineers **and** AI code agents. The agent track is in [SKILLS.md](../SKILLS.md).
 > **Honesty note:** "Mulk Professional Engineer" is a project-internal competency framework. It is **not** an accredited certification. The standards below are what the curriculum is *aligned to*, not what it is *certified by*.

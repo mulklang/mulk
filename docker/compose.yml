@@ -15,7 +15,6 @@ services:
     environment:
       MULK_HOME: /usr/local
       MULK_HTTP_HOST: "0.0.0.0"
-      MULK_HTTP_PORT: "8080"
       DATABASE_URL: "postgres://mulk:mulk@postgres:5432/mulk"
       REDIS_URL: "redis://redis:6379"
     ports:

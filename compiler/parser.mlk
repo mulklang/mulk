@@ -1218,6 +1218,22 @@ func parseBodyAstStage2(bracePos: i64, ntoks: i64, emitOut: bool) -> BodyAstSumm
                 exprLastAtom = 0
                 continue
             }
+            if t == 1 && mulk_io_tok2_eq(pos, "if") {
+                pos = pos + 1
+                if sp < 63 {
+                    stk[sp] = packParserFrameStage2(curMode, curPhase, blkIfTag, exprNoTrail, exprInLatest, exprInMatchArm, 2, 3)
+                    sp = sp + 1
+                }
+                curMode = 11
+                curPhase = 0
+                blkIfTag = 0
+                exprNoTrail = 1
+                exprInLatest = 0
+                exprInMatchArm = 0
+                exprState = 1
+                exprLastAtom = 0
+                continue
+            }
             if t == 2 && mulk_io_tok2_eq(pos, "fn") && pos + 1 < ntoks && mulk_io_tok2_tag(pos + 1) == 8 {
                 closures = closures + 1
                 pos = skipBalancedPairStage2(pos + 1, ntoks, 8, 9)
@@ -1679,6 +1695,68 @@ func parseBodyAstStage2(bracePos: i64, ntoks: i64, emitOut: bool) -> BodyAstSumm
             }
             if curMode == 8 {
                 if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "or") {
+                    pos = pos + 1
+                } else {
+                    errors = errors + 1
+                }
+                if sp > 0 {
+                    sp = sp - 1
+                    let pv = stk[sp]
+                    curMode = pv % 16
+                    curPhase = (pv / 16) % 16
+                    blkIfTag = (pv / 256) % 2
+                    exprNoTrail = (pv / 512) % 2
+                    exprInLatest = (pv / 1024) % 2
+                    exprInMatchArm = (pv / 2048) % 2
+                    exprState = (pv / 4096) % 4
+                    exprLastAtom = (pv / 16384) % 4
+                }
+                continue
+            }
+            if curMode == 11 {
+                if curPhase == 0 {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                    curPhase = 1
+                    exprNoTrail = 0
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                if curPhase == 1 {
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "else") {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 1 && mulk_io_tok2_eq(pos, "if") {
+                        pos = pos + 1
+                        curPhase = 0
+                        exprNoTrail = 1
+                        exprState = 1
+                        exprLastAtom = 0
+                        continue
+                    }
+                    if pos < ntoks && mulk_io_tok2_tag(pos) == 6 {
+                        pos = pos + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                    curPhase = 2
+                    exprNoTrail = 0
+                    exprState = 1
+                    exprLastAtom = 0
+                    continue
+                }
+                if pos < ntoks && mulk_io_tok2_tag(pos) == 7 {
                     pos = pos + 1
                 } else {
                     errors = errors + 1

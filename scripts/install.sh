@@ -4,7 +4,7 @@ set -euo pipefail
 # Mulk Installer (macOS & Linux)
 # Supports:
 #   curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash
-#   ./scripts/install.sh --local dist/mulk-0.1.0-alpha.5-aarch64-apple-darwin.tar.gz
+#   ./scripts/install.sh --local dist/mulk-0.1.0-alpha.6-aarch64-apple-darwin.tar.gz
 #   ./scripts/install.sh --from-source
 
 INSTALL_DIR="${MULK_INSTALL:-$HOME/.mulk}"
@@ -100,7 +100,7 @@ else
   if [ "$VERSION" = "latest" ]; then
     VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [ -z "$VERSION" ]; then
-      echo "error: failed to detect latest release tag for ${REPO}; pass MULK_VERSION=v0.1.0-alpha.5 or --local" >&2
+      echo "error: failed to detect latest release tag for ${REPO}; pass MULK_VERSION=v0.1.0-alpha.6 or --local" >&2
       exit 1
     fi
   fi
@@ -118,12 +118,13 @@ mkdir -p "$EXTRACT_DIR"
 tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
 
 PKG_ROOT="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-if [ -z "$PKG_ROOT" ] || [ ! -x "$PKG_ROOT/bin/mulk" ]; then
-  echo "error: invalid Mulk release archive layout (missing bin/mulk)" >&2
+if [ -z "$PKG_ROOT" ] || [ ! -x "$PKG_ROOT/bin/mulk" ] || [ ! -x "$PKG_ROOT/bin/mulk-lsp" ]; then
+  echo "error: invalid Mulk release archive layout (missing bin/mulk or bin/mulk-lsp)" >&2
   exit 1
 fi
 
-rm -rf "${INSTALL_DIR:?}/bin" "${INSTALL_DIR:?}/share/mulk"
+rm -f "${INSTALL_DIR:?}/bin/mulk" "${INSTALL_DIR:?}/bin/mulk-lsp"
+rm -rf "${INSTALL_DIR:?}/share/mulk"
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/share/mulk"
 cp "$PKG_ROOT/bin/mulk" "$INSTALL_DIR/bin/mulk"
 cp "$PKG_ROOT/bin/mulk-lsp" "$INSTALL_DIR/bin/mulk-lsp"

@@ -25,7 +25,7 @@ Modern robotics, Physical AI, and secure cloud backends are forced across fragme
 
 ---
 
-## Official IDE Features (`mulk-lang` `v0.7.2`)
+## Official IDE Features (`mulk-lang` `v0.7.5`)
 
 | Feature | Powered By | What You Get Inside Antigravity / VS Code / Cursor |
 | :--- | :--- | :--- |

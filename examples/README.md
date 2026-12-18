@@ -1,6 +1,6 @@
 # Mulk Examples (Checked `.mlk` Files: Step-by-Step Curriculum, Domain Guides, Showcases & Multi-Module Projects)
 
-Run every example individually, follow the 4-stage curriculum, inspect domain blueprints, or verify the entire suite (`mulk 0.1.0-alpha-4`, Edition `2027` preview):
+Run every example individually, follow the 4-stage curriculum, inspect domain blueprints, or verify the entire suite (`mulk 0.1.0-alpha.6`, Edition `2027` preview):
 
 ```bash
 mulk test examples/01_basics

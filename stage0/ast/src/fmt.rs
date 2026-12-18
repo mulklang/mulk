@@ -923,6 +923,24 @@ impl Formatter {
                 }
                 self.out.push_str(" }");
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.out.push_str("if ");
+                self.format_expr(cond);
+                self.out.push_str(" { ");
+                self.format_expr(then_expr);
+                self.out.push_str(" } else ");
+                if matches!(else_expr.kind, ExprKind::IfExpr { .. }) {
+                    self.format_expr(else_expr);
+                } else {
+                    self.out.push_str("{ ");
+                    self.format_expr(else_expr);
+                    self.out.push_str(" }");
+                }
+            }
             ExprKind::LeadingDot(name) => {
                 self.out.push('.');
                 self.out.push_str(name);

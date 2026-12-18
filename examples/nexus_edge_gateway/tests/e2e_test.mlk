@@ -68,9 +68,9 @@ test "Multi-core parallel SPSC ring, F16/INT8 Tensors, VectorDB, and SQLite WAL 
     always {
         dbTb.free()
     }
-    let _p1 = dbTb.add("/tmp/nexus_unit_")
-    let _p2 = dbTb.addInt(osPid())
-    let _p3 = dbTb.add(".db")
+    dbTb.add("/tmp/nexus_unit_")
+    dbTb.addInt(osPid())
+    dbTb.add(".db")
     let dbPath = dbTb.asStr()
     let _d0 = deleteFile(dbPath)
     let _d0b = deleteFile(strCat(dbPath, ".orm.db"))

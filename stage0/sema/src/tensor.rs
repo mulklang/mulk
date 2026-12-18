@@ -400,6 +400,16 @@ impl<'a> TensorChecker<'a> {
                 let f = self.eval_expr(fallback, env);
                 p.or(f)
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let _ = self.eval_expr(cond, env);
+                let t = self.eval_expr(then_expr, env);
+                let e = self.eval_expr(else_expr, env);
+                t.or(e)
+            }
             _ => None,
         }
     }

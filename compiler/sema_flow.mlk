@@ -46,6 +46,8 @@ record FlowTaintProg {
     callDepth: i64
     /// Set to `1` during body traversal when a tainted `return` is observed.
     returnsSecret: i64
+    /// Set to `1` during final pass for non-secret funcs whose unencrypted `secret` return is forbidden.
+    forbidSecretReturn: i64
 }
 
 /// Creates a blank `FlowTaintState`.
@@ -540,6 +542,13 @@ func inferExprRecTypeFlow(edit st: SemaCtx, read tp: FlowTaintProg, modIdx: i64,
     if k == 74 || k == 81 || k == 75 || k == 76 || k == 70 {
         return inferExprRecTypeFlow(edit st, tp, modIdx, st.snA.get(nd), ts)
     }
+    if k == 82 {
+        let r = inferExprRecTypeFlow(edit st, tp, modIdx, st.snB.get(nd), ts)
+        if r >= 0 {
+            return r
+        }
+        return inferExprRecTypeFlow(edit st, tp, modIdx, st.snC.get(nd), ts)
+    }
     if k == 68 || k == 69 {
         let r = inferExprRecTypeFlow(edit st, tp, modIdx, st.snA.get(nd), ts)
         if r >= 0 {
@@ -673,6 +682,15 @@ func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd
         }
         return any
     }
+    if k == 82 {
+        let cond = st.snA.get(nd)
+        if evalExprTaintFlow(edit st, edit tp, modIdx, cond, edit ts, emitDiags) && emitDiags != 0 {
+            let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(cond), st.snCol.get(cond), "cannot branch on `secret` value in `if` expression (timing side-channel)")
+        }
+        let tSec = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(nd), edit ts, emitDiags)
+        let eSec = evalExprTaintFlow(edit st, edit tp, modIdx, st.snC.get(nd), edit ts, emitDiags)
+        return tSec || eSec
+    }
     if k == 65 {
         var any = recordHasAnySecretFlow(st, tp, st.snA.get(nd), 0)
         var rf = st.snB.get(nd)
@@ -683,6 +701,15 @@ func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd
             rf = st.snNext.get(rf)
         }
         return any
+    }
+    if k == 82 {
+        let cond = st.snA.get(nd)
+        if evalExprTaintFlow(edit st, edit tp, modIdx, cond, edit ts, emitDiags) && emitDiags != 0 {
+            let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(cond), st.snCol.get(cond), "cannot branch on `secret` value in `if` expression (timing side-channel)")
+        }
+        let tSec = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(nd), edit ts, emitDiags)
+        let eSec = evalExprTaintFlow(edit st, edit tp, modIdx, st.snC.get(nd), edit ts, emitDiags)
+        return tSec || eSec
     }
     if k == 77 {
         let subj = st.snA.get(nd)
@@ -705,6 +732,15 @@ func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd
             arm = st.snNext.get(arm)
         }
         return any
+    }
+    if k == 82 {
+        let cond = st.snA.get(nd)
+        if evalExprTaintFlow(edit st, edit tp, modIdx, cond, edit ts, emitDiags) && emitDiags != 0 {
+            let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(cond), st.snCol.get(cond), "cannot branch on `secret` value in `if` expression (timing side-channel)")
+        }
+        let tSec = evalExprTaintFlow(edit st, edit tp, modIdx, st.snB.get(nd), edit ts, emitDiags)
+        let eSec = evalExprTaintFlow(edit st, edit tp, modIdx, st.snC.get(nd), edit ts, emitDiags)
+        return tSec || eSec
     }
     if k == 79 {
         let prevRet = tp.returnsSecret
@@ -838,7 +874,14 @@ func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd
         var arg = st.snB.get(nd)
         while arg >= 0 {
             let aVal = st.snB.get(arg)
-            if evalExprTaintFlow(edit st, edit tp, modIdx, aVal, edit ts, emitDiags) {
+            var aTaint = evalExprTaintFlow(edit st, edit tp, modIdx, aVal, edit ts, emitDiags)
+            if !aTaint && strEq(cNameStr, "toJson") {
+                let aRec = inferExprRecTypeFlow(edit st, tp, modIdx, aVal, ts)
+                if aRec >= 0 && recordHasAnySecretFlow(st, tp, aRec, 0) {
+                    aTaint = true
+                }
+            }
+            if aTaint {
                 anyArgTainted = true
                 if argIdx < 30 {
                     taintMask = taintMask + bit
@@ -910,12 +953,15 @@ func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd
                     }
                 }
                 let prevRet = tp.returnsSecret
+                let prevForbid = tp.forbidSecretReturn
                 tp.returnsSecret = 0
+                tp.forbidSecretReturn = 0
                 tp.callDepth = tp.callDepth + 1
                 let _cb = checkBlockTaintFlow(edit st, edit tp, cMod, st.fnBodyNd.get(calleeId), edit subTs, emitDiags)
                 tp.callDepth = tp.callDepth - 1
                 let rSec = tp.returnsSecret
                 tp.returnsSecret = prevRet
+                tp.forbidSecretReturn = prevForbid
                 let _ft = freeFlowTaintState(edit subTs)
                 let _upd = tp.checkedCalls.set(keyStr, rSec)
                 polyRet = rSec
@@ -924,7 +970,7 @@ func evalExprTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, nd
         }
         // Container / sync mutator propagates argument taint to receiver (`n69`, `n70`, `n73`, `n74`, `n75`, `n92`)
         if anyArgTainted && callee >= 0 && st.snKind.get(callee) == 68 {
-            if strEq(cNameStr, "add") || strEq(cNameStr, "set") || strEq(cNameStr, "addLine") || strEq(cNameStr, "addInt") || strEq(cNameStr, "addByte") || strEq(cNameStr, "addStr") || strEq(cNameStr, "swap") || strEq(cNameStr, "compareExchange") {
+            if strEq(cNameStr, "add") || strEq(cNameStr, "set") || strEq(cNameStr, "addLine") || strEq(cNameStr, "addInt") || strEq(cNameStr, "addBool") || strEq(cNameStr, "addF64") || strEq(cNameStr, "addJsonStr") || strEq(cNameStr, "addByte") || strEq(cNameStr, "addStr") || strEq(cNameStr, "swap") || strEq(cNameStr, "compareExchange") {
                 let rootSid = extractRootIdentFlow(st, st.snA.get(callee))
                 let _ta = i64ListAddUniqueFlow(edit ts.secVars, rootSid)
             }
@@ -1143,6 +1189,9 @@ func checkBlockTaintFlow(edit st: SemaCtx, edit tp: FlowTaintProg, modIdx: i64, 
                         let val = st.snA.get(s)
                         if val >= 0 && evalExprTaintFlow(edit st, edit tp, modIdx, val, edit childTs, emitDiags) {
                             tp.returnsSecret = 1
+                            if emitDiags != 0 && tp.forbidSecretReturn != 0 {
+                                let _pe = pushErrorSema(edit st, "E0510", modIdx, st.snLine.get(val), st.snCol.get(val), "cannot return unencrypted `secret` value from a non-secret function")
+                            }
                         }
                     } else {
                         if sk == 45 {
@@ -1261,7 +1310,7 @@ func checkSecretTaintSema(edit st: SemaCtx) -> i64
     memory: heap
     allow: []
 {
-    var tp = FlowTaintProg { recNames: List.new(), recSecFieldHeads: List.new(), rfRec: List.new(), rfFld: List.new(), rfType: List.new(), secTableCols: List.new(), trustedDeclassFns: List.new(), cleanRetFns: List.new(), checkedCalls: Map.new(), callDepth: 0, returnsSecret: 0 }
+    var tp = FlowTaintProg { recNames: List.new(), recSecFieldHeads: List.new(), rfRec: List.new(), rfFld: List.new(), rfType: List.new(), secTableCols: List.new(), trustedDeclassFns: List.new(), cleanRetFns: List.new(), checkedCalls: Map.new(), callDepth: 0, returnsSecret: 0, forbidSecretReturn: 0 }
     always {
         var r1 = tp.recNames
         let _1 = r1.free()
@@ -1410,6 +1459,37 @@ func checkSecretTaintSema(edit st: SemaCtx) -> i64
             let _sp = seedParamsTaintFlow(st, tp, st.snA.get(meta), edit bTs, 0)
         }
         tp.returnsSecret = 0
+        tp.forbidSecretReturn = 0
+        let fk = st.fnKind.get(fi)
+        if fk == 1 || fk == 2 {
+            let midx = st.fnMod.get(fi)
+            var mnTb = Text.new()
+            let _mn = appendSidSema(st, st.modNameSid.get(midx), edit mnTb)
+            let ms = mnTb.asStr()
+            let isTrustedCryptoMod = st.modIsStd.get(midx) != 0 && (strEq(ms, "std.crypto") || strStartsWith(ms, "std.crypto.") || strEq(ms, "std.id"))
+            mnTb.free()
+            var hasSecParam = false
+            var allowsSecRet = false
+            if meta >= 0 {
+                var pm = st.snA.get(meta)
+                while pm >= 0 {
+                    if st.snB.get(pm) != 0 {
+                        hasSecParam = true
+                    }
+                    pm = st.snNext.get(pm)
+                }
+                let rt = st.snB.get(meta)
+                if rt >= 0 && st.snKind.get(rt) == 10 {
+                    let rtSid = st.snA.get(rt)
+                    if sidEqStrSema(st, rtSid, "Sealed") || recordHasAnySecretFlow(st, tp, rtSid, 0) {
+                        allowsSecRet = true
+                    }
+                }
+            }
+            if !isTrustedCryptoMod && !hasSecParam && !allowsSecRet {
+                tp.forbidSecretReturn = 1
+            }
+        }
         let _cb = checkBlockTaintFlow(edit st, edit tp, st.fnMod.get(fi), st.fnBodyNd.get(fi), edit bTs, 1)
         let _fb = freeFlowTaintState(edit bTs)
         fi = fi + 1
@@ -1602,7 +1682,7 @@ func isMutatingCollectionMethodOwn(mem: str) -> bool
     memory: heap
     allow: []
 {
-    return strEq(mem, "add") || strEq(mem, "set") || strEq(mem, "pop") || strEq(mem, "remove") || strEq(mem, "clear") || strEq(mem, "free") || strEq(mem, "addLine") || strEq(mem, "addInt") || strEq(mem, "addByte") || strEq(mem, "addStr")
+    return strEq(mem, "add") || strEq(mem, "set") || strEq(mem, "pop") || strEq(mem, "remove") || strEq(mem, "clear") || strEq(mem, "free") || strEq(mem, "addLine") || strEq(mem, "addInt") || strEq(mem, "addBool") || strEq(mem, "addF64") || strEq(mem, "addJsonStr") || strEq(mem, "addByte") || strEq(mem, "addStr")
 }
 
 /// Collects outer-variable reads, writes, and `Channel.send` targets inside expression `nd` for `parallel`/`race`.
@@ -1641,6 +1721,11 @@ func collectRwExprOwn(read st: SemaCtx, nd: i64, read outers: List<i64>, read sy
     }
     if k == 67 {
         let _1 = collectRwExprOwn(st, st.snB.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        return collectRwExprOwn(st, st.snC.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+    }
+    if k == 82 {
+        let _1 = collectRwExprOwn(st, st.snA.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
+        let _2 = collectRwExprOwn(st, st.snB.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
         return collectRwExprOwn(st, st.snC.get(nd), outers, syncs, chs, locals, edit reads, edit writes, edit chSends)
     }
     if k == 70 || k == 71 || k == 75 || k == 76 {
@@ -2006,6 +2091,31 @@ func visitExprOwn(edit st: SemaCtx, modIdx: i64, nd: i64, edit os: OwnScopeState
         let _1 = visitExprOwn(edit st, modIdx, st.snB.get(nd), edit os, loopOuters)
         return visitExprOwn(edit st, modIdx, st.snC.get(nd), edit os, loopOuters)
     }
+    if k == 82 {
+        let _1 = visitExprOwn(edit st, modIdx, st.snA.get(nd), edit os, loopOuters)
+        var tOs = cloneOwnScopeState(os)
+        let _2 = visitExprOwn(edit st, modIdx, st.snB.get(nd), edit tOs, loopOuters)
+        var eOs = cloneOwnScopeState(os)
+        let _3 = visitExprOwn(edit st, modIdx, st.snC.get(nd), edit eOs, loopOuters)
+        let _mr = 0
+        var mvi: i64 = 0
+        while mvi < os.varSid.len() {
+            let vn = os.varSid.get(mvi)
+            let ti = findOwnVarIdx(tOs, vn)
+            if ti >= 0 && tOs.movedLine.get(ti) >= 0 {
+                let _mv = os.movedLine.set(mvi, tOs.movedLine.get(ti))
+            } else {
+                let ei = findOwnVarIdx(eOs, vn)
+                if ei >= 0 && eOs.movedLine.get(ei) >= 0 {
+                    let _mv = os.movedLine.set(mvi, eOs.movedLine.get(ei))
+                }
+            }
+            mvi = mvi + 1
+        }
+        let _ft = freeOwnScopeState(edit tOs)
+        let _fe = freeOwnScopeState(edit eOs)
+        return 0
+    }
     if k == 70 || k == 71 || k == 75 || k == 76 {
         let _1 = visitExprOwn(edit st, modIdx, st.snA.get(nd), edit os, loopOuters)
         return visitExprOwn(edit st, modIdx, st.snB.get(nd), edit os, loopOuters)
@@ -2059,6 +2169,207 @@ func visitExprOwn(edit st: SemaCtx, modIdx: i64, nd: i64, edit os: OwnScopeState
     return 0
 }
 
+/// Returns true when every control-flow path through `stmtNd` exits via `return`.
+func stmtAlwaysReturnsOwn(read st: SemaCtx, stmtNd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if stmtNd < 0 {
+        return false
+    }
+    let sk = st.snKind.get(stmtNd)
+    if sk == 44 {
+        return true
+    }
+    if sk == 50 {
+        let tb = st.snB.get(stmtNd)
+        let eb = st.snC.get(stmtNd)
+        return eb >= 0 && blockAlwaysReturnsOwn(st, tb) && blockAlwaysReturnsOwn(st, eb)
+    }
+    if sk == 51 {
+        let tb = st.snC.get(stmtNd)
+        let eb = st.snD.get(stmtNd)
+        return eb >= 0 && blockAlwaysReturnsOwn(st, tb) && blockAlwaysReturnsOwn(st, eb)
+    }
+    if sk == 40 {
+        return blockAlwaysReturnsOwn(st, stmtNd)
+    }
+    return false
+}
+
+/// Returns true when every control-flow path through `blkNd` exits via `return`.
+func blockAlwaysReturnsOwn(read st: SemaCtx, blkNd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return false
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        if stmtAlwaysReturnsOwn(st, s) {
+            return true
+        }
+        s = st.snNext.get(s)
+    }
+    return false
+}
+
+/// Returns true when `stmtNd` contains a `break` or `continue` targeting its enclosing loop.
+func stmtHasLoopJumpOwn(read st: SemaCtx, stmtNd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if stmtNd < 0 {
+        return false
+    }
+    let sk = st.snKind.get(stmtNd)
+    if sk == 48 || sk == 49 {
+        return true
+    }
+    if sk == 50 || sk == 51 {
+        let tb = if sk == 51 { st.snC.get(stmtNd) } else { st.snB.get(stmtNd) }
+        let eb = if sk == 51 { st.snD.get(stmtNd) } else { st.snC.get(stmtNd) }
+        if tb >= 0 {
+            var s = st.snA.get(tb)
+            while s >= 0 {
+                if stmtHasLoopJumpOwn(st, s) {
+                    return true
+                }
+                s = st.snNext.get(s)
+            }
+        }
+        if eb >= 0 {
+            var s = st.snA.get(eb)
+            while s >= 0 {
+                if stmtHasLoopJumpOwn(st, s) {
+                    return true
+                }
+                s = st.snNext.get(s)
+            }
+        }
+        return false
+    }
+    if sk == 40 {
+        var s = st.snA.get(stmtNd)
+        while s >= 0 {
+            if stmtHasLoopJumpOwn(st, s) {
+                return true
+            }
+            s = st.snNext.get(s)
+        }
+    }
+    return false
+}
+
+/// Returns true when tail statements starting at `sHead` exit via `return` without jumping back to an enclosing loop.
+func tailExitsViaReturnOwn(read st: SemaCtx, sHead: i64) -> bool
+    memory: heap
+    allow: []
+{
+    var sawRet = false
+    var s = sHead
+    while s >= 0 {
+        if stmtHasLoopJumpOwn(st, s) {
+            return false
+        }
+        if stmtAlwaysReturnsOwn(st, s) {
+            sawRet = true
+        }
+        s = st.snNext.get(s)
+    }
+    return sawRet
+}
+
+/// Returns true when every control-flow path through `stmtNd` diverges (`return`, `break`, or `continue`).
+func stmtAlwaysDivergesOwn(read st: SemaCtx, stmtNd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if stmtNd < 0 {
+        return false
+    }
+    let sk = st.snKind.get(stmtNd)
+    if sk == 44 || sk == 48 || sk == 49 {
+        return true
+    }
+    if sk == 50 {
+        let tb = st.snB.get(stmtNd)
+        let eb = st.snC.get(stmtNd)
+        return eb >= 0 && blockAlwaysDivergesOwn(st, tb) && blockAlwaysDivergesOwn(st, eb)
+    }
+    if sk == 51 {
+        let tb = st.snC.get(stmtNd)
+        let eb = st.snD.get(stmtNd)
+        return eb >= 0 && blockAlwaysDivergesOwn(st, tb) && blockAlwaysDivergesOwn(st, eb)
+    }
+    if sk == 40 {
+        return blockAlwaysDivergesOwn(st, stmtNd)
+    }
+    return false
+}
+
+/// Returns true when every control-flow path through `blkNd` exits without falling through.
+func blockAlwaysDivergesOwn(read st: SemaCtx, blkNd: i64) -> bool
+    memory: heap
+    allow: []
+{
+    if blkNd < 0 {
+        return false
+    }
+    var s = st.snA.get(blkNd)
+    while s >= 0 {
+        if stmtAlwaysDivergesOwn(st, s) {
+            return true
+        }
+        s = st.snNext.get(s)
+    }
+    return false
+}
+
+/// Merges moved/freed/dangling state only from fallthrough branches of `if`/`if let`.
+func mergeBranchOwnState(edit scoped: OwnScopeState, read thOs: OwnScopeState, thDiv: bool, read elOs: OwnScopeState, elDiv: bool) -> i64
+    memory: heap
+    allow: []
+{
+    var vi: i64 = 0
+    while vi < scoped.varSid.len() {
+        let vn = scoped.varSid.get(vi)
+        if !thDiv {
+            let ti = findOwnVarIdx(thOs, vn)
+            if ti >= 0 {
+                if scoped.movedLine.get(vi) < 0 && thOs.movedLine.get(ti) >= 0 {
+                    let _mv = scoped.movedLine.set(vi, thOs.movedLine.get(ti))
+                }
+                if thOs.freed.get(ti) != 0 {
+                    let _fr = scoped.freed.set(vi, 1)
+                }
+                if scoped.danglingFrom.get(vi) < 0 && thOs.danglingFrom.get(ti) >= 0 {
+                    let _df = scoped.danglingFrom.set(vi, thOs.danglingFrom.get(ti))
+                    let _dl = scoped.danglingLine.set(vi, thOs.danglingLine.get(ti))
+                }
+            }
+        }
+        if !elDiv {
+            let ei = findOwnVarIdx(elOs, vn)
+            if ei >= 0 {
+                if scoped.movedLine.get(vi) < 0 && elOs.movedLine.get(ei) >= 0 {
+                    let _mv = scoped.movedLine.set(vi, elOs.movedLine.get(ei))
+                }
+                if elOs.freed.get(ei) != 0 {
+                    let _fr = scoped.freed.set(vi, 1)
+                }
+                if scoped.danglingFrom.get(vi) < 0 && elOs.danglingFrom.get(ei) >= 0 {
+                    let _df = scoped.danglingFrom.set(vi, elOs.danglingFrom.get(ei))
+                    let _dl = scoped.danglingLine.set(vi, elOs.danglingLine.get(ei))
+                }
+            }
+        }
+        vi = vi + 1
+    }
+    return 0
+}
+
 /// Visits block `blkNd` under `os`, evaluating LIFO `always` / `onFail` cleanups against outer bindings (`P0-24`).
 func visitBlockOwn(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit os: OwnScopeState, read loopOuters: List<i64>, enclosingCleanupsHead: i64) -> i64
     memory: heap
@@ -2077,6 +2388,7 @@ func visitBlockOwn(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit os: OwnScopeS
     var scoped = cloneOwnScopeState(os)
     var localCleanups: List<i64> = List.new()
     var localCleanupKinds: List<i64> = List.new()
+    var emptyLo: List<i64> = List.new()
     var sawReturn = false
     var s = st.snA.get(blkNd)
     while s >= 0 {
@@ -2182,12 +2494,14 @@ func visitBlockOwn(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit os: OwnScopeS
                             }
                             var ci = localCleanups.len() - 1
                             var retScoped = cloneOwnScopeState(scoped)
+                            var emptyLoopOuters: List<i64> = List.new()
                             while ci >= 0 {
                                 if localCleanupKinds.get(ci) == 0 {
-                                    let _vc = visitBlockOwn(edit st, modIdx, localCleanups.get(ci), edit retScoped, loopOuters, -1)
+                                    let _vc = visitBlockOwn(edit st, modIdx, localCleanups.get(ci), edit retScoped, emptyLoopOuters, -1)
                                 }
                                 ci = ci - 1
                             }
+                            let _fel = emptyLoopOuters.free()
                             let _fr = freeOwnScopeState(edit retScoped)
                         } else {
                             if sk == 45 || sk == 46 || sk == 47 {
@@ -2250,23 +2564,20 @@ func visitBlockOwn(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit os: OwnScopeS
                                     if sk == 51 {
                                         let _sv = setOwnVar(edit thOs, st.snA.get(s), 0, -1, -1)
                                     }
-                                    let _vt = visitBlockOwn(edit st, modIdx, tb, edit thOs, loopOuters, -1)
-                                    var elOs = cloneOwnScopeState(scoped)
-                                    let _ve = visitBlockOwn(edit st, modIdx, eb, edit elOs, loopOuters, -1)
-                                    var vi: i64 = 0
-                                    while vi < scoped.varSid.len() {
-                                        let vn = scoped.varSid.get(vi)
-                                        let ti = findOwnVarIdx(thOs, vn)
-                                        if ti >= 0 && thOs.movedLine.get(ti) >= 0 {
-                                            let _mv = scoped.movedLine.set(vi, thOs.movedLine.get(ti))
-                                        } else {
-                                            let ei = findOwnVarIdx(elOs, vn)
-                                            if ei >= 0 && elOs.movedLine.get(ei) >= 0 {
-                                                let _mv = scoped.movedLine.set(vi, elOs.movedLine.get(ei))
-                                            }
-                                        }
-                                        vi = vi + 1
+                                    if loopOuters.len() > 0 && blockAlwaysReturnsOwn(st, tb) {
+                                        let _vt = visitBlockOwn(edit st, modIdx, tb, edit thOs, emptyLo, -1)
+                                    } else {
+                                        let _vt = visitBlockOwn(edit st, modIdx, tb, edit thOs, loopOuters, -1)
                                     }
+                                    var elOs = cloneOwnScopeState(scoped)
+                                    if eb >= 0 && loopOuters.len() > 0 && blockAlwaysReturnsOwn(st, eb) {
+                                        let _ve = visitBlockOwn(edit st, modIdx, eb, edit elOs, emptyLo, -1)
+                                    } else {
+                                        let _ve = visitBlockOwn(edit st, modIdx, eb, edit elOs, loopOuters, -1)
+                                    }
+                                    let thDiv = blockAlwaysDivergesOwn(st, tb)
+                                    let elDiv = eb >= 0 && blockAlwaysDivergesOwn(st, eb)
+                                    let _mb = mergeBranchOwnState(edit scoped, thOs, thDiv, elOs, elDiv)
                                     let _ft = freeOwnScopeState(edit thOs)
                                     let _fe = freeOwnScopeState(edit elOs)
                                 } else {
@@ -2382,7 +2693,11 @@ func visitBlockOwn(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit os: OwnScopeS
                                             let _vb = visitBlockOwn(edit st, modIdx, s, edit scoped, loopOuters, -1)
                                         } else {
                                             if sk == 54 {
-                                                let _ve = visitExprOwn(edit st, modIdx, st.snA.get(s), edit scoped, loopOuters)
+                                                if loopOuters.len() > 0 && tailExitsViaReturnOwn(st, s) {
+                                                    let _ve = visitExprOwn(edit st, modIdx, st.snA.get(s), edit scoped, emptyLo)
+                                                } else {
+                                                    let _ve = visitExprOwn(edit st, modIdx, st.snA.get(s), edit scoped, loopOuters)
+                                                }
                                             }
                                         }
                                     }
@@ -2430,6 +2745,7 @@ func visitBlockOwn(edit st: SemaCtx, modIdx: i64, blkNd: i64, edit os: OwnScopeS
     let _f2 = outerKeys.free()
     let _f3 = localCleanups.free()
     let _f4 = localCleanupKinds.free()
+    let _f5 = emptyLo.free()
     return 0
 }
 

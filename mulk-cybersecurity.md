@@ -1,6 +1,6 @@
 # Mulk Defense-First Cybersecurity Architecture & Threat Report
 
-> **Toolchain Baseline:** `mulk 0.1.0-alpha-4` (Edition `2027` preview) · **Scope:** Modern & Future Cyberattack Landscape, Defense-First Protocol, Verified Native Mulk Security Controls, and Built-In Compiler/Runtime Hardening Roadmap  
+> **Toolchain Baseline:** `mulk 0.1.0-alpha.6` (Edition `2027` preview) · **Scope:** Modern & Future Cyberattack Landscape, Defense-First Protocol, Verified Native Mulk Security Controls, and Built-In Compiler/Runtime Hardening Roadmap  
 > **Transparency:** Claims below distinguish strictly between controls **verified in the repository today** and **proposed defense-first capabilities** on Mulk's security roadmap.
 
 ---
@@ -52,7 +52,7 @@ To withstand autonomous attackers and future cryptographic breakages, a platform
 
 ---
 
-## 3. Mulk's Verified Native Defense Line Today (`v0.1.0-alpha-4`)
+## 3. Mulk's Verified Native Defense Line Today (`v0.1.0-alpha.6`)
 
 Every mechanism below exists and is verified across [`stage0/`](stage0/sema/src/lib.rs), [`compiler/`](compiler/README.md), [`std/`](std/), [`spec/03-zero-trust-security.md`](spec/03-zero-trust-security.md), and the 114-check suite in [`examples/guarantee_rover/verify.sh`](examples/guarantee_rover/verify.sh).
 
@@ -95,7 +95,7 @@ Every mechanism below exists and is verified across [`stage0/`](stage0/sema/src/
 ## 4. Honest Gaps & Attack-Surface Boundaries Today
 
 Before adding future defenses, defenders must recognize current boundaries honestly:
-1. **Alpha Pre-`1.0.0` Status:** Mulk `0.1.0-alpha-4` is not yet formally certified (ISO 26262 / Common Criteria) or audited by an independent cryptography lab.
+1. **Alpha Pre-`1.0.0` Status:** Mulk `0.1.0-alpha.6` is not yet formally certified (ISO 26262 / Common Criteria) or audited by an independent cryptography lab.
 2. **Trusted `import c` FFI Boundary:** Once `import c "..."` satisfies typed return extraction (`c_proto.rs` / `cproto.mlk`), capability grants (`allow: [ffi]`), and `@wcet`, the linked C code shares the process address space and is trusted not to violate memory safety.
 3. **No Static Integrity (`untrusted`) Lattice Yet:** `secret` blocks confidentiality leaks (`E0510`), but Mulk does not yet distinguish untrusted network/file/prompt strings from trusted internal SQL templates, shell arguments, or AI system prompts at the type level.
 4. **Classical-Only Network TLS & Single-Algo Signatures:** `std.crypto.pq` exists at the library layer, while `std/net/tls_rt.h` currently negotiates OpenSSL/LibreSSL classical TLS 1.3 and `mulk verify` / `mulk ota` sign with Ed25519 rather than hybrid `X25519MLKEM768` + `ML-DSA-65`.
@@ -154,7 +154,7 @@ To make Mulk the premier **defense-first systems, cloud, and agentic-AI language
 
 ## 6. Immediate Enterprise Defense-First Checklist (Using Mulk Today)
 
-Teams deploying Mulk `0.1.0-alpha-4` today can lock down the strongest available baseline immediately:
+Teams deploying Mulk `0.1.0-alpha.6` today can lock down the strongest available baseline immediately:
 
 ```toml
 # Mulk.toml — Defense-First Manifest Policy

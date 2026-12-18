@@ -838,6 +838,15 @@ func verifyExprRt(edit st: SemaCtx, modIdx: i64, nd: i64, edit rt: RtState) -> i
         }
         return satAddRt(15, satAddRt(subj, armMax))
     }
+    if k == 82 {
+        let c = verifyExprRt(edit st, modIdx, st.snA.get(nd), edit rt)
+        let t = verifyExprRt(edit st, modIdx, st.snB.get(nd), edit rt)
+        let e = verifyExprRt(edit st, modIdx, st.snC.get(nd), edit rt)
+        if t >= e {
+            return satAddRt(20, satAddRt(c, t))
+        }
+        return satAddRt(20, satAddRt(c, e))
+    }
     if k == 72 {
         let callee = st.snA.get(nd)
         var total = verifyExprRt(edit st, modIdx, callee, edit rt)
@@ -2277,6 +2286,11 @@ func checkExprDbSema(edit st: SemaCtx, edit db: DbState, modIdx: i64, nd: i64, c
             let _b = checkExprDbSema(edit st, edit db, modIdx, st.snC.get(arm), true)
             arm = st.snNext.get(arm)
         }
+    }
+    if k == 82 {
+        let _c = checkExprDbSema(edit st, edit db, modIdx, st.snA.get(nd), true)
+        let _t = checkExprDbSema(edit st, edit db, modIdx, st.snB.get(nd), true)
+        return checkExprDbSema(edit st, edit db, modIdx, st.snC.get(nd), true)
     }
     return 0
 }

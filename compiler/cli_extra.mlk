@@ -191,7 +191,7 @@ func emitReleaseSidecarsCli(read st: SemaCtx, entryPath: str, binPath: str, sign
     let _ws = writeFileStr(sbomPath.asStr(), sbomJson.asStr())
     let _m1 = mbJson.add("{\"bomFormat\":\"CycloneDX\",\"specVersion\": \"1.6\",\"version\":1,\"metadata\":{\"component\":{\"type\":\"application\",\"name\":\"")
     let _m2 = appendJsonEscCli(stem.asStr(), edit mbJson)
-    let _m3 = mbJson.add("\",\"version\":\"0.1.0-alpha.5\"}},\"sbom\":{\"module\":\"")
+    let _m3 = mbJson.add("\",\"version\":\"0.1.0-alpha.6\"}},\"sbom\":{\"module\":\"")
     let _m4 = appendJsonEscCli(modName.asStr(), edit mbJson)
     let _m5 = mbJson.add("\",\"heapPolicy\":\"noHeap\"},\"cbom\":{\"binary_sha256\":\"")
     let _m6 = mbJson.add(binHash)
@@ -523,7 +523,7 @@ func formatDiagsJsonCli(read st: SemaCtx, entryPath: str, edit out: TextBuf) -> 
     allow: []
 {
     let ok = st.errCount == 0
-    let _1 = out.add("{\n  \"tool\": \"mulk\",\n  \"version\": \"0.1.0-alpha.5\",\n  \"ok\":")
+    let _1 = out.add("{\n  \"tool\": \"mulk\",\n  \"version\": \"0.1.0-alpha.6\",\n  \"ok\":")
     if ok {
         let _t = out.add("true")
     } else {
@@ -940,52 +940,105 @@ func cliCmdWeb() -> i64
             let _h = jsonOut.add("{\"name\":\"mulk-agent\",\"version\":\"0.1.0\",\"protocol\":\"A2A/1.0\",\"transports\":[\"http+sse\"],\"capabilities\":{\"scitt\":true,\"rfc9421\":true,\"streaming\":true,\"rateLimitPerMin\":120,\"tokenBudget\":100000},\"skills\":[")
         }
     }
-    var fi: i64 = 0
-    while fi < st.fnKind.len() {
-        if st.fnKind.get(fi) == 4 {
-            mTb.clear()
-            pTb.clear()
-            lowM.clear()
-            slug.clear()
-            var pClean = Text.new()
-            let _am = appendSidSema(st, st.fnTargetSid.get(fi), edit mTb)
-            let _ap = appendSidSema(st, st.fnNameSid.get(fi), edit pClean)
-            let _pq = stripOuterQuotesCli(pClean.asStr(), edit pTb)
-            pClean.free()
-            let meta = st.fnMetaNd.get(fi)
-            var dur = false
-            var idemp = false
-            if meta >= 0 && st.snD.get(meta) >= 0 {
-                let flags = st.snC.get(st.snD.get(meta))
-                dur = flags % 2 == 1
-                idemp = (flags / 2) % 2 == 1
-            }
-            if !first {
-                let _cm = jsonOut.add(",")
-            }
-            first = false
-            if strEq(mode, "openapi") {
-                let _lm = appendLowerAsciiCli(mTb.asStr(), edit lowM)
-                let _o1 = jsonOut.add("\"")
-                let _o2 = appendJsonEscCli(pTb.asStr(), edit jsonOut)
-                let _o3 = jsonOut.add("\":{\"")
-                let _o4 = jsonOut.add(lowM.asStr())
-                let _o5 = jsonOut.add("\":{\"summary\":\"Mulk ")
-                let _o6 = jsonOut.add(mTb.asStr())
-                let _o7 = jsonOut.add(" route\",\"x-durable\":")
-                if dur {
-                    let _d = jsonOut.add("true")
-                } else {
-                    let _d = jsonOut.add("false")
+    if strEq(mode, "openapi") {
+        var seenPaths: Set<str> = Set.new()
+        var fiU: i64 = 0
+        while fiU < st.fnKind.len() {
+            if st.fnKind.get(fiU) == 4 {
+                pTb.clear()
+                var pCleanU = Text.new()
+                let _apU = appendSidSema(st, st.fnNameSid.get(fiU), edit pCleanU)
+                let _pqU = stripOuterQuotesCli(pCleanU.asStr(), edit pTb)
+                pCleanU.free()
+                let pathKey = pTb.asStr()
+                if !seenPaths.has(pathKey) {
+                    let _sa = seenPaths.add(pathKey)
+                    if !first {
+                        let _cmP = jsonOut.add(",")
+                    }
+                    first = false
+                    let _o1 = jsonOut.add("\"")
+                    let _o2 = appendJsonEscCli(pathKey, edit jsonOut)
+                    let _o3 = jsonOut.add("\":{")
+                    var firstMeth = true
+                    var fiM: i64 = 0
+                    while fiM < st.fnKind.len() {
+                        if st.fnKind.get(fiM) == 4 {
+                            var pTbM = Text.new()
+                            var pCleanM = Text.new()
+                            let _apM = appendSidSema(st, st.fnNameSid.get(fiM), edit pCleanM)
+                            let _pqM = stripOuterQuotesCli(pCleanM.asStr(), edit pTbM)
+                            pCleanM.free()
+                            if strEq(pTbM.asStr(), pathKey) {
+                                mTb.clear()
+                                lowM.clear()
+                                let _amM = appendSidSema(st, st.fnTargetSid.get(fiM), edit mTb)
+                                let metaM = st.fnMetaNd.get(fiM)
+                                var durM = false
+                                var idempM = false
+                                if metaM >= 0 && st.snD.get(metaM) >= 0 {
+                                    let flagsM = st.snC.get(st.snD.get(metaM))
+                                    durM = flagsM % 2 == 1
+                                    idempM = (flagsM / 2) % 2 == 1
+                                }
+                                if !firstMeth {
+                                    let _cmM = jsonOut.add(",")
+                                }
+                                firstMeth = false
+                                let _lmM = appendLowerAsciiCli(mTb.asStr(), edit lowM)
+                                let _mo1 = jsonOut.add("\"")
+                                let _mo2 = jsonOut.add(lowM.asStr())
+                                let _mo3 = jsonOut.add("\":{\"summary\":\"Mulk ")
+                                let _mo4 = jsonOut.add(mTb.asStr())
+                                let _mo5 = jsonOut.add(" route\",\"x-durable\":")
+                                if durM {
+                                    let _d = jsonOut.add("true")
+                                } else {
+                                    let _d = jsonOut.add("false")
+                                }
+                                let _mo6 = jsonOut.add(",\"x-idempotent\":")
+                                if idempM {
+                                    let _d = jsonOut.add("true")
+                                } else {
+                                    let _d = jsonOut.add("false")
+                                }
+                                let _mo7 = jsonOut.add(",\"responses\":{\"200\":{\"description\":\"OK\"}}}")
+                            }
+                            pTbM.free()
+                        }
+                        fiM = fiM + 1
+                    }
+                    let _oEnd = jsonOut.add("}")
                 }
-                let _o8 = jsonOut.add(",\"x-idempotent\":")
-                if idemp {
-                    let _d = jsonOut.add("true")
-                } else {
-                    let _d = jsonOut.add("false")
+            }
+            fiU = fiU + 1
+        }
+        let _fsp = seenPaths.free()
+    } else {
+        var fi: i64 = 0
+        while fi < st.fnKind.len() {
+            if st.fnKind.get(fi) == 4 {
+                mTb.clear()
+                pTb.clear()
+                lowM.clear()
+                slug.clear()
+                var pClean = Text.new()
+                let _am = appendSidSema(st, st.fnTargetSid.get(fi), edit mTb)
+                let _ap = appendSidSema(st, st.fnNameSid.get(fi), edit pClean)
+                let _pq = stripOuterQuotesCli(pClean.asStr(), edit pTb)
+                pClean.free()
+                let meta = st.fnMetaNd.get(fi)
+                var dur = false
+                var idemp = false
+                if meta >= 0 && st.snD.get(meta) >= 0 {
+                    let flags = st.snC.get(st.snD.get(meta))
+                    dur = flags % 2 == 1
+                    idemp = (flags / 2) % 2 == 1
                 }
-                let _o9 = jsonOut.add(",\"responses\":{\"200\":{\"description\":\"OK\"}}}}")
-            } else {
+                if !first {
+                    let _cm = jsonOut.add(",")
+                }
+                first = false
                 if strEq(mode, "mcp") {
                     let _lm = appendLowerAsciiCli(mTb.asStr(), edit lowM)
                     let _ms = appendMcpSlugCli(pTb.asStr(), edit slug)
@@ -1014,8 +1067,8 @@ func cliCmdWeb() -> i64
                     let _a7 = jsonOut.add("\",\"receipt\":\"none\"}")
                 }
             }
+            fi = fi + 1
         }
-        fi = fi + 1
     }
     mTb.free()
     pTb.free()

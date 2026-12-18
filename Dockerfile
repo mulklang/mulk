@@ -63,8 +63,9 @@ COPY --from=builder /opt/mulk/share/mulk/std /usr/local/share/mulk/std
 COPY --from=builder /opt/mulk/share/mulk/compiler /usr/local/share/mulk/compiler
 
 ENV MULK_HOME=/usr/local
+# No MULK_HTTP_PORT here: it makes every program with routes serve forever, so `mulk run`,
+# `mulk test` and `mulk ci` would never return. Use `mulk serve` (port 8080) to start a server.
 ENV MULK_HTTP_HOST=0.0.0.0
-ENV MULK_HTTP_PORT=8080
 
 WORKDIR /workspace
 EXPOSE 8080

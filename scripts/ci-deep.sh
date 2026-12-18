@@ -2,25 +2,40 @@
 # scripts/ci-deep.sh
 # Deep, end-to-end verification and purification gate for Mulk.
 # Runs locally or in CI across Linux (x86_64 / aarch64) and macOS.
+# `--phases=3,4,5` runs only those phases. Phases other than 1 and 2 need an already built
+# stage0/target/release/mulk; CI uses this to run phases in parallel (scripts/ci-shard.sh).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 MULK_BIN="$ROOT/stage0/target/release/mulk"
+CC_BIN="${CC:-clang}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mulk_ci_deep.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+
+# Always test this checkout: MULK_HOME would select an installed copy's std/ and compiler/, and
+# MULK_HTTP_PORT makes programs with routes serve forever.
+unset MULK_HOME MULK_HTTP_PORT
 
 RUN_SANITIZERS=1
 RUN_PACKAGING=1
 IS_CI=0
+PHASES="1,2,3,4,5,6,7,8,9"
 for arg in "$@"; do
   case "$arg" in
     --skip-sanitizers) RUN_SANITIZERS=0 ;;
     --skip-packaging)  RUN_PACKAGING=0 ;;
     --ci) IS_CI=1 ;;
+    --phases=*)
+      PHASES="${arg#--phases=}"
+      if ! printf '%s' "$PHASES" | grep -Eq '^[1-9](,[1-9])*$'; then
+        echo "--phases needs a comma-separated list of 1-9, got: $PHASES" >&2
+        exit 1
+      fi
+      ;;
     -h|--help)
-      echo "Usage: scripts/ci-deep.sh [--ci] [--skip-sanitizers] [--skip-packaging]"
+      echo "Usage: scripts/ci-deep.sh [--ci] [--phases=N,N] [--skip-sanitizers] [--skip-packaging]"
       exit 0
       ;;
     *)
@@ -30,12 +45,17 @@ for arg in "$@"; do
   esac
 done
 
+want() {
+  case ",$PHASES," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+}
+
 section() {
   printf '\n====================================================================\n'
   printf '  %s\n' "$1"
   printf '====================================================================\n'
 }
 
+if want 1; then
 section "1/9 Rust Static Check & Workspace Tests (Debug Libs + Release Full Suite)"
 if [ "$IS_CI" -eq 0 ]; then
   cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
@@ -45,14 +65,22 @@ fi
 # 25+ minutes running heavy multi-stage bootstraps in unoptimized debug builds.
 cargo test --manifest-path stage0/Cargo.toml --workspace --lib --bins
 cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
+# The selfhost check is slow and several tests read its report, so run it once for all of them.
+cargo build --manifest-path stage0/Cargo.toml --release --workspace
+"$MULK_BIN" selfhost --diag=json > "$WORK/selfhost.json" || { cat "$WORK/selfhost.json" >&2; exit 1; }
+export MULK_SELFHOST_REPORT="$WORK/selfhost.json"
 cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test dod_v01 -- --test-threads="${RUST_TEST_THREADS:-4}"
 cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test architect_probes -- --test-threads="${RUST_TEST_THREADS:-4}"
+fi
 
+if want 2; then
 section "2/9 Build Release Mulk CLI & LSP"
 cargo build --manifest-path stage0/Cargo.toml --release --workspace
 test -x "$MULK_BIN"
 test -x "$ROOT/stage0/target/release/mulk-lsp"
+fi
 
+if want 3; then
 section "3/9 Doctor, Lockfile Approval, Recursive Module Check & Strict Lint"
 "$MULK_BIN" doctor
 "$MULK_BIN" approve --check
@@ -94,23 +122,29 @@ if ! cmp -s "$WORK/std-reference.md" docs/std-reference.md; then
   exit 1
 fi
 echo "Version sync & generated std reference: PASS"
+fi
 
+if want 4; then
 section "4/9 Strict C17 Runtime Header Torture Matrix (Normal & -DMULK_NO_HEAP)"
-CC_BIN="${CC:-clang}"
 for hdr in std/*/*.h; do
   "$CC_BIN" -std=c17 -fwrapv -Wall -Wextra -Werror -I. -Istd -x c-header -fsyntax-only "$hdr"
   "$CC_BIN" -std=c17 -fwrapv -Wall -Wextra -Werror -DMULK_NO_HEAP -I. -Istd -x c-header -fsyntax-only "$hdr"
 done
 echo "All runtime headers compiled cleanly under -std=c17 -Wall -Wextra -Werror (normal + MULK_NO_HEAP)."
+fi
 
+if want 5; then
 section "5/9 Guarantee Rover (114 Safety, Negative, ASan/UBSan & LLVM Diff Checks)"
 bash examples/guarantee_rover/verify.sh "$MULK_BIN"
+fi
 
+if want 6; then
 section "6/9 Native Test Runner & Examples CI Gate"
 "$MULK_BIN" test --diag=json tests
 "$MULK_BIN" ci --diag=json examples
+fi
 
-if [ "$RUN_SANITIZERS" -eq 1 ]; then
+if want 7 && [ "$RUN_SANITIZERS" -eq 1 ]; then
   section "7/9 ASan + UBSan Across All Stdlib Suites & TSan Across Concurrency"
   for tfile in tests/*.mlk; do
     base="$(basename "$tfile" .mlk)"
@@ -145,8 +179,8 @@ if [ "$RUN_SANITIZERS" -eq 1 ]; then
   echo "ASan + UBSan + TSan sweeps: PASS"
 fi
 
-section "8/9 Multi-Backend Emitters, Selfhost, Provenance, Bindgen, Web, Doc & Bench"
-"$MULK_BIN" selfhost --diag=json >/dev/null
+if want 8; then
+section "8/9 Multi-Backend Emitters, Provenance, Bindgen, Web, Doc & Bench"
 "$MULK_BIN" keygen -o "$WORK/ci_signer" >/dev/null
 "$MULK_BIN" build --release --sign-key="$WORK/ci_signer.key" examples/first_loop.mlk -o "$WORK/first_loop_rel" >/dev/null
 "$WORK/first_loop_rel" >/dev/null
@@ -294,8 +328,9 @@ EOF
 else
   echo "[info] skipping network-gated badssl.com suite (set MULK_NET_TESTS=1 to enable)"
 fi
+fi
 
-if [ "$RUN_PACKAGING" -eq 1 ]; then
+if want 9 && [ "$RUN_PACKAGING" -eq 1 ]; then
   section "9/9 Install / Uninstall & Release Packaging Smoke"
   "$ROOT/scripts/install.sh" --from-source --prefix "$WORK/prefix" --no-modify-path >/dev/null
   test -x "$WORK/prefix/bin/mulk"
@@ -304,12 +339,12 @@ if [ "$RUN_PACKAGING" -eq 1 ]; then
   "$WORK/prefix/bin/mulk" version >/dev/null
   "$ROOT/scripts/uninstall.sh" --prefix "$WORK/prefix" --yes >/dev/null
 
-  "$ROOT/scripts/build-release-archive.sh" "0.1.0-alpha.5" "ci-host" "$WORK/dist" >/dev/null
-  test -s "$WORK/dist/mulk-0.1.0-alpha.5-ci-host.tar.gz"
-  test -s "$WORK/dist/mulk-0.1.0-alpha.5-ci-host.tar.gz.sha256"
+  "$ROOT/scripts/build-release-archive.sh" "0.1.0-alpha.6" "ci-host" "$WORK/dist" >/dev/null
+  test -s "$WORK/dist/mulk-0.1.0-alpha.6-ci-host.tar.gz"
+  test -s "$WORK/dist/mulk-0.1.0-alpha.6-ci-host.tar.gz.sha256"
 
   if [ "$(uname -s)" = "Linux" ] && command -v dpkg-deb >/dev/null 2>&1; then
-    "$ROOT/scripts/build-deb.sh" --skip-build --version=0.1.0-alpha.5 --out-dir="$WORK/deb" >/dev/null
+    "$ROOT/scripts/build-deb.sh" --skip-build --version=0.1.0-alpha.6 --out-dir="$WORK/deb" >/dev/null
     deb_files=("$WORK/deb/"*.deb)
     deb_pkg="${deb_files[0]}"
     test -s "$deb_pkg"
@@ -324,4 +359,8 @@ if [ "$RUN_PACKAGING" -eq 1 ]; then
 fi
 
 "$MULK_BIN" clean >/dev/null 2>&1 || true
-section "DEEP CI VERIFICATION PASSED (ALL 9 PHASES GREEN)"
+if [ "$PHASES" = "1,2,3,4,5,6,7,8,9" ]; then
+  section "DEEP CI VERIFICATION PASSED (ALL 9 PHASES GREEN)"
+else
+  section "PHASES $PHASES PASSED"
+fi

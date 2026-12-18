@@ -1,6 +1,6 @@
 # Mulk Diagnostic-Reading Item Bank (`E0100`–`E0702`, `DB01`–`DB02`, `E9000`)
 
-> Aligned to `mulk 0.1.0-alpha-4` and [SKILLS.md §5](../SKILLS.md#5-diagnostic--fix-playbook-each-row-was-reproduced).  
+> Aligned to `mulk 0.1.0-alpha.6` and [SKILLS.md §5](../SKILLS.md#5-diagnostic--fix-playbook-each-row-was-reproduced).  
 > Used by L1–L4 assessments and AI agent diagnostic literacy drills. Rules: name the exact diagnostic code, explain the root cause, give the minimal principled fix, and never silence errors via `allow:` widening or unreviewed `declassify(...)`.
 
 ---

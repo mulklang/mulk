@@ -891,6 +891,17 @@ func inferExprTypeTypes(edit st: SemaCtx, read tp: TypeProg, modIdx: i64, nd: i6
     if k == 74 || k == 81 || k == 75 || k == 76 || k == 70 {
         return inferExprTypeTypes(edit st, tp, modIdx, st.snA.get(nd), te)
     }
+    if k == 82 {
+        let tt = inferExprTypeTypes(edit st, tp, modIdx, st.snB.get(nd), te)
+        let et = inferExprTypeTypes(edit st, tp, modIdx, st.snC.get(nd), te)
+        if tt.kind == 2 || et.kind == 2 {
+            return TypeVal { kind: 2, extraSid: -1, arrLen: -1, fnNode: -1 }
+        }
+        if tt.kind == 0 {
+            return et
+        }
+        return tt
+    }
     if k == 67 {
         let op = st.snA.get(nd)
         if op >= 6 && op <= 13 {
@@ -940,6 +951,9 @@ func inferExprTypeTypes(edit st: SemaCtx, read tp: TypeProg, modIdx: i64, nd: i6
                     return TypeVal { kind: 7, extraSid: cSid, arrLen: -1, fnNode: -1 }
                 }
             }
+        }
+        if callee >= 0 && st.snKind.get(callee) == 60 && sidEqStrSema(st, st.snA.get(callee), "toJson") {
+            return TypeVal { kind: 4, extraSid: -1, arrLen: -1, fnNode: -1 }
         }
         if callee >= 0 && st.snKind.get(callee) == 60 && sidEqStrSema(st, st.snA.get(callee), "muidNewFor") && st.snB.get(nd) >= 0 {
             let aVal = st.snB.get(st.snB.get(nd))
@@ -1076,6 +1090,24 @@ func checkExprTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, nd: i64, r
         let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snA.get(nd), te)
         return checkExprTypes(edit st, edit tp, modIdx, st.snB.get(nd), te)
     }
+    if k == 82 {
+        let cond = st.snA.get(nd)
+        let tEx = st.snB.get(nd)
+        let eEx = st.snC.get(nd)
+        let _cc = checkExprTypes(edit st, edit tp, modIdx, cond, te)
+        let ct = inferExprTypeTypes(edit st, tp, modIdx, cond, te)
+        if !isTypeCompatibleTypes(TypeVal { kind: 3, extraSid: -1, arrLen: -1, fnNode: -1 }, ct) {
+            let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(cond), st.snCol.get(cond), "`if` expression condition must be `bool`")
+        }
+        let _ct = checkExprTypes(edit st, edit tp, modIdx, tEx, te)
+        let _ce = checkExprTypes(edit st, edit tp, modIdx, eEx, te)
+        let tt = inferExprTypeTypes(edit st, tp, modIdx, tEx, te)
+        let et = inferExprTypeTypes(edit st, tp, modIdx, eEx, te)
+        if !isTypeCompatibleTypes(tt, et) {
+            let _pe = pushErrorSema(edit st, "E0308", modIdx, ln, cl, "incompatible branch types in `if` expression")
+        }
+        return 0
+    }
     if k == 73 || k == 74 || k == 81 || k == 68 || k == 69 {
         if k == 73 {
             return checkExprTypes(edit st, edit tp, modIdx, st.snB.get(nd), te)
@@ -1102,6 +1134,24 @@ func checkExprTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, nd: i64, r
             let _1 = checkExprTypes(edit st, edit tp, modIdx, st.snA.get(nd), te)
         }
         return checkExprTypes(edit st, edit tp, modIdx, st.snB.get(nd), te)
+    }
+    if k == 82 {
+        let cond = st.snA.get(nd)
+        let tEx = st.snB.get(nd)
+        let eEx = st.snC.get(nd)
+        let _cc = checkExprTypes(edit st, edit tp, modIdx, cond, te)
+        let ct = inferExprTypeTypes(edit st, tp, modIdx, cond, te)
+        if !isTypeCompatibleTypes(TypeVal { kind: 3, extraSid: -1, arrLen: -1, fnNode: -1 }, ct) {
+            let _pe = pushErrorSema(edit st, "E0308", modIdx, st.snLine.get(cond), st.snCol.get(cond), "`if` expression condition must be `bool`")
+        }
+        let _ct = checkExprTypes(edit st, edit tp, modIdx, tEx, te)
+        let _ce = checkExprTypes(edit st, edit tp, modIdx, eEx, te)
+        let tt = inferExprTypeTypes(edit st, tp, modIdx, tEx, te)
+        let et = inferExprTypeTypes(edit st, tp, modIdx, eEx, te)
+        if !isTypeCompatibleTypes(tt, et) {
+            let _pe = pushErrorSema(edit st, "E0308", modIdx, ln, cl, "incompatible branch types in `if` expression")
+        }
+        return 0
     }
     if k == 64 {
         var it = st.snA.get(nd)
@@ -1784,6 +1834,7 @@ func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i6
     if blkNd < 0 {
         return 0
     }
+    var blockLocals: List<i64> = List.new()
     var s = st.snA.get(blkNd)
     while s >= 0 {
         let sk = st.snKind.get(s)
@@ -1791,6 +1842,13 @@ func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i6
         let scl = st.snCol.get(s)
         if sk == 41 {
             let nmSid = st.snA.get(s)
+            if nmSid >= 0 && !sidEqStrSema(st, nmSid, "_") {
+                if i64ListHasFlow(blockLocals, nmSid) {
+                    let _pe = pushErrorSema(edit st, "E0305", modIdx, sln, scl, "duplicate local declaration in the same block")
+                } else {
+                    let _ab = blockLocals.add(nmSid)
+                }
+            }
             let tyNd = st.snC.get(s)
             let val = st.snD.get(s)
             let _cv = checkExprTypes(edit st, edit tp, modIdx, val, te)
@@ -2064,6 +2122,7 @@ func checkBlockTypes(edit st: SemaCtx, edit tp: TypeProg, modIdx: i64, blkNd: i6
         }
         s = st.snNext.get(s)
     }
+    let _fbl = blockLocals.free()
     return 0
 }
 
@@ -2121,7 +2180,7 @@ func scanOrderCompareTpTypes(read st: SemaCtx, nd: i64, tpHead: i64, read pMapVa
         let _1 = scanOrderCompareTpTypes(st, st.snA.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
         return scanOrderCompareTpTypes(st, st.snB.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
     }
-    if k == 50 {
+    if k == 50 || k == 82 {
         let _1 = scanOrderCompareTpTypes(st, st.snA.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
         let _2 = scanOrderCompareTpTypes(st, st.snB.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
         return scanOrderCompareTpTypes(st, st.snC.get(nd), tpHead, pMapVar, pMapTp, edit outTps)
@@ -2717,6 +2776,25 @@ func evalExprUnitTensor(edit st: SemaCtx, modIdx: i64, nd: i64, edit ue: UnitEnv
             let _pe = pushErrorSema(edit st, "E0311", modIdx, ln, cl, "cannot negate an affine temperature point")
         }
         return u
+    }
+    if k == 82 {
+        var d0: i64 = -1
+        var d1: i64 = -1
+        let _cu = evalExprUnitTensor(edit st, modIdx, st.snA.get(nd), edit ue, edit d0, edit d1)
+        var t0: i64 = -1
+        var t1: i64 = -1
+        let tu = evalExprUnitTensor(edit st, modIdx, st.snB.get(nd), edit ue, edit t0, edit t1)
+        var e0: i64 = -1
+        var e1: i64 = -1
+        let eu = evalExprUnitTensor(edit st, modIdx, st.snC.get(nd), edit ue, edit e0, edit e1)
+        if tu.known != 0 {
+            td0 = t0
+            td1 = t1
+            return tu
+        }
+        td0 = e0
+        td1 = e1
+        return eu
     }
     if k == 67 {
         let op = st.snA.get(nd)

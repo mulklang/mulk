@@ -55,6 +55,48 @@ test "SQLite SELECT/UPDATE/DELETE WHERE SQL parsing"
     let _ = deleteFile(path)
 }
 
+test "SQLite general parameterized SELECT cursor & multi-column reads"
+    allow: [fs]
+{
+    let path = ".mulk-cache/step4_cursor.db"
+    let _ = deleteFile(path)
+    let db = sqliteOpen(path)
+    assert(db > 0)
+    assertEq(sqliteExec(db, "CREATE TABLE metrics (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, score REAL, note TEXT);"), 1)
+    let ins = sqlitePrepare(db, "INSERT INTO metrics (id, tag, score, note) VALUES (?1, ?2, ?3, ?4);")
+    assert(ins >= 0)
+    assertEq(sqliteBindI64(ins, 1, 10), 0)
+    assertEq(sqliteBindStr(ins, 2, "alpha"), 0)
+    assertEq(sqliteBindF64(ins, 3, 98.5), 0)
+    assertEq(sqliteBindStr(ins, 4, "ok-note"), 0)
+    assertEq(sqliteStep(ins), 0)
+    assertEq(sqliteReset(ins), 0)
+    assertEq(sqliteBindI64(ins, 1, 20), 0)
+    assertEq(sqliteBindStr(ins, 2, "beta"), 0)
+    assertEq(sqliteBindF64(ins, 3, 42.25), 0)
+    assertEq(sqliteBindNull(ins, 4), 0)
+    assertEq(sqliteStep(ins), 0)
+    assertEq(sqliteFinalize(ins), 0)
+    let sel = sqlitePrepare(db, "SELECT id, tag, score, note FROM metrics WHERE id >= ?1 ORDER BY id ASC;")
+    assert(sel >= 0)
+    assertEq(sqliteBindI64(sel, 1, 10), 0)
+    assertEq(sqliteColCount(sel), 4)
+    assert(strEq(sqliteColName(sel, 1), "tag"))
+    assertEq(sqliteStep(sel), 1)
+    assertEq(sqliteColI64(sel, 0), 10)
+    assert(strEq(sqliteColStr(sel, 1), "alpha"))
+    assert(!sqliteColIsNull(sel, 3))
+    assert(strEq(sqliteColStr(sel, 3), "ok-note"))
+    assertEq(sqliteStep(sel), 1)
+    assertEq(sqliteColI64(sel, 0), 20)
+    assert(strEq(sqliteColStr(sel, 1), "beta"))
+    assert(sqliteColIsNull(sel, 3))
+    assertEq(sqliteStep(sel), 0)
+    assertEq(sqliteFinalize(sel), 0)
+    let _ = sqliteClose(db)
+    let _ = deleteFile(path)
+}
+
 test "Live POSIX TCP HTTP/1.1 loopback client and server"
     allow: [net]
 {

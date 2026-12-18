@@ -2,7 +2,7 @@
 // Comprehensive Verification Suite for `std.fmt` Groups A (Text/Config), B (Binary Wire) & C (Columnar/ML)
 module tests.formats_test
 
-import std.fmt.text.{jsonValidate, jsonStripComments, jsonGetStr, jsonGetI64, jsonGetF64, jsonGetBool, jsonMinify, ndjsonCount, ndjsonAt, tomlGetStr, tomlGetI64, tomlGetBool, tomlToJson, yamlGetStr, yamlGetI64, yamlGetBool, yamlToJson, csvRowCount, csvColCount, csvCell, csvCellByCol, csvSumColF64, xmlGetText, xmlGetAttr, iniGetStr, iniGetI64}
+import std.fmt.text.{jsonValidate, jsonStripComments, jsonGetStr, jsonIsNull, jsonGetI64, jsonGetF64, jsonGetBool, jsonMinify, ndjsonCount, ndjsonAt, tomlGetStr, tomlGetI64, tomlGetBool, tomlToJson, yamlGetStr, yamlGetI64, yamlGetBool, yamlToJson, csvRowCount, csvColCount, csvCell, csvCellByCol, csvSumColF64, xmlGetText, xmlGetAttr, iniGetStr, iniGetI64}
 import std.fmt.bin.{mpackEncodeMap2Hex, mpackGetStrHex, mpackGetI64Hex, cborEncodeMap2Hex, cborGetStrHex, cborGetI64Hex, pbEncodeMsg3Hex, pbReadStrHex, pbReadI64Hex, zcPackHex, zcReadI64Hex, zcReadF64Hex, zcReadStrHex}
 import std.fmt.columnar.{stPackF32Weights4Hex, stReadHeaderJsonHex, stReadF32AtHex, stDotF32Hex, colOpen, colAppendCsv, colRowCount, colSumF64, colDotF64, colExportArrowIpcHex, colVerifyArrowIpcHex, colClose}
 import std.fs.file.{fileExists, writeFileStr, readFileStr, deleteFile}
@@ -28,6 +28,12 @@ test "Group A: JSON, JSONC, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI with
     assertEq(ndjsonCount(nd), 2)
     assertEq(jsonGetI64(ndjsonAt(nd, 1), "id", 0), 2)
     assert(strEq(jsonGetStr(ndjsonAt(nd, 1), "msg"), "live"))
+    let nullJson = "{\"content\":null,\"strNull\":\"null\"}"
+    assertEq(jsonValidate(nullJson), 1)
+    assert(jsonIsNull(nullJson, "content"))
+    assert(!jsonIsNull(nullJson, "strNull"))
+    assert(strEq(jsonGetStr(nullJson, "content"), ""))
+    assert(strEq(jsonGetStr(nullJson, "strNull"), "null"))
     let tomlSrc = "# App manifest\nname = \"mulk-node\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 9_000 # pooled port\nhttp3 = true\n"
     assert(writeFileStr("mulk_fmt_test.toml", tomlSrc) > 0)
     let loadedToml = readFileStr("mulk_fmt_test.toml")

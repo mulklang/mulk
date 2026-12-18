@@ -498,6 +498,22 @@ func webSetRespStatus(status: i64) -> i64
     return status
 }
 
+/// Sets a sanitized HTTP response header (`name: value`, overriding `Content-Type` or adding custom headers; returns `-1` on CRLF injection).
+func webSetRespHeader(name: str, value: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_set_resp_header(name, value)
+}
+
+/// Streams a live HTTP/1.1 chunk (`Transfer-Encoding: chunked`) or SSE frame immediately over the active client socket.
+func webStreamWrite(chunk: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return mulk_web_stream_write(chunk)
+}
+
 /// Checks whether URL `targetUrl` resolves to loopback, private RFC 1918/ULA, cloud IMDS, or a restricted scheme (`true` unsafe).
 func webIsUnsafeUrlTarget(targetUrl: str) -> bool
     memory: noHeap

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${MULK_VERSION:-0.1.0-alpha.5}"
+VERSION="${MULK_VERSION:-0.1.0-alpha.6}"
 OUT_DIR="$ROOT_DIR/dist"
 STAGE_ONLY=0
 SKIP_BUILD=0
@@ -25,7 +25,7 @@ for arg in "$@"; do
     --skip-build) SKIP_BUILD=1 ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/build-deb.sh [--arch=amd64|arm64] [--version=0.1.0-alpha.5] [--target=TRIPLE] [--out-dir=dist] [--stage-only] [--skip-build]
+Usage: scripts/build-deb.sh [--arch=amd64|arm64] [--version=0.1.0-alpha.6] [--target=TRIPLE] [--out-dir=dist] [--stage-only] [--skip-build]
 Builds a clean Ubuntu/Debian .deb package containing mulk, mulk-lsp, and std/.
 EOF
       exit 0

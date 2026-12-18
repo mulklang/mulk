@@ -56,6 +56,8 @@ typedef int (*mulk_sq3_bind_i64_fn)(void*, int, int64_t);
 typedef int (*mulk_sq3_bind_f64_fn)(void*, int, double);
 typedef int (*mulk_sq3_bind_null_fn)(void*, int);
 typedef int (*mulk_sq3_col_count_fn)(void*);
+typedef int (*mulk_sq3_col_type_fn)(void*, int);
+typedef const char* (*mulk_sq3_col_name_fn)(void*, int);
 typedef const unsigned char* (*mulk_sq3_col_text_fn)(void*, int);
 typedef int (*mulk_sq3_col_bytes_fn)(void*, int);
 typedef int64_t (*mulk_sq3_col_i64_fn)(void*, int);
@@ -63,6 +65,7 @@ typedef double (*mulk_sq3_col_f64_fn)(void*, int);
 typedef int (*mulk_sq3_changes_fn)(void*);
 typedef void (*mulk_sq3_free_fn)(void*);
 typedef const char* (*mulk_sq3_errmsg_fn)(void*);
+typedef int (*mulk_sq3_clear_bindings_fn)(void*);
 
 typedef struct {
     int loaded;
@@ -81,6 +84,8 @@ typedef struct {
     mulk_sq3_bind_f64_fn bind_double;
     mulk_sq3_bind_null_fn bind_null;
     mulk_sq3_col_count_fn column_count;
+    mulk_sq3_col_type_fn column_type;
+    mulk_sq3_col_name_fn column_name;
     mulk_sq3_col_text_fn column_text;
     mulk_sq3_col_bytes_fn column_bytes;
     mulk_sq3_col_i64_fn column_int64;
@@ -88,6 +93,7 @@ typedef struct {
     mulk_sq3_changes_fn changes;
     mulk_sq3_free_fn sq_free;
     mulk_sq3_errmsg_fn errmsg;
+    mulk_sq3_clear_bindings_fn clear_bindings;
 } MulkSq3Api;
 
 MULK_SQ3_UNUSED static MulkSq3Api mulk_sq3_api;
@@ -141,6 +147,8 @@ MULK_SQ3_UNUSED static inline int mulk_sq3_bind_api(void* lib) {
     MULK_SQ3_SYM(bind_double, mulk_sq3_bind_f64_fn, "sqlite3_bind_double");
     MULK_SQ3_SYM(bind_null, mulk_sq3_bind_null_fn, "sqlite3_bind_null");
     MULK_SQ3_SYM(column_count, mulk_sq3_col_count_fn, "sqlite3_column_count");
+    MULK_SQ3_SYM(column_type, mulk_sq3_col_type_fn, "sqlite3_column_type");
+    MULK_SQ3_SYM(column_name, mulk_sq3_col_name_fn, "sqlite3_column_name");
     MULK_SQ3_SYM(column_text, mulk_sq3_col_text_fn, "sqlite3_column_text");
     MULK_SQ3_SYM(column_bytes, mulk_sq3_col_bytes_fn, "sqlite3_column_bytes");
     MULK_SQ3_SYM(column_int64, mulk_sq3_col_i64_fn, "sqlite3_column_int64");
@@ -148,6 +156,7 @@ MULK_SQ3_UNUSED static inline int mulk_sq3_bind_api(void* lib) {
     MULK_SQ3_SYM(changes, mulk_sq3_changes_fn, "sqlite3_changes");
     MULK_SQ3_SYM(sq_free, mulk_sq3_free_fn, "sqlite3_free");
     MULK_SQ3_SYM(errmsg, mulk_sq3_errmsg_fn, "sqlite3_errmsg");
+    MULK_SQ3_SYM(clear_bindings, mulk_sq3_clear_bindings_fn, "sqlite3_clear_bindings");
     #undef MULK_SQ3_SYM
     if (!(a.open_v2 && a.close && a.exec && a.prepare_v2 && a.step && a.finalize &&
           a.bind_text && a.bind_int64 && a.bind_double && a.bind_null &&
@@ -389,6 +398,80 @@ MULK_SQ3_UNUSED static inline int64_t mulk_sq3_exec_kv_insert(
     return -1;
 }
 
+MULK_SQ3_UNUSED static inline void mulk_sq3_col_copy_dyn(
+    int64_t st, int64_t col0, char** out_ptr, size_t* out_cap
+) {
+    if (!out_ptr || !out_cap) return;
+    if (!*out_ptr) {
+        *out_ptr = (char*)malloc(1024u);
+        if (!*out_ptr) return;
+        *out_cap = 1024u;
+    }
+    (*out_ptr)[0] = '\0';
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use || !mulk_sq3_stmts[st].has_row) return;
+    const unsigned char* txt = mulk_sq3_api.column_text(mulk_sq3_stmts[st].stmt, (int)col0);
+    if (!txt) return;
+    size_t len = mulk_sq3_api.column_bytes
+        ? (size_t)mulk_sq3_api.column_bytes(mulk_sq3_stmts[st].stmt, (int)col0)
+        : strlen((const char*)txt);
+    size_t need = len + 1u;
+    if (need > *out_cap) {
+        size_t ncap = (*out_cap > 0u) ? *out_cap : 1024u;
+        while (ncap < need && ncap < ((size_t)32u << 20)) ncap *= 2u;
+        if (ncap < need) ncap = need;
+        char* nb = (char*)realloc(*out_ptr, ncap);
+        if (!nb) return;
+        *out_ptr = nb;
+        *out_cap = ncap;
+    }
+    if (len > 0u) memcpy(*out_ptr, txt, len);
+    (*out_ptr)[len] = '\0';
+}
+
+MULK_SQ3_UNUSED static inline void mulk_sq3_exec_kv_find_dyn(
+    int64_t st, const char* tbl, const char* key, char** out_ptr, size_t* out_cap
+) {
+    if (!out_ptr || !out_cap) return;
+    if (!*out_ptr) {
+        *out_ptr = (char*)malloc(1024u);
+        if (!*out_ptr) return;
+        *out_cap = 1024u;
+    }
+    (*out_ptr)[0] = '\0';
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use) return;
+    void* s = mulk_sq3_stmts[st].stmt;
+    if (tbl) {
+        mulk_sq3_api.bind_text(s, 1, tbl, (int)strlen(tbl), MULK_SQLITE_STATIC);
+        mulk_sq3_api.bind_text(s, 2, key, (int)strlen(key), MULK_SQLITE_STATIC);
+    } else {
+        mulk_sq3_api.bind_text(s, 1, key, (int)strlen(key), MULK_SQLITE_STATIC);
+    }
+    if (mulk_sq3_api.step(s) == MULK_SQLITE_ROW) {
+        const unsigned char* txt = mulk_sq3_api.column_text(s, 0);
+        if (txt) {
+            size_t len = mulk_sq3_api.column_bytes
+                ? (size_t)mulk_sq3_api.column_bytes(s, 0)
+                : strlen((const char*)txt);
+            size_t need = len + 1u;
+            if (need > *out_cap) {
+                size_t ncap = (*out_cap > 0u) ? *out_cap : 1024u;
+                while (ncap < need && ncap < ((size_t)32u << 20)) ncap *= 2u;
+                if (ncap < need) ncap = need;
+                char* nb = (char*)realloc(*out_ptr, ncap);
+                if (!nb) {
+                    if (mulk_sq3_api.reset) mulk_sq3_api.reset(s);
+                    return;
+                }
+                *out_ptr = nb;
+                *out_cap = ncap;
+            }
+            if (len > 0u) memcpy(*out_ptr, txt, len);
+            (*out_ptr)[len] = '\0';
+        }
+    }
+    if (mulk_sq3_api.reset) mulk_sq3_api.reset(s);
+}
+
 MULK_SQ3_UNUSED static inline void mulk_sq3_exec_kv_find(
     int64_t st, const char* tbl, const char* key, char* out, size_t cap
 ) {
@@ -413,6 +496,44 @@ MULK_SQ3_UNUSED static inline void mulk_sq3_exec_kv_find(
         }
     }
     if (mulk_sq3_api.reset) mulk_sq3_api.reset(s);
+}
+
+MULK_SQ3_UNUSED static inline int64_t mulk_sq3_col_count(int64_t st) {
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use || !mulk_sq3_stmts[st].stmt) return 0;
+    return mulk_sq3_api.column_count ? (int64_t)mulk_sq3_api.column_count(mulk_sq3_stmts[st].stmt) : 0;
+}
+
+MULK_SQ3_UNUSED static inline const char* mulk_sq3_col_name(int64_t st, int64_t col0) {
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use || !mulk_sq3_stmts[st].stmt) return "";
+    if (col0 < 0 || !mulk_sq3_api.column_name) return "";
+    const char* nm = mulk_sq3_api.column_name(mulk_sq3_stmts[st].stmt, (int)col0);
+    return nm ? nm : "";
+}
+
+MULK_SQ3_UNUSED static inline int mulk_sq3_col_is_null(int64_t st, int64_t col0) {
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use || !mulk_sq3_stmts[st].has_row) return 1;
+    if (col0 < 0) return 1;
+    if (mulk_sq3_api.column_type) {
+        return mulk_sq3_api.column_type(mulk_sq3_stmts[st].stmt, (int)col0) == 5 ? 1 : 0;
+    }
+    return mulk_sq3_api.column_text(mulk_sq3_stmts[st].stmt, (int)col0) == NULL ? 1 : 0;
+}
+
+MULK_SQ3_UNUSED static __thread char* mulk_sq3_dyn_cols[16] = {0};
+MULK_SQ3_UNUSED static __thread size_t mulk_sq3_dyn_caps[16] = {0};
+
+MULK_SQ3_UNUSED static inline const char* mulk_sq3_col_str_dyn(int64_t st, int64_t col0) {
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use || !mulk_sq3_stmts[st].has_row) return "";
+    if (col0 < 0) return "";
+    size_t slot = (size_t)(col0 & 15);
+    mulk_sq3_col_copy_dyn(st, col0, &mulk_sq3_dyn_cols[slot], &mulk_sq3_dyn_caps[slot]);
+    return mulk_sq3_dyn_cols[slot] ? mulk_sq3_dyn_cols[slot] : "";
+}
+
+MULK_SQ3_UNUSED static inline int64_t mulk_sq3_clear_bindings(int64_t st) {
+    if (st < 0 || st >= MULK_SQ3_MAX_STMTS || !mulk_sq3_stmts[st].in_use || !mulk_sq3_stmts[st].stmt) return -1;
+    if (!mulk_sq3_api.clear_bindings) return 0;
+    return mulk_sq3_api.clear_bindings(mulk_sq3_stmts[st].stmt) == MULK_SQLITE_OK ? 0 : -1;
 }
 
 MULK_SQ3_UNUSED static inline const char* mulk_sq3_last_error(void) {

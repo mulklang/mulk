@@ -919,6 +919,15 @@ fn collect_expr_callees(e: &Expr, out: &mut HashSet<String>) {
             collect_expr_callees(left, out);
             collect_expr_callees(right, out);
         }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_callees(cond, out);
+            collect_expr_callees(then_expr, out);
+            collect_expr_callees(else_expr, out);
+        }
         ExprKind::Member { target, .. } | ExprKind::OptionalChain { target, .. } => {
             collect_expr_callees(target, out);
         }
@@ -2411,6 +2420,58 @@ impl<'a> SsaBuilder<'a> {
                 });
                 Some((dst, inner_ty))
             }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let (cr, ct) = self.lower_expr(cond)?;
+                let c_bool = self.coerce_reg(cr, ct, SsaType::Bool)?;
+                self.match_seq += 1;
+                let seq = self.match_seq;
+                let then_bb = self.new_block("if_then");
+                let else_bb = self.new_block("if_else");
+                let join_bb = self.new_block("if_join");
+                self.set_term(SsaTerm::Branch {
+                    cond: c_bool,
+                    then_bb,
+                    else_bb,
+                });
+                self.cur_bb = then_bb;
+                let (tr, tty) = self.lower_expr_hint(then_expr, hint)?;
+                let merged_ty = if let Some(h) = hint {
+                    h
+                } else {
+                    tty
+                };
+                let tr = self.coerce_reg(tr, tty, merged_ty)?;
+                let res_slot = self.alloc_slot(&format!("__if_res_{}", seq), merged_ty);
+                self.emit(SsaInstr::StoreLocal {
+                    slot: res_slot,
+                    val: tr,
+                    ty: merged_ty,
+                });
+                self.set_term(SsaTerm::Jump { target: join_bb });
+
+                self.cur_bb = else_bb;
+                let (er, ety) = self.lower_expr_hint(else_expr, Some(merged_ty))?;
+                let er = self.coerce_reg(er, ety, merged_ty)?;
+                self.emit(SsaInstr::StoreLocal {
+                    slot: res_slot,
+                    val: er,
+                    ty: merged_ty,
+                });
+                self.set_term(SsaTerm::Jump { target: join_bb });
+
+                self.cur_bb = join_bb;
+                let dst = self.alloc_reg();
+                self.emit(SsaInstr::LoadLocal {
+                    dst,
+                    slot: res_slot,
+                    ty: merged_ty,
+                });
+                Some((dst, merged_ty))
+            }
             ExprKind::Member { target, member } => {
                 if let ExprKind::Ident(en) = &target.kind {
                     if let Some(&tag) = self.reg.unit_enum_tags.get(&(en.clone(), member.clone())) {
@@ -2962,6 +3023,15 @@ fn collect_expr_free_vars(
         } => {
             collect_expr_free_vars(opt, bound, outer_slots, out);
             collect_expr_free_vars(fallback, bound, outer_slots, out);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_free_vars(cond, bound, outer_slots, out);
+            collect_expr_free_vars(then_expr, bound, outer_slots, out);
+            collect_expr_free_vars(else_expr, bound, outer_slots, out);
         }
         ExprKind::Binary { left, right, .. } => {
             collect_expr_free_vars(left, bound, outer_slots, out);

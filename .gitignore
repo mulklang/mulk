@@ -67,4 +67,5 @@ Thumbs.db
 .idea/
 .vscode/*.log
 todo.md
+feedback-bug.md
 experiments/

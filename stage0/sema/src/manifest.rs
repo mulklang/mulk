@@ -189,12 +189,7 @@ fn strip_quotes(s: &str) -> String {
 /// Enforces that a dependency module only requests capabilities within `dep.allow`.
 pub fn check_dependency_policy(dep: &DependencySpec, module: &Module, diags: &mut Vec<Diagnostic>) {
     let allowed: HashSet<&str> = dep.allow.iter().map(|s| s.as_str()).collect();
-    for item in &module.items {
-        let (kind, name, item_allow, span) = match item {
-            Item::Task(t) => ("task", t.name.as_str(), t.allow.as_deref().unwrap_or(&[]), t.span),
-            Item::Func(f) => ("func", f.name.as_str(), f.allow.as_deref().unwrap_or(&[]), f.span),
-            _ => continue,
-        };
+    let mut check_item = |kind: &str, name: &str, item_allow: &[String], span: mulk_ast::Span| {
         for cap in item_allow {
             if !allowed.contains(cap.as_str()) {
                 diags.push(
@@ -216,6 +211,29 @@ pub fn check_dependency_policy(dep: &DependencySpec, module: &Module, diags: &mu
                     )),
                 );
             }
+        }
+    };
+    for item in &module.items {
+        match item {
+            Item::Task(t) => {
+                check_item("task", t.name.as_str(), t.allow.as_deref().unwrap_or(&[]), t.span);
+            }
+            Item::Func(f) => {
+                check_item("func", f.name.as_str(), f.allow.as_deref().unwrap_or(&[]), f.span);
+            }
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    let full_name = format!("{}.{}", im.target.name, m.name);
+                    check_item("method", &full_name, m.allow.as_deref().unwrap_or(&[]), m.span);
+                }
+            }
+            Item::Route(rt) => {
+                check_item("route", rt.path.as_str(), rt.allow.as_deref().unwrap_or(&[]), rt.span);
+            }
+            Item::Test(t) => {
+                check_item("test", t.name.as_str(), t.allow.as_deref().unwrap_or(&[]), t.span);
+            }
+            _ => {}
         }
     }
 }

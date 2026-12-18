@@ -1,4 +1,4 @@
-# Mulk (`mulk` / `mulkc`) Zero-to-Hero Guide for Humans, AI Agents & Enterprise Standards (`0.1.0-alpha-4` · Edition `2027` preview)
+# Mulk (`mulk` / `mulkc`) Zero-to-Hero Guide for Humans, AI Agents & Enterprise Standards (`0.1.0-alpha.6` · Edition `2027` preview)
 
 > **One-Sight Bare-Metal Language for Human + AI Engineering**  
 > Robotics · Physical AI · Hard Real-Time Systems · Zero-Trust Security · Cryptography
@@ -49,7 +49,7 @@ Modern physical-AI, safety-critical, and high-security systems suffer from **sta
 | :--- | :--- | :--- |
 | **Robotics, Autonomous Systems & Drone Engineers** | ROS 2 C++ jitter spikes, frame transform mix-ups (`world` vs `body`), runtime mutex stalls | Deterministic 1–2 kHz `every:` loops (`0 ns` P50 / `42 ns` P99 in `mulk bench`), SocketCAN-FD & EtherCAT PDO, SPSC wait-free rings, compile-time `Frame` checks (`[E0313]`) |
 | **Physical AI & Edge NPU / GPU Developers** | Shape mismatches crashing late on hardware, PyTorch/ONNX C++ glue, malloc overhead | Compile-time `Tensor<[R, C], f16>` matmul shape checking (`[E0312]`), `StaticArena<N>`, `on: npu0`, `mulk quant` INT8/FP16 sizing, and C23 / MLIR / PTX / SPIR-V targets |
-| **Automotive, Medical & Industrial Safety Teams** | Manual unit-conversion errors, MISRA rule subsets without language enforcement, firmware audit fatigue | Native SI dimensional units (`[E0310]`), `requires:`/`ensures:` static contracts, no recursion/heap in RT (`[E0401]`–`[E0407]`), `mulk flash` & `mulk monitor` |
+| **Automotive, Medical & Industrial Safety Teams** | Manual unit-conversion errors, MISRA rule subsets without language enforcement, firmware audit fatigue | Native SI dimensional units (`[E0310]`), `requires:`/`ensures:` contracts (compile-time known values only, see [§4.3](#43-staticarenan-bounds-checking-e0316--contracts-e0315)), no recursion/heap in RT (`[E0401]`–`[E0407]`), `mulk flash` & `mulk monitor` |
 | **Cloud, FinTech & Security Architects** | Data parsing latency, JWT/PII leaks in logs, secret-dependent branch timing attacks, weak dependency governance | Hardware `secret` redaction & branchless `ctSelect` (`[E0510]`, audited `declassify`), canonical sysroot `std.*` resolution, real ChaCha20-Poly1305 `Sealed<T>` (`encrypt`/`decrypt`), SHA-256/X25519 + prototype PQ helpers, typed sinks with provenance labels, fail-closed `Mulk.toml`/`Mulk.lock` (`requireSignedPackages = true`), Ed25519 `--release` signing + Multi-BOMs, OpenAPI 3.1 + `@wire` validation |
 | **AI Coding Agents & Developer Platform Teams** | LLMs hallucinating C++/Rust macros, slow grep-edit debug loops, bad API schema output | Tiny 29-keyword surface, `mulk mcp` (`check_file`, `inspect_ast`, `query_wcet_budget`), single-pass `--diag=json`, `schemaAgentHint()` |
 
@@ -66,7 +66,7 @@ Modern physical-AI, safety-critical, and high-security systems suffer from **sta
 | **Legged Robotics & Humanoids** | 2 kHz balance & joint actuator control + NPU gait inference + encrypted telemetry | `every: 500.us`, `memory: noHeap`, `NewtonMeters` SI torque limits, `encrypt ... with` radio sealing | [first_loop.mlk](examples/first_loop.mlk), [robot_supervisor.mlk](examples/robot_supervisor.mlk) |
 | **Industrial Fieldbus & Actuators** | SocketCAN-FD + EtherCAT PDO cyclic frames with NPU fault classification | Deterministic cycle WCET, `std/robot/canfd_ecat_rt.h` zero-heap PDO frames, `on: npu0` dispatch | [alpha4_fieldbus_npu.mlk](examples/alpha4_fieldbus_npu.mlk), [industrial_plc_safety.mlk](examples/industrial_plc_safety.mlk) |
 | **Autonomous Vehicles (ADAS / UAV)** | Emergency braking & drone flight attitude fusion across `LidarFrame` -> `BodyFrame` | Spatial frame mismatch error `[E0313]`, exhaustive unit/payload `enum` state machine matching (`[E0314]`), `every: 1.ms`–`2.ms` | [autonomous_braking_adas.mlk](examples/autonomous_braking_adas.mlk), [drone_flight_controller.mlk](examples/drone_flight_controller.mlk), [robotics_state_machine.mlk](examples/robotics_state_machine.mlk) |
-| **Medical & Critical Control Devices** | 1 kHz infusion pump dosing & rate safety interlocks | `requires:` / `ensures:` contracts (`[E0315]`), `limit` range bounds, zero dynamic allocation | [medical_infusion_pump.mlk](examples/medical_infusion_pump.mlk) |
+| **Medical & Critical Control Devices** | 1 kHz infusion pump dosing & rate safety interlocks | `requires:` / `ensures:` contracts (`[E0315]`, compile-time known values only), `limit` range bounds, zero dynamic allocation | [medical_infusion_pump.mlk](examples/medical_infusion_pump.mlk) |
 | **Energy & Aerospace Telemetry** | Smart-grid 3-phase inverter MPPT & 100 Hz CubeSat beacon downlink | Sealed secret beacons, SPSC wait-free telemetry buffering, bounded execution (`[E0402]`) | [smart_grid_inverter.mlk](examples/smart_grid_inverter.mlk), [satellite_obc_telemetry.mlk](examples/satellite_obc_telemetry.mlk) |
 | **Edge AI & Embedded Inference** | Low-latency on-device policy scoring inside strict 512-byte scratchpads | `Tensor<[2, 4], f16>` * `Tensor<[4, 1], f16>` shape verification, `StaticArena<512>`, `mulk quant --dtype=int8` (4x footprint cut) | [edge_npu_inference.mlk](examples/edge_npu_inference.mlk) |
 | **Zero-Trust Cloud & FinTech APIs** | High-throughput HFT FIX order / API boundary validation & OpenAPI 3.1 contracts | Zero-heap `mulk.schema` validation (~5.3M JSON docs/s, ~12.9M Form+Wire pairs/s measured in `--release`), `[REDACTED]` secrets, unknown field rejection | [schema_api_gateway.mlk](examples/schema_api_gateway.mlk), [financial_fix_validator.mlk](examples/financial_fix_validator.mlk) |
@@ -161,17 +161,31 @@ GitHub Actions runs a different amount of work depending on what changed, so mos
 | Change | Jobs | Typical runner time |
 | :--- | :--- | :--- |
 | Only `.md`, `docs/`, `book/` or `course/` files | `static-analysis` and a docs job: formatting, docstrings, snippets, links and the labs self-check | About 5 min |
-| Code, in a pull request | Full `scripts/ci-deep.sh` on Linux x86_64, plus a quick suite on macOS | About 25 min |
+| Code, in a pull request | The full suite on Linux x86_64, split into parallel jobs (below), plus a quick suite on macOS. The Docker job runs too when Docker or CI files changed | Not yet measured on GitHub |
 | Merge to `master` | Nothing extra: the PR already tested the same code, provided the ruleset's "require branches to be up to date" is on. The nightly run catches anything that slips through. Merging or closing a PR cancels its unfinished run | 0 min |
-| Nightly on `master` (skipped if `master` has not changed), or a manual run | Full `scripts/ci-deep.sh` on Linux x86_64, Linux arm64 and macOS, plus the Docker job | About 60–80 min |
+| Nightly on `master` (skipped if `master` has not changed), or a manual run | The full suite on Linux x86_64, Linux arm64 and macOS, plus the Docker job | Not yet measured on GitHub |
 | Release tag `v*` | Builds and packages only. It needs a green nightly or manual full run on the tagged commit first (Actions, Mulk Deep CI, Run workflow) | About 15 min |
 
 * **Required to merge:** `static-analysis`, `verify (ubuntu-24.04)`, the PR title check and the branch-and-commit policy.
-* **A newer push to the same pull request cancels the older run,** and so does merging or closing it. Every job has a time limit, so a hung test stops after 60 minutes at most.
+* **A newer push to the same pull request cancels the older run,** and so does merging or closing it. Every job has a time limit, and each Linux test step stops after 10 minutes and lists the processes still running, so a hang names its cause.
 * **When a test job fails,** its logs are attached to the run as `ci-logs-*` for 7 days.
 * **Real-time jitter limits** (`pr75`) are strict (25 µs) on real machines. On shared CI runners, where the VM gives no timing guarantee, the test only catches a broken loop. Set `MULK_RT_STRICT=1` to keep the strict limit on a dedicated runner.
 * **Benchmarks do not run on push.** Start them by hand (Actions, Cross-OS Benchmarks). Numbers from shared CI runners are for trends only; README numbers come from an idle machine.
 * **Before pushing,** run `bash scripts/pre-push-check.sh` (the Git hook does this). Before a compiler or runtime PR, also run `bash scripts/ci-deep.sh --ci`.
+
+On Linux the full suite runs as parallel jobs. `build` compiles once and hands its binaries to the `test` jobs; `verify (ubuntu-24.04)` passes only when all of them pass. Each part is a command you can run yourself:
+
+| Job | Command | What it runs |
+| :--- | :--- | :--- |
+| `build` | `bash scripts/ci-shard.sh build` | Release binaries, test binaries and the stage-2 compiler. Run this first |
+| `unit` | `bash scripts/ci-shard.sh unit` | Crate unit tests, debug and release |
+| `test (…, fast)` | `bash scripts/ci-shard.sh fast` | Every `dod_v01` and `architect_probes` test not listed as slow |
+| `test (…, selfhost)` | `bash scripts/ci-shard.sh selfhost` | `mulk selfhost` once, then the tests that read its report |
+| `test (…, stage2)` | `bash scripts/ci-shard.sh stage2` | Tests that compile the whole stage-2 compiler |
+| `test (…, checks)` | `bash scripts/ci-shard.sh checks` | `ci-deep.sh` phases 3–6, labs, formatting, docs and links |
+| `test (…, backends)` | `bash scripts/ci-shard.sh backends` | `ci-deep.sh` phases 7–9: sanitizers, emitters, packaging |
+
+A new test runs in `fast` by default. If it takes more than about 15 seconds, add it to a slow list at the top of `scripts/ci-shard.sh`. To run only some phases of the gate, use `bash scripts/ci-deep.sh --ci --phases=7,8`.
 
 ### 1.3 Run and Test All Built-In Example Files, Multi-Module Demos, Guarantee Rover & Native Test Suites
 
@@ -513,7 +527,7 @@ task main
     items.free()
 
     let hits: Atomic<i64> = Atomic.new(0)
-    let _prev = hits.add(sum)
+    hits.add(sum)
     send hits.get() to console
 }
 ```
@@ -529,6 +543,10 @@ task main
 * **Native Unit Tests (`test "..."`):** Embed verified test blocks alongside code using `assert(cond)` and `assertEq(a, b)` and run them via `mulk test`.
 * **Nested comments:** `/* outer /* inner */ outer */` nest arbitrarily cleanly (unterminated comments trigger `[E0101]`).
 * **UTF-8 identifiers:** Non-ASCII letters are valid in identifiers.
+* **`0.1.0-alpha.6` Clean Syntax & Ergonomics (`pr100`, `pr101`):**
+  * **Value-returning `if/else` expressions:** `let label = if ok { "pass" } else if warn { "warn" } else { "fail" }` works across Stage-0 and Stage-2 (C23, LLVM, Wasm, LSP, DAP) with `[E0308]` branch/condition checking and `[E0510]` secret condition rejection.
+  * **First-class `toJson(val) -> str` & `TextBuf` helpers:** `toJson(v)` serializes records, enums, `Option<T>`, `TextBuf`, `List<T>`, and primitives using dynamic TLS buffers (`[E0510]` secret taint enforced). `TextBuf` adds `addBool`, `addF64`, `addJsonStr`, and `toStrOwned() -> str` (TLS-pooled safe owned copy past `always { tb.free() }`).
+  * **Ownership, SQLite Cursor & Scalar Conversions:** Diverging (`return`/`break`/`continue`) `if` branches and returning loop exits cleanly relax false `[E0301]` reports; `std.data.sqlite` exposes parameterized `SELECT` cursors (`sqlitePrepare`, `sqliteBind*`, `sqliteStep`, `sqliteCol*`, `sqliteReset`, `sqliteFinalize`, `sqliteChanges`, `sqliteLastError`) with dynamic multi-column string buffers; `std.core` adds UB-safe zero-heap `i64ToF64` / `f64ToI64`.
 
 ### 3.5 Basic Practice Labs
 
@@ -600,7 +618,7 @@ Dimensional algebra is checked statically:
   }
   ```
 
-### 4.3 `StaticArena<N>`, Bounds Checking (`[E0316]`) & Deductive Contracts (`[E0315]`)
+### 4.3 `StaticArena<N>`, Bounds Checking (`[E0316]`) & Contracts (`[E0315]`)
 
 * **`StaticArena<N>`:** Deterministic zero-`malloc` bump allocator allowed inside `memory: noHeap` and `every:` hard real-time tasks:
   ```mlk
@@ -610,7 +628,8 @@ Dimensional algebra is checked statically:
   arena.reset()
   ```
 * **Static Fixed-Array Bounds (`[E0316]`):** Indexing fixed local arrays or arenas with out-of-bounds integer constants (e.g., `arr[5]` on a 3-element array, or negative indices) fails at compile time.
-* **Deductive Formal Contracts (`requires` / `ensures`, `[E0315]`):** Function and task contracts verify static invariants (`requires: 5 < 2` -> `[E0315]`), call-site argument preconditions against known values (`validatePort(-5)` when `requires: p > 0` -> `[E0315]`), and `return` postconditions (`return -1` when `ensures: result >= 0` -> `[E0315]`).
+* **Contracts (`requires` / `ensures`, `[E0315]`):** The compiler rejects a contract it can show is broken: a false constant condition (`requires: 5 < 2`), a call with a known bad argument (`validatePort(-5)` when `requires: p > 0`), or a `return` with a known bad value (`return -1` when `ensures: result >= 0`).
+  > **Not enforced yet (`P0-32`):** if a contract depends on a value known only at run time, it is neither proved nor checked, and `mulk check` gives no warning. Misspelled names inside a contract are accepted too. Until this is fixed, also guard such values in the function body, with an `if` and an error or a safe return value. Do not rely on contracts alone in safety-critical code. The fix plan is in [feedback.md](feedback.md), "Open now".
 
 ### 4.4 Zero Ambient Authority (`allow`) & Capability Attenuation
 
@@ -894,7 +913,7 @@ func runPqDemo() -> bool throws(str)
 
     // Signature
     var msg = Bytes.new()
-    let _m = msg.addStr("firmware-v2")
+    msg.addStr("firmware-v2")
     let signer = mldsa65KeyGen() or fail "mldsa keygen failed"
     let sig = mldsa65Sign(signer.secretKey, msg) or fail "mldsa sign failed"
     return mldsa65Verify(signer.publicKey, msg, sig)
@@ -1375,7 +1394,7 @@ if !check(DeviceConfig, from: rawJson, maxBytes: 4096, maxDepth: 8) {
 | `E0312` | AI / Tensor | Compile-time `Tensor<[M, N], T>` shape mismatch |
 | `E0313` | Robotics | Spatial coordinate frame mismatch (`BodyFrame` vs `LidarFrame` / `JointSpace`) |
 | `E0314` | Exhaustiveness | Non-exhaustive `match` on `enum` or missing `_` arm / unknown variant |
-| `E0315` | Contracts | Static `requires` / `ensures` contract violation |
+| `E0315` | Contracts | `requires` / `ensures` contract shown to be false at compile time |
 | `E0316` | Bounds | Static fixed-array or container index out of bounds |
 | `E0317` | Schema | Invalid `mulk.schema` field `limit min..max` range |
 | `E0318` | Traits | Unknown trait, missing trait method, parameter arity mismatch in `impl`, or a `where T: Trait` bound not satisfied at a call site |

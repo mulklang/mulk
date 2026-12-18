@@ -49,7 +49,7 @@ pub fn check_program_contracts_and_safety_with_c_protos(
         "wrappingAdd", "wrappingSub", "wrappingMul",
         "saturatingAdd", "saturatingSub", "saturatingMul",
         "checkedAdd", "checkedSub", "checkedMul",
-        "check", "parse", "tryParse", "toJsonSchema", "toOpenApiSchema", "schemaLastError",
+        "check", "parse", "tryParse", "toJson", "toJsonSchema", "toOpenApiSchema", "schemaLastError",
         "schemaAgentHint", "checkForm", "parseForm", "checkEnv", "parseEnv", "checkWire",
         "fromFrames", "transform", "transformFrame", "supervisorTick",
         "LidarFrame", "BodyFrame", "WorldFrame", "JointSpace", "SensorFrame",
@@ -685,8 +685,24 @@ impl<'a> SafetyChecker<'a> {
                 }
                 SimpleType::External
             }
-            ExprKind::Coalesce { fallback, .. } | ExprKind::Latest { fallback, .. } => {
+            ExprKind::Coalesce { fallback, .. } => {
                 self.infer_simple_expr_type(fallback, env)
+            }
+            ExprKind::Latest { fallback, .. } => self.infer_simple_expr_type(fallback, env),
+            ExprKind::IfExpr {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let tt = self.infer_simple_expr_type(then_expr, env);
+                let et = self.infer_simple_expr_type(else_expr, env);
+                if matches!((&tt, &et), (SimpleType::Float, SimpleType::Int) | (SimpleType::Int, SimpleType::Float)) {
+                    SimpleType::Float
+                } else if matches!(tt, SimpleType::External) {
+                    et
+                } else {
+                    tt
+                }
             }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(fn_name) = &callee.kind {
@@ -698,7 +714,7 @@ impl<'a> SafetyChecker<'a> {
                     if matches!(fn_name.as_str(), "check" | "checkForm" | "checkEnv" | "checkWire") {
                         return SimpleType::Bool;
                     }
-                    if matches!(fn_name.as_str(), "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint" | "parseForm" | "parseEnv") {
+                    if matches!(fn_name.as_str(), "toJson" | "toJsonSchema" | "toOpenApiSchema" | "schemaLastError" | "schemaAgentHint" | "parseForm" | "parseEnv") {
                         return SimpleType::Str;
                     }
                     if matches!(fn_name.as_str(), "dbAutoMigrate" | "dbInsertRecord" | "sql" | "dbTransaction" | "muidTimestampMs" | "muidSeedDeterministic") {
@@ -803,6 +819,9 @@ impl<'a> SafetyChecker<'a> {
                     if matches!(member.as_str(), "count" | "all" | "delete" | "transaction" | "savepoint" | "remaining" | "alloc") {
                         return SimpleType::Int;
                     }
+                    if matches!(member.as_str(), "asStr" | "toStrOwned") {
+                        return SimpleType::Str;
+                    }
                 }
                 SimpleType::External
             }
@@ -895,7 +914,20 @@ impl<'a> SafetyChecker<'a> {
     }
 
     fn check_block(&mut self, block: &Block, env: &mut LocalEnv) {
+        let mut block_locals: HashSet<String> = HashSet::new();
         for stmt in &block.stmts {
+            if let Stmt::Let { name, span, .. } = stmt {
+                if name != "_" && !block_locals.insert(name.clone()) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0305",
+                            format!("duplicate local declaration `{}` in the same block", name),
+                            *span,
+                        )
+                        .with_hint("assign without `let`/`var` (`x = ...`) or choose a distinct name"),
+                    );
+                }
+            }
             self.check_stmt(stmt, env);
         }
     }
@@ -2009,6 +2041,35 @@ impl<'a> SafetyChecker<'a> {
                     }
                 }
                 self.check_match_exhaustiveness(subject, arms, expr.span, env);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.check_expr(cond, env);
+                let ct = self.infer_simple_expr_type(cond, env);
+                if !Self::is_type_compatible(&SimpleType::Bool, &ct) {
+                    self.diags.push(Diagnostic::error(
+                        "E0308",
+                        format!("`if` expression condition must be `bool`, found `{:?}`", ct),
+                        cond.span,
+                    ));
+                }
+                self.check_expr(then_expr, env);
+                self.check_expr(else_expr, env);
+                let tt = self.infer_simple_expr_type(then_expr, env);
+                let et = self.infer_simple_expr_type(else_expr, env);
+                if !Self::is_type_compatible(&tt, &et) {
+                    self.diags.push(Diagnostic::error(
+                        "E0308",
+                        format!(
+                            "incompatible branch types in `if` expression: `{:?}` vs `{:?}`",
+                            tt, et
+                        ),
+                        expr.span,
+                    ));
+                }
             }
             ExprKind::Ident(name) => {
                 if !self.in_contract

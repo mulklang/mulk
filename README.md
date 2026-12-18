@@ -41,12 +41,12 @@ Every `func` and `task` declares in its signature what it may do: its timing bud
 | | |
 | :--- | :--- |
 | **Paradigm** | Compiled, statically typed, ownership-based (`read` / `edit` / `take`), no GC |
-| **Compiler** | `mulk` (Stage-0 in Rust), backends: C17, LLVM IR, MulkIR; extra emitters for MLIR, PTX, SPIR-V, WASM |
+| **Compiler** | `mulk` (pure-Mulk Stage-2 default when `compiler/` is present; Rust Stage-0 bootstrap fallback), backends: C17, LLVM IR, MulkIR; extra emitters for MLIR, PTX, SPIR-V, WASM |
 | **Safety by default** | Pure functions (`allow: []`), checked integer overflow, exhaustive `match`, `secret` data taint, SI-unit and frame checking |
 | **Real-time** | `every:` periodic tasks, `memory: noHeap` / `arena` / `heap`, WCET contracts on FFI (`@wcet`) |
 | **Tooling** | Formatter, linter, test runner, LSP + VS Code extension, SBOM / audit output, MCP server for AI agents |
 | **Platforms** | Prebuilt for macOS arm64, Linux x86_64, Linux arm64. Builds from source elsewhere ([status](#platform-support)) |
-| **Status** | `0.1.0-alpha.5` — early alpha. Language and APIs may still change |
+| **Status** | `0.1.0-alpha.6` — early alpha. Language and APIs may still change |
 | **License** | Apache-2.0 or MIT, at your choice |
 
 ---
@@ -70,7 +70,7 @@ This downloads the latest release for your platform, **verifies its SHA-256 chec
 source ~/.mulk/env
 ```
 
-Pin a version with `MULK_VERSION=v0.1.0-alpha.5`, or install elsewhere with `--prefix <dir>`. Remove everything later with `mulk uninstall`.
+Pin a version with `MULK_VERSION=v0.1.0-alpha.6`, or install elsewhere with `--prefix <dir>`. Remove everything later with `mulk uninstall`.
 
 ### Option 2 — Download a release manually
 
@@ -85,9 +85,9 @@ Pick your file from the [latest release](https://github.com/mulklang/mulk/releas
 Each file has a matching `.sha256`. Verify, unpack and run — the archive works in place, no install step needed:
 
 ```bash
-shasum -a 256 -c mulk-0.1.0-alpha.5-aarch64-apple-darwin.tar.gz.sha256
-tar xzf mulk-0.1.0-alpha.5-aarch64-apple-darwin.tar.gz
-./mulk-0.1.0-alpha.5-aarch64-apple-darwin/bin/mulk --version
+shasum -a 256 -c mulk-0.1.0-alpha.6-aarch64-apple-darwin.tar.gz.sha256
+tar xzf mulk-0.1.0-alpha.6-aarch64-apple-darwin.tar.gz
+./mulk-0.1.0-alpha.6-aarch64-apple-darwin/bin/mulk --version
 ```
 
 On Debian or Ubuntu, install the `.deb` instead (puts `mulk` in `/usr/local/bin`):
@@ -117,7 +117,7 @@ cargo build --manifest-path stage0/Cargo.toml --workspace --release
 ### Check your setup
 
 ```bash
-mulk --version   # mulk 0.1.0-alpha.5
+mulk --version   # mulk 0.1.0-alpha.6
 mulk doctor      # reports C compiler, LLVM, std library and hardware tooling
 ```
 
@@ -125,7 +125,7 @@ mulk doctor      # reports C compiler, LLVM, std library and hardware tooling
 
 ## Kickstart: your first Mulk program in 10 minutes
 
-Every command and output below was run against the `0.1.0-alpha.5` release.
+Every command and output below was run against the `0.1.0-alpha.6` release.
 
 ### 1. Create a project
 
@@ -520,7 +520,7 @@ Browse every checked `.mlk` example in [examples/README.md](examples/README.md):
 Mulk is an open-source, compiled systems language (`.mlk`) for robotics, real-time control, edge AI and zero-trust services. It has no garbage collector, compiles to native code through C17 or LLVM, and checks capabilities, timing budgets, memory policies, physical units and secret data flow at compile time.
 
 **Is Mulk ready for production?**
-Not yet. Mulk is at `0.1.0-alpha.5`. The compiler, standard library and tooling are tested continuously (see the [verification gates](#how-mulk-is-verified)), but syntax and APIs can still change before `1.0`. It is ready for learning, prototypes and evaluation.
+Not yet. Mulk is at `0.1.0-alpha.6`. The compiler, standard library and tooling are tested continuously (see the [verification gates](#how-mulk-is-verified)), but syntax and APIs can still change before `1.0`. It is ready for learning, prototypes and evaluation.
 
 **How is Mulk different from Rust?**
 Both are memory-safe without a garbage collector. Mulk adds language-level capabilities (`allow: [...]`, so a function cannot do I/O it did not declare), real-time contracts (`every:`, `memory: noHeap`, `@wcet`), built-in SI units and coordinate frames, and compile-time `secret` taint tracking. Mulk avoids macros and lifetime annotations to keep code short and easy to review. Rust has a far larger ecosystem today.
@@ -558,7 +558,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for code and [SECURITY.md](SECURITY.md) f
 | [stage0/](stage0/) | Primary Rust compiler workspace (`ast`, `lexer`, `parser`, `sema`, `codegen`, `cli`, `lsp`) |
 | [std/](std/) | Canonical zero-GC `.mlk` standard library & C runtime headers (`core`, `crypto`, `data`, `db`, `fmt`, `fs`, `id`, `math`, `net`, `robot`, `schema`, `sync`, `tensor`, `time`, `units`, `web`) |
 | [examples/](examples/) | Checked `.mlk` programs: the learning track, 7 domain blueprints, showcases, multi-module projects and `guarantee_rover/` |
-| [tests/](tests/) | 9 native `test "..."` suites covering stdlib, crypto, ORM, web/WS/SSE, NoSQL/VectorDB, formats and MUID |
+| [tests/](tests/) | 10 native `test "..."` suites covering stdlib, crypto, ORM, web/WS/SSE, NoSQL/VectorDB, formats, Markdown and MUID |
 | [course/](course/) | Professional engineer course, labs and auto-grader |
 | [compiler/](compiler/) | Pure-Mulk self-hosted `mulkc` compiler (`Stage-2.0`–`Stage-2.6`, `stage2 == stage3` parity; see [compiler/README.md](compiler/README.md)) |
 | [editors/](editors/) | `vscode-mulk` extension and `tree-sitter-mulk` grammar |

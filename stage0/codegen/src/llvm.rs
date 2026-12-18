@@ -3058,6 +3058,45 @@ entry:
                 }
             }
             ExprKind::Call { callee, args } => self.emit_call(callee, args),
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let (creg, cty) = self.emit_expr(cond);
+                let cbool = self.coerce(&creg, &cty, &LlType::I1);
+                let then_lbl = self.next_lbl("if_expr_then");
+                let else_lbl = self.next_lbl("if_expr_else");
+                let merge_lbl = self.next_lbl("if_expr_end");
+                let res_slot = self.next_reg();
+                self.out.push_str(&format!(
+                    "  {} = alloca i64\n  store i64 0, ptr {}\n  br i1 {}, label %{}, label %{}\n{}:\n",
+                    res_slot, res_slot, cbool, then_lbl, else_lbl, then_lbl
+                ));
+                let (tr, tt) = self.emit_expr(then_expr);
+                let t64 = self.pack_i64(&tr, &tt);
+                self.out.push_str(&format!(
+                    "  store i64 {}, ptr {}\n  br label %{}\n{}:\n",
+                    t64, res_slot, merge_lbl, else_lbl
+                ));
+                let (er, et) = self.emit_expr(else_expr);
+                let target_ty = tt;
+                let er_coerced = self.coerce(&er, &et, &target_ty);
+                let e64 = self.pack_i64(&er_coerced, &target_ty);
+                self.out.push_str(&format!(
+                    "  store i64 {}, ptr {}\n  br label %{}\n{}:\n",
+                    e64, res_slot, merge_lbl, merge_lbl
+                ));
+                let out_val = self.next_reg();
+                self.out
+                    .push_str(&format!("  {} = load i64, ptr {}\n", out_val, res_slot));
+                if target_ty == LlType::I64 {
+                    (out_val, LlType::I64)
+                } else {
+                    let unp = self.unpack_i64(&out_val, &target_ty);
+                    (unp, target_ty)
+                }
+            }
             other => {
                 let kind_name = match other {
                     ExprKind::List(_) => "list/array literal",
