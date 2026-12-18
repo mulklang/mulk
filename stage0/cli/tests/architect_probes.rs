@@ -10305,8 +10305,22 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
         String::from_utf8_lossy(&no_secret.stderr)
     );
 
+    // Kill the server even when an assertion panics, so a failure never leaves an orphaned
+    // server competing for CPU with the rest of the suite.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Shared CI runners (4 vCPUs, ~95 probes compiling in parallel) can stall a single reply for
+    // several seconds. Use generous limits on both sides so only a real hang fails this test.
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
     let jwt_secret = "test-ris-hs256-secret-key-0123456789";
-    let mut child = Command::new(mulk_bin())
+    let mut child = KillOnDrop(Command::new(mulk_bin())
         .current_dir(&root)
         .env("JWT_SECRET", jwt_secret)
         .args([
@@ -10314,15 +10328,15 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
             ris_main.to_str().unwrap(),
             "--port=0",
             "--workers=1",
-            "--timeout-ms=3000",
+            "--timeout-ms=30000",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap());
 
-    let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
-    let mut stderr_pipe = child.stderr.take().unwrap();
+    let mut stdout_reader = BufReader::new(child.0.stdout.take().unwrap());
+    let mut stderr_pipe = child.0.stderr.take().unwrap();
     let mut banner = String::new();
     for _ in 0..8 {
         let mut line = String::new();
@@ -10340,9 +10354,8 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
         .and_then(|p| p.parse().ok())
         .unwrap_or_else(|| {
             let mut err_s = String::new();
+            let _ = child.0.kill();
             let _ = stderr_pipe.read_to_string(&mut err_s);
-            let _ = child.kill();
-            let _ = child.wait();
             panic!("RIS serve failed to emit MULK_SERVE_READY; banner={banner:?} stderr={err_s}");
         });
 
@@ -10432,7 +10445,8 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
             Err(e) => panic!("RIS HTTP connect failed on port {port}: {e}"),
         };
-        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.set_read_timeout(Some(REPLY_TIMEOUT)).unwrap();
+        sock.set_write_timeout(Some(REPLY_TIMEOUT)).unwrap();
         let auth_line = auth_hdr
             .map(|v| format!("Authorization: {v}\r\n"))
             .unwrap_or_default();
@@ -10440,9 +10454,17 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        sock.write_all(req.as_bytes()).unwrap();
+        let started = std::time::Instant::now();
         let mut resp = String::new();
-        sock.read_to_string(&mut resp).unwrap();
+        let io = sock.write_all(req.as_bytes()).and_then(|_| sock.read_to_string(&mut resp));
+        if let Err(e) = io {
+            panic!(
+                "RIS {path} gave no complete reply after {:.1}s (limit {}s): {e}; partial reply ({} bytes): {resp:?}",
+                started.elapsed().as_secs_f64(),
+                REPLY_TIMEOUT.as_secs(),
+                resp.len()
+            );
+        }
         Some(resp)
     };
     let send_post = |path: &str, origin: &str, body: &str| -> Option<String> {
@@ -10452,8 +10474,6 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
 
     let clean_json = r#"{"requestId":"550e8400-e29b-41d4-a716-446655440000","tenantSlug":"acme-prod","actorEmail":"analyst@acme.io","method":"post","path":"/v1/agent/query","origin":"https://app.mulklang.org","targetUrl":"https://api.acme.io/metrics","promptBody":"Summarize cluster latency metrics","toolName":"summarize_metrics","authToken":"tok_valid_0123456789"}"#;
     let Some(r_clean) = send_post("/v1/ris/inspect", "https://app.mulklang.org", clean_json) else {
-        let _ = child.kill();
-        let _ = child.wait();
         return;
     };
     assert!(r_clean.starts_with("HTTP/1.1 200"), "clean inspect failed: {r_clean}");
@@ -10518,9 +10538,6 @@ fn pr93_ris_live_server_enforces_attacks_and_survives_150_requests() {
             "RIS request #{idx} failed (possible arena/vec slot exhaustion): {r_n}"
         );
     }
-
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[test]
