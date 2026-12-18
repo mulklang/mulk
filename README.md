@@ -425,6 +425,7 @@ mulk bindgen std/units/units.mlk -o /tmp/bindings
 mulk db verify examples/orm_fullstack_app.mlk
 mulk docker examples/orm_web_fullstack.mlk --port=8080 --compose --systemd -o /tmp/docker_app
 mulk serve examples/05_domains/01_mulk_web_framework.mlk --host=0.0.0.0 --port=8080
+mulk md check README.md && mulk preview README.md --open
 mulk mcp
 ```
 
@@ -489,7 +490,7 @@ Browse every checked `.mlk` example in [examples/README.md](examples/README.md):
 - **Edge AI, Safety & Medical:** [edge_npu_inference.mlk](examples/edge_npu_inference.mlk) · [medical_infusion_pump.mlk](examples/medical_infusion_pump.mlk) · [industrial_plc_safety.mlk](examples/industrial_plc_safety.mlk) · [smart_grid_inverter.mlk](examples/smart_grid_inverter.mlk)
 - **Cryptography, Security & Boundary Schemas:** [aead_secret_gateway.mlk](examples/aead_secret_gateway.mlk) · [zero_trust_vault.mlk](examples/zero_trust_vault.mlk) · [schema_api_gateway.mlk](examples/schema_api_gateway.mlk) · [muid_pq_identity.mlk](examples/muid_pq_identity.mlk)
 - **Full-Stack ORM, Web, NoSQL & Formats:** [orm_fullstack_app.mlk](examples/orm_fullstack_app.mlk) · [commerce_order_hub.mlk](examples/commerce_order_hub.mlk) · [ws_sse_realtime_stream.mlk](examples/ws_sse_realtime_stream.mlk) · [formats_polyglot_pipeline.mlk](examples/formats_polyglot_pipeline.mlk)
-- **Multi-Module Showcase Apps:** [fintech_payment_clearing/](examples/fintech_payment_clearing/) · [autonomous_drone_fleet/](examples/autonomous_drone_fleet/) · [ai_gateway_rag_service/](examples/ai_gateway_rag_service/) · [nosql_vector_hybrid_app/](examples/nosql_vector_hybrid_app/) · [web_search_fetch_engine/](examples/web_search_fetch_engine/) · [guarantee_rover/](examples/guarantee_rover/)
+- **Multi-Module Showcase Apps:** [nexus_edge_gateway/](examples/nexus_edge_gateway/) · [request_intelligence_system/](examples/request_intelligence_system/) · [fintech_payment_clearing/](examples/fintech_payment_clearing/) · [autonomous_drone_fleet/](examples/autonomous_drone_fleet/) · [ai_gateway_rag_service/](examples/ai_gateway_rag_service/) · [nosql_vector_hybrid_app/](examples/nosql_vector_hybrid_app/) · [web_search_fetch_engine/](examples/web_search_fetch_engine/) · [guarantee_rover/](examples/guarantee_rover/)
 
 ---
 

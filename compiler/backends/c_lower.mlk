@@ -2741,6 +2741,16 @@ func emitCExpr(read st: SemaCtx, read g: CGenCtx, nd: i64, edit out: TextBuf) ->
             let _5 = out.add("))")
             return 0
         }
+        if strStartsWith(pts, "Res:") {
+            let _1 = out.add("((")
+            let _2 = out.add(pS.asStr())
+            let _3 = out.add(").ok ? (")
+            let _4 = out.add(pS.asStr())
+            let _5 = out.add(").value : (")
+            let _6 = out.add(fbS.asStr())
+            let _7 = out.add("))")
+            return 0
+        }
         let _1 = out.add(pS.asStr())
         return 0
     }
@@ -8127,11 +8137,49 @@ func emitCStmt(read st: SemaCtx, edit g: CGenCtx, nd: i64, level: i64) -> i64
         if valNd >= 0 {
             var rs = Text.new()
             var rsCast = Text.new()
-            let _rp = emitExprPrepC(st, edit g, valNd, level, edit rs)
-            if g.curReturnC.len() > 0 {
-                let _wc = wrapNarrowCastC(g.curReturnC.asStr(), rs.asStr(), st.snLine.get(valNd), edit rsCast)
+            let rcs = g.curReturnC.asStr()
+            if isNoneCallNodeC(st, valNd) && (strEq(rcs, "OptF64") || strEq(rcs, "OptStr") || strEq(rcs, "OptI64") || strStartsWith(rcs, "OptNamed:") || strStartsWith(rcs, "OptOwn<")) {
+                if strEq(rcs, "OptF64") {
+                    let _1 = rsCast.add("mulk_none_f64()")
+                } else {
+                    if strEq(rcs, "OptStr") {
+                        let _1 = rsCast.add("mulk_none_str()")
+                    } else {
+                        if strEq(rcs, "OptI64") {
+                            let _1 = rsCast.add("mulk_none_i64()")
+                        } else {
+                            if strStartsWith(rcs, "OptNamed:") {
+                                var rnm = Text.new()
+                                let bs = Bytes.new()
+                                bs.addStr(rcs)
+                                var bi: i64 = 9
+                                while bi < bs.len() {
+                                    let _a = rnm.addByte(bs.get(bi))
+                                    bi = bi + 1
+                                }
+                                bs.free()
+                                let _1 = rsCast.add("((MulkOpt_")
+                                let _2 = rsCast.add(rnm.asStr())
+                                let _3 = rsCast.add("){ .has_value = false })")
+                                rnm.free()
+                            } else {
+                                var inner = Text.new()
+                                let _ex = extractBracketInnerC(rcs, 7, edit inner)
+                                let _1 = rsCast.add("((MulkOptOwn_")
+                                let _2 = appendCTypeMangle(inner.asStr(), edit rsCast)
+                                let _3 = rsCast.add("){ .has_value = false, .value = NULL })")
+                                inner.free()
+                            }
+                        }
+                    }
+                }
             } else {
-                let _wc = rsCast.add(rs.asStr())
+                let _rp = emitExprPrepC(st, edit g, valNd, level, edit rs)
+                if g.curReturnC.len() > 0 {
+                    let _wc = wrapNarrowCastC(g.curReturnC.asStr(), rs.asStr(), st.snLine.get(valNd), edit rsCast)
+                } else {
+                    let _wc = rsCast.add(rs.asStr())
+                }
             }
             if hasActiveAlwaysCleanupsC(g, 0) {
                 var rC = Text.new()

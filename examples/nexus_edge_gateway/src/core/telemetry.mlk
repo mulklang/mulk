@@ -1,0 +1,151 @@
+//! `src.core.telemetry` — Zero-heap physical kinematics, SI units, spatial frames, and alert state machine.
+module src.core.telemetry
+
+import std.units.{Meters, Radians, NewtonMeters, NmPerRad, pdControlTorque}
+import std.core.str.{strCat}
+
+/// Bounded physical telemetry sample verified at record construction and field mutation (`[E0317]`).
+record TelemetrySample {
+    /// Device sequence identifier.
+    seq: i64 limit 1..1000000000
+    /// Thermal temperature reading in milli-Celsius.
+    tempMilliC: i64 limit -50000..160000
+    /// Linear distance reading along approach vector.
+    rangeMilliM: i64 limit 0..500000
+    /// Angular gimbal error in milli-radians.
+    angleMilliRad: i64 limit -3142..3142
+}
+
+/// Discriminated alert classification emitted by the real-time evaluation pipeline.
+enum AlertState {
+    /// Operating within thermal and kinematic bounds.
+    Nominal
+    /// Elevated thermal displacement requiring active cooling.
+    Elevated(deltaC: f64)
+    /// Critical hardware fault requiring immediate safe-stop braking.
+    Critical(code: i64)
+}
+
+/// Evaluates affine temperature margin (`TempC - TempC -> DeltaC`, `[E0311]`) and produces physical torque.
+func evaluateThermalAlert(measured: TempC, ambient: TempC, angleErr: Radians) -> AlertState
+    memory: noHeap
+    allow: []
+{
+    let rise: DeltaC = measured - ambient
+    let _rawTorque = pdControlTorque(0.0, angleErr, 18.0, 28.0)
+    if measured > 95.0.degC || rise > 55.0.DeltaC {
+        return AlertState.Critical(code: 501)
+    }
+    if rise > 25.0.DeltaC {
+        return AlertState.Elevated(deltaC: rise)
+    }
+    return AlertState.Nominal
+}
+
+/// Transforms a raw `LidarFrame` distance into `BodyFrame` clearance (`[E0313]`) with contract bounds.
+func transformLidarRange(lidarDist: LidarFrame, mountOffset: BodyFrame) -> BodyFrame
+    memory: noHeap
+    allow: []
+    requires: lidarDist >= 0.0
+    ensures: result >= mountOffset
+{
+    let bodyDist = transform(lidarDist, from: LidarFrame, to: BodyFrame)
+    return bodyDist + mountOffset
+}
+
+/// Computes bounded dimensional stabilizing torque (`Radians * NmPerRad -> NewtonMeters`, `[E0310]`).
+func computeStabilizerTorque(target: Radians, measured: Radians) -> NewtonMeters
+    memory: noHeap
+    allow: []
+{
+    let gain = 22.5.NmPerRad
+    let tau = (target - measured) * gain
+    return tau.limit(between: -25.0.Nm, and: 25.0.Nm)
+}
+
+/// Summarizes an `AlertState` numerically for lock-free ring transport (`0=Nominal`, `1=Elevated`, `2=Critical`).
+func alertSeverityCode(st: AlertState) -> i64
+    memory: noHeap
+    allow: []
+{
+    return match st { Nominal => 0, Elevated(_delta) => 1, Critical(_code) => 2 }
+}
+
+/// Evaluates a 4-sample fixed window `[i64; 4]` with zero heap allocation and wraps checksum safely.
+func checksumWindowFast(read samples: [i64; 4]) -> i64
+    memory: noHeap
+    allow: []
+    requires: samples[0] >= 0
+{
+    var acc: i64 = 0
+    for i in 0..<4 {
+        acc = wrappingAdd(acc, wrappingMul(samples[i], i + 3))
+    }
+    return acc
+}
+
+/// Maps decimal digit `0..9` to its single-character string literal.
+func digitToStr(d: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    if d == 0 {
+        return "0"
+    }
+    if d == 1 {
+        return "1"
+    }
+    if d == 2 {
+        return "2"
+    }
+    if d == 3 {
+        return "3"
+    }
+    if d == 4 {
+        return "4"
+    }
+    if d == 5 {
+        return "5"
+    }
+    if d == 6 {
+        return "6"
+    }
+    if d == 7 {
+        return "7"
+    }
+    if d == 8 {
+        return "8"
+    }
+    return "9"
+}
+
+/// Converts an integer `n` into a zero-heap ring string using a bounded non-recursive loop.
+func i64ToStr(n: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    if n == 0 {
+        return "0"
+    }
+    if n == -9223372036854775808 {
+        return "-9223372036854775808"
+    }
+    var neg = false
+    var v = n
+    if v < 0 {
+        neg = true
+        v = -v
+    }
+    var acc = ""
+    for _step in 0..<20 {
+        if v <= 0 {
+            break
+        }
+        acc = strCat(digitToStr(v % 10), acc)
+        v = v / 10
+    }
+    if neg {
+        return strCat("-", acc)
+    }
+    return acc
+}

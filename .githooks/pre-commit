@@ -47,6 +47,7 @@ fi
 max_bytes=$((2 * 1024 * 1024))
 bad_paths=0
 version_touched=0
+ext_sync_touched=0
 mlk_staged=()
 sh_staged=()
 h_staged=()
@@ -72,6 +73,13 @@ for path in "${staged_files[@]}"; do
   case "$path" in
     stage0/Cargo.toml|stage0/Cargo.lock|CITATION.cff|packaging/homebrew/mulk.rb|README.md|llms.txt|SECURITY.md|ROADMAP.md|CHANGELOG.md)
       version_touched=1
+      ;;
+  esac
+
+  case "$path" in
+    editors/vscode-mulk/*|editors/tree-sitter-mulk/*|editors/README.md|CHANGELOG.md|\
+    stage0/cli/src/main.rs|stage0/lexer/src/lib.rs|stage0/lsp/*)
+      ext_sync_touched=1
       ;;
   esac
 
@@ -140,4 +148,8 @@ fi
 
 if [ "$version_touched" -eq 1 ]; then
   bash "$ROOT/scripts/check-version-sync.sh" >/dev/null
+fi
+
+if [ "$ext_sync_touched" -eq 1 ]; then
+  bash "$ROOT/scripts/check-extension-sync.sh" --staged >/dev/null
 fi

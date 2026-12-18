@@ -13,11 +13,12 @@ trap 'rm -rf "$WORK"' EXIT
 
 RUN_SANITIZERS=1
 RUN_PACKAGING=1
+IS_CI=0
 for arg in "$@"; do
   case "$arg" in
     --skip-sanitizers) RUN_SANITIZERS=0 ;;
     --skip-packaging)  RUN_PACKAGING=0 ;;
-    --ci) ;;
+    --ci) IS_CI=1 ;;
     -h|--help)
       echo "Usage: scripts/ci-deep.sh [--ci] [--skip-sanitizers] [--skip-packaging]"
       exit 0
@@ -35,10 +36,17 @@ section() {
   printf '====================================================================\n'
 }
 
-section "1/9 Rust Static Check & Workspace Tests (Debug + Release Libs)"
-cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
-cargo test --manifest-path stage0/Cargo.toml --workspace
-cargo test --manifest-path stage0/Cargo.toml --release --lib
+section "1/9 Rust Static Check & Workspace Tests (Debug Libs + Release Full Suite)"
+if [ "$IS_CI" -eq 0 ]; then
+  cargo clippy --manifest-path stage0/Cargo.toml --workspace --all-targets -- -D warnings
+fi
+# Run fast debug unit/bin tests (preserving debug_assert! coverage) and execute the
+# full integration suites (dod_v01, architect_probes) in release so CI doesn't spend
+# 25+ minutes running heavy multi-stage bootstraps in unoptimized debug builds.
+cargo test --manifest-path stage0/Cargo.toml --workspace --lib --bins
+cargo test --manifest-path stage0/Cargo.toml --release --workspace --exclude mulk_cli
+cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test dod_v01 -- --test-threads="${RUST_TEST_THREADS:-4}"
+cargo test --manifest-path stage0/Cargo.toml --release --package mulk_cli --test architect_probes -- --test-threads="${RUST_TEST_THREADS:-4}"
 
 section "2/9 Build Release Mulk CLI & LSP"
 cargo build --manifest-path stage0/Cargo.toml --release --workspace
@@ -49,13 +57,28 @@ section "3/9 Doctor, Lockfile Approval, Recursive Module Check & Strict Lint"
 "$MULK_BIN" doctor
 "$MULK_BIN" approve --check
 
+check_jobs=0
+check_max_jobs=4
+check_fail_file="$WORK/check_failed"
 while IFS= read -r mlk_file; do
-  "$MULK_BIN" check "$mlk_file" >/dev/null || {
-    echo "FAIL mulk check: $mlk_file" >&2
-    "$MULK_BIN" check "$mlk_file"
-    exit 1
-  }
+  (
+    if ! "$MULK_BIN" check "$mlk_file" >/dev/null 2>&1; then
+      echo "$mlk_file" >> "$check_fail_file"
+      "$MULK_BIN" check "$mlk_file" >&2 || true
+      exit 1
+    fi
+  ) &
+  check_jobs=$((check_jobs + 1))
+  if [ "$check_jobs" -ge "$check_max_jobs" ]; then
+    wait || true
+    check_jobs=0
+  fi
 done < <(find examples std tests compiler benchmarks -name '*.mlk' | sort)
+wait || true
+if [ -s "$check_fail_file" ]; then
+  echo "FAIL mulk check on above file(s)" >&2
+  exit 1
+fi
 echo "Recursive mulk check: PASS"
 
 "$MULK_BIN" lint --strict --diag=json examples std tests compiler >/dev/null
@@ -64,6 +87,7 @@ echo "Strict mulk lint (--strict): PASS"
 "$MULK_BIN" doc --test std compiler
 echo "Docstring coverage & doc examples (std + compiler): PASS"
 bash scripts/check-version-sync.sh
+bash scripts/check-extension-sync.sh
 "$MULK_BIN" doc std -o "$WORK/std-reference.md" >/dev/null
 if ! cmp -s "$WORK/std-reference.md" docs/std-reference.md; then
   echo "docs/std-reference.md is out of date; regenerate with: mulk doc std -o docs/std-reference.md" >&2

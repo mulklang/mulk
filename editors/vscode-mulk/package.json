@@ -1,8 +1,8 @@
 {
   "name": "mulk-lang",
   "displayName": "Mulk Programming Language",
-  "description": "Official super-intelligent & predictive Mulk (.mlk) IDE support: mulk-lsp (predictive inline ghost-text completions, context-aware completions, signatureHelp, inlay hints, codeLens, hover, references, rename, E0510/E0402/E0407/E0314/E0311 quick fixes, folding, semantic tokens, workspace symbols), Pure-Mulk Stage-2 CLI/MCU Flash/Monitor/GPU Kernels/PQC/MulkDbg DAP",
-  "version": "0.6.0",
+  "description": "Official super-intelligent & predictive Mulk (.mlk) IDE support: mulk-lsp (predictive inline ghost-text completions, call/type hierarchy, multi-file references/rename, selection range, linked editing, organize imports, signatureHelp, inlay hints, codeLens, E0510/E0402/E0407/E0314/E0311 quick fixes), 3 Live Sidebar Inspectors, Testing Explorer, MulkDbg DAP debugger, Pure-Mulk Stage-2 CLI/MCU/GPU/PQC tools, and Native Markdown (.md) Live Preview with runnable Mulk snippets",
+  "version": "0.7.2",
   "publisher": "mulklang",
   "license": "Apache-2.0 OR MIT",
   "icon": "icon.png",
@@ -64,6 +64,7 @@
   ],
   "activationEvents": [
     "onLanguage:mulk",
+    "onLanguage:markdown",
     "onCommand:mulk.runFile",
     "onCommand:mulk.checkFile",
     "onCommand:mulk.lintFile",
@@ -103,16 +104,34 @@
     "onCommand:mulk.doctor",
     "onCommand:mulk.ciExamples",
     "onCommand:mulk.restartLsp",
-    "onCommand:mulk.installGuide"
+    "onCommand:mulk.debugFile",
+    "onCommand:mulk.debugTestFile",
+    "onCommand:mulk.openInspectorPanel",
+    "onCommand:mulk.refreshInspectors",
+    "onCommand:mulk.mdPreview",
+    "onCommand:mulk.mdPreviewBrowser",
+    "onCommand:mulk.mdExportHtml",
+    "onCommand:mulk.mdCheckFile",
+    "onCommand:mulk.installGuide",
+    "onView:mulk.projectInspector",
+    "onView:mulk.securityInspector",
+    "onView:mulk.rtInspector",
+    "onDebugResolve:mulkdbg",
+    "onDebugInitialConfigurations:mulkdbg"
   ],
   "main": "./extension.js",
+  "markdown.markdownItPlugins": true,
   "contributes": {
     "languages": [
       {
         "id": "mulk",
         "aliases": ["Mulk", "mulk"],
         "extensions": [".mlk"],
-        "configuration": "./language-configuration.json"
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icon.png",
+          "dark": "./icon.png"
+        }
       }
     ],
     "grammars": [
@@ -120,6 +139,57 @@
         "language": "mulk",
         "scopeName": "source.mulk",
         "path": "./syntaxes/mulk.tmLanguage.json"
+      },
+      {
+        "scopeName": "mulk.markdown.injection",
+        "path": "./syntaxes/markdown-mulk.injection.json",
+        "injectTo": ["text.html.markdown"],
+        "embeddedLanguages": {
+          "meta.embedded.block.mulk": "mulk"
+        }
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "mulk",
+        "scopes": {
+          "variable.secret": ["variable.other.constant", "markup.changed"],
+          "number.unit": ["constant.numeric.unit.mulk"],
+          "modifier.readonly": ["storage.modifier.attribute.mulk"]
+        }
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "mulk.gettingStarted",
+        "title": "Get Started with Mulk",
+        "description": "Zero-GC systems, zero-trust security, live inspectors, and MulkDbg debugging.",
+        "steps": [
+          {
+            "id": "mulk.step.toolchain",
+            "title": "Verify Pure-Mulk Stage-2 Toolchain",
+            "description": "Check compiler, stdlib, and LSP connectivity via mulk doctor.",
+            "media": { "markdown": "walkthrough/01-toolchain.md" }
+          },
+          {
+            "id": "mulk.step.inspectors",
+            "title": "Explore Security & Real-Time Inspectors",
+            "description": "Audit allow: capabilities, secret taint, and noHeap budgets live in the Activity Bar.",
+            "media": { "markdown": "walkthrough/02-inspectors.md" }
+          },
+          {
+            "id": "mulk.step.debugging",
+            "title": "Set Breakpoints & Debug with MulkDbg",
+            "description": "Step multi-file code, evaluate expressions, and auto-redact secrets cleanly.",
+            "media": { "markdown": "walkthrough/03-debugging.md" }
+          },
+          {
+            "id": "mulk.step.testing",
+            "title": "Run Native Tests & Call/Type Hierarchy",
+            "description": "Execute test blocks from the gutter or Testing sidebar.",
+            "media": { "markdown": "walkthrough/04-testing.md" }
+          }
+        ]
       }
     ],
     "snippets": [
@@ -290,10 +360,76 @@
         "title": "Mulk: Restart Language Server (mulk-lsp)"
       },
       {
+        "command": "mulk.debugFile",
+        "title": "Mulk: Debug Current File (MulkDbg)",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "mulk.debugTestFile",
+        "title": "Mulk: Debug Unit Tests (MulkDbg)",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "mulk.openInspectorPanel",
+        "title": "Mulk: Open Architecture & Security Inspector",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "mulk.refreshInspectors",
+        "title": "Mulk: Refresh Workspace Inspectors",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "mulk.mdPreview",
+        "title": "Mulk: Open Native Markdown Preview",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "mulk.mdPreviewBrowser",
+        "title": "Mulk: Open Live Browser Markdown Preview (SSE)",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "mulk.mdExportHtml",
+        "title": "Mulk: Export Markdown as HTML"
+      },
+      {
+        "command": "mulk.mdCheckFile",
+        "title": "Mulk: Check Markdown & Code Snippets"
+      },
+      {
         "command": "mulk.installGuide",
         "title": "Mulk: Toolchain Installation Guide"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mulk-explorer",
+          "title": "Mulk Inspector",
+          "icon": "mulk-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "mulk-explorer": [
+        {
+          "id": "mulk.projectInspector",
+          "name": "Project & Symbols",
+          "contextualTitle": "Mulk Project"
+        },
+        {
+          "id": "mulk.securityInspector",
+          "name": "Security, Taint & Capabilities",
+          "contextualTitle": "Mulk Zero-Trust Security"
+        },
+        {
+          "id": "mulk.rtInspector",
+          "name": "Real-Time, Memory & Targets",
+          "contextualTitle": "Mulk RT & Targets"
+        }
+      ]
+    },
     "breakpoints": [
       {
         "language": "mulk"
@@ -308,11 +444,145 @@
         },
         {
           "when": "editorLangId == mulk",
+          "command": "mulk.debugFile",
+          "group": "navigation"
+        },
+        {
+          "when": "editorLangId == mulk",
           "command": "mulk.testFile",
           "group": "navigation"
+        },
+        {
+          "when": "editorLangId == mulk",
+          "command": "mulk.openInspectorPanel",
+          "group": "navigation"
+        },
+        {
+          "when": "editorLangId == markdown",
+          "command": "mulk.mdPreview",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "mulk.refreshInspectors",
+          "when": "view == mulk.projectInspector || view == mulk.securityInspector || view == mulk.rtInspector",
+          "group": "navigation"
+        },
+        {
+          "command": "mulk.openInspectorPanel",
+          "when": "view == mulk.securityInspector",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "editorLangId == mulk",
+          "command": "mulk.debugFile",
+          "group": "mulk@1"
+        },
+        {
+          "when": "editorLangId == mulk",
+          "command": "mulk.testFile",
+          "group": "mulk@2"
+        },
+        {
+          "when": "editorLangId == mulk",
+          "command": "mulk.openInspectorPanel",
+          "group": "mulk@3"
+        },
+        {
+          "when": "editorLangId == markdown",
+          "command": "mulk.mdPreview",
+          "group": "mulk@1"
+        },
+        {
+          "when": "editorLangId == markdown",
+          "command": "mulk.mdCheckFile",
+          "group": "mulk@2"
+        },
+        {
+          "when": "editorLangId == markdown",
+          "command": "mulk.mdExportHtml",
+          "group": "mulk@3"
+        }
+      ],
+      "explorer/context": [
+        {
+          "when": "resourceExtname == .mlk",
+          "command": "mulk.runFile",
+          "group": "mulk@1"
+        },
+        {
+          "when": "resourceExtname == .mlk",
+          "command": "mulk.debugFile",
+          "group": "mulk@2"
+        },
+        {
+          "when": "resourceExtname == .mlk",
+          "command": "mulk.testFile",
+          "group": "mulk@3"
+        },
+        {
+          "when": "resourceExtname == .mlk",
+          "command": "mulk.auditFile",
+          "group": "mulk@4"
+        },
+        {
+          "when": "resourceExtname == .md",
+          "command": "mulk.mdPreview",
+          "group": "mulk@1"
+        },
+        {
+          "when": "resourceExtname == .md",
+          "command": "mulk.mdExportHtml",
+          "group": "mulk@2"
+        },
+        {
+          "when": "resourceExtname == .md",
+          "command": "mulk.mdCheckFile",
+          "group": "mulk@3"
         }
       ]
     },
+    "taskDefinitions": [
+      {
+        "type": "mulk",
+        "required": ["command"],
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": ["check", "build", "test", "lint", "audit", "doc", "fmt", "selfhost"],
+            "description": "Mulk CLI subcommand to run"
+          },
+          "args": {
+            "type": "array",
+            "description": "Additional arguments passed to mulk"
+          }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "mulk",
+        "owner": "mulk",
+        "fileLocation": ["relative", "${workspaceFolder}"],
+        "pattern": [
+          {
+            "regexp": "^(error|warning)\\[(E\\d+)\\]:\\s*(.*)$",
+            "severity": 1,
+            "code": 2,
+            "message": 3
+          },
+          {
+            "regexp": "^\\s*-->\\s*(.+):(\\d+):(\\d+)$",
+            "file": 1,
+            "line": 2,
+            "column": 3
+          }
+        ]
+      }
+    ],
     "configuration": {
       "title": "Mulk",
       "properties": {
@@ -345,6 +615,11 @@
           "type": "boolean",
           "default": true,
           "description": "Enable predictive ghost-text inline completions (match arms, always cleanup free(), encrypt keys, @wcet & taint fixes)"
+        },
+        "mulk.editor.securityDecorations": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline security, declassify, and real-time noHeap badges in active .mlk editors"
         },
         "mulk.compiler": {
           "type": "string",
@@ -391,6 +666,11 @@
         "type": "mulkdbg",
         "label": "MulkDbg (Zero-Trust DAP)",
         "languages": ["mulk"],
+        "supportsConditionalBreakpoints": true,
+        "supportsHitConditionalBreakpoints": true,
+        "supportsLogPoints": true,
+        "supportsFunctionBreakpoints": true,
+        "supportsEvaluateForHovers": true,
         "configurationAttributes": {
           "launch": {
             "required": ["program"],
@@ -400,14 +680,79 @@
                 "description": "Absolute path to the .mlk file to debug",
                 "default": "${file}"
               },
+              "mode": {
+                "type": "string",
+                "enum": ["run", "test", "serve"],
+                "description": "Execution mode: run task main, debug test block, or serve HTTP routes",
+                "default": "run"
+              },
+              "testFilter": {
+                "type": "string",
+                "description": "Optional substring filter selecting which test \"...\" block to debug when mode is test",
+                "default": ""
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Pause immediately at the first executable statement of the entry task/test",
+                "default": false
+              },
               "allowSecrets": {
                 "type": "boolean",
-                "description": "Allow inspecting secret-tainted locals in local dev mode (defaults to redacted)",
+                "description": "Allow inspecting secret-tainted locals in local dev mode (defaults to zero-trust redacted)",
                 "default": false
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Command-line arguments passed to the debugged Mulk program",
+                "default": []
+              },
+              "env": {
+                "type": "object",
+                "description": "Environment variables for the debug session",
+                "default": {}
               }
             }
           }
-        }
+        },
+        "configurationSnippets": [
+          {
+            "label": "MulkDbg: Debug Current File",
+            "description": "Launch the active .mlk file under MulkDbg with secret masking",
+            "body": {
+              "type": "mulkdbg",
+              "request": "launch",
+              "name": "MulkDbg: Debug Current File",
+              "program": "^\"\\${file}\"",
+              "mode": "run",
+              "allowSecrets": false
+            }
+          },
+          {
+            "label": "MulkDbg: Debug Unit Tests",
+            "description": "Debug test \"...\" blocks in the active .mlk file",
+            "body": {
+              "type": "mulkdbg",
+              "request": "launch",
+              "name": "MulkDbg: Debug Unit Tests",
+              "program": "^\"\\${file}\"",
+              "mode": "test",
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "MulkDbg: Debug Local Dev (Reveal Secrets)",
+            "description": "Inspect secret-tainted variables explicitly during local debugging",
+            "body": {
+              "type": "mulkdbg",
+              "request": "launch",
+              "name": "MulkDbg: Debug Local Dev (Allow Secrets)",
+              "program": "^\"\\${file}\"",
+              "mode": "run",
+              "allowSecrets": true
+            }
+          }
+        ]
       }
     ]
   }

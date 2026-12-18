@@ -5,11 +5,15 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 
 use intel::{
-    DocState, handle_code_actions, handle_code_lens, handle_completion, handle_definition,
-    handle_document_symbols, handle_folding_ranges, handle_formatting, handle_hover,
-    handle_inlay_hints, handle_inline_prediction, handle_prepare_rename, handle_references,
-    handle_rename, handle_semantic_tokens, handle_signature_help, handle_workspace_symbols,
-    json_escape,
+    DocState, format_publish_diagnostics_enriched, handle_code_actions, handle_code_lens,
+    handle_completion, handle_definition, handle_document_highlight, handle_document_symbols,
+    handle_folding_ranges, handle_formatting, handle_hover, handle_incoming_calls,
+    handle_inlay_hints, handle_inline_prediction, handle_inspect_file,
+    handle_linked_editing_range, handle_outgoing_calls, handle_prepare_call_hierarchy,
+    handle_prepare_rename, handle_prepare_type_hierarchy, handle_references_workspace,
+    handle_rename_workspace, handle_selection_ranges, handle_semantic_tokens,
+    handle_signature_help, handle_type_definition, handle_type_hierarchy_subtypes,
+    handle_type_hierarchy_supertypes, handle_workspace_symbols, json_escape,
 };
 use mulk_ast::{Diagnostic, Module, ModuleDocs, Severity, SourceFile, extract_module_docs};
 use mulk_lexer::tokenize;
@@ -40,7 +44,7 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
             "initialize" => {
                 if let Some(req_id) = id {
                     let body = format!(
-                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"inlineCompletionProvider\":true,\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"keyword\",\"modifier\",\"number\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"secret\",\"unit\"]}},\"full\":true}}}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"{}\"}}}}}}",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\" \",\"@\"]}},\"inlineCompletionProvider\":true,\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"hoverProvider\":true,\"definitionProvider\":true,\"typeDefinitionProvider\":true,\"documentHighlightProvider\":true,\"selectionRangeProvider\":true,\"linkedEditingRangeProvider\":true,\"typeHierarchyProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"callHierarchyProvider\":true,\"foldingRangeProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"source.organizeImports\"]}},\"codeLensProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"property\",\"variable\",\"parameter\",\"keyword\",\"modifier\",\"number\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"secret\",\"unit\"]}},\"full\":true}}}},\"serverInfo\":{{\"name\":\"mulk-lsp\",\"version\":\"{}\"}}}}}}",
                         req_id, mulk_ast::MULK_VERSION
                     );
                     write_lsp_message(writer, &body)?;
@@ -61,7 +65,7 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
                 if let Some(uri) = extract_json_string(&msg, "uri") {
                     if let Some(text) = extract_json_string(&msg, "text") {
                         let state = build_doc_state(&uri, &text);
-                        let notif = format_publish_diagnostics(&uri, &state.diags);
+                        let notif = format_publish_diagnostics_enriched(&state);
                         docs.insert(uri, state);
                         write_lsp_message(writer, &notif)?;
                     }
@@ -166,8 +170,34 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
                     let ch = extract_json_usize(&msg, "character").unwrap_or(0);
                     let res = docs
                         .get(&uri)
-                        .map(|d| handle_references(d, line, ch))
+                        .map(|d| handle_references_workspace(d, &docs, line, ch))
                         .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/documentHighlight" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_document_highlight(d, line, ch))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/typeDefinition" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_type_definition(d, line, ch))
+                        .unwrap_or_else(|| "null".to_string());
                     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
                     write_lsp_message(writer, &body)?;
                 }
@@ -193,7 +223,7 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
                     let new_name = extract_json_string(&msg, "newName").unwrap_or_default();
                     let res = docs
                         .get(&uri)
-                        .map(|d| handle_rename(d, line, ch, &new_name))
+                        .map(|d| handle_rename_workspace(d, &docs, line, ch, &new_name))
                         .unwrap_or_else(|| "null".to_string());
                     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
                     write_lsp_message(writer, &body)?;
@@ -252,6 +282,104 @@ pub fn run_server<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::R
                         .get(&uri)
                         .map(|d| handle_inline_prediction(d, line, ch))
                         .unwrap_or_else(|| "{\"items\":[]}".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/prepareCallHierarchy" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_prepare_call_hierarchy(d, line, ch))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "callHierarchy/incomingCalls" => {
+                if let Some(req_id) = id {
+                    let name = extract_json_string(&msg, "name").unwrap_or_default();
+                    let res = handle_incoming_calls(&docs, &name);
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "callHierarchy/outgoingCalls" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let name = extract_json_string(&msg, "name").unwrap_or_default();
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_outgoing_calls(d, &name))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/selectionRange" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let positions = extract_json_positions(&msg);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_selection_ranges(d, &positions))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/linkedEditingRange" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_linked_editing_range(d, line, ch))
+                        .unwrap_or_else(|| "null".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "textDocument/prepareTypeHierarchy" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let line = extract_json_usize(&msg, "line").unwrap_or(0);
+                    let ch = extract_json_usize(&msg, "character").unwrap_or(0);
+                    let res = docs
+                        .get(&uri)
+                        .map(|d| handle_prepare_type_hierarchy(d, line, ch))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "typeHierarchy/supertypes" => {
+                if let Some(req_id) = id {
+                    let name = extract_json_string(&msg, "name").unwrap_or_default();
+                    let res = handle_type_hierarchy_supertypes(&docs, &name);
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "typeHierarchy/subtypes" => {
+                if let Some(req_id) = id {
+                    let name = extract_json_string(&msg, "name").unwrap_or_default();
+                    let res = handle_type_hierarchy_subtypes(&docs, &name);
+                    let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
+                    write_lsp_message(writer, &body)?;
+                }
+            }
+            "mulk/inspectFile" => {
+                if let Some(req_id) = id {
+                    let uri = extract_json_string(&msg, "uri").unwrap_or_default();
+                    let res = docs
+                        .get(&uri)
+                        .map(handle_inspect_file)
+                        .unwrap_or_else(|| "null".to_string());
                     let body = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", req_id, res);
                     write_lsp_message(writer, &body)?;
                 }
@@ -360,6 +488,7 @@ pub fn build_doc_state(uri: &str, text: &str) -> DocState {
         imported: imported_pairs,
         imported_docs,
         diags,
+        workspace_root: ws_root.to_string_lossy().into_owned(),
     }
 }
 
@@ -438,6 +567,23 @@ fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
     raw.trim().parse::<usize>().ok()
 }
 
+fn extract_json_positions(json: &str) -> Vec<(usize, usize)> {
+    let mut positions = Vec::new();
+    let mut search = 0usize;
+    while let Some(pos) = json[search..].find("\"line\"") {
+        let abs = search + pos;
+        if let Some(l) = extract_json_usize(&json[abs..], "line") {
+            let c = extract_json_usize(&json[abs..], "character").unwrap_or(0);
+            positions.push((l, c));
+        }
+        search = abs + 6;
+    }
+    if positions.is_empty() {
+        positions.push((0, 0));
+    }
+    positions
+}
+
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", key);
     let mut search_from = 0usize;
@@ -464,9 +610,23 @@ fn parse_json_str_body(s: &str) -> Option<String> {
             '\\' => match chars.next()? {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(code) = u16::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code as u32) {
+                            out.push(ch);
+                        }
+                    }
+                }
                 other => out.push(other),
             },
             other => out.push(other),
@@ -1048,5 +1208,158 @@ task loop_rt
         let actions = handle_code_actions(&qf_doc);
         assert!(actions.contains("declassify("), "expected E0510 quick fix: {actions}");
         assert!(actions.contains("for _i in 0..<"), "expected E0402 quick fix: {actions}");
+    }
+
+    #[test]
+    fn lsp_super_intel_v07_multi_file_call_hierarchy_and_inspect() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let main_path = repo_root.join("examples/nexus_edge_gateway/src/main.mlk");
+        let main_uri = format!("file://{}", main_path.display());
+        let main_src = std::fs::read_to_string(&main_path).unwrap();
+        let main_doc = build_doc_state(&main_uri, &main_src);
+        assert!(
+            main_doc.diags.iter().all(|d| d.severity != Severity::Error),
+            "nexus main diags={:?}",
+            main_doc.diags
+        );
+
+        // 1. Inspect file JSON includes capabilities, imports, secrets, rtItems
+        let inspect = handle_inspect_file(&main_doc);
+        assert!(inspect.contains("\"moduleName\":\"src.main\""), "inspect={inspect}");
+        assert!(inspect.contains("\"capabilities\":["), "inspect={inspect}");
+        assert!(inspect.contains("\"secrets\":["), "inspect={inspect}");
+
+        // 2. Call hierarchy on `checkRequestAuth` across routes/functions
+        let call_line = main_src
+            .lines()
+            .position(|l| l.contains("checkRequestAuth("))
+            .unwrap();
+        let call_col = main_src.lines().nth(call_line).unwrap().find("checkRequestAuth").unwrap() + 2;
+        let prep = handle_prepare_call_hierarchy(&main_doc, call_line, call_col);
+        assert!(prep.contains("\"name\":\"checkRequestAuth\""), "prep={prep}");
+        let mut docs_map = HashMap::new();
+        docs_map.insert(main_uri.clone(), main_doc.clone());
+        let incoming = handle_incoming_calls(&docs_map, "checkRequestAuth");
+        assert!(incoming.contains("\"from\":"), "incoming={incoming}");
+        let outgoing = handle_outgoing_calls(&main_doc, "checkRequestAuth");
+        assert!(outgoing.contains("\"to\":"), "outgoing={outgoing}");
+
+        // 3. Local variable completion, record literal fields, Enum.Variant, import braces & project discovery
+        let synth_src = "\
+module nexus.scratch
+import src.storage.wal_ledger.{}
+import src.core.telemetry.{TelemetrySample, AlertState}
+func helperDemo(countLimit: i64) -> i64
+    allow: []
+{
+    let localStep = countLimit + 1
+    let st = AlertState.
+    let f = TelemetrySample {
+        
+    }
+    return localStep
+}
+";
+        let synth_uri = format!("file://{}/examples/nexus_edge_gateway/src/scratch_test.mlk", repo_root.display());
+        let synth_doc = build_doc_state(&synth_uri, synth_src);
+
+        // Local var completion on return line
+        let ret_line = synth_src.lines().position(|l| l.contains("return localStep")).unwrap();
+        let gen_comp = handle_completion(&synth_doc, ret_line, 11);
+        assert!(gen_comp.contains("\"label\":\"localStep\""), "missing local var: {gen_comp}");
+        assert!(gen_comp.contains("\"label\":\"countLimit\""), "missing param var: {gen_comp}");
+
+        // Enum.Variant dot completion
+        let enum_line = synth_src.lines().position(|l| l.contains("let st = AlertState.")).unwrap();
+        let enum_comp = handle_completion(&synth_doc, enum_line, 24);
+        assert!(enum_comp.contains("\"label\":\"Critical\""), "missing enum variant: {enum_comp}");
+
+        // Record literal field completion inside `TelemetrySample {`
+        let rec_empty_line = synth_src.lines().position(|l| l.contains("let f = TelemetrySample {")).unwrap() + 1;
+        let rec_comp = handle_completion(&synth_doc, rec_empty_line, 8);
+        assert!(rec_comp.contains("\"label\":\"tempMilliC\""), "missing record field: {rec_comp}");
+
+        // Inline next-field prediction inside `TelemetrySample {`
+        let rec_pred = handle_inline_prediction(&synth_doc, rec_empty_line, 8);
+        assert!(rec_pred.contains("seq: "), "missing record field inline prediction: {rec_pred}");
+
+        // Braced import symbol completion (`import src.storage.wal_ledger.{`)
+        let imp_line = synth_src.lines().position(|l| l.contains("import src.storage.wal_ledger.{")).unwrap();
+        let imp_col = synth_src.lines().nth(imp_line).unwrap().find('{').unwrap() + 1;
+        let imp_comp = handle_completion(&synth_doc, imp_line, imp_col);
+        assert!(imp_comp.contains("\"label\":\"EdgeEvent\"") || imp_comp.contains("\"label\":\"ingestWalBatch\""), "missing imported brace symbol: {imp_comp}");
+
+        // Cross-file workspace symbols (`Cmd+T`) finds unread symbols like EdgeEvent in nexus_edge_gateway
+        let ws_syms = handle_workspace_symbols(&docs_map, "EdgeEvent");
+        assert!(ws_syms.contains("\"name\":\"EdgeEvent\""), "ws_syms={ws_syms}");
+
+        // TypeDefinition & DocumentHighlight & Cross-file references
+        let local_def_line = synth_src.lines().position(|l| l.contains("let localStep =")).unwrap();
+        let local_col = synth_src.lines().nth(local_def_line).unwrap().find("localStep").unwrap() + 1;
+        let hl = handle_document_highlight(&synth_doc, local_def_line, local_col);
+        assert!(hl.contains("\"kind\":3") && hl.contains("\"kind\":2"), "hl={hl}");
+
+        let st_line = synth_src.lines().position(|l| l.contains("let f = TelemetrySample")).unwrap();
+        let st_col = synth_src.lines().nth(st_line).unwrap().find("TelemetrySample").unwrap() + 2;
+        let td = handle_type_definition(&synth_doc, st_line, st_col);
+        assert!(td.contains("telemetry.mlk"), "td={td}");
+
+        // JSON \uXXXX unescaping check
+        let unescaped = parse_json_str_body("a\\u003cb\\/c\\\"\"").unwrap();
+        assert_eq!(unescaped, "a<b/c\"");
+
+        // Type Hierarchy, Selection Range, Linked Editing Range, Organize Imports & E0510 relatedInformation
+        let adv_src = "\
+module demo.adv
+import std.units.{Meters}
+import hal.{console}
+import src.core.telemetry.{AlertState}
+trait SensorCodec {
+    func label() -> str
+}
+record CustomFrame {
+    val: i64
+}
+impl SensorCodec for CustomFrame {
+    func label() -> str
+        allow: []
+    {
+        return \"ok\"
+    }
+}
+task main
+    allow: [console]
+{
+    let localCounter = 1
+    let doubleVal = localCounter + 1
+    let secret secKey = \"sk_123\"
+    send secKey to console
+}
+";
+        let adv_doc = build_doc_state("file:///adv.mlk", adv_src);
+        let mut adv_map = HashMap::new();
+        adv_map.insert(adv_doc.uri.clone(), adv_doc.clone());
+
+        let tr_line = adv_src.lines().position(|l| l.contains("trait SensorCodec")).unwrap();
+        let tr_col = adv_src.lines().nth(tr_line).unwrap().find("SensorCodec").unwrap() + 2;
+        let th_prep = handle_prepare_type_hierarchy(&adv_doc, tr_line, tr_col);
+        assert!(th_prep.contains("\"name\":\"SensorCodec\""), "th_prep={th_prep}");
+        let subs = handle_type_hierarchy_subtypes(&adv_map, "SensorCodec");
+        assert!(subs.contains("\"name\":\"CustomFrame\""), "subs={subs}");
+        let sups = handle_type_hierarchy_supertypes(&adv_map, "CustomFrame");
+        assert!(sups.contains("\"name\":\"SensorCodec\""), "sups={sups}");
+
+        let lc_line = adv_src.lines().position(|l| l.contains("let localCounter = 1")).unwrap();
+        let lc_col = adv_src.lines().nth(lc_line).unwrap().find("localCounter").unwrap() + 2;
+        let sel = handle_selection_ranges(&adv_doc, &[(lc_line, lc_col)]);
+        assert!(sel.contains("\"parent\":"), "sel={sel}");
+        let linked = handle_linked_editing_range(&adv_doc, lc_line, lc_col);
+        assert!(linked.contains("\"wordPattern\""), "linked={linked}");
+
+        let actions = handle_code_actions(&adv_doc);
+        assert!(actions.contains("\"kind\":\"source.organizeImports\""), "org_imp={actions}");
+
+        let pub_diag = format_publish_diagnostics_enriched(&adv_doc);
+        assert!(pub_diag.contains("originally declared here"), "related={pub_diag}");
     }
 }

@@ -1,6 +1,6 @@
 # Mulk Documentation Hub
 
-Welcome to the central index for **Mulk** (`.mlk`, `mulk 0.1.0-alpha-4`, Edition `2027` preview).
+Welcome to the central index for **Mulk** (`.mlk`, `mulk 0.1.0-alpha.5`, Edition `2027` preview).
 
 ## Core Guides
 

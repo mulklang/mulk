@@ -689,6 +689,24 @@ Paired with compiler passes (`[E0601]`–`[E0605]`) that enforce parameterized b
 - **`func colClose(tbl: i64) -> i64`** — `allow: []`
   > Closes columnar table handle `tbl`.
 
+## Module `std.fmt.markdown` (`std/fmt/markdown.mlk`)
+
+`std.fmt.markdown` — Zero-heap GitHub-Flavored Markdown parser, heading/snippet extractor, and XSS-safe HTML5 preview renderer.
+
+**Imports:**
+- `import c "std/fmt/markdown_rt.h"`
+
+- **`func mdToHtml(md: str) -> str`** — `allow: []`
+  > Converts GitHub-Flavored Markdown (`md`) into an XSS-safe HTML fragment (`h1`–`h6`, `pre/code`, lists, task lists, tables, blockquotes, links, bold/italic).
+- **`func mdToDocumentHtml(title: str, md: str) -> str`** — `allow: []`
+  > Renders `md` into a standalone responsive HTML5 preview document with built-in light/dark theme styling.
+- **`func mdExtractHeadingsJson(md: str) -> str`** — `allow: []`
+  > Extracts all Markdown headings outside code fences as a JSON array (`level`, `line`, `text`, `slug`).
+- **`func mdExtractCodeBlocksJson(md: str, langFilter: str) -> str`** — `allow: []`
+  > Extracts fenced code blocks (`lang`, `line`, `code`) as JSON, filtered by `langFilter` (or `""` for all).
+- **`func mdCountWords(md: str) -> i64`** — `allow: []`
+  > Counts alphanumeric prose words in `md` outside fenced code blocks.
+
 ## Module `std.fmt.text` (`std/fmt/text.mlk`)
 
 `std.fmt.text` — Zero-heap parsers & converters for JSON (RFC 8259), JSONC, NDJSON, TOML v1.0, YAML 1.2, CSV/TSV, XML & INI.

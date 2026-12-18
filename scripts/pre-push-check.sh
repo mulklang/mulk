@@ -55,6 +55,7 @@ echo "==> 4/7 Module checks & stdlib/compiler docstring coverage"
 "$MULK_BIN" doc --check std compiler
 "$MULK_BIN" doc --test std compiler
 bash "$ROOT/scripts/check-version-sync.sh"
+bash "$ROOT/scripts/check-extension-sync.sh"
 STD_REF_TMP="$(mktemp)"
 "$MULK_BIN" doc std -o "$STD_REF_TMP" >/dev/null
 if ! cmp -s "$STD_REF_TMP" docs/std-reference.md; then

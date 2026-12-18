@@ -1,6 +1,7 @@
 mod alpha6;
 mod dap;
 mod db_cli;
+mod md_preview;
 mod tools;
 mod web_cli;
 
@@ -128,6 +129,8 @@ fn main() -> ExitCode {
         "bindgen" => tools::cmd_bindgen(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
         "doc" => cmd_doc(&args[1..]),
+        "md" => md_preview::cmd_md(&args[1..]),
+        "preview" => md_preview::cmd_preview(&args[1..]),
         "lint" => tools::cmd_lint(&args[1..]),
         "ci" => tools::cmd_ci(&args[1..]),
         "mcp" => tools::cmd_mcp(&args[1..]),
@@ -177,7 +180,9 @@ COMMANDS:
     selfhost [--diag=json]      Verify self-hosting: stage2 == stage3 fixed point, plus lex/parse/fmt/run-output parity with stage 0
     bindgen <file.mlk> [-o dir] Export C (.h), Python (.py), and TypeScript (.d.ts) FFI bindings
     audit [file.mlk] [--diag=json] Audit manifest lockfile, capabilities, and Multi-BOM (SBOM/CBOM/ML-BOM/HBOM)
-    doc <path...> [options]     Generate Markdown/JSON API docs, verify docstrings or check examples (`-o`, `--json`, `--check`, `--test`)
+    doc <path...> [options]     Generate Markdown/HTML/preview API docs, verify docstrings or check examples (`-o`, `--html`, `--preview`, `--json`, `--check`, `--test`)
+    md <render|check|preview> <file.md> Native GFM Markdown renderer, snippet/link checker & live SSE browser preview
+    preview <file.md> [opts]    Start native live-reload HTTP/SSE preview server for a `.md` file (`--port=4321`, `--open`)
     lint [path...] [options]    Lint `.mlk` capability hygiene, secrets & fmt (`--write`, `--diag=json`)
     ci [path...] [--diag=json]  Run single-pass zero-trust CI gate (manifest, check, test)
     mcp                         Start Model Context Protocol (MCP) JSON-RPC server on stdio
@@ -3548,6 +3553,8 @@ fn cmd_doc(args: &[String]) -> ExitCode {
     let mut json_mode = false;
     let mut check_mode = false;
     let mut test_mode = false;
+    let mut html_mode = false;
+    let mut preview_mode = false;
     let mut examples: Vec<(String, String)> = Vec::new();
     let mut targets: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -3564,6 +3571,8 @@ fn cmd_doc(args: &[String]) -> ExitCode {
             "--json" | "--diag=json" => json_mode = true,
             "--check" => check_mode = true,
             "--test" => test_mode = true,
+            "--html" => html_mode = true,
+            "--preview" => preview_mode = true,
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown flag `{}` for `mulk doc`", flag);
                 return ExitCode::FAILURE;
@@ -3918,12 +3927,26 @@ fn cmd_doc(args: &[String]) -> ExitCode {
         };
     }
 
+    if preview_mode {
+        return md_preview::serve_markdown_preview_loop(
+            "Mulk API Reference",
+            None,
+            Some(&md),
+            4321,
+            true,
+            false,
+            json_mode,
+        );
+    }
+
     let rendered = if json_mode {
         format!(
             "{{\"schema\":\"mulk.doc.v1\",\"module_count\":{},\"modules\":[{}]}}\n",
             json_modules.len(),
             json_modules.join(",")
         )
+    } else if html_mode {
+        md_preview::render_markdown_document("Mulk API Reference", &md, false)
     } else {
         md
     };

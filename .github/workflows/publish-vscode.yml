@@ -28,6 +28,7 @@ jobs:
       - name: Verify extension manifest and package .vsix
         working-directory: editors/vscode-mulk
         run: |
+          bash ../../scripts/check-extension-sync.sh
           EXT_VER="$(node -p "require('./package.json').version")"
           echo "Packaging mulk-lang version $EXT_VER"
           if [[ "${GITHUB_REF_NAME:-}" == vscode-v* ]]; then
