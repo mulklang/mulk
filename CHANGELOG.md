@@ -8,7 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Nothing unreleased yet.
+### Changed — CI cost and reliability
+- **Deep CI runs each test suite once per job.** The separate test step that repeated `scripts/ci-deep.sh` is gone; labs, formatting and link checks run through the new `scripts/pre-push-check.sh --skip-cargo`.
+- **Work depends on the change:** docs-only changes run a short docs job; pull requests run the full suite on Linux x86_64 and a quick suite on macOS; merges to `master` run the full suite on all three runners. The decision is made by `scripts/ci-changes.sh`.
+- **Every job has a time limit,** and a newer push to a pull request cancels the older run. Rust builds and the stage-2 compiler are cached. Failing test jobs upload their logs.
+- **Benchmarks no longer run on push.** Scheduled and manual runs pass `--allow-loaded` and are labelled trend-only. Publishing now works from `master` as well as `main`.
+- **Releases reuse CI:** a tag needs a green full Deep CI run on its commit, then only builds, smoke-tests and packages.
+- **`verify (ubuntu-24.04)` is now a required check** in `.github/rulesets/master-protection.json`. An admin must apply the ruleset on GitHub.
 
 ---
 

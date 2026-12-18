@@ -30,7 +30,8 @@
         "required_status_checks": [
           { "context": "conventional-title" },
           { "context": "branch-and-commit-policy" },
-          { "context": "static-analysis" }
+          { "context": "static-analysis" },
+          { "context": "verify (ubuntu-24.04)" }
         ]
       }
     }

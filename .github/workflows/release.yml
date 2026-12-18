@@ -8,8 +8,38 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  ci-gate:
+    name: Require green Deep CI on the tagged commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check for a successful full Deep CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # The full 3-OS suite runs on every push to master and on manual runs.
+          # Releases reuse that result instead of rerunning it on three runners.
+          ok="$(gh run list -R "$REPO" --workflow ci.yml --commit "$SHA" --status success --limit 20 \
+                --json event --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")] | length')"
+          if [ "${ok:-0}" -lt 1 ]; then
+            echo "No successful full Deep CI run for $SHA." >&2
+            echo "Run 'Mulk Deep CI' on this commit (Actions -> Mulk Deep CI -> Run workflow), then re-run this release." >&2
+            exit 1
+          fi
+          echo "Deep CI passed for $SHA ($ok run(s))."
+
   build-release:
+    needs: ci-gate
     strategy:
       fail-fast: false
       matrix:
@@ -21,13 +51,12 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain & clippy
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Check the tag matches the version in every file
         run: |
@@ -39,16 +68,16 @@ jobs:
           fi
           bash scripts/check-version-sync.sh
 
-      - name: Run strict pre-release verification (clippy + tests + deep suite)
-        run: |
-          chmod +x scripts/ci-deep.sh
-          ./scripts/ci-deep.sh --ci --skip-packaging
-
       - name: Build release archive and SHA-256 checksum
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           chmod +x scripts/build-release-archive.sh
           ./scripts/build-release-archive.sh "$TAG_VERSION" "${{ matrix.target }}" dist
+
+      - name: Smoke-test the release binary
+        run: |
+          ./stage0/target/release/mulk version
+          ./stage0/target/release/mulk run examples/hello.mlk
 
       - name: Build Debian .deb package on Linux runners
         if: runner.os == 'Linux'
@@ -75,6 +104,7 @@ jobs:
   homebrew-formula:
     needs: build-release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 

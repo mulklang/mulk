@@ -431,6 +431,20 @@ Round 3 highlights that **hold**: `wrappingAdd`/`saturatingAdd` exact ✅; `i32`
 
 ## Review Log
 
+### CI pipeline audit — 2026-12-18
+Looked at the last 100 GitHub Actions runs (2026-12-10 to 2026-12-18). Deep CI passed 2 of about 21 runs and used about 660 runner-minutes. Causes found:
+- `verify` was not a required check, so failing code merged and later runs stayed red.
+- The benchmark load guard (`run_all.py`, added 2026-12-16) refuses to run on shared runners. Every benchmark run since then failed, and the workflow ran on every push to `master`.
+- No job had a time limit; one Linux job ran for 6 hours.
+- macOS failed in the test step on 4 runs that Linux passed. The likely cause is timing-sensitive tests running in parallel on a 3-core runner.
+- Each `verify` job ran the test suites twice and compiled three times. The same commit was tested on the PR and again on `master`, superseded runs were not cancelled, docs-only changes ran the full matrix, and nothing was cached.
+
+The fix is on branch `ci/fix-pipeline-cost-and-reliability`; see `CHANGELOG.md` "Unreleased" and `docs.md` section 1.2d. Job logs need a signed-in GitHub account, so I could not name the failing macOS tests. The new failure-log artifacts will show them.
+
+**Follow-up, same day:** the first run of the new pipeline named the macOS failure: `pr75` measured p95 jitter of 129 µs against a 25 µs limit, even with tests running one at a time. `2b51712` had relaxed only the p99 limit in CI. The test now keeps 25 µs on real machines, uses 1 ms (p95) and 5 ms (p99) on shared CI, and honours `MULK_RT_STRICT=1`. It still checks that the time-constraint scheduler code is generated.
+
+The first push-triggered benchmark run also showed that 8 C baselines (`04`, `05`, `06`, `08`, `09`, `10/bench.c`, `11`, `12`) did not compile on Linux: they call `clock_gettime` under `-std=c17` without `_POSIX_C_SOURCE`. Each now defines it on Linux only, as `10/bench_rt.c` already did. All 12 C sources build with clang 18 on Ubuntu 24.04 and on macOS.
+
 ### Architect verification of the M3 branch — 2026-12-17
 Tested branch `feat/m3-stage2-parity-and-selfhost-gate` at `954f019` (pushed, 8 commits ahead of `master` at `347ad97`, working tree clean) in clean `git archive` copies. No code was changed; only documentation was edited.
 

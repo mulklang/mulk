@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   conventional-title:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check the title follows Conventional Commits
         env:

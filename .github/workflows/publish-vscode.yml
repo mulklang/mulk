@@ -14,6 +14,7 @@ on:
 jobs:
   package-and-publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       VSCE_PAT: ${{ secrets.VSCE_PAT }}
       OVSX_PAT: ${{ secrets.OVSX_PAT }}
