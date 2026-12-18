@@ -28,13 +28,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY stage0 ./stage0
 COPY std ./std
+COPY compiler ./compiler
 
 RUN cargo build --manifest-path stage0/Cargo.toml --release --workspace \
     && mkdir -p /opt/mulk/bin /opt/mulk/share/mulk \
     && cp stage0/target/release/mulk /opt/mulk/bin/mulk \
     && cp stage0/target/release/mulk-lsp /opt/mulk/bin/mulk-lsp \
     && chmod 755 /opt/mulk/bin/mulk /opt/mulk/bin/mulk-lsp \
-    && cp -R std /opt/mulk/share/mulk/std
+    && cp -R std /opt/mulk/share/mulk/std \
+    && cp -R compiler /opt/mulk/share/mulk/compiler
 
 # ------------------------------------------------------------------------------
 # Developer & CI toolchain image (includes clang + Mulk C runtime headers)
@@ -58,6 +60,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /opt/mulk/bin/mulk /usr/local/bin/mulk
 COPY --from=builder /opt/mulk/bin/mulk-lsp /usr/local/bin/mulk-lsp
 COPY --from=builder /opt/mulk/share/mulk/std /usr/local/share/mulk/std
+COPY --from=builder /opt/mulk/share/mulk/compiler /usr/local/share/mulk/compiler
 
 ENV MULK_HOME=/usr/local
 ENV MULK_HTTP_HOST=0.0.0.0

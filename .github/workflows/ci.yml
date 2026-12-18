@@ -67,7 +67,7 @@ jobs:
       - name: Build Stage-0 CLI & default Pure-Mulk Stage-2 compiler
         run: |
           cargo build --manifest-path stage0/Cargo.toml --release -p mulk_cli
-          ./stage0/target/release/mulk build --release compiler/cli.mlk -o .mulk-cache/mulkc_stage2
+          ./stage0/target/release/mulk build --release compiler/main.mlk -o .mulk-cache/mulkc_stage2
 
       - name: Run full release test suites (unit, dod_v01, architect_probes, labs, rover, pre-push)
         run: |

@@ -276,6 +276,7 @@ if [ "$RUN_PACKAGING" -eq 1 ]; then
   "$ROOT/scripts/install.sh" --from-source --prefix "$WORK/prefix" --no-modify-path >/dev/null
   test -x "$WORK/prefix/bin/mulk"
   test -x "$WORK/prefix/bin/mulk-lsp"
+  test -f "$WORK/prefix/share/mulk/compiler/main.mlk"
   "$WORK/prefix/bin/mulk" version >/dev/null
   "$ROOT/scripts/uninstall.sh" --prefix "$WORK/prefix" --yes >/dev/null
 
@@ -292,7 +293,7 @@ if [ "$RUN_PACKAGING" -eq 1 ]; then
     # Write the listing to a file before searching it. Under `pipefail`, piping into `grep -q`
     # closes the pipe early, so dpkg-deb's tar fails with "stdout: write error" (feedback.md CI-1).
     dpkg-deb -c "$deb_pkg" > "$WORK/deb/contents.txt"
-    for want in './usr/local/bin/mulk$' './usr/local/bin/mulk-lsp$' './usr/local/share/mulk/std/'; do
+    for want in './usr/local/bin/mulk$' './usr/local/bin/mulk-lsp$' './usr/local/share/mulk/std/' './usr/local/share/mulk/compiler/'; do
       grep -q -- "$want" "$WORK/deb/contents.txt" || { echo "deb is missing $want" >&2; exit 1; }
     done
   fi
