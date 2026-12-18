@@ -28,6 +28,16 @@
 
 **Closed and verified on 2026-12-17:** `P0-28` (`stage2`), `P0-29`, `P0-30`, `P0-31`, `P1-47`, `P1-48`, `P1-49`, `P1-50`, `P2-8` (`1–7`), `P2-9` (`1–3`).
 
+### Open now (found 2026-12-18, Linux arm64 at `726ed94`)
+
+These fail or waste time on Linux arm64 (Ubuntu 24.04, clang 18, 4 cores), which only the nightly full run covers. PRs on Linux x86_64 pass them.
+
+| # | ID | Problem | Reproduce / fix direction |
+|---|---|---|---|
+| 1 | **P1-51** | The stage-2 compiler overflows the default 8 MB stack while compiling `compiler/main.mlk` (signal 11, empty stderr), so `pr67` fails | `ulimit -s 8192` fails, `ulimit -s 65536` passes. **Fix:** cut recursion depth in the stage-2 passes, or run the compiler's main work on a thread with a large stack |
+| 2 | **P1-52** | Stage-2 `mulk otel --endpoint=http://…` reports success without exporting. On Linux arm64 it never connects (`exported:false`, `pr58` fails); on macOS it posts `/v1/traces` but skips `/v1/metrics` and still reports `exported:true` | Compare with `--compiler=stage0 otel`, which posts both. **Fix:** post both payloads and report `exported:true` only when both succeed |
+| 3 | **P2-10** | `mulk selfhost` runs every example; `ws_sse_realtime_stream.mlk` and `orm_web_fullstack.mlk` start a server on `0.0.0.0:8080` that never exits on Linux, so every run waits the full 30 s cap (about 2 to 3 minutes per full run, and a fixed port that parallel jobs can collide on) | **Fix:** skip route/server examples in `selfhost_non_c_parity` (`stage0/cli/src/alpha6.rs`), or give them an exit-after-ready mode |
+
 <details>
 <summary>Earlier verdicts (2026-12-08 to 2026-12-11), kept as a record</summary>
 
@@ -430,6 +440,13 @@ Round 3 highlights that **hold**: `wrappingAdd`/`saturatingAdd` exact ✅; `i32`
 ---
 
 ## Review Log
+
+### `pr93` CI failures and Linux arm64 deep run — 2026-12-18
+Deep CI on Linux kept failing `pr93` with `WouldBlock` (code 11, `EAGAIN`) at the response read: the test allowed 3 s per reply for 157 sequential requests, matching the server's own 3 s idle limit, and crashed through `unwrap()` with no context. macOS pre-push runs never see it. I could not reproduce it in Ubuntu 24.04 arm64 on 4 cores, alone, under 3x CPU overload, or alongside `pr51`/`pr70`/`pr77`, and found no defect in the event loop (level-triggered epoll, close on `Connection: close`, idle sweep, no per-request logging to the unread pipes). So the cause is a slow reply on a busy x86_64 runner, not a server bug.
+
+Fix (branch `test/pr93-robust-timeouts`): 30 s reply limit on client and server, a panic message naming the request, elapsed time and partial reply, and a drop guard that kills the server when an assertion fails (before, a failure left it running). Passes on macOS and on Linux arm64 under load; clippy clean.
+
+The full suite on 4 Linux arm64 cores also showed `P1-51`, `P1-52` and `P2-10` (see "Open now"). It took 968 s there, much of it the selfhost check waiting on the two server examples.
 
 ### CI pipeline audit — 2026-12-18
 Looked at the last 100 GitHub Actions runs (2026-12-10 to 2026-12-18). Deep CI passed 2 of about 21 runs and used about 660 runner-minutes. Causes found:
