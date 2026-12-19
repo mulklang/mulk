@@ -13,13 +13,13 @@ test "RIS integration suite blocks bypasses, avoids false positives, survives 15
 {
     let col = initDefensePolicies("https://app.mulklang.org")
     let cleanHttp = "POST /v1/ris/inspect HTTP/1.1\r\nHost: ris.mulklang.org\r\n\r\n"
-    let cleanJson = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://api.acme.io/metrics\",\"promptBody\":\"Summarize metrics\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    let cleanJson = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://198.51.100.10/metrics\",\"promptBody\":\"Summarize metrics\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
     // 1. CORS origin spoof from unauthorized domain must step-up / refuse agent execution
-    let repCors = inspectFullRequest(col, cleanHttp, 8, 512, "https://attacker.invalid", cleanJson, "/v1/agent/query", "https://api.acme.io/metrics", "ok", "search_docs", 1, 700, 350)
+    let repCors = inspectFullRequest(col, cleanHttp, 8, 512, "https://attacker.invalid", cleanJson, "/v1/agent/query", "https://198.51.100.10/metrics", "ok", "search_docs", 1, 700, 350)
     assertEq(guardedAgentExecute("search_docs", 1, repCors), -3)
     assert(strEq(attackVectorCode(repCors.primaryVector), "CORS_ORIGIN_SPOOF"))
     // 2. HTTP/2 HPACK header bomb
-    let repH2 = inspectFullRequest(col, cleanHttp, 250, 32768, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://api.acme.io/metrics", "ok", "search_docs", 1, 700, 350)
+    let repH2 = inspectFullRequest(col, cleanHttp, 250, 32768, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://198.51.100.10/metrics", "ok", "search_docs", 1, 700, 350)
     assert(strEq(verdictLabel(repH2.verdict), "BLOCK_QUARANTINE"))
     assert(strEq(attackVectorCode(repH2.primaryVector), "HTTP_SMUGGLING"))
     // 3. Malformed non-JSON rejected as SchemaTampering + path traversal (%252e) blocked as PathTraversal

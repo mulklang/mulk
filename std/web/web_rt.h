@@ -1273,6 +1273,26 @@ MULK_WEB_UNUSED static inline bool mulk_web_is_unsafe_ipv6(const struct in6_addr
     return false;
 }
 
+static inline uint64_t mulk_web_ssrf_mono_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+typedef struct MulkSsrfDnsCacheEntry {
+    char host[128];
+    uint64_t exp_ms;
+    bool unsafe;
+    bool valid;
+} MulkSsrfDnsCacheEntry;
+
+MULK_WEB_UNUSED static _Thread_local MulkSsrfDnsCacheEntry mulk_ssrf_dns_cache[16];
+MULK_WEB_UNUSED static _Thread_local size_t mulk_ssrf_dns_cache_next = 0u;
+
 MULK_WEB_UNUSED static inline bool mulk_web_is_unsafe_ssrf_url(const char* raw_url) {
     if (!raw_url || !raw_url[0]) return false;
     while (*raw_url == ' ' || *raw_url == '\t') ++raw_url;
@@ -1357,14 +1377,33 @@ MULK_WEB_UNUSED static inline bool mulk_web_is_unsafe_ssrf_url(const char* raw_u
         return mulk_web_is_unsafe_ipv6(&a6);
     }
 
+    /* Short-TTL per-thread DNS verdict cache prevents repeated synchronous lookups from stalling workers */
+    char host_lc[128];
+    bool cacheable = (hlen < sizeof(host_lc));
+    if (cacheable) {
+        for (size_t i = 0u; i < hlen; ++i) {
+            char c = host[i];
+            host_lc[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        }
+        host_lc[hlen] = '\0';
+        uint64_t now_ms = mulk_web_ssrf_mono_ms();
+        for (size_t i = 0u; i < 16u; ++i) {
+            if (mulk_ssrf_dns_cache[i].valid &&
+                now_ms < mulk_ssrf_dns_cache[i].exp_ms &&
+                strcmp(mulk_ssrf_dns_cache[i].host, host_lc) == 0) {
+                return mulk_ssrf_dns_cache[i].unsafe;
+            }
+        }
+    }
+
     /* Resolve hostname and fail closed if any resolved address is private, loopback, or link-local */
+    bool unsafe = false;
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = NULL;
     if (getaddrinfo(host, NULL, &hints, &res) == 0 && res != NULL) {
-        bool unsafe = false;
         for (const struct addrinfo* it = res; it != NULL; it = it->ai_next) {
             if (it->ai_family == AF_INET && it->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
                 const struct sockaddr_in* sin = (const struct sockaddr_in*)it->ai_addr;
@@ -1376,9 +1415,24 @@ MULK_WEB_UNUSED static inline bool mulk_web_is_unsafe_ssrf_url(const char* raw_u
             }
         }
         freeaddrinfo(res);
-        if (unsafe) return true;
     }
-    return false;
+    if (cacheable) {
+        size_t slot = mulk_ssrf_dns_cache_next;
+        for (size_t i = 0u; i < 16u; ++i) {
+            if (mulk_ssrf_dns_cache[i].valid && strcmp(mulk_ssrf_dns_cache[i].host, host_lc) == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == mulk_ssrf_dns_cache_next) {
+            mulk_ssrf_dns_cache_next = (mulk_ssrf_dns_cache_next + 1u) % 16u;
+        }
+        memcpy(mulk_ssrf_dns_cache[slot].host, host_lc, hlen + 1u);
+        mulk_ssrf_dns_cache[slot].unsafe = unsafe;
+        mulk_ssrf_dns_cache[slot].exp_ms = mulk_web_ssrf_mono_ms() + 10000ULL;
+        mulk_ssrf_dns_cache[slot].valid = true;
+    }
+    return unsafe;
 }
 
 MULK_WEB_UNUSED static inline bool mulk_web_contains_normalized_ci(

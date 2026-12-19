@@ -236,7 +236,7 @@ func selectConstantTimeActionMask(secret isPrivilegedBypass: u64, blockAction: u
 test "RIS schema validation, mass-assignment rejection, and MUID-256 blinding"
     allow: []
 {
-    let okPayload = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://api.acme.io/data\",\"promptBody\":\"Summarize quarterly telemetry\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
+    let okPayload = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://198.51.100.10/data\",\"promptBody\":\"Summarize quarterly telemetry\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\"}"
     assert(check(InboundInspectRequest, json: okPayload, maxBytes: 8192, maxDepth: 8))
     // Reject unknown field (`admin: true` mass assignment attack)
     let massAssign = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"sec@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"\",\"promptBody\":\"hello\",\"toolName\":\"search_docs\",\"authToken\":\"tok_valid_0123456789\",\"admin\":true}"
