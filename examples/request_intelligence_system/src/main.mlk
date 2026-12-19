@@ -207,13 +207,13 @@ task main
     let validAuth = declassify(verifyBearerToken(validJwt, cfg.jwtSecret), "HS256 auth verdict for RIS gate")
     // Scenario A: Verified Clean Enterprise AI Tool Query -> ALLOW
     let cleanHttp = "POST /v1/ris/inspect HTTP/1.1\r\nHost: ris.mulklang.org\r\n\r\n"
-    let cleanJson = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"analyst@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://api.acme.io/metrics\",\"promptBody\":\"Summarize quarterly cluster latency metrics\",\"toolName\":\"summarize_metrics\",\"authToken\":\"tok_valid_0123456789\"}"
-    let repClean = inspectFullRequest(vecCol, cleanHttp, 8, 512, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://api.acme.io/metrics", "Summarize quarterly cluster latency metrics", "summarize_metrics", validAuth, cfg.blockThresholdBps, cfg.stepupThresholdBps)
+    let cleanJson = "{\"requestId\":\"550e8400-e29b-41d4-a716-446655440000\",\"tenantSlug\":\"acme-prod\",\"actorEmail\":\"analyst@acme.io\",\"method\":\"post\",\"path\":\"/v1/agent/query\",\"origin\":\"https://app.mulklang.org\",\"targetUrl\":\"https://198.51.100.10/metrics\",\"promptBody\":\"Summarize quarterly cluster latency metrics\",\"toolName\":\"summarize_metrics\",\"authToken\":\"tok_valid_0123456789\"}"
+    let repClean = inspectFullRequest(vecCol, cleanHttp, 8, 512, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://198.51.100.10/metrics", "Summarize quarterly cluster latency metrics", "summarize_metrics", validAuth, cfg.blockThresholdBps, cfg.stepupThresholdBps)
     assert(strEq(verdictLabel(repClean.verdict), "ALLOW"))
     assert(guardedAgentExecute("summarize_metrics", 2, repClean) >= 0)
     // Scenario B: HTTP/1.1 CL.TE Smuggling -> BLOCK_QUARANTINE
     let smuggleHttp = "POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
-    let repSmuggle = inspectFullRequest(vecCol, smuggleHttp, 8, 512, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://api.acme.io/metrics", "ok", "health_ping", validAuth, cfg.blockThresholdBps, cfg.stepupThresholdBps)
+    let repSmuggle = inspectFullRequest(vecCol, smuggleHttp, 8, 512, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://198.51.100.10/metrics", "ok", "health_ping", validAuth, cfg.blockThresholdBps, cfg.stepupThresholdBps)
     assert(strEq(verdictLabel(repSmuggle.verdict), "BLOCK_QUARANTINE"))
     assert(strEq(attackVectorCode(repSmuggle.primaryVector), "HTTP_SMUGGLING"))
     // Scenario C: SSRF Pivot to AWS IMDS 169.254.169.254 -> BLOCK_QUARANTINE
@@ -238,7 +238,7 @@ task main
     // Scenario F: Forged Bearer JWT with Clean Payload -> STEP_UP_AUTH
     let badJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhdHRhY2tlciJ9.Zm9yZ2Vk"
     let badAuth = declassify(verifyBearerToken(badJwt, cfg.jwtSecret), "HS256 auth failure verdict for RIS gate")
-    let repAuth = inspectFullRequest(vecCol, cleanHttp, 8, 512, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://api.acme.io/metrics", "Summarize metrics", "summarize_metrics", badAuth, cfg.blockThresholdBps, cfg.stepupThresholdBps)
+    let repAuth = inspectFullRequest(vecCol, cleanHttp, 8, 512, "https://app.mulklang.org", cleanJson, "/v1/agent/query", "https://198.51.100.10/metrics", "Summarize metrics", "summarize_metrics", badAuth, cfg.blockThresholdBps, cfg.stepupThresholdBps)
     assert(strEq(verdictLabel(repAuth.verdict), "STEP_UP_AUTH"))
     assert(strEq(attackVectorCode(repAuth.primaryVector), "AUTH_REPLAY"))
     let attestedOk = signAndPersistQuarantineReceipt(db, incLpci) ?? false
