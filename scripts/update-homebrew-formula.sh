@@ -1,18 +1,45 @@
 #!/usr/bin/env bash
 # scripts/update-homebrew-formula.sh
 # Updates version and SHA-256 checksums in packaging/homebrew/mulk.rb from a
-# release dist directory containing *.tar.gz.sha256 files.
+# release dist directory containing *.tar.gz.sha256 files, or directly from a
+# published GitHub Release via `--from-release <version>`.
 set -euo pipefail
 
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_DIST=""
+
+cleanup() {
+  if [ -n "$TMP_DIST" ] && [ -d "$TMP_DIST" ]; then
+    rm -rf "$TMP_DIST"
+  fi
+}
+trap cleanup EXIT
+
+if [ "${1:-}" = "--from-release" ]; then
+  if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "Usage: $0 --from-release <version> [formula-path]" >&2
+    exit 2
+  fi
+  VERSION="${2#v}"
+  FORMULA_PATH="${3:-$ROOT_DIR/packaging/homebrew/mulk.rb}"
+  REPO="${MULK_REPO:-mulklang/mulk}"
+  TMP_DIST="$(mktemp -d)"
+  DIST_DIR="$TMP_DIST"
+  for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+    fname="mulk-${VERSION}-${target}.tar.gz.sha256"
+    url="https://github.com/${REPO}/releases/download/v${VERSION}/${fname}"
+    echo "Fetching ${url} ..."
+    curl -fsSL "$url" -o "${DIST_DIR}/${fname}"
+  done
+elif [ "$#" -ge 2 ] && [ "$#" -le 3 ]; then
+  VERSION="${1#v}"
+  DIST_DIR="$2"
+  FORMULA_PATH="${3:-$ROOT_DIR/packaging/homebrew/mulk.rb}"
+else
   echo "Usage: $0 <version> <dist-dir> [formula-path]" >&2
+  echo "       $0 --from-release <version> [formula-path]" >&2
   exit 2
 fi
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1#v}"
-DIST_DIR="$2"
-FORMULA_PATH="${3:-$ROOT_DIR/packaging/homebrew/mulk.rb}"
 
 read_sha256() {
   local target="$1"

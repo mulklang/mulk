@@ -7,7 +7,7 @@ class Mulk < Formula
   on_macos do
     on_arm do
       url "https://github.com/mulklang/mulk/releases/download/v#{version}/mulk-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "890cb55afbbd84338a9551ca58ef733a1d699d657f04a43d87bf704ead3d59ef"
+      sha256 "a1afeb4ff09c2e7ef424d1be8b00f0476e4ab3c9c8dd82d634fda87e48ac3a9f"
     end
     on_intel do
       odie "No prebuilt Mulk release for Intel macOS yet; build from source: https://github.com/mulklang/mulk#option-3--build-from-source-any-platform-with-rust"
@@ -17,11 +17,11 @@ class Mulk < Formula
   on_linux do
     on_intel do
       url "https://github.com/mulklang/mulk/releases/download/v#{version}/mulk-#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "afdfc8ddbc1120e362a5311699480e7dc6e0e5dd0719c1a9c12bc8615df109f8"
+      sha256 "204c94342b1603b97d6af5261880b2d627e8c0f5bf8f60c2159a18a5540f283a"
     end
     on_arm do
       url "https://github.com/mulklang/mulk/releases/download/v#{version}/mulk-#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "0e980c00f4b37d48781b70d3b920ad79055be922792a23695beb78e029c3519d"
+      sha256 "8876b89b9d8bf94dbe4d72b0cd0f24fde620d9c7a3a70c0a904cfd0358af8267"
     end
   end
 
