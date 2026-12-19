@@ -74,7 +74,8 @@ pub fn check_program_contracts_and_safety_with_c_protos(
     enums
         .entry("Result".to_string())
         .or_insert_with(|| vec!["Ok".to_string(), "Err".to_string()]);
-    for m in imported.iter().chain(std::iter::once(module)) {
+    let mut seen_funcs: HashSet<(usize, String)> = HashSet::new();
+    for (midx, m) in imported.iter().chain(std::iter::once(module)).enumerate() {
         for imp in &m.imports {
             if imp.c_header.is_some() {
                 has_c_imports = true;
@@ -107,8 +108,19 @@ pub fn check_program_contracts_and_safety_with_c_protos(
                     records.insert(r.name.clone(), r);
                 }
                 Item::Func(f) => {
-                    known_globals.insert(f.name.clone());
-                    func_sigs.insert(f.name.clone(), f);
+                    if !seen_funcs.insert((midx, f.name.clone())) {
+                        diags.push(
+                            Diagnostic::error(
+                                "E0305",
+                                format!("duplicate function declaration `{}` in module", f.name),
+                                f.span,
+                            )
+                            .with_hint("rename or remove the duplicate top-level `func`"),
+                        );
+                    } else {
+                        known_globals.insert(f.name.clone());
+                        func_sigs.insert(f.name.clone(), f);
+                    }
                 }
                 Item::Task(t) => {
                     known_globals.insert(t.name.clone());

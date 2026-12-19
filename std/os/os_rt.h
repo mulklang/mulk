@@ -158,33 +158,39 @@ MULK_OS_UNUSED static inline int64_t mulk_os_exit_code(int64_t code) {
     return code;
 }
 
-MULK_OS_UNUSED static MULK_OS_TLS char* mulk_os_stdin_buf = NULL;
-MULK_OS_UNUSED static MULK_OS_TLS size_t mulk_os_stdin_cap = 0;
+enum { MULK_OS_STDIN_SLOTS = 16 };
+MULK_OS_UNUSED static MULK_OS_TLS char* mulk_os_stdin_bufs[MULK_OS_STDIN_SLOTS] = {0};
+MULK_OS_UNUSED static MULK_OS_TLS size_t mulk_os_stdin_caps[MULK_OS_STDIN_SLOTS] = {0};
+MULK_OS_UNUSED static MULK_OS_TLS size_t mulk_os_stdin_idx = 0u;
 
 MULK_OS_UNUSED static inline const char* mulk_os_read_line_stdin(void) {
-    size_t cap = mulk_os_stdin_cap ? mulk_os_stdin_cap : 4096u;
-    if (!mulk_os_stdin_buf) {
-        mulk_os_stdin_buf = (char*)malloc(cap);
-        if (!mulk_os_stdin_buf) return "";
-        mulk_os_stdin_cap = cap;
+    size_t slot = mulk_os_stdin_idx;
+    mulk_os_stdin_idx = (slot + 1u) % (size_t)MULK_OS_STDIN_SLOTS;
+    size_t cap = mulk_os_stdin_caps[slot] ? mulk_os_stdin_caps[slot] : 4096u;
+    if (!mulk_os_stdin_bufs[slot]) {
+        mulk_os_stdin_bufs[slot] = (char*)malloc(cap);
+        if (!mulk_os_stdin_bufs[slot]) return "";
+        mulk_os_stdin_caps[slot] = cap;
     }
+    char* buf = mulk_os_stdin_bufs[slot];
     size_t len = 0;
     for (;;) {
         int ch = fgetc(stdin);
         if (ch == EOF || ch == '\n') break;
-        if (len + 2u >= mulk_os_stdin_cap) {
-            size_t ncap = mulk_os_stdin_cap * 2u;
+        if (len + 2u >= mulk_os_stdin_caps[slot]) {
+            size_t ncap = mulk_os_stdin_caps[slot] * 2u;
             if (ncap > ((size_t)16u << 20)) break;
-            char* nb = (char*)realloc(mulk_os_stdin_buf, ncap);
+            char* nb = (char*)realloc(buf, ncap);
             if (!nb) break;
-            mulk_os_stdin_buf = nb;
-            mulk_os_stdin_cap = ncap;
+            buf = nb;
+            mulk_os_stdin_bufs[slot] = nb;
+            mulk_os_stdin_caps[slot] = ncap;
         }
-        mulk_os_stdin_buf[len++] = (char)ch;
+        buf[len++] = (char)ch;
     }
-    if (len > 0u && mulk_os_stdin_buf[len - 1u] == '\r') len--;
-    mulk_os_stdin_buf[len] = '\0';
-    return mulk_os_stdin_buf;
+    if (len > 0u && buf[len - 1u] == '\r') len--;
+    buf[len] = '\0';
+    return buf;
 }
 
 #endif

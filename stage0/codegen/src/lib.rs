@@ -10489,7 +10489,7 @@ fn substitute_type_expr_ct(ty: &TypeExpr, subs: &HashMap<String, CType>) -> Type
     }
 }
 
-fn modules_use_heap(imported: &[Module], main_module: &Module) -> bool {
+pub fn modules_use_heap(imported: &[Module], main_module: &Module) -> bool {
     fn type_uses_heap(t: &TypeExpr) -> bool {
         if matches!(
             t.name.as_str(),

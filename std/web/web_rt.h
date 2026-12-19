@@ -1000,6 +1000,128 @@ static inline size_t mulk_web_send_h2_response(int cli, uint32_t stream_id, cons
     return mulk_web_send_h2_conn(&tmp, stream_id, body, send_settings_ack, send_goaway);
 }
 
+static inline size_t mulk_web_append_json_escaped(char* dst, size_t cap, size_t pos, const char* s) {
+    if (!dst || cap == 0u || !s) return pos;
+    for (size_t i = 0u; s[i] && pos + 1u < cap; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            if (pos + 2u >= cap) break;
+            dst[pos++] = '\\';
+            dst[pos++] = (char)c;
+        } else if (c == '\n') {
+            if (pos + 2u >= cap) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 'n';
+        } else if (c == '\r') {
+            if (pos + 2u >= cap) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 'r';
+        } else if (c == '\t') {
+            if (pos + 2u >= cap) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 't';
+        } else if (c < 0x20u) {
+            if (pos + 6u >= cap) break;
+            static const char HEX[] = "0123456789abcdef";
+            dst[pos++] = '\\';
+            dst[pos++] = 'u';
+            dst[pos++] = '0';
+            dst[pos++] = '0';
+            dst[pos++] = HEX[(c >> 4) & 0xFu];
+            dst[pos++] = HEX[c & 0xFu];
+        } else {
+            dst[pos++] = (char)c;
+        }
+    }
+    dst[pos < cap ? pos : cap - 1u] = '\0';
+    return pos;
+}
+
+static inline size_t mulk_web_wrapped_json_needed(const char* method, const char* path, const char* s) {
+    size_t n = 48u + (method ? strlen(method) * 2u : 8u) + (path ? strlen(path) * 2u : 8u);
+    if (!s) return n;
+    for (size_t i = 0u; s[i]; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') n += 2u;
+        else if (c < 0x20u) n += 6u;
+        else n += 1u;
+    }
+    return n + 1u;
+}
+
+static inline size_t mulk_web_format_wrapped_result(
+    const char* method, const char* path, const char* cap_ptr, char* out_json, size_t cap
+) {
+    if (!out_json || cap == 0u) return 0u;
+    size_t pos = 0u;
+    const char* p1 = "{\"route\":\"";
+    size_t l1 = strlen(p1);
+    if (pos + l1 < cap) { memcpy(out_json + pos, p1, l1); pos += l1; }
+    pos = mulk_web_append_json_escaped(out_json, cap, pos, method ? method : "GET");
+    if (pos + 1u < cap) { out_json[pos++] = ' '; }
+    pos = mulk_web_append_json_escaped(out_json, cap, pos, path ? path : "/");
+    const char* p2 = "\",\"result\":\"";
+    size_t l2 = strlen(p2);
+    if (pos + l2 < cap) { memcpy(out_json + pos, p2, l2); pos += l2; }
+    pos = mulk_web_append_json_escaped(out_json, cap, pos, cap_ptr ? cap_ptr : "");
+    const char* p3 = "\",\"ok\":true}";
+    size_t l3 = strlen(p3);
+    if (pos + l3 < cap) { memcpy(out_json + pos, p3, l3); pos += l3; }
+    out_json[pos < cap ? pos : cap - 1u] = '\0';
+    return pos;
+}
+
+MULK_WEB_UNUSED static _Thread_local char* mulk_web_wrap_dyn = NULL;
+MULK_WEB_UNUSED static _Thread_local size_t mulk_web_wrap_cap = 0u;
+
+static inline const char* mulk_web_resolve_captured_body(
+    MulkWebRoute* rt, const char* method, const char* path, char* body_buf, size_t body_cap, size_t* out_len
+) {
+    const char* cap_ptr = mulk_route_capture_ptr();
+    size_t cap_len = mulk_route_capture_len();
+    if (!cap_ptr[0]) {
+        size_t bl = strlen(body_buf);
+        if (out_len) *out_len = bl;
+        return body_buf;
+    }
+    if (cap_ptr[0] == '{' || cap_ptr[0] == '[' || cap_ptr[0] == '<' || mulk_web_resp_ctype[0]) {
+        if (cap_len >= body_cap) {
+            if (out_len) *out_len = cap_len;
+            return cap_ptr;
+        }
+        if (out_len) *out_len = cap_len;
+        return body_buf;
+    }
+    size_t need = mulk_web_wrapped_json_needed(method ? method : rt->method, path ? path : rt->pattern, cap_ptr);
+    if (need <= body_cap) {
+        size_t wl = mulk_web_format_wrapped_result(method ? method : rt->method, path ? path : rt->pattern, cap_ptr, body_buf, body_cap);
+        if (out_len) *out_len = wl;
+        return body_buf;
+    }
+#ifndef MULK_NO_HEAP
+    if (need <= ((size_t)16u << 20)) {
+        if (need > mulk_web_wrap_cap) {
+            size_t ncap = mulk_web_wrap_cap ? mulk_web_wrap_cap : 65536u;
+            while (ncap < need && ncap < ((size_t)16u << 20)) ncap *= 2u;
+            if (ncap < need) ncap = need;
+            char* nb = (char*)realloc(mulk_web_wrap_dyn, ncap);
+            if (nb) {
+                mulk_web_wrap_dyn = nb;
+                mulk_web_wrap_cap = ncap;
+            }
+        }
+        if (mulk_web_wrap_dyn && mulk_web_wrap_cap >= need) {
+            size_t wl = mulk_web_format_wrapped_result(method ? method : rt->method, path ? path : rt->pattern, cap_ptr, mulk_web_wrap_dyn, mulk_web_wrap_cap);
+            if (out_len) *out_len = wl;
+            return mulk_web_wrap_dyn;
+        }
+    }
+#endif
+    size_t wl = mulk_web_format_wrapped_result(method ? method : rt->method, path ? path : rt->pattern, cap_ptr, body_buf, body_cap);
+    if (out_len) *out_len = wl;
+    return body_buf;
+}
+
 static inline void mulk_web_exec_route_capture(
     MulkWebRoute* rt, const char* method, const char* path, char* out_json, size_t cap
 ) {
@@ -1036,17 +1158,7 @@ static inline void mulk_web_exec_route_capture(
             }
             return;
         }
-        char esc_method[64];
-        char esc_path[256];
-        char esc[4096];
-        mulk_web_json_escape(method ? method : rt->method, esc_method, sizeof(esc_method));
-        mulk_web_json_escape(path ? path : rt->pattern, esc_path, sizeof(esc_path));
-        mulk_web_json_escape(cap_ptr, esc, sizeof(esc));
-        snprintf(
-            out_json, cap,
-            "{\"route\":\"%s %s\",\"result\":\"%s\",\"ok\":true}",
-            esc_method, esc_path, esc
-        );
+        (void)mulk_web_format_wrapped_result(method ? method : rt->method, path ? path : rt->pattern, cap_ptr, out_json, cap);
         return;
     }
     const char* fb = rt->body[0] ? rt->body : "{\"ok\":true}";
@@ -2027,12 +2139,8 @@ static inline void mulk_web_handle_client(
         if (matched) {
             mulk_web_exec_route_capture(matched, method, path, body_buf, body_cap);
             status = (mulk_web_req_status > 0) ? mulk_web_req_status : matched->status;
-            const char* cap_ptr = mulk_route_capture_ptr();
-            size_t cap_len = mulk_route_capture_len();
-            if (!mulk_web_stream_active && cap_len >= body_cap &&
-                (cap_ptr[0] == '{' || cap_ptr[0] == '[' || cap_ptr[0] == '<' || mulk_web_resp_ctype[0])) {
-                out_body_ptr = cap_ptr;
-                out_body_len = cap_len;
+            if (!mulk_web_stream_active) {
+                out_body_ptr = mulk_web_resolve_captured_body(matched, method, path, body_buf, body_cap, &out_body_len);
             } else {
                 out_body_len = strlen(body_buf);
             }
@@ -2492,12 +2600,8 @@ static inline int mulk_web_serve_fast_h1(
     if (matched) {
         mulk_web_exec_route_capture(matched, hp->method, path, body_buf, body_cap);
         status = (mulk_web_req_status > 0) ? mulk_web_req_status : matched->status;
-        const char* cap_ptr = mulk_route_capture_ptr();
-        size_t cap_len = mulk_route_capture_len();
-        if (!mulk_web_stream_active && cap_len >= body_cap &&
-            (cap_ptr[0] == '{' || cap_ptr[0] == '[' || cap_ptr[0] == '<' || mulk_web_resp_ctype[0])) {
-            out_body_ptr = cap_ptr;
-            blen = cap_len;
+        if (!mulk_web_stream_active) {
+            out_body_ptr = mulk_web_resolve_captured_body(matched, hp->method, path, body_buf, body_cap, &blen);
         } else {
             blen = strlen(body_buf);
         }

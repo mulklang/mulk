@@ -499,6 +499,18 @@ func cliCmdOta() -> i64
     while i < argc {
         let a = osArg(i)
         var consumed = false
+        if strEq(a, "--help") || strEq(a, "-h") {
+            send "usage: mulk ota <file.mlk> [--version=1.2.0] [--slot=B] [--canary=10] [--sign-key=release.key] [--out=ota.json] [--diag=json]" to console
+            valTmp.free()
+            badFlag.free()
+            outPath.free()
+            signKey.free()
+            canary.free()
+            slot.free()
+            version.free()
+            filePath.free()
+            return 0
+        }
         if strEq(a, "--diag=json") {
             diagJson = true
             consumed = true
@@ -707,6 +719,14 @@ func cliCmdOtel() -> i64
     while i < argc && !badFlag {
         let a = osArg(i)
         var consumed = false
+        if strEq(a, "--help") || strEq(a, "-h") {
+            send "usage: mulk otel <file.mlk> [--service=robot] [--endpoint=http://host:4318] [--diag=json]" to console
+            valTmp.free()
+            endpoint.free()
+            service.free()
+            filePath.free()
+            return 0
+        }
         if strEq(a, "--diag=json") {
             diagJson = true
             consumed = true

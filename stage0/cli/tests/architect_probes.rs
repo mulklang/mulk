@@ -12253,3 +12253,303 @@ task main
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pr103_feedback_bug_alpha6_fixes() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let root = repo_root();
+    let dir = std::env::temp_dir().join(format!("mulk_pr103_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Bug 12: duplicate top-level `func` declarations in the same module -> E0305 (Stage-0 & Stage-2)
+    let dup_fn = dir.join("dup_fn.mlk");
+    std::fs::write(
+        &dup_fn,
+        "module probe.dup_fn\nfunc foo() -> i64 memory: noHeap allow: [] { return 1 }\nfunc foo() -> i64 memory: noHeap allow: [] { return 2 }\ntask main memory: noHeap allow: [] { let _x = foo() }\n",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let chk = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "check", "--diag=json"])
+            .arg(&dup_fn)
+            .output()
+            .unwrap();
+        assert!(!chk.status.success(), "{comp} must reject duplicate top-level func");
+        let out = String::from_utf8_lossy(&chk.stdout);
+        assert!(out.contains("E0305"), "{comp} missing E0305 on dup top-level func:\n{out}");
+    }
+
+    // Bug 13 + Bug 14 + Bug 15 + Bug 16: SQLite UAF after close, parallel SQLite thread-safety,
+    // 6 simultaneous HMAC digests, and Text.new() inside task main without explicit `memory: heap`.
+    let rt_prog = dir.join("rt_fixes.mlk");
+    std::fs::write(
+        &rt_prog,
+        r#"module probe.rt_fixes
+import hal.{console, fs}
+import std.data.sqlite.{sqliteOpen, sqliteInsert, sqliteFindVal, sqlitePrepare, sqliteStep, sqliteFinalize, sqliteClose}
+import std.crypto.aead.{hmacSha256Hex}
+import std.core.str.{strEq, strLen}
+
+func runSqOnce(tag: i64) -> i64
+    memory: heap
+    allow: [fs]
+{
+    let db = sqliteOpen(":memory:")
+    if db < 0 {
+        return -1
+    }
+    let _i = sqliteInsert(db, "t", "k", "v", tag)
+    let st = sqlitePrepare(db, "SELECT col_val FROM _mulk_kv WHERE col_key = 'k';")
+    var ok: i64 = 0
+    if st >= 0 {
+        if sqliteStep(st) == 1 {
+            ok = 1
+        }
+        let _f = sqliteFinalize(st)
+    }
+    let _c = sqliteClose(db)
+    return ok
+}
+
+task main
+    allow: [console, fs]
+{
+    // Bug 16: Text.new() without explicit `memory: heap` on task main
+    var big = Text.new()
+    var k: i64 = 0
+    while k < 2000 {
+        let _a = big.add("Q")
+        k = k + 1
+    }
+    // Bug 13: sqliteFindVal result must survive sqliteClose(db)
+    let db = sqliteOpen(":memory:")
+    assert(db >= 0)
+    let _i = sqliteInsert(db, "items", "blob", big.asStr(), 1)
+    let got = sqliteFindVal(db, "items", "blob")
+    let lenBefore = strLen(got)
+    let _c = sqliteClose(db)
+    let lenAfter = strLen(got)
+    assertEq(lenBefore, 2000)
+    assertEq(lenAfter, 2000)
+    big.free()
+
+    // Bug 15: holding 6 hmacSha256Hex digests simultaneously must not overwrite slots
+    let d1 = hmacSha256Hex("k1", "m1")
+    let d2 = hmacSha256Hex("k2", "m2")
+    let d3 = hmacSha256Hex("k3", "m3")
+    let d4 = hmacSha256Hex("k4", "m4")
+    let d5 = hmacSha256Hex("k5", "m5")
+    let d6 = hmacSha256Hex("k6", "m6")
+    assert(!strEq(d1, d5))
+    assert(!strEq(d2, d6))
+    assert(strEq(d1, hmacSha256Hex("k1", "m1")))
+    assert(strEq(d2, hmacSha256Hex("k2", "m2")))
+
+    // Bug 14: concurrent SQLite open/prepare/step/close inside parallel {}
+    var iter: i64 = 0
+    while iter < 15 {
+        var r1: i64 = 0
+        var r2: i64 = 0
+        var r3: i64 = 0
+        parallel {
+            r1 = runSqOnce(1)
+            r2 = runSqOnce(2)
+            r3 = runSqOnce(3)
+        }
+        assertEq(r1 + r2 + r3, 3)
+        iter = iter + 1
+    }
+    send "pr103_rt_ok" to console
+}
+"#,
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let run = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([&format!("--compiler={comp}"), "run"])
+            .arg(&rt_prog)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{comp} rt_fixes failed:\n{out}\n{err}");
+        assert!(out.contains("pr103_rt_ok"), "{comp} missing marker:\n{out}");
+    }
+
+    // Bug 17: consecutive readLineStdin() calls must not overwrite the first line
+    let stdin_prog = dir.join("stdin_two.mlk");
+    std::fs::write(
+        &stdin_prog,
+        r#"module probe.stdin_two
+import hal.console
+import std.os.os.{readLineStdin}
+import std.core.str.{strEq, strLen}
+task main
+    allow: [console]
+{
+    let l1 = readLineStdin()
+    let l2 = readLineStdin()
+    assertEq(strLen(l1), 10)
+    assertEq(strLen(l2), 11)
+    assert(strEq(l1, "hello mulk"))
+    assert(strEq(l2, "second line"))
+    send "stdin_ok" to console
+}
+"#,
+    )
+    .unwrap();
+    let stdin_bin = dir.join("stdin_two_bin");
+    let bld = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["build", stdin_prog.to_str().unwrap(), "-o", stdin_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(bld.status.success(), "stdin_two build failed: {}", String::from_utf8_lossy(&bld.stderr));
+    let mut child = Command::new(&stdin_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hello mulk\nsecond line\n").unwrap();
+    let sout = child.wait_with_output().unwrap();
+    assert!(sout.status.success(), "stdin_two run failed");
+    assert!(String::from_utf8_lossy(&sout.stdout).contains("stdin_ok"));
+
+    // Bug 19: `mulk ota --help` and `mulk otel --help` succeed with usage
+    for comp in ["stage0", "stage2"] {
+        for sub in ["ota", "otel"] {
+            let h = Command::new(mulk_bin())
+                .current_dir(&root)
+                .args([&format!("--compiler={comp}"), sub, "--help"])
+                .output()
+                .unwrap();
+            assert!(h.status.success(), "{comp} {sub} --help failed: {}", String::from_utf8_lossy(&h.stderr));
+            let hs = String::from_utf8_lossy(&h.stdout);
+            assert!(hs.contains("usage:"), "{comp} {sub} --help missing usage: {hs}");
+        }
+    }
+
+    // Bug E7a: `mulk kernel` emits valid `memref.store %r<val>, %slot_<dst>[]`
+    let kern_prog = dir.join("e7a.mlk");
+    std::fs::write(
+        &kern_prog,
+        "module probe.e7a\nfunc addScaled(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 memory: noHeap allow: [] {\n    let x = a + b\n    let y = c + d\n    let z = e + f\n    return x + y + z\n}\ntask main memory: noHeap allow: [] { let _r = addScaled(1, 2, 3, 4, 5, 6) }\n",
+    )
+    .unwrap();
+    let kout = Command::new(mulk_bin())
+        .current_dir(&root)
+        .args(["--compiler=stage2", "kernel"])
+        .arg(&kern_prog)
+        .output()
+        .unwrap();
+    assert!(kout.status.success(), "stage2 kernel failed: {}", String::from_utf8_lossy(&kout.stderr));
+    let mlir = std::fs::read_to_string(root.join(".mulk-cache/e7a.mlir")).unwrap();
+    assert!(mlir.contains("memref.store %r6, %slot_0[]"), "bad MLIR StoreLocal in mulk_task_main:\n{mlir}");
+    assert!(mlir.contains("memref.store %r2, %slot_6[]"), "bad MLIR StoreLocal in addScaled:\n{mlir}");
+    let _ = std::fs::remove_file(root.join(".mulk-cache/e7a.mlir"));
+    let _ = std::fs::remove_file(root.join(".mulk-cache/e7a.ptx"));
+    let _ = std::fs::remove_file(root.join(".mulk-cache/e7a.spvasm"));
+
+    // Bug E7b: `--profile=freestanding` rejects heap allocation cleanly with E0401
+    let fs_heap = dir.join("fs_heap.mlk");
+    std::fs::write(
+        &fs_heap,
+        "module probe.fs_heap\nfunc touch() -> i64 memory: heap allow: [] {\n    var xs: List<i64> = List.new()\n    xs.add(42)\n    let v = xs.get(0)\n    xs.free()\n    return v\n}\ntask main memory: heap allow: [] { let _x = touch() }\n",
+    )
+    .unwrap();
+    for comp in ["stage0", "stage2"] {
+        let fb = Command::new(mulk_bin())
+            .current_dir(&root)
+            .args([
+                &format!("--compiler={comp}"),
+                "build",
+                fs_heap.to_str().unwrap(),
+                "--profile=freestanding",
+                "-o",
+                dir.join(format!("fs_{comp}.o")).to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!fb.status.success(), "{comp} freestanding must reject heap allocation");
+        let err = format!("{}{}", String::from_utf8_lossy(&fb.stdout), String::from_utf8_lossy(&fb.stderr));
+        assert!(err.contains("E0401"), "{comp} expected E0401, got:\n{err}");
+    }
+
+    // Bug 18: plain-text (non-JSON/non-HTML) route response > 4 KB must not truncate
+    let big_txt = dir.join("big_plain.mlk");
+    std::fs::write(
+        &big_txt,
+        r#"module probe.big_plain
+import hal.console
+import mulk.web
+route GET "/big"
+    expose: [.http]
+    allow: [console]
+{
+    var tb = Text.new()
+    var i: i64 = 0
+    while i < 20000 {
+        let _a = tb.add("Q")
+        i = i + 1
+    }
+    send tb.asStr() to console
+    tb.free()
+}
+task main memory: noHeap allow: [] {}
+"#,
+    )
+    .unwrap();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut srv = KillOnDrop(
+        Command::new(mulk_bin())
+            .current_dir(&root)
+            .args(["serve", big_txt.to_str().unwrap(), "--port=0", "--workers=1", "--timeout-ms=10000"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut rdr = BufReader::new(srv.0.stdout.take().unwrap());
+    let mut banner = String::new();
+    for _ in 0..8 {
+        let mut ln = String::new();
+        if rdr.read_line(&mut ln).unwrap_or(0) == 0 {
+            break;
+        }
+        if ln.starts_with("MULK_SERVE_READY ") {
+            banner = ln;
+            break;
+        }
+    }
+    let port: u16 = banner
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("port="))
+        .and_then(|p| p.parse().ok())
+        .expect("big_plain serve did not emit MULK_SERVE_READY");
+    if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)) {
+        sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req = format!("GET /big HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "big_plain bad status: {}", &resp[..resp.len().min(200)]);
+        let q_count = resp.bytes().filter(|&b| b == b'Q').count();
+        assert_eq!(q_count, 20000, "plain-text route truncated: got {q_count} 'Q' bytes (expected 20000)");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

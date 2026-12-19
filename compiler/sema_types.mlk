@@ -2295,6 +2295,34 @@ func checkTypesContractsSema(edit st: SemaCtx) -> i64
         }
         di = di + 1
     }
+    // Reject duplicate top-level `func` declarations in the same module (`E0305`)
+    let seenFns: Set<i64> = Set.new()
+    var dfi: i64 = 0
+    while dfi < st.fnKind.len() {
+        if st.fnKind.get(dfi) == 1 {
+            let fMod = st.fnMod.get(dfi)
+            let fKey = fMod * 10000000 + st.fnNameSid.get(dfi)
+            if seenFns.has(fKey) {
+                var dmsg = Text.new()
+                let _d1 = dmsg.add("duplicate function declaration `")
+                let _d2 = appendSidSema(st, st.fnNameSid.get(dfi), edit dmsg)
+                let _d3 = dmsg.add("` in module")
+                var ln: i64 = 1
+                var cl: i64 = 1
+                let bNd = st.fnBodyNd.get(dfi)
+                if bNd >= 0 {
+                    ln = st.snLine.get(bNd)
+                    cl = st.snCol.get(bNd)
+                }
+                let _pe = pushErrorSema(edit st, "E0305", fMod, ln, cl, dmsg.asStr())
+                dmsg.free()
+            } else {
+                let _ad = seenFns.add(fKey)
+            }
+        }
+        dfi = dfi + 1
+    }
+    let _fsf = seenFns.free()
     // Index generic comparison requirements (`n78`)
     var fi: i64 = 0
     while fi < st.fnKind.len() {

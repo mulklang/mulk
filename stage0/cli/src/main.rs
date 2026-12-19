@@ -1835,6 +1835,12 @@ fn build_native_inner(
     let (_, _, c_ret_types) =
         collect_c_header_info_for_modules(path, &search_roots, &module, &imported_modules);
     let use_freestanding = freestanding_profile || is_baremetal_target(target);
+    if use_freestanding && mulk_codegen::modules_use_heap(&imported_modules, &module) {
+        eprintln!(
+            "error[E0401]: heap allocation (List/Map/Set/Text/Bytes/Own/closure) is forbidden under --profile=freestanding"
+        );
+        return Err(ExitCode::FAILURE);
+    }
     let c_path = cache_dir.join(format!("{}.c", stem));
     let c_compile_path = cache_dir.join(format!("{}.{}.c", stem, std::process::id()));
     let c_code = emit_c23_program_with_options(

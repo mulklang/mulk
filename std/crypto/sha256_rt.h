@@ -391,7 +391,7 @@ MULK_SHA_UNUSED static inline bool mulk_ct_memeq(const void* a, const void* b, s
 
 typedef struct {
     size_t idx;
-    char slots[4][65];
+    char slots[32][65];
 } MulkShaHexTls;
 
 MULK_SHA_UNUSED static _Thread_local MulkShaHexTls mulk_sha_hex_tls = {0u, {{0}}};
@@ -409,7 +409,7 @@ MULK_SHA_UNUSED static inline void mulk_digest_to_hex(const uint8_t digest[32], 
 MULK_SHA_UNUSED static inline const char* mulk_sha256_hex(const char* input) {
     MulkShaHexTls* tls = &mulk_sha_hex_tls;
     char* hex_buf = tls->slots[tls->idx];
-    tls->idx = (tls->idx + 1u) & 3u;
+    tls->idx = (tls->idx + 1u) & 31u;
     uint8_t digest[32];
     mulk_sha256((const uint8_t*)(input ? input : ""), input ? strlen(input) : 0u, digest);
     mulk_digest_to_hex(digest, hex_buf);
@@ -419,7 +419,7 @@ MULK_SHA_UNUSED static inline const char* mulk_sha256_hex(const char* input) {
 MULK_SHA_UNUSED static inline const char* mulk_hmac_sha256_hex(const char* key, const char* msg) {
     MulkShaHexTls* tls = &mulk_sha_hex_tls;
     char* hex_buf = tls->slots[tls->idx];
-    tls->idx = (tls->idx + 1u) & 3u;
+    tls->idx = (tls->idx + 1u) & 31u;
     uint8_t mac[32];
     mulk_hmac_sha256(
         (const uint8_t*)(key ? key : ""), key ? strlen(key) : 0u,
