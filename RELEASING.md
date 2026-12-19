@@ -57,7 +57,7 @@ Mulk follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
      ```bash
      curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash
      ```
-7. **Update Homebrew:** `.github/workflows/release.yml` automatically renders and attaches `mulk.rb` via `scripts/update-homebrew-formula.sh` on release tags. Download the attached `mulk.rb` (or run `bash scripts/update-homebrew-formula.sh X.Y.Z dist`) and merge it into `packaging/homebrew/mulk.rb` in a follow-up `chore(release)` pull request.
+7. **Update Homebrew (human-reviewed):** `.github/workflows/release.yml` automatically renders and attaches `mulk.rb` to the release (no auto-PR). Run `bash scripts/update-homebrew-formula.sh --from-release X.Y.Z` (or download the attached `mulk.rb`), review the diff, and merge it into `packaging/homebrew/mulk.rb` in a follow-up `chore(release)` pull request.
 8. **Announce** the release with a short summary and a link to its changelog section.
 
 ## If a release is broken
