@@ -99,7 +99,14 @@ if os.path.isdir(".git"):
             tracked_dirs.add(d)
             d = os.path.dirname(d)
 
-files = sorted({p for pat in patterns for p in glob.glob(pat)})
+files = sorted(
+    {
+        p
+        for pat in patterns
+        for p in glob.glob(pat)
+        if not tracked_files or os.path.normpath(p) in tracked_files
+    }
+)
 broken = []
 for f in files:
     base = os.path.dirname(f) or "."
