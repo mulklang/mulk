@@ -528,12 +528,12 @@ func emitSsaFuncMlirGpu(read ssa: SsaCfgModule, fi: i64, edit out: TextBuf) -> i
                         } else {
                             if ik == 5 {
                                 var tyTb = Text.new()
-                                let _ty = appendSsaStr(ssa, opC, edit tyTb)
+                                let _ty = appendSsaStr(ssa, opB, edit tyTb)
                                 let mt = ssaTyToMlirGpu(tyTb.asStr())
                                 let _o1 = out.add("    memref.store %r")
-                                let _o2 = out.addInt(opB)
+                                let _o2 = out.addInt(opA)
                                 let _o3 = out.add(", %slot_")
-                                let _o4 = out.addInt(opA)
+                                let _o4 = out.addInt(dst)
                                 let _o5 = out.add("[] : memref<")
                                 let _o6 = out.add(mt)
                                 let _o7 = out.addLine(">")

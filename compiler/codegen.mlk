@@ -86,8 +86,12 @@ func emitC23WithOptionsStage2(entryPath: str, outPath: str, freestanding: bool) 
     // P1-41: type `import c` results from their header prototypes, as stage 0 does.
     var cRet = Text.new()
     let _cr = collectCHeaderRetTypesStage2(st, entryPath, edit cRet)
-    let _ec = emitProgramC23WithOptionsStage2(st, modOrder, entryPath, cRet.asStr(), freestanding, edit outC)
+    let ec = emitProgramC23WithOptionsStage2(st, modOrder, entryPath, cRet.asStr(), freestanding, edit outC)
     cRet.free()
+    if ec != 0 {
+        let _ep = mulk_io_eprintln(outC.asStr())
+        return ec
+    }
     if strLen(outPath) > 0 {
         let _w = writeFileStr(outPath, outC.asStr())
     }
@@ -695,7 +699,11 @@ func emitFlashBundleStage2(entryPath: str, targetAlias: str, board: str, memMap:
     }
     let _su = emitMcuStartupCStage2(st, targetAlias, edit outStartup)
     let _crb = collectCHeaderRetTypesStage2(st, entryPath, edit cRet)
-    let _ec = emitProgramC23WithOptionsStage2(st, modOrder, entryPath, cRet.asStr(), true, edit outAppC)
+    let ec = emitProgramC23WithOptionsStage2(st, modOrder, entryPath, cRet.asStr(), true, edit outAppC)
+    if ec != 0 {
+        let _ep = mulk_io_eprintln(outAppC.asStr())
+        return ec
+    }
     let _eb = emitBaremetalElf32Stage2(targetAlias, edit outElf)
     let _wl = writeFileStr(ldPath, outLd.asStr())
     let _ws = writeFileStr(startupPath, outStartup.asStr())

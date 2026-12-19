@@ -9855,11 +9855,12 @@ func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>,
         let _sc = scanStmtDeclsC(st, edit g, st.fnBodyNd.get(fi))
         fi = fi + 1
     }
-    // Also detect heap if List/Map/Set/Text/Bytes/Own container types are referenced anywhere
+    // Also detect heap if List/Map/Set/Text/Bytes/Own container types, constructors, or closures are referenced anywhere
     if !hasHeap {
         var si: i64 = 0
-        while si < st.snKind.len() {
-            if st.snKind.get(si) == 10 {
+        while si < st.snKind.len() && !hasHeap {
+            let sk = st.snKind.get(si)
+            if sk == 10 {
                 var ntb = Text.new()
                 let _a = appendSidSema(st, st.snA.get(si), edit ntb)
                 let ns = ntb.asStr()
@@ -9867,11 +9868,37 @@ func emitProgramC23WithOptionsStage2(read st: SemaCtx, read modOrder: List<i64>,
                     hasHeap = true
                 }
                 ntb.free()
+            } else {
+                if sk == 68 {
+                    let tgt = st.snA.get(si)
+                    if tgt >= 0 && st.snKind.get(tgt) == 60 {
+                        var ttb = Text.new()
+                        var mtb = Text.new()
+                        let _t = appendSidSema(st, st.snA.get(tgt), edit ttb)
+                        let _m = appendSidSema(st, st.snB.get(si), edit mtb)
+                        let ts = ttb.asStr()
+                        let ms = mtb.asStr()
+                        if (strEq(ms, "new") || strEq(ms, "free")) && (strEq(ts, "List") || strEq(ts, "Map") || strEq(ts, "Set") || strEq(ts, "Text") || strEq(ts, "TextBuf") || strEq(ts, "Bytes") || strEq(ts, "Own")) {
+                            hasHeap = true
+                        }
+                        ttb.free()
+                        mtb.free()
+                    }
+                } else {
+                    if sk == 79 {
+                        hasHeap = true
+                    }
+                }
             }
             si = si + 1
         }
     }
     if freestanding {
+        if hasHeap {
+            let _cl = outC.clear()
+            let _e = outC.addLine("error[E0401]: heap allocation (List/Map/Set/Text/Bytes/Own/closure) is forbidden under --profile=freestanding")
+            return 1
+        }
         hasHeap = false
     }
     let _pr = emitC23PreludeAndShims(st, sourcePath, hasHeap, hasRecords, freestanding, edit g.out)

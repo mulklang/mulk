@@ -665,6 +665,10 @@ pub fn cmd_ota(args: &[String]) -> ExitCode {
     let mut diag_json = false;
 
     for a in args {
+        if a == "--help" || a == "-h" {
+            println!("usage: mulk ota <file.mlk> [--version=1.0.0] [--slot=B] [--canary=5] [--sign-key=key] [--out=ota.json] [--diag=json]");
+            return ExitCode::SUCCESS;
+        }
         if let Some(v) = a.strip_prefix("--version=") {
             version = v.to_string();
         } else if let Some(s) = a.strip_prefix("--slot=") {
@@ -822,6 +826,10 @@ pub fn cmd_otel(args: &[String]) -> ExitCode {
     let mut diag_json = false;
 
     for a in args {
+        if a == "--help" || a == "-h" {
+            println!("usage: mulk otel <file.mlk> [--service=name] [--endpoint=URL] [--diag=json]");
+            return ExitCode::SUCCESS;
+        }
         if let Some(s) = a.strip_prefix("--service=") {
             service = s.to_string();
         } else if let Some(ep) = a.strip_prefix("--endpoint=") {
